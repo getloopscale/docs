@@ -1,0 +1,736 @@
+'use client';
+
+// AUTO-GENERATED registry of @getloopscale/ui components used in MDX.
+// Wrappers inject sensible defaults from `lib/preview-defaults.tsx`.
+
+import dynamic from 'next/dynamic';
+import { previewDefaults } from '@/lib/preview-defaults';
+
+function withDefaults<P extends Record<string, unknown>>(
+  Inner: React.ComponentType<P>,
+  defaults?: Record<string, unknown>,
+) {
+  if (!defaults) return Inner;
+  return function Wrapper(props: P) {
+    return <Inner {...(defaults as P)} {...props} />;
+  };
+}
+
+// ─── top-level exports ───
+const AgentComposerRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentComposer) as any,
+  { ssr: false },
+) as any;
+export const AgentComposer = withDefaults(AgentComposerRaw, previewDefaults['AgentComposer']);
+
+const AgentEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentEditor) as any,
+  { ssr: false },
+) as any;
+export const AgentEditor = withDefaults(AgentEditorRaw, previewDefaults['AgentEditor']);
+
+const AgentErrorCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentErrorCard) as any,
+  { ssr: false },
+) as any;
+export const AgentErrorCard = withDefaults(AgentErrorCardRaw, previewDefaults['AgentErrorCard']);
+
+const AgentEventRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentEvent) as any,
+  { ssr: false },
+) as any;
+export const AgentEvent = withDefaults(AgentEventRaw, previewDefaults['AgentEvent']);
+
+const AgentHandoffRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentHandoff) as any,
+  { ssr: false },
+) as any;
+export const AgentHandoff = withDefaults(AgentHandoffRaw, previewDefaults['AgentHandoff']);
+
+const AgentProfileRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentProfile) as any,
+  { ssr: false },
+) as any;
+export const AgentProfile = withDefaults(AgentProfileRaw, previewDefaults['AgentProfile']);
+
+const AgentStartingState = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentStartingState) as any,
+  { ssr: false },
+) as any;
+export { AgentStartingState };
+
+const AgentStreamRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentStream) as any,
+  { ssr: false },
+) as any;
+export const AgentStream = withDefaults(AgentStreamRaw, previewDefaults['AgentStream']);
+
+const AgentStreaming = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentStreaming) as any,
+  { ssr: false },
+) as any;
+export { AgentStreaming };
+
+const AgentTimelineRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AgentTimeline) as any,
+  { ssr: false },
+) as any;
+export const AgentTimeline = withDefaults(AgentTimelineRaw, previewDefaults['AgentTimeline']);
+
+const ApprovalCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ApprovalCard) as any,
+  { ssr: false },
+) as any;
+export const ApprovalCard = withDefaults(ApprovalCardRaw, previewDefaults['ApprovalCard']);
+
+const ArtifactPreviewRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ArtifactPreview) as any,
+  { ssr: false },
+) as any;
+export const ArtifactPreview = withDefaults(ArtifactPreviewRaw, previewDefaults['ArtifactPreview']);
+
+const AttachmentChipRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AttachmentChip) as any,
+  { ssr: false },
+) as any;
+export const AttachmentChip = withDefaults(AttachmentChipRaw, previewDefaults['AttachmentChip']);
+
+const AuditLogEntryRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AuditLogEntry) as any,
+  { ssr: false },
+) as any;
+export const AuditLogEntry = withDefaults(AuditLogEntryRaw, previewDefaults['AuditLogEntry']);
+
+const AutoCompactNotice = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AutoCompactNotice) as any,
+  { ssr: false },
+) as any;
+export { AutoCompactNotice };
+
+const AvatarRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Avatar) as any,
+  { ssr: false },
+) as any;
+export const Avatar = withDefaults(AvatarRaw, previewDefaults['Avatar']);
+
+const BadgeRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Badge) as any,
+  { ssr: false },
+) as any;
+export const Badge = withDefaults(BadgeRaw, previewDefaults['Badge']);
+
+const BrowserControlsRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.BrowserControls) as any,
+  { ssr: false },
+) as any;
+export const BrowserControls = withDefaults(BrowserControlsRaw, previewDefaults['BrowserControls']);
+
+const BuildLogStreamRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.BuildLogStream) as any,
+  { ssr: false },
+) as any;
+export const BuildLogStream = withDefaults(BuildLogStreamRaw, previewDefaults['BuildLogStream']);
+
+const Button = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Button) as any,
+  { ssr: false },
+) as any;
+export { Button };
+
+const CapabilityIndicatorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CapabilityIndicator) as any,
+  { ssr: false },
+) as any;
+export const CapabilityIndicator = withDefaults(CapabilityIndicatorRaw, previewDefaults['CapabilityIndicator']);
+
+const ChatComposerRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ChatComposer) as any,
+  { ssr: false },
+) as any;
+export const ChatComposer = withDefaults(ChatComposerRaw, previewDefaults['ChatComposer']);
+
+const ChatMessageRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ChatMessage) as any,
+  { ssr: false },
+) as any;
+export const ChatMessage = withDefaults(ChatMessageRaw, previewDefaults['ChatMessage']);
+
+const ChatThreadRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ChatThread) as any,
+  { ssr: false },
+) as any;
+export const ChatThread = withDefaults(ChatThreadRaw, previewDefaults['ChatThread']);
+
+const CheckboxRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Checkbox) as any,
+  { ssr: false },
+) as any;
+export const Checkbox = withDefaults(CheckboxRaw, previewDefaults['Checkbox']);
+
+const CommandPaletteRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CommandPalette) as any,
+  { ssr: false },
+) as any;
+export const CommandPalette = withDefaults(CommandPaletteRaw, previewDefaults['CommandPalette']);
+
+const ContextCard = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ContextCard) as any,
+  { ssr: false },
+) as any;
+export { ContextCard };
+
+const ContextWindowBarRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ContextWindowBar) as any,
+  { ssr: false },
+) as any;
+export const ContextWindowBar = withDefaults(ContextWindowBarRaw, previewDefaults['ContextWindowBar']);
+
+const CostMeterRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CostMeter) as any,
+  { ssr: false },
+) as any;
+export const CostMeter = withDefaults(CostMeterRaw, previewDefaults['CostMeter']);
+
+const CreatedFilesCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CreatedFilesCard) as any,
+  { ssr: false },
+) as any;
+export const CreatedFilesCard = withDefaults(CreatedFilesCardRaw, previewDefaults['CreatedFilesCard']);
+
+const CronJobCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CronJobCard) as any,
+  { ssr: false },
+) as any;
+export const CronJobCard = withDefaults(CronJobCardRaw, previewDefaults['CronJobCard']);
+
+const CronJobsListRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CronJobsList) as any,
+  { ssr: false },
+) as any;
+export const CronJobsList = withDefaults(CronJobsListRaw, previewDefaults['CronJobsList']);
+
+const DeploymentRowRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.DeploymentRow) as any,
+  { ssr: false },
+) as any;
+export const DeploymentRow = withDefaults(DeploymentRowRaw, previewDefaults['DeploymentRow']);
+
+const Dialog = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog) as any,
+  { ssr: false },
+) as any;
+export { Dialog };
+
+const DiffViewerRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.DiffViewer) as any,
+  { ssr: false },
+) as any;
+export const DiffViewer = withDefaults(DiffViewerRaw, previewDefaults['DiffViewer']);
+
+const DomainConfigRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.DomainConfig) as any,
+  { ssr: false },
+) as any;
+export const DomainConfig = withDefaults(DomainConfigRaw, previewDefaults['DomainConfig']);
+
+const EmptyStateRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.EmptyState) as any,
+  { ssr: false },
+) as any;
+export const EmptyState = withDefaults(EmptyStateRaw, previewDefaults['EmptyState']);
+
+const EnvVarEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.EnvVarEditor) as any,
+  { ssr: false },
+) as any;
+export const EnvVarEditor = withDefaults(EnvVarEditorRaw, previewDefaults['EnvVarEditor']);
+
+const FolderContextCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.FolderContextCard) as any,
+  { ssr: false },
+) as any;
+export const FolderContextCard = withDefaults(FolderContextCardRaw, previewDefaults['FolderContextCard']);
+
+const FolderSelectorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.FolderSelector) as any,
+  { ssr: false },
+) as any;
+export const FolderSelector = withDefaults(FolderSelectorRaw, previewDefaults['FolderSelector']);
+
+const FormFieldRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.FormField) as any,
+  { ssr: false },
+) as any;
+export const FormField = withDefaults(FormFieldRaw, previewDefaults['FormField']);
+
+const HookConfigRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.HookConfig) as any,
+  { ssr: false },
+) as any;
+export const HookConfig = withDefaults(HookConfigRaw, previewDefaults['HookConfig']);
+
+const HookEventLogRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.HookEventLog) as any,
+  { ssr: false },
+) as any;
+export const HookEventLog = withDefaults(HookEventLogRaw, previewDefaults['HookEventLog']);
+
+const Input = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Input) as any,
+  { ssr: false },
+) as any;
+export { Input };
+
+const IntentSelectorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.IntentSelector) as any,
+  { ssr: false },
+) as any;
+export const IntentSelector = withDefaults(IntentSelectorRaw, previewDefaults['IntentSelector']);
+
+const LabelRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Label) as any,
+  { ssr: false },
+) as any;
+export const Label = withDefaults(LabelRaw, previewDefaults['Label']);
+
+const LaneBoardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.LaneBoard) as any,
+  { ssr: false },
+) as any;
+export const LaneBoard = withDefaults(LaneBoardRaw, previewDefaults['LaneBoard']);
+
+const LoginSplitRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.LoginSplit) as any,
+  { ssr: false },
+) as any;
+export const LoginSplit = withDefaults(LoginSplitRaw, previewDefaults['LoginSplit']);
+
+const MCPServerCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.MCPServerCard) as any,
+  { ssr: false },
+) as any;
+export const MCPServerCard = withDefaults(MCPServerCardRaw, previewDefaults['MCPServerCard']);
+
+const MCPServerListRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.MCPServerList) as any,
+  { ssr: false },
+) as any;
+export const MCPServerList = withDefaults(MCPServerListRaw, previewDefaults['MCPServerList']);
+
+const MemoryEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.MemoryEditor) as any,
+  { ssr: false },
+) as any;
+export const MemoryEditor = withDefaults(MemoryEditorRaw, previewDefaults['MemoryEditor']);
+
+const MentionMenuRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.MentionMenu) as any,
+  { ssr: false },
+) as any;
+export const MentionMenu = withDefaults(MentionMenuRaw, previewDefaults['MentionMenu']);
+
+const MetricsPanelRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.MetricsPanel) as any,
+  { ssr: false },
+) as any;
+export const MetricsPanel = withDefaults(MetricsPanelRaw, previewDefaults['MetricsPanel']);
+
+const ModelCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ModelCard) as any,
+  { ssr: false },
+) as any;
+export const ModelCard = withDefaults(ModelCardRaw, previewDefaults['ModelCard']);
+
+const ModelSelectorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ModelSelector) as any,
+  { ssr: false },
+) as any;
+export const ModelSelector = withDefaults(ModelSelectorRaw, previewDefaults['ModelSelector']);
+
+const PermissionMatrixRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.PermissionMatrix) as any,
+  { ssr: false },
+) as any;
+export const PermissionMatrix = withDefaults(PermissionMatrixRaw, previewDefaults['PermissionMatrix']);
+
+const PermissionModalRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.PermissionModal) as any,
+  { ssr: false },
+) as any;
+export const PermissionModal = withDefaults(PermissionModalRaw, previewDefaults['PermissionModal']);
+
+const PreviewEnvCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.PreviewEnvCard) as any,
+  { ssr: false },
+) as any;
+export const PreviewEnvCard = withDefaults(PreviewEnvCardRaw, previewDefaults['PreviewEnvCard']);
+
+const PreviewPanel = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.PreviewPanel) as any,
+  { ssr: false },
+) as any;
+export { PreviewPanel };
+
+const ProgressChecklistRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ProgressChecklist) as any,
+  { ssr: false },
+) as any;
+export const ProgressChecklist = withDefaults(ProgressChecklistRaw, previewDefaults['ProgressChecklist']);
+
+const ProjectCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ProjectCard) as any,
+  { ssr: false },
+) as any;
+export const ProjectCard = withDefaults(ProjectCardRaw, previewDefaults['ProjectCard']);
+
+const ProjectSwitcherRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ProjectSwitcher) as any,
+  { ssr: false },
+) as any;
+export const ProjectSwitcher = withDefaults(ProjectSwitcherRaw, previewDefaults['ProjectSwitcher']);
+
+const QuickActionChipsRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.QuickActionChips) as any,
+  { ssr: false },
+) as any;
+export const QuickActionChips = withDefaults(QuickActionChipsRaw, previewDefaults['QuickActionChips']);
+
+const RadioGroupRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RadioGroup) as any,
+  { ssr: false },
+) as any;
+export const RadioGroup = withDefaults(RadioGroupRaw, previewDefaults['RadioGroup']);
+
+const RecentFoldersListRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RecentFoldersList) as any,
+  { ssr: false },
+) as any;
+export const RecentFoldersList = withDefaults(RecentFoldersListRaw, previewDefaults['RecentFoldersList']);
+
+const RollbackUIRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RollbackUI) as any,
+  { ssr: false },
+) as any;
+export const RollbackUI = withDefaults(RollbackUIRaw, previewDefaults['RollbackUI']);
+
+const RuleCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RuleCard) as any,
+  { ssr: false },
+) as any;
+export const RuleCard = withDefaults(RuleCardRaw, previewDefaults['RuleCard']);
+
+const RuleEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RuleEditor) as any,
+  { ssr: false },
+) as any;
+export const RuleEditor = withDefaults(RuleEditorRaw, previewDefaults['RuleEditor']);
+
+const RunStatsRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RunStats) as any,
+  { ssr: false },
+) as any;
+export const RunStats = withDefaults(RunStatsRaw, previewDefaults['RunStats']);
+
+const RunningTasksPanelRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.RunningTasksPanel) as any,
+  { ssr: false },
+) as any;
+export const RunningTasksPanel = withDefaults(RunningTasksPanelRaw, previewDefaults['RunningTasksPanel']);
+
+const ScrollAreaRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ScrollArea) as any,
+  { ssr: false },
+) as any;
+export const ScrollArea = withDefaults(ScrollAreaRaw, previewDefaults['ScrollArea']);
+
+const SelectRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Select) as any,
+  { ssr: false },
+) as any;
+export const Select = withDefaults(SelectRaw, previewDefaults['Select']);
+
+const SessionListItemRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SessionListItem) as any,
+  { ssr: false },
+) as any;
+export const SessionListItem = withDefaults(SessionListItemRaw, previewDefaults['SessionListItem']);
+
+const SessionTimelineRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SessionTimeline) as any,
+  { ssr: false },
+) as any;
+export const SessionTimeline = withDefaults(SessionTimelineRaw, previewDefaults['SessionTimeline']);
+
+const SheetRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sheet) as any,
+  { ssr: false },
+) as any;
+export const Sheet = withDefaults(SheetRaw, previewDefaults['Sheet']);
+
+const Sidebar = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sidebar) as any,
+  { ssr: false },
+) as any;
+export { Sidebar };
+
+const SkeletonRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Skeleton) as any,
+  { ssr: false },
+) as any;
+export const Skeleton = withDefaults(SkeletonRaw, previewDefaults['Skeleton']);
+
+const SkillCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SkillCard) as any,
+  { ssr: false },
+) as any;
+export const SkillCard = withDefaults(SkillCardRaw, previewDefaults['SkillCard']);
+
+const SkillEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SkillEditor) as any,
+  { ssr: false },
+) as any;
+export const SkillEditor = withDefaults(SkillEditorRaw, previewDefaults['SkillEditor']);
+
+const SkillsListRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SkillsList) as any,
+  { ssr: false },
+) as any;
+export const SkillsList = withDefaults(SkillsListRaw, previewDefaults['SkillsList']);
+
+const SocialAuthRowRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SocialAuthRow) as any,
+  { ssr: false },
+) as any;
+export const SocialAuthRow = withDefaults(SocialAuthRowRaw, previewDefaults['SocialAuthRow']);
+
+const StepsRailRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.StepsRail) as any,
+  { ssr: false },
+) as any;
+export const StepsRail = withDefaults(StepsRailRaw, previewDefaults['StepsRail']);
+
+const SubAgentDispatchRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SubAgentDispatch) as any,
+  { ssr: false },
+) as any;
+export const SubAgentDispatch = withDefaults(SubAgentDispatchRaw, previewDefaults['SubAgentDispatch']);
+
+const Switch = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Switch) as any,
+  { ssr: false },
+) as any;
+export { Switch };
+
+const SystemPromptEditorRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.SystemPromptEditor) as any,
+  { ssr: false },
+) as any;
+export const SystemPromptEditor = withDefaults(SystemPromptEditorRaw, previewDefaults['SystemPromptEditor']);
+
+const TaskHeaderRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.TaskHeader) as any,
+  { ssr: false },
+) as any;
+export const TaskHeader = withDefaults(TaskHeaderRaw, previewDefaults['TaskHeader']);
+
+const TaskPlanRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.TaskPlan) as any,
+  { ssr: false },
+) as any;
+export const TaskPlan = withDefaults(TaskPlanRaw, previewDefaults['TaskPlan']);
+
+const TerminalPanelRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.TerminalPanel) as any,
+  { ssr: false },
+) as any;
+export const TerminalPanel = withDefaults(TerminalPanelRaw, previewDefaults['TerminalPanel']);
+
+const Textarea = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Textarea) as any,
+  { ssr: false },
+) as any;
+export { Textarea };
+
+const TokenUsageChartRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.TokenUsageChart) as any,
+  { ssr: false },
+) as any;
+export const TokenUsageChart = withDefaults(TokenUsageChartRaw, previewDefaults['TokenUsageChart']);
+
+const ToolCallRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ToolCall) as any,
+  { ssr: false },
+) as any;
+export const ToolCall = withDefaults(ToolCallRaw, previewDefaults['ToolCall']);
+
+const ToolCallCardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ToolCallCard) as any,
+  { ssr: false },
+) as any;
+export const ToolCallCard = withDefaults(ToolCallCardRaw, previewDefaults['ToolCallCard']);
+
+const ToolResultRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ToolResult) as any,
+  { ssr: false },
+) as any;
+export const ToolResult = withDefaults(ToolResultRaw, previewDefaults['ToolResult']);
+
+const ToolsListRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ToolsList) as any,
+  { ssr: false },
+) as any;
+export const ToolsList = withDefaults(ToolsListRaw, previewDefaults['ToolsList']);
+
+const TooltipRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Tooltip) as any,
+  { ssr: false },
+) as any;
+export const Tooltip = withDefaults(TooltipRaw, previewDefaults['Tooltip']);
+
+const TopNavRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.TopNav) as any,
+  { ssr: false },
+) as any;
+export const TopNav = withDefaults(TopNavRaw, previewDefaults['TopNav']);
+
+// ─── compound subcomponents ───
+const AvatarFallback = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Avatar.Fallback) as any,
+  { ssr: false },
+) as any;
+export { AvatarFallback };
+
+const AvatarImage = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Avatar.Image) as any,
+  { ssr: false },
+) as any;
+export { AvatarImage };
+
+const CardBody = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card.Body) as any,
+  { ssr: false },
+) as any;
+export { CardBody };
+
+const CardDescription = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card.Description) as any,
+  { ssr: false },
+) as any;
+export { CardDescription };
+
+const CardFooter = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card.Footer) as any,
+  { ssr: false },
+) as any;
+export { CardFooter };
+
+const CardHeader = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card.Header) as any,
+  { ssr: false },
+) as any;
+export { CardHeader };
+
+const CardTitle = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card.Title) as any,
+  { ssr: false },
+) as any;
+export { CardTitle };
+
+const DialogClose = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Close) as any,
+  { ssr: false },
+) as any;
+export { DialogClose };
+
+const DialogContent = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Content) as any,
+  { ssr: false },
+) as any;
+export { DialogContent };
+
+const DialogDescription = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Description) as any,
+  { ssr: false },
+) as any;
+export { DialogDescription };
+
+const DialogFooter = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Footer) as any,
+  { ssr: false },
+) as any;
+export { DialogFooter };
+
+const DialogHeader = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Header) as any,
+  { ssr: false },
+) as any;
+export { DialogHeader };
+
+const DialogTitle = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Title) as any,
+  { ssr: false },
+) as any;
+export { DialogTitle };
+
+const DialogTrigger = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Dialog.Trigger) as any,
+  { ssr: false },
+) as any;
+export { DialogTrigger };
+
+const SidebarFooter = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sidebar.Footer) as any,
+  { ssr: false },
+) as any;
+export { SidebarFooter };
+
+const SidebarHeader = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sidebar.Header) as any,
+  { ssr: false },
+) as any;
+export { SidebarHeader };
+
+const SidebarItem = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sidebar.Item) as any,
+  { ssr: false },
+) as any;
+export { SidebarItem };
+
+const SidebarSection = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Sidebar.Section) as any,
+  { ssr: false },
+) as any;
+export { SidebarSection };
+
+const TabsContent = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Tabs.Content) as any,
+  { ssr: false },
+) as any;
+export { TabsContent };
+
+const TabsList = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Tabs.List) as any,
+  { ssr: false },
+) as any;
+export { TabsList };
+
+const TabsTrigger = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Tabs.Trigger) as any,
+  { ssr: false },
+) as any;
+export { TabsTrigger };
+
+// ─── Tabs (no collide with Fumadocs default) ───
+const TabsRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Tabs) as any,
+  { ssr: false },
+) as any;
+export const Tabs = TabsRaw;
+
+// ─── UICard alias for @getloopscale/ui Card (Fumadocs Card stays default <Card>) ───
+const UICardRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Card) as any,
+  { ssr: false },
+) as any;
+export const UICard = UICardRaw;
+
