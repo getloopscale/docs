@@ -461,4 +461,117 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
       React.createElement('span', { className: 'text-fd-muted-foreground' }, 'Components'),
     ),
   },
+  // ─── Engines (isolated subpaths) ───
+  // Demo scenes for the engines documented under /theoui/engines/. The
+  // MDX wrapper overrides any of these props when the page author passes
+  // their own — we just need to guarantee the preview never renders blank.
+  Whiteboard: {
+    data: {
+      width: 600,
+      height: 320,
+      elements: [
+        { type: 'rect', x: 60, y: 110, w: 140, h: 60, label: 'Client' },
+        { type: 'ellipse', x: 400, y: 110, w: 140, h: 60, label: 'API' },
+        { type: 'arrow', x: 200, y: 140, to: [400, 140], label: 'POST /deploy' },
+      ],
+    },
+    fitOnLoad: true,
+  },
+  Slide: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Hello, Theo
+
+Slides rendered with sanitized Markdown.
+
+- Pan, zoom, presenter mode — all from one primitive.
+- This preview is the actual component, not a screenshot.`,
+    aspectRatio: '16:9',
+  },
+  SlideDeck: {
+    slides: `---
+theme: violet-forge
+---
+
+# Welcome
+
+A multi-slide deck.
+
+<!-- notes: remember to mention the agenda -->
+
+---
+
+# Navigation
+
+Use ← / → / Space, or click the thumbnails.
+
+---
+
+# Done`,
+    transition: 'fade',
+  },
+  SlideShikiDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Shiki plugin
+
+Fenced code blocks become dual-theme highlighted HTML.
+
+\`\`\`ts
+export async function login(email: string, password: string) {
+  return fetch('/auth', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+}
+\`\`\``,
+    aspectRatio: '16:9',
+  },
+  SlideMathDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Math plugin
+
+Inline math via $r = c / v$ and block math:
+
+$$
+\\mathrm{revenue} = \\sum_{i=1}^{n} p_i \\cdot q_i
+$$`,
+    aspectRatio: '16:9',
+  },
+  SlideMermaidDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Mermaid plugin
+
+\`\`\`mermaid
+flowchart LR
+  A[git push] --> B[CI build]
+  B --> C[Container registry]
+  C --> D[theo deploy]
+\`\`\``,
+    aspectRatio: '16:9',
+  },
+  SlideEmojiDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Release notes :rocket:
+
+- Faster builds :zap:
+- Better error messages :sparkles:
+- Fewer surprises :+1:
+
+Code blocks stay literal: \`def fn(x: int) -> bool\``,
+    aspectRatio: '16:9',
+  },
 };
