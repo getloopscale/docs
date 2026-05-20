@@ -467,6 +467,7 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   // their own — we just need to guarantee the preview never renders blank.
   Whiteboard: {
     data: {
+      version: 1,
       width: 600,
       height: 320,
       elements: [
