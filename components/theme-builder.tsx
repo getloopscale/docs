@@ -17,6 +17,7 @@ import {
   Card,
   Input,
   ThemeProvider,
+  builtinThemes,
   defineTheme,
   hex,
 } from '@usetheo/ui';
@@ -31,8 +32,11 @@ function ThemeBuilderInner() {
   const [accent, setAccent] = useState('#C96442');
   const [bg, setBg] = useState('#FFFFFF');
   const [bgDark, setBgDark] = useState('#0A0A0A');
+  // RFC 0007 — switcher for the 10 built-in themes. "custom" means use the
+  // color-pickers; any other value renders the corresponding built-in.
+  const [presetName, setPresetName] = useState<string>('custom');
 
-  const theme = useMemo(
+  const customTheme = useMemo(
     () =>
       defineTheme({
         name: 'theme-builder-preview',
@@ -49,6 +53,13 @@ function ThemeBuilderInner() {
       }),
     [primary, accent, bg, bgDark],
   );
+
+  const activeTheme = useMemo(() => {
+    if (presetName === 'custom') return customTheme;
+    return (
+      builtinThemes.find((t) => t.name === presetName) ?? customTheme
+    );
+  }, [presetName, customTheme]);
 
   const snippet = `import { defineTheme, hex } from '@usetheo/ui';
 
@@ -69,6 +80,23 @@ export const myTheme = defineTheme({
   return (
     <div className="my-6 grid gap-6 rounded-xl border border-fd-border bg-fd-card p-6 lg:grid-cols-2">
       <div className="grid gap-4">
+        <label className="flex flex-col gap-1">
+          <span className="text-sm font-semibold text-fd-foreground">
+            Or pick a built-in theme
+          </span>
+          <select
+            value={presetName}
+            onChange={(e) => setPresetName(e.target.value)}
+            className="h-9 rounded-md border border-fd-border bg-fd-background px-3 text-sm"
+          >
+            <option value="custom">Custom (use color pickers below)</option>
+            {builtinThemes.map((t) => (
+              <option key={t.name} value={t.name}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <h3 className="font-semibold text-fd-foreground">Pick your colors</h3>
         <Picker label="Primary" value={primary} onChange={setPrimary} />
         <Picker label="Accent" value={accent} onChange={setAccent} />
@@ -83,7 +111,7 @@ export const myTheme = defineTheme({
         className="grid gap-4 rounded-md border border-fd-border bg-fd-background p-6"
       >
         <h3 className="font-semibold text-fd-foreground">Live preview</h3>
-        <ThemeProvider themes={[theme]} defaultTheme="theme-builder-preview">
+        <ThemeProvider themes={[activeTheme]} defaultTheme={activeTheme.name}>
           <div className="grid gap-3">
             <Button>Deploy</Button>
             <Card>
