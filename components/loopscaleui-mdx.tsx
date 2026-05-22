@@ -817,3 +817,6 @@ export const SlideEmojiDemo = makeSlideDemo(async () => {
   return { Slide: SlideComp, plugin: emojiPlugin() };
 }, 'SlideEmojiDemo');
 
+// Theme builder for /loopscaleui/theming
+export { ThemeBuilder } from './theme-builder';
+
