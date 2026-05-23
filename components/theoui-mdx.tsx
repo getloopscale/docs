@@ -4,6 +4,7 @@
 // Wrappers inject sensible defaults from `lib/preview-defaults.tsx`.
 
 import dynamic from 'next/dynamic';
+import * as React from 'react';
 import { previewDefaults } from '@/lib/preview-defaults';
 
 function withDefaults<P extends Record<string, unknown>>(
@@ -733,4 +734,89 @@ const UICardRaw = dynamic(
   { ssr: false },
 ) as any;
 export const UICard = UICardRaw;
+
+// ─── Engines (isolated subpaths — see CLAUDE.md > Roadmap) ───
+// These live outside the barrel; each engine has its own peer-dep set
+// installed in this docs-site. Dynamic + ssr:false because every engine
+// calls React.createContext or registers ResizeObserver / Pointer
+// listeners at module top.
+const WhiteboardRaw = dynamic(
+  () => import('@usetheo/ui/whiteboard').then((m) => m.Whiteboard) as any,
+  { ssr: false },
+) as any;
+export const Whiteboard = withDefaults(WhiteboardRaw, previewDefaults['Whiteboard']);
+
+const SlideRaw = dynamic(
+  () => import('@usetheo/ui/slide').then((m) => m.Slide) as any,
+  { ssr: false },
+) as any;
+export const Slide = withDefaults(SlideRaw, previewDefaults['Slide']);
+
+const SlideDeckRaw = dynamic(
+  () => import('@usetheo/ui/slide-deck').then((m) => m.SlideDeck) as any,
+  { ssr: false },
+) as any;
+export const SlideDeck = withDefaults(SlideDeckRaw, previewDefaults['SlideDeck']);
+
+// ─── Slide Tier-2 plugin demos ───
+// Each plugin factory returns a plain SlidePlugin object (sync). We wrap
+// `<Slide>` with the plugin already injected so the MDX page can render
+// `<SlideShikiDemo />` instead of importing the factory inline (Fumadocs
+// MDX has no runtime imports).
+function makeSlideDemo(
+  loader: () => Promise<{
+    Slide: any;
+    plugin: any;
+  }>,
+  key: keyof typeof previewDefaults,
+): any {
+  const Raw = dynamic(
+    async () => {
+      const { Slide: SlideComp, plugin } = await loader();
+      function SlideWithPlugin(props: any) {
+        const merged = [...(props.plugins ?? []), plugin];
+        return React.createElement(SlideComp, { ...props, plugins: merged });
+      }
+      SlideWithPlugin.displayName = `SlideWith_${plugin?.name ?? 'plugin'}`;
+      return SlideWithPlugin;
+    },
+    { ssr: false },
+  ) as any;
+  return withDefaults(Raw, previewDefaults[key]);
+}
+
+export const SlideShikiDemo = makeSlideDemo(async () => {
+  const [{ Slide: SlideComp }, { shikiPlugin }] = await Promise.all([
+    import('@usetheo/ui/slide'),
+    import('@usetheo/ui/slide/plugins/shiki'),
+  ]);
+  return { Slide: SlideComp, plugin: shikiPlugin() };
+}, 'SlideShikiDemo');
+
+export const SlideMathDemo = makeSlideDemo(async () => {
+  const [{ Slide: SlideComp }, { mathPlugin }] = await Promise.all([
+    import('@usetheo/ui/slide'),
+    import('@usetheo/ui/slide/plugins/math'),
+  ]);
+  return { Slide: SlideComp, plugin: mathPlugin() };
+}, 'SlideMathDemo');
+
+export const SlideMermaidDemo = makeSlideDemo(async () => {
+  const [{ Slide: SlideComp }, { mermaidPlugin }] = await Promise.all([
+    import('@usetheo/ui/slide'),
+    import('@usetheo/ui/slide/plugins/mermaid'),
+  ]);
+  return { Slide: SlideComp, plugin: mermaidPlugin() };
+}, 'SlideMermaidDemo');
+
+export const SlideEmojiDemo = makeSlideDemo(async () => {
+  const [{ Slide: SlideComp }, { emojiPlugin }] = await Promise.all([
+    import('@usetheo/ui/slide'),
+    import('@usetheo/ui/slide/plugins/emoji'),
+  ]);
+  return { Slide: SlideComp, plugin: emojiPlugin() };
+}, 'SlideEmojiDemo');
+
+// Theme builder for /theoui/theming
+export { ThemeBuilder } from './theme-builder';
 
