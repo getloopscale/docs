@@ -13,11 +13,14 @@ const config = {
   images: {
     unoptimized: true,
   },
-  // Tree-shake the @getloopscale/ui barrel so each MDX page only ships the few
-  // components it actually uses, not the full 99-component bundle. Cuts the
-  // per-page JS payload measurably on /loopscaleui/components/* (Lighthouse TBT).
+  // Tree-shake `lucide-react`. `@getloopscale/ui` is intentionally NOT here:
+  // Next's optimizePackageImports rewrites `import('@getloopscale/ui/whiteboard')`
+  // (and the other engine subpaths) into a barrel reference, breaking the
+  // isolated-bundle contract documented in @getloopscale/ui's CLAUDE.md > Roadmap.
+  // The @getloopscale/ui barrel itself is already ESM with `sideEffects: ['*.css']`,
+  // so modern bundlers tree-shake it without this experimental flag.
   experimental: {
-    optimizePackageImports: ['@getloopscale/ui', 'lucide-react'],
+    optimizePackageImports: ['lucide-react'],
   },
 };
 

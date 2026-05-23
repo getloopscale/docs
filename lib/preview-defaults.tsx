@@ -38,8 +38,13 @@ const noop = () => undefined;
 const messageStub = {
   id: 'msg-1',
   role: 'assistant' as const,
-  content: 'This is a sample assistant reply.',
-  timestamp: '2026-05-17T12:00:00Z',
+  // RFC 0009 (0.6.0+) — UIMessage parts API (Vercel-compat). `content` is gone.
+  parts: [
+    {
+      type: 'text' as const,
+      text: 'This is a sample assistant reply with **markdown** and `inline code`.',
+    },
+  ],
 };
 
 const cronJobStub = {
@@ -460,5 +465,119 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
       React.createElement('span', { className: 'text-fd-muted-foreground' }, 'Docs'),
       React.createElement('span', { className: 'text-fd-muted-foreground' }, 'Components'),
     ),
+  },
+  // ─── Engines (isolated subpaths) ───
+  // Demo scenes for the engines documented under /loopscaleui/engines/. The
+  // MDX wrapper overrides any of these props when the page author passes
+  // their own — we just need to guarantee the preview never renders blank.
+  Whiteboard: {
+    data: {
+      version: 1,
+      width: 600,
+      height: 320,
+      elements: [
+        { type: 'rect', x: 60, y: 110, w: 140, h: 60, label: 'Client' },
+        { type: 'ellipse', x: 400, y: 110, w: 140, h: 60, label: 'API' },
+        { type: 'arrow', x: 200, y: 140, to: [400, 140], label: 'POST /deploy' },
+      ],
+    },
+    fitOnLoad: true,
+  },
+  Slide: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Hello, LoopScale
+
+Slides rendered with sanitized Markdown.
+
+- Pan, zoom, presenter mode — all from one primitive.
+- This preview is the actual component, not a screenshot.`,
+    aspectRatio: '16:9',
+  },
+  SlideDeck: {
+    slides: `---
+theme: violet-forge
+---
+
+# Welcome
+
+A multi-slide deck.
+
+<!-- notes: remember to mention the agenda -->
+
+---
+
+# Navigation
+
+Use ← / → / Space, or click the thumbnails.
+
+---
+
+# Done`,
+    transition: 'fade',
+  },
+  SlideShikiDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Shiki plugin
+
+Fenced code blocks become dual-theme highlighted HTML.
+
+\`\`\`ts
+export async function login(email: string, password: string) {
+  return fetch('/auth', {
+    method: 'POST',
+    body: JSON.stringify({ email, password }),
+  });
+}
+\`\`\``,
+    aspectRatio: '16:9',
+  },
+  SlideMathDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Math plugin
+
+Inline math via $r = c / v$ and block math:
+
+$$
+\\mathrm{revenue} = \\sum_{i=1}^{n} p_i \\cdot q_i
+$$`,
+    aspectRatio: '16:9',
+  },
+  SlideMermaidDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Mermaid plugin
+
+\`\`\`mermaid
+flowchart LR
+  A[git push] --> B[CI build]
+  B --> C[Container registry]
+  C --> D[loopscale deploy]
+\`\`\``,
+    aspectRatio: '16:9',
+  },
+  SlideEmojiDemo: {
+    markdown: `---
+theme: violet-forge
+---
+
+# Release notes :rocket:
+
+- Faster builds :zap:
+- Better error messages :sparkles:
+- Fewer surprises :+1:
+
+Code blocks stay literal: \`def fn(x: int) -> bool\``,
+    aspectRatio: '16:9',
   },
 };
