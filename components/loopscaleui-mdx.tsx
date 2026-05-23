@@ -842,6 +842,104 @@ const AccountMenuRaw = dynamic(
 ) as any;
 export const AccountMenu = withDefaults(AccountMenuRaw, previewDefaults['AccountMenu']);
 
+// Brief #2 cross-cutting primitives + composites (0.8.0-next.0).
+// Table + DangerZone have attached sub-components (Table.Body, DangerZone.Action).
+// MDX resolves <Table.Body> as a member access on the Table object — that
+// requires the JS object to actually have a `.Body` property at MDX render
+// time. `dynamic()` returns a LoadableComponent that lacks those properties,
+// so we attach them manually via Object.assign at module scope. We still
+// keep each piece as a dynamic ssr:false to avoid pulling the bundle into
+// the SSR pass.
+const TableRoot = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table) as any,
+  { ssr: false },
+) as any;
+const TableHeader = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table.Header) as any,
+  { ssr: false },
+) as any;
+const TableBody = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table.Body) as any,
+  { ssr: false },
+) as any;
+const TableRow = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table.Row) as any,
+  { ssr: false },
+) as any;
+const TableCell = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table.Cell) as any,
+  { ssr: false },
+) as any;
+const TableHeaderCell = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Table.HeaderCell) as any,
+  { ssr: false },
+) as any;
+export const Table = Object.assign(TableRoot, {
+  Header: TableHeader,
+  Body: TableBody,
+  Row: TableRow,
+  Cell: TableCell,
+  HeaderCell: TableHeaderCell,
+});
+// Flat aliases — MDX previews render with the flat names to avoid the
+// "sub-component on a dynamic LoadableComponent is undefined during
+// prerender" issue (same pattern Sidebar.mdx uses: <SidebarHeader>).
+export {
+  TableHeader,
+  TableBody,
+  TableRow,
+  TableCell,
+  TableHeaderCell,
+};
+
+const StatusDotRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.StatusDot) as any,
+  { ssr: false },
+) as any;
+export const StatusDot = withDefaults(StatusDotRaw, previewDefaults['StatusDot']);
+
+const CopyButtonRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CopyButton) as any,
+  { ssr: false },
+) as any;
+export const CopyButton = withDefaults(CopyButtonRaw, previewDefaults['CopyButton']);
+
+const TimestampRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Timestamp) as any,
+  { ssr: false },
+) as any;
+export const Timestamp = withDefaults(TimestampRaw, previewDefaults['Timestamp']);
+
+const StatTileRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.StatTile) as any,
+  { ssr: false },
+) as any;
+export const StatTile = withDefaults(StatTileRaw, previewDefaults['StatTile']);
+
+const DangerZoneRoot = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.DangerZone) as any,
+  { ssr: false },
+) as any;
+const DangerZoneAction = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.DangerZone.Action) as any,
+  { ssr: false },
+) as any;
+export const DangerZone = Object.assign(DangerZoneRoot, { Action: DangerZoneAction });
+// Flat alias for MDX preview consumption (see Table note above).
+export { DangerZoneAction };
+
+const ConfirmDialogRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.ConfirmDialog) as any,
+  { ssr: false },
+) as any;
+export const ConfirmDialog = withDefaults(ConfirmDialogRaw, previewDefaults['ConfirmDialog']);
+
+const CodeBlockRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.CodeBlock) as any,
+  { ssr: false },
+) as any;
+export const CodeBlock = withDefaults(CodeBlockRaw, previewDefaults['CodeBlock']);
+
 // Theme builder for /loopscaleui/theming
 export { ThemeBuilder } from './theme-builder';
 
