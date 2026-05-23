@@ -336,6 +336,23 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   AuditLogEntry: { entry: auditEntryStub },
   BrowserControls: { url: 'https://docs.usetheo.dev' },
   ChatMessage: { message: messageStub },
+  // PaaS-shape primitives + composites (0.7.0-next.0).
+  Progress: { value: 42, 'aria-label': 'preview progress' },
+  PlanBadge: { plan: 'hobby' },
+  UsageMeter: {
+    title: 'Last 30 days',
+    metrics: [
+      { label: 'Fast Data Transfer', value: 12, max: 100, unit: 'GB' },
+      { label: 'Fast Origin Transfer', value: 1, max: 10, unit: 'GB' },
+      {
+        label: 'Edge Requests',
+        value: 12_000,
+        max: 1_000_000,
+        unit: 'req',
+      },
+    ],
+  },
+  AccountMenu: { name: 'paulohenriquevn', plan: 'hobby' },
   ContextWindowBar: { used: 12000, total: 200000 },
   CostMeter: { cost: 0.42 },
   CronJobCard: { job: cronJobStub },
