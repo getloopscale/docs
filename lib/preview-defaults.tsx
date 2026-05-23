@@ -38,8 +38,13 @@ const noop = () => undefined;
 const messageStub = {
   id: 'msg-1',
   role: 'assistant' as const,
-  content: 'This is a sample assistant reply.',
-  timestamp: '2026-05-17T12:00:00Z',
+  // RFC 0009 (0.6.0+) — UIMessage parts API (Vercel-compat). `content` is gone.
+  parts: [
+    {
+      type: 'text' as const,
+      text: 'This is a sample assistant reply with **markdown** and `inline code`.',
+    },
+  ],
 };
 
 const cronJobStub = {
