@@ -817,6 +817,31 @@ export const SlideEmojiDemo = makeSlideDemo(async () => {
   return { Slide: SlideComp, plugin: emojiPlugin() };
 }, 'SlideEmojiDemo');
 
+// PaaS-shape primitives + composites (0.7.0-next.0).
+const ProgressRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Progress) as any,
+  { ssr: false },
+) as any;
+export const Progress = withDefaults(ProgressRaw, previewDefaults['Progress']);
+
+const PlanBadgeRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.PlanBadge) as any,
+  { ssr: false },
+) as any;
+export const PlanBadge = withDefaults(PlanBadgeRaw, previewDefaults['PlanBadge']);
+
+const UsageMeterRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.UsageMeter) as any,
+  { ssr: false },
+) as any;
+export const UsageMeter = withDefaults(UsageMeterRaw, previewDefaults['UsageMeter']);
+
+const AccountMenuRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.AccountMenu) as any,
+  { ssr: false },
+) as any;
+export const AccountMenu = withDefaults(AccountMenuRaw, previewDefaults['AccountMenu']);
+
 // Theme builder for /loopscaleui/theming
 export { ThemeBuilder } from './theme-builder';
 
