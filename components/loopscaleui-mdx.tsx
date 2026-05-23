@@ -940,6 +940,19 @@ const CodeBlockRaw = dynamic(
 ) as any;
 export const CodeBlock = withDefaults(CodeBlockRaw, previewDefaults['CodeBlock']);
 
+// Brief #3 deferred primitives (0.9.0-next.0).
+const AlertRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Alert) as any,
+  { ssr: false },
+) as any;
+export const Alert = withDefaults(AlertRaw, previewDefaults['Alert']);
+
+const PaginationRaw = dynamic(
+  () => import('@getloopscale/ui').then((m) => m.Pagination) as any,
+  { ssr: false },
+) as any;
+export const Pagination = withDefaults(PaginationRaw, previewDefaults['Pagination']);
+
 // Theme builder for /loopscaleui/theming
 export { ThemeBuilder } from './theme-builder';
 

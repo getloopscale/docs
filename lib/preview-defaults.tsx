@@ -359,6 +359,10 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   Timestamp: { value: new Date(Date.now() - 5 * 60_000) },
   StatTile: { value: '42', label: 'Projects' },
   CodeBlock: { code: 'loopscale deploy', terminal: true, copyable: true },
+  // Brief #3 deferred primitives.
+  Alert: { intent: 'info', title: 'Preview alert', description: 'Alert preview body.' },
+  // Pagination needs currentPage + totalPages + onPageChange — provided inline
+  // in each story; no useful single-prop default.
   // Table / ConfirmDialog / DangerZone have no useful single-prop defaults
   // (Table needs sub-components; ConfirmDialog needs onConfirm + open;
   // DangerZone needs children). MDX previews provide full args inline.
