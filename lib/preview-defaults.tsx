@@ -353,6 +353,15 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
     ],
   },
   AccountMenu: { name: 'paulohenriquevn', plan: 'hobby' },
+  // Brief #2 cross-cutting primitives.
+  StatusDot: { status: 'live', label: 'Live' },
+  CopyButton: { value: 'theo deploy', 'aria-label': 'Copy' },
+  Timestamp: { value: new Date(Date.now() - 5 * 60_000) },
+  StatTile: { value: '42', label: 'Projects' },
+  CodeBlock: { code: 'theo deploy', terminal: true, copyable: true },
+  // Table / ConfirmDialog / DangerZone have no useful single-prop defaults
+  // (Table needs sub-components; ConfirmDialog needs onConfirm + open;
+  // DangerZone needs children). MDX previews provide full args inline.
   ContextWindowBar: { used: 12000, total: 200000 },
   CostMeter: { cost: 0.42 },
   CronJobCard: { job: cronJobStub },
