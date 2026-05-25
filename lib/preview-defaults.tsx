@@ -363,9 +363,16 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   Alert: { intent: 'info', title: 'Preview alert', description: 'Alert preview body.' },
   // Pagination needs currentPage + totalPages + onPageChange — provided inline
   // in each story; no useful single-prop default.
-  // Table / ConfirmDialog / DangerZone have no useful single-prop defaults
-  // (Table needs sub-components; ConfirmDialog needs onConfirm + open;
-  // DangerZone needs children). MDX previews provide full args inline.
+  // Brief #5 (0.11.0-next.0): ActionBar / PinInput need controlled state
+  // wrappers in MDX. DataTable + PageShell + DropdownMenu need full args
+  // inline. PinInput "aria-label" is required.
+  PinInput: { length: 6, value: '', 'aria-label': 'Preview code' },
+  ActionBar: { primaryAction: { label: 'Action', onClick: () => undefined } },
+  PageShell: { title: 'Preview page' },
+  // Table / ConfirmDialog / DangerZone / DataTable have no useful single-prop
+  // defaults (Table needs sub-components; ConfirmDialog needs onConfirm + open;
+  // DangerZone needs children; DataTable needs columns + data + rowKey).
+  // MDX previews provide full args inline.
   ContextWindowBar: { used: 12000, total: 200000 },
   CostMeter: { cost: 0.42 },
   CronJobCard: { job: cronJobStub },
