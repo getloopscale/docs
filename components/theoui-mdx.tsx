@@ -1017,3 +1017,14 @@ export const PageShell = withDefaults(PageShellRaw, previewDefaults['PageShell']
 // Theme builder for /theoui/theming
 export { ThemeBuilder } from './theme-builder';
 
+// Brief #5 preview wrappers (Client Components with internal state).
+// Next 16+ RSC cannot serialize function props to Client Components during
+// prerender. These wrappers internalize state + callbacks so MDX previews
+// render without "Event handlers cannot be passed" errors.
+export {
+  PreviewActionBar,
+  PreviewDataTable,
+  PreviewPageShell,
+  PreviewPinInput,
+} from './previews/brief-5';
+
