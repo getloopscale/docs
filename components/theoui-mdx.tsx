@@ -953,6 +953,67 @@ const PaginationRaw = dynamic(
 ) as any;
 export const Pagination = withDefaults(PaginationRaw, previewDefaults['Pagination']);
 
+// Brief #5 (0.11.0-next.0): DropdownMenu + ActionBar + PinInput + DataTable + PageShell
+// DropdownMenu sub-components need flat-alias treatment (Brief #2 lesson —
+// `<DropdownMenu.Trigger>` on a dynamic LoadableComponent loses property
+// access during prerender). Mirror the Table/DangerZone pattern.
+const DropdownMenuRoot = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu) as any,
+  { ssr: false },
+) as any;
+const DropdownMenuTrigger = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Trigger) as any,
+  { ssr: false },
+) as any;
+const DropdownMenuContent = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Content) as any,
+  { ssr: false },
+) as any;
+const DropdownMenuItem = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Item) as any,
+  { ssr: false },
+) as any;
+const DropdownMenuSeparator = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Separator) as any,
+  { ssr: false },
+) as any;
+const DropdownMenuLabel = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Label) as any,
+  { ssr: false },
+) as any;
+export const DropdownMenu = Object.assign(DropdownMenuRoot, {
+  Trigger: DropdownMenuTrigger,
+  Content: DropdownMenuContent,
+  Item: DropdownMenuItem,
+  Separator: DropdownMenuSeparator,
+  Label: DropdownMenuLabel,
+});
+export { DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuLabel };
+
+const ActionBarRaw = dynamic(
+  () => import('@usetheo/ui').then((m) => m.ActionBar) as any,
+  { ssr: false },
+) as any;
+export const ActionBar = withDefaults(ActionBarRaw, previewDefaults['ActionBar']);
+
+const PinInputRaw = dynamic(
+  () => import('@usetheo/ui').then((m) => m.PinInput) as any,
+  { ssr: false },
+) as any;
+export const PinInput = withDefaults(PinInputRaw, previewDefaults['PinInput']);
+
+const DataTableRaw = dynamic(
+  () => import('@usetheo/ui').then((m) => m.DataTable) as any,
+  { ssr: false },
+) as any;
+export const DataTable = withDefaults(DataTableRaw, previewDefaults['DataTable']);
+
+const PageShellRaw = dynamic(
+  () => import('@usetheo/ui').then((m) => m.PageShell) as any,
+  { ssr: false },
+) as any;
+export const PageShell = withDefaults(PageShellRaw, previewDefaults['PageShell']);
+
 // Theme builder for /theoui/theming
 export { ThemeBuilder } from './theme-builder';
 
