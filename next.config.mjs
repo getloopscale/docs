@@ -22,10 +22,6 @@ const config = {
   experimental: {
     optimizePackageImports: ['lucide-react'],
   },
-  // Turbopack needs `transpilePackages` to traverse symlinked workspace
-  // packages installed via `link:` protocol (e.g. local loopzero-ui during
-  // pre-release dev). Inert in CI where the npm tarball is used directly.
-  transpilePackages: ['loopzero-ui'],
 };
 
 export default withMDX(config);
