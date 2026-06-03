@@ -1,8 +1,8 @@
-// PropsTable — renders the typed prop surface of an @getloopscale/ui component.
+// PropsTable — renders the typed prop surface of an loopzero-ui component.
 //
 // Data source: `lib/component-props.json`, generated from the package's
 // `index.d.ts` by `scripts/generate-component-props.py`. Re-run that
-// script whenever @getloopscale/ui bumps to refresh the table.
+// script whenever loopzero-ui bumps to refresh the table.
 //
 // Usage in MDX:
 //
@@ -124,7 +124,7 @@ export function PropsTable({ name }: PropsTableProps) {
       <div className="border-fd-border bg-fd-muted/20 border-t px-4 py-2 text-[10px] font-mono uppercase tracking-wider text-fd-muted-foreground">
         <span className="text-fd-primary">*</span> required &middot;{' '}
         <span>?</span> optional &middot; types as declared in{' '}
-        <code>@getloopscale/ui</code>
+        <code>loopzero-ui</code>
       </div>
     </div>
   );

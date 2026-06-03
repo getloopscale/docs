@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 
 /**
  * LoopZeroUIProviderIsland — one `<LoopZeroUIProvider>` per page, mounted lazily on
- * the client. The `@getloopscale/ui` bundle calls `React.createContext` at module
+ * the client. The `loopzero-ui` bundle calls `React.createContext` at module
  * top, so it must not evaluate during SSR (`ssr: false`). Wrapped in
  * `next/dynamic` so the import only fires in the browser.
  *
@@ -21,7 +21,7 @@ import type { ReactNode } from 'react';
  *   font subsetting). This component is the first step.
  */
 const LoopZeroUIProvider = dynamic(
-  () => import('@getloopscale/ui').then((m) => ({ default: m.LoopZeroUIProvider })),
+  () => import('loopzero-ui').then((m) => ({ default: m.LoopZeroUIProvider })),
   {
     ssr: false,
     // Empty loading state — page chrome already provides skeleton context;

@@ -1,6 +1,6 @@
 'use client';
 
-// `@getloopscale/ui` is a client-only ESM package that calls `React.createContext`
+// `loopzero-ui` is a client-only ESM package that calls `React.createContext`
 // at module top. The single `<LoopZeroUIProviderIsland>` lifted into
 // `app/loopscaleui/layout.tsx` shields SSR — every `<ComponentPreview>` on the
 // page now relies on the shared provider above it. This component itself
@@ -17,7 +17,7 @@ import {
 } from '@/lib/generate-preview-code';
 
 /**
- * ComponentPreview — MDX-friendly tabs that render a live @getloopscale/ui
+ * ComponentPreview — MDX-friendly tabs that render a live loopzero-ui
  * component on top and its source on the bottom tab.
  *
  * T2.1 of loopscaleui-component-previews-2026-05-17-plan.md. The component

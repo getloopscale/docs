@@ -140,7 +140,7 @@ export function generatePreviewCode(name: string): string | null {
     return !isReactElement(value);
   });
 
-  const importLine = `import { ${displayName} } from '@getloopscale/ui';`;
+  const importLine = `import { ${displayName} } from 'loopzero-ui';`;
 
   if (renderableEntries.length === 0) {
     return `${importLine}\n\n<${displayName} />`;

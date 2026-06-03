@@ -10,18 +10,18 @@
  *
  * Pattern: each wrapper accepts only serializable props (data
  * arrays, strings, booleans) and instantiates the underlying
- * @getloopscale/ui component with internally-managed state.
+ * loopzero-ui component with internally-managed state.
  */
 
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { ActionBar as RawActionBar } from "@getloopscale/ui/action-bar";
+import { ActionBar as RawActionBar } from "loopzero-ui/action-bar";
 import {
   DataTable as RawDataTable,
   type DataTableColumn,
-} from "@getloopscale/ui/data-table";
-import { PageShell as RawPageShell } from "@getloopscale/ui/page-shell";
-import { PinInput as RawPinInput } from "@getloopscale/ui/pin-input";
+} from "loopzero-ui/data-table";
+import { PageShell as RawPageShell } from "loopzero-ui/page-shell";
+import { PinInput as RawPinInput } from "loopzero-ui/pin-input";
 
 interface PreviewActionBarProps {
   searchPlaceholder?: string;

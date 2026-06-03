@@ -181,7 +181,7 @@ function emitMeta(symbols: TypeDocNode[]): string {
   return JSON.stringify(
     {
       title: "API reference",
-      description: "Auto-generated reference for every exported symbol in loopscale-sdk.",
+      description: "Auto-generated reference for every exported symbol in loopzero-sdk.",
       pages,
     },
     null,
@@ -211,7 +211,7 @@ function emitIndex(symbols: TypeDocNode[]): string {
 
   return `---
 title: API reference
-description: Every public symbol in loopscale-sdk, auto-generated from TypeDoc.
+description: Every public symbol in loopzero-sdk, auto-generated from TypeDoc.
 ---
 
 # API reference

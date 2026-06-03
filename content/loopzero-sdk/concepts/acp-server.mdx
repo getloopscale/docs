@@ -1,0 +1,140 @@
+---
+title: ACP server
+description: Expose your loopzero-sdk agent as an Agent Client Protocol (ACP) server so Zed, Cursor, and Claude Desktop can drive it.
+---
+
+# ACP server
+
+`loopzero-acp` exposes any `loopzero-sdk` `SDKAgent` over stdio JSON-RPC using the official [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk). Hosts like [Zed](https://zed.dev), Cursor, and Claude Desktop can then drive your agent as if it were a built-in coding agent — no glue code required.
+
+ADRs: D349-D360. Status: v0.1 (server-only; ACP client deferred to v0.2).
+
+## Quick start
+
+```bash
+npm i loopzero-acp loopzero-sdk @agentclientprotocol/sdk
+```
+
+Create an entry file that default-exports either an `SDKAgent` or a factory:
+
+```ts title="src/index.ts"
+import { Agent } from "loopzero-sdk";
+
+export default async (sessionId: string) => {
+  return Agent.create({
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd: process.cwd() },
+    name: `acp-${sessionId}`,
+  });
+};
+```
+
+Launch the server:
+
+```bash
+npx loopzero-acp --entry ./src/index.ts
+```
+
+Or programmatically:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { serveAcp } from "loopzero-acp";
+
+await serveAcp({
+  agent: async (sessionId) => Agent.create({ /* ... */ }),
+  permissionDefault: "ask",
+});
+```
+
+## Session lifecycle (D352)
+
+| ACP method               | SDK mapping                                         |
+| ------------------------ | --------------------------------------------------- |
+| `initialize`             | Capability advertisement                            |
+| `new_session`            | `Agent.create({ local: { cwd } })`                  |
+| `load_session`           | `Agent.resume(sessionId)`                           |
+| `cancel`                 | `AbortController.abort()` on the session            |
+| `prompt`                 | `agent.send(text, { signal }).stream()`             |
+| `tool_call_permission_*` | `pre_tool_call` veto hook                           |
+| `unstable_forkSession`   | Deferred to v0.2 — SDK fork is one-shot, not a split |
+
+ACP `sessionId` is 1:1 with our SDK `agentId`. Override the mapping by writing a factory:
+
+```ts
+serveAcp({
+  agent: (sessionId) =>
+    Agent.resume(customMapSessionToAgentId(sessionId), { local: { cwd } }),
+});
+```
+
+## Streaming translation (D353)
+
+The translator maps every `SDKMessage` variant to the right ACP `SessionUpdate`. The switch is exhaustive — adding a new SDK message variant fails compile until the translator handles it.
+
+| `SDKMessage.type` | ACP `SessionUpdate.sessionUpdate`            |
+| ----------------- | -------------------------------------------- |
+| `assistant`       | `agent_message_chunk` or `tool_call`         |
+| `tool_call`       | `tool_call_update`                           |
+| `thinking`        | `agent_thought_chunk` (or suppressed)        |
+| `system`/`user`   | skipped (no ACP equivalent)                  |
+| `status`/`task`   | skipped (cloud / milestones)                 |
+| `request`         | routed via permission plugin                 |
+| `object_delta`    | skipped in v0.1                              |
+
+## Tool permissions (D355)
+
+Three modes:
+
+- `permissionDefault: "ask"` (default) — every tool call prompts the host UI.
+- `permissionDefault: "auto"` — pass-through; no UI.
+- `permissionDefault: "deny"` — reject every tool call (CI / headless).
+
+`trustedTools` bypasses `ask` for known-safe names:
+
+```ts
+serveAcp({
+  agent: factory,
+  permissionDefault: "ask",
+  trustedTools: ["read_file", "list_dir", "git_diff", "search_text"],
+});
+```
+
+`permissionTimeoutMs` (default 60_000) prevents prompt-hang when the host doesn't respond. After timeout the tool call is auto-denied with a clear message.
+
+## CLI flags
+
+```text
+loopzero-acp [--entry <path>]
+            [--permission ask|auto|deny]
+            [--trusted-tools name1,name2]
+            [--permission-timeout-ms 60000]
+```
+
+## Registry manifest
+
+`loopzero-acp` ships a marketplace manifest at `packages/acp/registry/agent.json`. Install in Zed:
+
+```bash
+mkdir -p ~/.config/zed/external_agents/getloopscale-sdk
+cp node_modules/loopzero-acp/registry/agent.json ~/.config/zed/external_agents/getloopscale-sdk/
+cp node_modules/loopzero-acp/registry/icon.svg ~/.config/zed/external_agents/getloopscale-sdk/
+```
+
+Edit the copied `agent.json` to point `distribution.args.[--entry]` at your entry file. Restart Zed → "LoopZero SDK" appears in the External Agents palette.
+
+## Caveats
+
+- **Cancel cascade:** cancelling a session cancels every fork derived from it (D324 + D352). Intentional.
+- **In-memory session store:** sessions live for the lifetime of the process. JSON-file persistence is on the v0.2 roadmap (D356).
+- **CloudAgent + fork:** CloudAgent does not implement `agent.fork()` (D122/D169). Even when v0.2 ships `forkSession`, CloudAgent will surface `invalid_request` (EC-3).
+- **Stdout reserved for JSON-RPC** (D359). Internal logs go to stderr. The `log` option accepts a custom sink.
+- **2 MiB prompt cap** (D360, EC-DoS). Configurable via `maxPromptBytes`.
+- **Serverless `load_session`:** without `conversationStorage` plumbed into `Agent.create`, restart loses session state and `load_session` returns a helpful error pointing at the storage recipes (EC-6).
+
+## See also
+
+- [Storage recipes](/loopzero-sdk/cookbook/conversation-storage-postgres) — required for serverless ACP deployments.
+- [Tool hooks](/loopzero-sdk/concepts/hooks#pre_tool_call) — what backs the permission flow.
+- [Cookbook: serve as ACP agent](/loopzero-sdk/cookbook/serve-as-acp-agent)

@@ -1,7 +1,7 @@
 'use client';
 
 // PreviewErrorBoundary — class-based React error boundary used inside
-// <ComponentPreview>. When an @getloopscale/ui component crashes (commonly
+// <ComponentPreview>. When an loopzero-ui component crashes (commonly
 // because the MDX invokes it without the props it expects, e.g.
 // `<AgentTimeline />` instead of `<AgentTimeline events={[…]} />`), the
 // boundary catches the throw and renders an inline fallback so the rest

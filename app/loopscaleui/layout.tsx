@@ -6,8 +6,8 @@ import { LoopZeroUIProviderIsland } from '@/components/loopscaleui-provider-isla
 // Slide engine CSS (violet-forge first so the default tokens win when a
 // preview doesn't pin a theme via frontmatter). Imported once at this
 // layout level so every /loopscaleui/engines/* preview shares the styles.
-import '@getloopscale/ui/slide/themes/default.css';
-import '@getloopscale/ui/slide/themes/violet-forge.css';
+import 'loopzero-ui/slide/themes/default.css';
+import 'loopzero-ui/slide/themes/violet-forge.css';
 import 'katex/dist/katex.min.css';
 
 export default function Layout({ children }: LayoutProps<'/loopscaleui'>) {

@@ -13,11 +13,11 @@ const config = {
   images: {
     unoptimized: true,
   },
-  // Tree-shake `lucide-react`. `@getloopscale/ui` is intentionally NOT here:
-  // Next's optimizePackageImports rewrites `import('@getloopscale/ui/whiteboard')`
+  // Tree-shake `lucide-react`. `loopzero-ui` is intentionally NOT here:
+  // Next's optimizePackageImports rewrites `import('loopzero-ui/whiteboard')`
   // (and the other engine subpaths) into a barrel reference, breaking the
-  // isolated-bundle contract documented in @getloopscale/ui's CLAUDE.md > Roadmap.
-  // The @getloopscale/ui barrel itself is already ESM with `sideEffects: ['*.css']`,
+  // isolated-bundle contract documented in loopzero-ui's CLAUDE.md > Roadmap.
+  // The loopzero-ui barrel itself is already ESM with `sideEffects: ['*.css']`,
   // so modern bundlers tree-shake it without this experimental flag.
   experimental: {
     optimizePackageImports: ['lucide-react'],

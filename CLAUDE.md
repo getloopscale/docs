@@ -26,7 +26,7 @@ Cloudflare Pages project: `loopscale-opendocs` (account `Adminloopscale.dev's Ac
 - `/loopscalecreate`   — LoopStacks (`npm create loopscale@latest` scaffolding)
 - `/loopzero`      — LoopZero (Next.js framework for Full-Stack AI Agents)
 - `/loopzero-sdk`  — LoopZero-SDK (build-your-own-agent SDK)
-- `/loopscaleui`       — LoopZeroUI (`@getloopscale/ui` React components · Violet Forge)
+- `/loopscaleui`       — LoopZeroUI (`loopzero-ui` React components · Violet Forge)
 - `/paas`         — LoopScale (managed deploy runtime — the apex commercial product)
 
 The landing page (`/`) is the **funnel anchor**, not a category index. It restates the locked ecosystem pitch ("LoopCode codes it. LoopZero shapes the app. LoopScale ships it.") and routes the developer through the customer journey.

@@ -4,7 +4,7 @@
  * ThemeBuilder — live preview of a custom theme.
  *
  * Three color pickers (primary / accent / background) feed `defineTheme`
- * from `@getloopscale/ui`. A nested `<ThemeProvider>` re-renders the preview
+ * from `loopzero-ui`. A nested `<ThemeProvider>` re-renders the preview
  * area with the generated theme while the outer site theme keeps its
  * own `data-theme="violet-forge"`.
  *
@@ -20,11 +20,11 @@ import {
   builtinThemes,
   defineTheme,
   hex,
-} from '@getloopscale/ui';
+} from 'loopzero-ui';
 import dynamic from 'next/dynamic';
 import { useMemo, useState } from 'react';
 
-// `@getloopscale/ui` calls React.createContext at module top — same constraint
+// `loopzero-ui` calls React.createContext at module top — same constraint
 // as the broader loopscaleui-mdx bridge. Render the picker + preview on the
 // client only.
 function ThemeBuilderInner() {
@@ -61,7 +61,7 @@ function ThemeBuilderInner() {
     );
   }, [presetName, customTheme]);
 
-  const snippet = `import { defineTheme, hex } from '@getloopscale/ui';
+  const snippet = `import { defineTheme, hex } from 'loopzero-ui';
 
 export const myTheme = defineTheme({
   name: 'my-theme',

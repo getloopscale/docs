@@ -1,9 +1,9 @@
 #!/usr/bin/env tsx
 /**
- * generate-loopscaleui-pages — write one .mdx page per @getloopscale/ui registry
+ * generate-loopscaleui-pages — write one .mdx page per loopzero-ui registry
  * item into content/loopscaleui/components/.
  *
- * Read the registry catalog (`@getloopscale/ui/registry/index.json` shipped in
+ * Read the registry catalog (`loopzero-ui/registry/index.json` shipped in
  * the local node_modules — same data that powers
  * https://getloopscale.github.io/loopscale-ui/r/index.json) and emit one MDX
  * file per `registry:ui` or `registry:block` item.
@@ -24,7 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 const REGISTRY_INDEX = join(
   ROOT,
-  'node_modules/@getloopscale/ui/registry/index.json',
+  'node_modules/loopzero-ui/registry/index.json',
 );
 const OUT_DIR = join(ROOT, 'content/loopscaleui/components');
 const REGISTRY_BASE = 'https://getloopscale.github.io/loopscale-ui/r';
@@ -55,7 +55,7 @@ function toPascal(name: string): string {
 
 /**
  * Registry catalog uses generic PascalCase titles (e.g. "McpServerCard")
- * but the @getloopscale/ui package exports specific acronym casings
+ * but the loopzero-ui package exports specific acronym casings
  * (e.g. "MCPServerCard"). Map registry-name → actual export-name here so
  * the generated MDX references resolve at runtime.
  *
@@ -108,11 +108,11 @@ ${description}
 Via npm package:
 
 \`\`\`bash
-pnpm add @getloopscale/ui@next
+pnpm add loopzero-ui@next
 \`\`\`
 
 \`\`\`tsx
-import { ${componentName} } from '@getloopscale/ui';
+import { ${componentName} } from 'loopzero-ui';
 \`\`\`
 
 Or copy the source via shadcn CLI:

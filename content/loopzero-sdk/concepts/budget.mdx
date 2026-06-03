@@ -1,0 +1,154 @@
+---
+title: Budget
+description: Track token usage + USD cost + enforce per-window spend limits.
+---
+
+> **Canonical contract:** [`packages/sdk/docs.md`](https://github.com/getloopscale/loopzero-sdk/blob/main/packages/sdk/docs.md) — `Budget` namespace.
+
+The `Budget` namespace provides observable token usage, estimated USD cost, and per-window spend enforcement. Closes the last gap vs Hermes Agent's `agent/usage_pricing.py`.
+
+ADRs: **D375-D388**. Edge cases absorbed: **EC-1..EC-22**.
+
+## The pieces
+
+```
+TokenUsage  ← 5 buckets (input/output/cacheRead/cacheWrite/reasoning)
+CostBreakdown ← amountUsd + status (actual/estimated/included/unknown) + source
+Budget      ← lifecycle + 3 modes (audit/warn/block) + stacked windows
+```
+
+## Quick start
+
+```ts
+import { Budget } from "loopzero-sdk";
+
+// Set up a daily + monthly budget
+const handle = Budget.create({
+  name: "production-api",
+  scope: "process",
+  mode: "warn",
+  limits: [
+    { window: "1d", limitUsd: 5 },
+    { window: "30d", limitUsd: 100 },
+  ],
+  onThreshold: (e) => console.warn(`${e.budgetName} at ${e.threshold * 100}%`),
+  onExceed: (e) => console.error(`${e.budgetName} exceeded ${e.window}`),
+});
+
+// Inspect at any time
+console.log(handle.spentIn("1d"));      // current USD spent
+console.log(handle.remainingIn("1d"));  // USD remaining
+
+// Snapshot all budgets
+const all = Budget.snapshot();
+// → [{ name, window, spentUsd, limitUsd, ratio }, ...]
+```
+
+## The 3 modes (D383)
+
+| Mode | Behavior |
+|---|---|
+| `audit` | Log only. Never throws. Never blocks. Use for rollout phase. |
+| `warn` | Charges + invokes `onThreshold`/`onExceed`. Logs to stderr. Never throws. |
+| `block` | `preflightCheck` throws `BudgetExceededError` BEFORE the LLM call when the upcoming charge would exceed any limit. |
+
+Default mode is `warn` (D383).
+
+## 4-status cost (D377)
+
+`CostBreakdown.status` is a closed 4-value enum — show, don't lie:
+
+- `actual` — provider billing API returned the figure (OpenRouter `/generation`).
+- `estimated` — computed from bundled pricing snapshot.
+- `included` — subscription route (Codex CLI, Claude Pro).
+- `unknown` — no pricing data; `amountUsd` is `undefined`.
+
+UI should render `~$1.23`, `$1.23`, `included`, or `n/a` accordingly. **Do not** default `unknown` to `$0` — that's a lie that hides untracked spend.
+
+## 5 token buckets (D376)
+
+```ts
+interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  totalTokens: number;
+  requests?: ReadonlyArray<Omit<TokenUsage, "requests">>;
+}
+```
+
+Cache buckets matter for Anthropic prompt-caching (5min cache write × 1.25 base; 1h × 2 base; cache read × 0.10 base — see [Anthropic docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)). Reasoning bucket matters for OpenAI o-series models.
+
+## Edge cases documented
+
+### EC-18 — Emergency stop
+Use `mode: 'block', limits: [{ window: '1d', limitUsd: 0 }]` to block ALL sends from a specific Budget. Functions as a kill switch.
+
+### EC-19 — Informational-only tracking
+Pass `limits: []` for pure registry-side tracking. Thresholds/onExceed never fire, but `Budget.snapshot()` accumulates spend.
+
+### EC-20 — Delete-during-flight
+`Budget.delete()` is safe during in-flight `agent.send` calls; the subsequent charge becomes a silent no-op + stderr warn.
+
+### EC-21 — gpt-tokenizer optional peer
+For strict `mode: 'block'` pre-call enforcement, install `gpt-tokenizer@^3.4.0` as a peer dep:
+
+```bash
+pnpm add gpt-tokenizer
+```
+
+Without it, block mode degrades to post-call enforce (charge happens after LLM call; budgets exceeded by the call still surface as `onExceed`).
+
+### EC-22 — Pricing snapshot staleness
+The bundled `pricing-data.json` is a hand-curated snapshot of [LiteLLM `model_prices_and_context_window.json`](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) as of 2026-05. The `pricingVersion` field on every `CostBreakdown` exposes the snapshot date so UI can warn on staleness. For live OpenRouter pricing, see the [OpenRouter API](https://openrouter.ai/api/v1/models) (snapshot is fallback only).
+
+## v1.2 scope cut — caller-side composition
+
+Auto-populate of `RunResult.usage` and `RunResult.cost` is deferred to v0.2. Today, callers compose explicitly:
+
+```ts
+import {
+  Budget,
+  computeCost,
+  normalizeUsage,
+  preflightCheck,
+  chargeAndCheckThresholds,
+} from "loopzero-sdk";
+
+Budget.create({ name: "test", scope: "process", mode: "block", limits: [{ window: "1d", limitUsd: 1 }] });
+
+// Pre-call enforcement (block mode)
+preflightCheck("test", 0.10);
+
+const run = await agent.send(prompt);
+const result = await run.wait();
+
+// Parse provider response → canonical 5-bucket usage
+const usage = normalizeUsage(result.usage, { provider: "anthropic" });
+
+// Apply pricing
+const cost = computeCost({ provider: "anthropic", model: "claude-opus-4-7", usage });
+
+// Charge + dispatch thresholds
+if (cost.amountUsd !== undefined) {
+  await chargeAndCheckThresholds("test", cost.amountUsd);
+}
+```
+
+When v0.2 lands, `RunResult.usage` and `RunResult.cost` will be auto-populated and Budget enforcement integrated into `agent.send`.
+
+## CLI inspector (v0.2)
+
+A `loopzero budget` subcommand is deferred to v0.2. Programmatic introspection via `Budget.snapshot()` covers in-process use today.
+
+## Cloud rejection
+
+`CloudAgent.send({ budget })` throws `UnsupportedBudgetOperationError` (D388). Cloud budget enforcement waits for LoopScale GA.
+
+## See also
+
+- [Tasks](./tasks) — async work observability (paired primitive).
+- [Cache](./cache) — semantic prompt caching (saves both tokens AND cost).
+- [Agent](./agent) — the core `Agent.send` surface budgets attach to.
