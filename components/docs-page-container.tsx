@@ -38,9 +38,9 @@ function cn(...classes: Array<string | false | undefined>) {
 }
 
 export const DocsPageContainer: FC<ComponentProps<'article'>> = (props) => {
-  const {
-    props: { full },
-  } = useDocsPage();
+  // fumadocs-ui 16.x flattened `useDocsPage()` — was `{ props: { full } }`,
+  // is now `{ full, slots }`. See node_modules/fumadocs-ui/dist/layouts/docs/page/index.d.ts.
+  const { full } = useDocsPage();
   return (
     <article
       id="nd-page"

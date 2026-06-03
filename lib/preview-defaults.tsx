@@ -236,6 +236,14 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   RunStatusPill: { status: 'finished' },
   BranchIndicator: { branchCount: 3 },
   GatewayStatusIndicator: { status: 'online', latencyMs: 47 },
+  // ─── @theokit/ui 0.14.0 (community-best-practices alignment) ──
+  StatusIndicator: { status: 'online', label: 'Connected' },
+  MetricCard: {
+    title: 'Revenue',
+    value: '$12,345',
+    delta: { value: '+12%', trend: 'up' },
+    hint: 'vs last month',
+  },
   UpdateBanner: {
     currentVersion: '2026.5.17',
     latestVersion: '2026.5.27',

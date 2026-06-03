@@ -1057,6 +1057,22 @@ export const GatewayStatusIndicator = withDefaults(
   previewDefaults['GatewayStatusIndicator'],
 );
 
+// ─── @theokit/ui 0.14.0 (community-best-practices alignment) ──
+const StatusIndicatorRaw = dynamic(
+  () => import('@theokit/ui').then((m) => m.StatusIndicator) as any,
+  { ssr: false },
+) as any;
+export const StatusIndicator = withDefaults(
+  StatusIndicatorRaw,
+  previewDefaults['StatusIndicator'],
+);
+
+const MetricCardRaw = dynamic(
+  () => import('@theokit/ui').then((m) => m.MetricCard) as any,
+  { ssr: false },
+) as any;
+export const MetricCard = withDefaults(MetricCardRaw, previewDefaults['MetricCard']);
+
 const UpdateBannerRaw = dynamic(
   () => import('@theokit/ui').then((m) => m.UpdateBanner) as any,
   { ssr: false },
