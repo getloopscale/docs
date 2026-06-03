@@ -15,8 +15,14 @@
 
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { Button } from "loopzero-ui";
-import { useToast } from "loopzero-ui";
+import {
+  Alert,
+  Button,
+  Pagination,
+  StatTile,
+  Table,
+  useToast,
+} from "loopzero-ui";
 import { ActionBar as RawActionBar } from "loopzero-ui/action-bar";
 import {
   DataTable as RawDataTable,
@@ -223,5 +229,159 @@ export function PreviewToastTrigger({
     <Button onClick={() => toast({ title, description, variant })}>
       {label}
     </Button>
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Alert dismissible preview — exercises onDismiss state
+ * ───────────────────────────────────────────────────────────────────── */
+
+interface PreviewAlertDismissibleProps {
+  intent?: "info" | "success" | "warning" | "destructive";
+  title: string;
+  description?: string;
+}
+
+export function PreviewAlertDismissible({
+  intent = "info",
+  title,
+  description,
+}: PreviewAlertDismissibleProps) {
+  const [dismissed, setDismissed] = useState(false);
+  if (dismissed) {
+    return (
+      <button
+        type="button"
+        className="text-fd-muted-foreground text-sm underline"
+        onClick={() => setDismissed(false)}
+      >
+        Reset preview
+      </button>
+    );
+  }
+  return (
+    <Alert
+      intent={intent}
+      title={title}
+      description={description}
+      onDismiss={() => setDismissed(true)}
+    />
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Pagination preview — internal currentPage state
+ * ───────────────────────────────────────────────────────────────────── */
+
+interface PreviewPaginationProps {
+  totalPages: number;
+  initialPage?: number;
+  siblingCount?: number;
+  showJumpButtons?: boolean;
+}
+
+export function PreviewPagination({
+  totalPages,
+  initialPage = 1,
+  siblingCount,
+  showJumpButtons,
+}: PreviewPaginationProps) {
+  const [page, setPage] = useState(initialPage);
+  return (
+    <Pagination
+      currentPage={page}
+      totalPages={totalPages}
+      onPageChange={setPage}
+      siblingCount={siblingCount}
+      showJumpButtons={showJumpButtons}
+    />
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * StatTile interactive preview — onClick state
+ * ───────────────────────────────────────────────────────────────────── */
+
+interface PreviewStatTileInteractiveProps {
+  value: string;
+  label: string;
+}
+
+export function PreviewStatTileInteractive({
+  value,
+  label,
+}: PreviewStatTileInteractiveProps) {
+  const [clicks, setClicks] = useState(0);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="w-64">
+        <StatTile value={value} label={label} onClick={() => setClicks((c) => c + 1)} />
+      </div>
+      <p className="text-fd-muted-foreground text-xs">Clicked {clicks} time(s)</p>
+    </div>
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Table sortable preview — internal sortBy state
+ * ───────────────────────────────────────────────────────────────────── */
+
+interface PreviewTableSortableRow {
+  date: string;
+  amount: number;
+}
+
+export function PreviewTableSortable() {
+  const initial: PreviewTableSortableRow[] = [
+    { date: "2026-05-22", amount: 20 },
+    { date: "2026-04-22", amount: 20 },
+    { date: "2026-03-22", amount: 18 },
+    { date: "2026-02-22", amount: 18 },
+  ];
+  const [sortKey, setSortKey] = useState<"date" | "amount">("date");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const sorted = [...initial].sort((a, b) => {
+    const dir = sortDir === "asc" ? 1 : -1;
+    if (sortKey === "amount") return (a.amount - b.amount) * dir;
+    return a.date.localeCompare(b.date) * dir;
+  });
+  const toggle = (k: "date" | "amount") => {
+    if (sortKey === k) {
+      setSortDir(sortDir === "asc" ? "desc" : "asc");
+    } else {
+      setSortKey(k);
+      setSortDir("asc");
+    }
+  };
+  return (
+    <div className="w-full max-w-md">
+      <Table>
+        <Table.Header>
+          <Table.Row>
+            <Table.HeaderCell
+              sortDirection={sortKey === "date" ? sortDir : undefined}
+              onSort={() => toggle("date")}
+            >
+              Date
+            </Table.HeaderCell>
+            <Table.HeaderCell
+              align="right"
+              sortDirection={sortKey === "amount" ? sortDir : undefined}
+              onSort={() => toggle("amount")}
+            >
+              Amount
+            </Table.HeaderCell>
+          </Table.Row>
+        </Table.Header>
+        <Table.Body>
+          {sorted.map((r) => (
+            <Table.Row key={r.date}>
+              <Table.Cell>{r.date}</Table.Cell>
+              <Table.Cell align="right" numeric>{`$${r.amount.toFixed(2)}`}</Table.Cell>
+            </Table.Row>
+          ))}
+        </Table.Body>
+      </Table>
+    </div>
   );
 }

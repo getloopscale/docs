@@ -1109,9 +1109,13 @@ export { ThemeBuilder } from './theme-builder';
 // render without "Event handlers cannot be passed" errors.
 export {
   PreviewActionBar,
+  PreviewAlertDismissible,
   PreviewDataTable,
   PreviewPageShell,
+  PreviewPagination,
   PreviewPinInput,
+  PreviewStatTileInteractive,
+  PreviewTableSortable,
   PreviewToastTrigger,
 } from './previews/brief-5';
 
