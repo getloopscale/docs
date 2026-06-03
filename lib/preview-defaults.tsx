@@ -90,6 +90,16 @@ const mcpServerStub = {
   tools: ['read_file', 'write_file', 'list_dir'],
 };
 
+const channelStub = {
+  id: 'telegram-support',
+  name: 'support-bot',
+  platform: 'telegram' as const,
+  status: 'connected' as const,
+  description: 'Routes inbound DMs to the Support agent.',
+  lastSeen: '2m ago',
+  messageCount: 8421,
+};
+
 const skillStub = {
   id: 'skill-1',
   name: 'review',
@@ -221,6 +231,33 @@ const demoSocialProviders = [
 // ─── previewDefaults map ─────────────────────────────────────────────
 
 export const previewDefaults: Record<string, Record<string, unknown>> = {
+  // ─── theokit-ui-parity Phase 1 (0.13.0) ──
+  ThinkingLevelSelector: { value: 'inherited', inheritedValue: 'medium', onChange: () => {} },
+  RunStatusPill: { status: 'finished' },
+  BranchIndicator: { branchCount: 3 },
+  GatewayStatusIndicator: { status: 'online', latencyMs: 47 },
+  UpdateBanner: {
+    currentVersion: '2026.5.17',
+    latestVersion: '2026.5.27',
+    onUpdate: () => {},
+  },
+  ExportChatDialog: {
+    open: true,
+    onOpenChange: () => {},
+    onExport: () => {},
+    sessionLabel: 'sess_demo',
+  },
+  StabilityBundleViewer: {
+    bundle: {
+      timestamp: '2026-05-29T14:00:00.000Z',
+      severity: 'fatal' as const,
+      summary: 'Gateway failed to start: Invalid config at /home/node/.openclaw/openclaw.json.',
+      error: {
+        name: 'ConfigValidationError',
+        message: 'models.providers.openrouter.models.0.name: expected string',
+      },
+    },
+  },
   // ─── Primitives with visible children ──
   Badge: { children: 'Beta' },
   Label: { children: 'Email' },
@@ -249,6 +286,7 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   // ─── Lists with demo data ──
   AgentTimeline: { events: demoEvents },
   CapabilityIndicator: { capabilities: demoCapabilities },
+  ChannelCard: { channel: channelStub, onConfigure: noop, onToggle: noop },
   FolderContextCard: { entries: demoFolderEntries },
   LaneBoard: { lanes: demoLanes },
   MetricsPanel: { metrics: demoMetrics, title: 'Production' },

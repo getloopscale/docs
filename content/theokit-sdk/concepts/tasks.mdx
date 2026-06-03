@@ -1,0 +1,168 @@
+---
+title: Tasks
+description: Observable async work — Task.submit / list / get / cancel / subscribe.
+---
+
+> **Canonical contract:** [`packages/sdk/docs.md`](https://github.com/usetheodev/theokit-sdk/blob/main/packages/sdk/docs.md) — `Task` namespace.
+
+The `Task` namespace gives every piece of asynchronous work in the SDK a stable id, a 5-state lifecycle, an event stream, and a way to cancel it — without you writing your own job queue. It is the second gap closed against Hermes Agent's kanban registry, the first being [`ACP`](./acp-server).
+
+ADRs: **D361-D374**. Edge cases absorbed: **EC-1..EC-16**.
+
+## The 5 states
+
+```
+queued ─▶ running ─▶ finished
+                  ├─▶ error
+                  └─▶ cancelled
+queued ──────────────▶ cancelled  (direct, no run)
+```
+
+Closed enum (D362). Transitions are acyclic — once a task is `finished` it stays `finished` until evicted.
+
+## Submitting work
+
+```ts
+import { Task } from "@theokit/sdk";
+
+const handle = await Task.submit("custom", async (ctx) => {
+  ctx.emit({ step: "starting" });
+  await doSomeWork({ signal: ctx.signal });
+  return "result";
+});
+
+console.log(handle.id); // queued task id
+```
+
+`Task.submit(kind, work, options?)` takes:
+
+- **`kind`** — one of `run | batch | workflow | cron | custom`. Discriminator only (D374); the registry does not branch on it.
+- **`work`** — `(ctx) => Promise<T> | T`. `ctx.signal` is the AbortSignal honored on cancel; `ctx.emit(payload)` produces a `progress` event observable via `subscribe`.
+- **`options`** — `{ id?: string; meta?: Record<string, unknown>; signal?: AbortSignal }`.
+
+Returns a `TaskHandle` in `state: "queued"` immediately. Transitions happen in the background.
+
+## Querying
+
+```ts
+// Single handle
+const handle = await Task.get("abc-123");
+
+// All handles, optionally filtered
+const running = await Task.list({ state: "running" });
+const cronFires = await Task.list({ kind: "cron", limit: 50 });
+```
+
+`Task.list(filter?)` returns up to `filter.limit ?? 100` handles. `JsonFileTaskStore` hard-caps loaded entries at 256 — page deeper by walking `submittedBefore`.
+
+## Subscribing to progress
+
+```ts
+for await (const event of Task.subscribe(handle.id)) {
+  switch (event.type) {
+    case "submitted":  console.log("queued", event.taskId);  break;
+    case "started":    console.log("running");               break;
+    case "progress":   console.log("progress", event.payload); break;
+    case "finished":   console.log("done", event.result);    return;
+    case "errored":    console.error("err", event.error);    return;
+    case "cancelled":  console.log("cancelled");             return;
+  }
+}
+```
+
+- **Late attach** is safe: the ring buffer (cap 64, D372) replays buffered events before tailing live. If the buffer was full at attach, the first replayed event carries a `truncated: true` flag.
+- **Cleanup is automatic**: terminal events close the iterator; `break` inside the `for await` cleans up the subscriber (EC-10).
+
+## Cancelling
+
+```ts
+const { cancelled, alreadyTerminal } = await Task.cancel("abc-123");
+```
+
+`Task.cancel` is **idempotent** (D365):
+- Unknown id → `{ cancelled: false, alreadyTerminal: false }`. No throw.
+- Terminal task → `{ cancelled: false, alreadyTerminal: true }`.
+- Queued task → state transitions to `cancelled` immediately. AbortController not invoked.
+- Running task → `ctx.signal` is aborted; the work function unwinds naturally.
+
+## Persistence
+
+```ts
+import { Task } from "@theokit/sdk";
+
+Task.configure({
+  store: { backend: "json", dir: "/var/lib/myapp/tasks" },
+  maxConcurrent: 16,
+  retentionMs: 24 * 60 * 60 * 1000, // 7 days
+});
+```
+
+- **`memory`** (default) — transient, lost on process exit. Retention 1 hour.
+- **`json`** (opt-in) — one file per task. Survives restart. Retention 7 days. **Single-process** (EC-15) — concurrent writers from multiple Node processes may corrupt the store. v0.2 will add a SQLite backend behind the same interface.
+
+> Configure once, before the first `submit`. Subsequent `configure()` calls are no-ops with a one-line stderr warning (EC-13).
+
+## ID grammar
+
+User-supplied ids must match `^[a-z0-9][a-z0-9_-]*$` and must NOT start with the reserved prefixes `wf-`, `b-`, or `cron-` (D368). Auto-generated ids use `crypto.randomUUID()`.
+
+## CLI
+
+```bash
+theokit tasks list
+theokit tasks list --state running --json
+theokit tasks inspect <id>
+theokit tasks cancel <id>
+```
+
+The CLI reads the `JsonFileTaskStore` at `$THEOKIT_HOME/tasks/` (fallback: `<cwd>/.theokit/tasks/`). Cross-process cancel sets `cancelRequested: true` on the handle — the owning process honors it at the next checkpoint (EC-7, best-effort).
+
+## Wrapping existing work
+
+The simplest pattern: caller envelops async work themselves.
+
+```ts
+const handle = await Task.submit("run", async (ctx) => {
+  const run = await agent.send(prompt, { signal: ctx.signal });
+  for await (const msg of run.stream()) {
+    ctx.emit({ chunk: msg });
+  }
+  return (await run.wait()).result;
+});
+```
+
+Fan-out batch with parent / children:
+
+```ts
+const parent = await Task.submit("batch", async (ctx) => {
+  return Promise.all(
+    inputs.map((input) =>
+      Task.submit("run", async (childCtx) => {
+        childCtx.emit({ input });
+        return await processOne(input, childCtx.signal);
+      }, { meta: { parentId: ctx.signal ? "auto" : undefined } }),
+    ),
+  );
+});
+```
+
+> Auto-wrapping of `Agent.send` / `Agent.batch` / `Workflow.run` / `Cron` via an `{ task: true }` option on each is deferred to **v0.2**. v1 ships the primitive only; the user-side pattern above covers every observability use case today.
+
+## Telemetry
+
+Three OTel spans emitted via the existing seam (D34, D371):
+- `task.submit` — attrs: `task.id`, `task.kind`.
+- `task.transition` — attrs: `task.id`, `task.state.from`, `task.state.to`.
+- `task.cancel` — attrs: `task.id`, `task.cancel.reason`, `task.cancel.via`.
+
+When OTel is absent, spans are no-ops (D34 safe-noop). No extra peer deps required.
+
+## Cloud rejection
+
+`Task` is local-only in v1. CloudAgent surfaces wrapping with `{ task: true }` throw `UnsupportedTaskOperationError` (D370). Cloud support waits for Theo PaaS GA.
+
+## See also
+
+- [ACP server](./acp-server) — the first Hermes Agent gap closed (2026-05-27).
+- [Cron](./cron) — scheduled jobs; pair with `Task.submit("cron", ...)` for observability.
+- [Workflows](./workflows) — declarative composition; pair with `Task.submit("workflow", ...)`.

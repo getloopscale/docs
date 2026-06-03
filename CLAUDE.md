@@ -26,7 +26,7 @@ Cloudflare Pages project: `theo-opendocs` (account `Admin@usetheo.dev's Account`
 - `/theocreate`   — TheoCreate (`npm create theo@latest` scaffolding)
 - `/theokit`      — TheoKit (Next.js framework for Full-Stack AI Agents)
 - `/theokit-sdk`  — TheoKit-SDK (build-your-own-agent SDK)
-- `/theoui`       — TheoUI (`@usetheo/ui` React components · Violet Forge)
+- `/theoui`       — TheoUI (`@theokit/ui` React components · Violet Forge)
 - `/paas`         — Theo PaaS (managed deploy runtime — the apex commercial product)
 
 The landing page (`/`) is the **funnel anchor**, not a category index. It restates the locked ecosystem pitch ("TheoCode codes it. TheoKit shapes the app. Theo PaaS ships it.") and routes the developer through the customer journey.

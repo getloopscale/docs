@@ -1,6 +1,6 @@
 'use client';
 
-// `@usetheo/ui` is a client-only ESM package that calls `React.createContext`
+// `@theokit/ui` is a client-only ESM package that calls `React.createContext`
 // at module top. The single `<TheoUIProviderIsland>` lifted into
 // `app/theoui/layout.tsx` shields SSR — every `<ComponentPreview>` on the
 // page now relies on the shared provider above it. This component itself
@@ -17,7 +17,7 @@ import {
 } from '@/lib/generate-preview-code';
 
 /**
- * ComponentPreview — MDX-friendly tabs that render a live @usetheo/ui
+ * ComponentPreview — MDX-friendly tabs that render a live @theokit/ui
  * component on top and its source on the bottom tab.
  *
  * T2.1 of theoui-component-previews-2026-05-17-plan.md. The component

@@ -3,9 +3,9 @@
  * validate-theoui-pages — drift gate for the TheoUI section.
  *
  * Compares the set of MDX pages in content/theoui/components/ against the
- * @usetheo/ui registry catalog and fails the build when:
+ * @theokit/ui registry catalog and fails the build when:
  *
- *   - a registry item is missing a page (someone bumped @usetheo/ui without
+ *   - a registry item is missing a page (someone bumped @theokit/ui without
  *     re-running `pnpm generate:theoui`)
  *   - a page exists for a slug that the registry no longer lists (a
  *     component was removed upstream; the orphan page would 404 the link
@@ -21,7 +21,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
 const REGISTRY_INDEX = join(
   ROOT,
-  'node_modules/@usetheo/ui/registry/index.json',
+  'node_modules/@theokit/ui/registry/index.json',
 );
 const PAGES_DIR = join(ROOT, 'content/theoui/components');
 

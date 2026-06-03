@@ -6,7 +6,7 @@ import * as theouiComponents from './theoui-mdx';
 
 /**
  * The wildcard re-export in `theoui-mdx.tsx` pulls in everything
- * `@usetheo/ui` exports — including non-component values like `ALL_MODES`,
+ * `@theokit/ui` exports — including non-component values like `ALL_MODES`,
  * `builtinThemes`, `cn`, variant config objects (`buttonVariants`, etc.).
  * `MDXComponents` insists on values being component-shaped, so we filter
  * down to functions (React components are functions in JSX position).
@@ -30,13 +30,13 @@ const componentExports: Record<string, unknown> = Object.fromEntries(
 export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
-    // T2.1: live @usetheo/ui component previews in MDX content.
+    // T2.1: live @theokit/ui component previews in MDX content.
     ComponentPreview,
-    // T4.1: typed prop reference table generated from @usetheo/ui's .d.ts.
+    // T4.1: typed prop reference table generated from @theokit/ui's .d.ts.
     // See components/props-table.tsx + scripts/generate-component-props.py.
     PropsTable,
     // Re-exports from the client-side bridge so MDX authors write
-    // `<Button>` etc. without an `import { Button } from '@usetheo/ui'`
+    // `<Button>` etc. without an `import { Button } from '@theokit/ui'`
     // (which would pull the bundle into the SSR pass and crash on
     // `React.createContext`). Filtered to function-shaped, PascalCase
     // exports — see isLikelyComponent above for the rationale.

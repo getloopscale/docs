@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 
 /**
  * TheoUIProviderIsland — one `<TheoUIProvider>` per page, mounted lazily on
- * the client. The `@usetheo/ui` bundle calls `React.createContext` at module
+ * the client. The `@theokit/ui` bundle calls `React.createContext` at module
  * top, so it must not evaluate during SSR (`ssr: false`). Wrapped in
  * `next/dynamic` so the import only fires in the browser.
  *
@@ -21,7 +21,7 @@ import type { ReactNode } from 'react';
  *   font subsetting). This component is the first step.
  */
 const TheoUIProvider = dynamic(
-  () => import('@usetheo/ui').then((m) => ({ default: m.TheoUIProvider })),
+  () => import('@theokit/ui').then((m) => ({ default: m.TheoUIProvider })),
   {
     ssr: false,
     // Empty loading state — page chrome already provides skeleton context;

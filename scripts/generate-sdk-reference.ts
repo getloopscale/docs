@@ -181,7 +181,7 @@ function emitMeta(symbols: TypeDocNode[]): string {
   return JSON.stringify(
     {
       title: "API reference",
-      description: "Auto-generated reference for every exported symbol in @usetheo/sdk.",
+      description: "Auto-generated reference for every exported symbol in @theokit/sdk.",
       pages,
     },
     null,
@@ -211,7 +211,7 @@ function emitIndex(symbols: TypeDocNode[]): string {
 
   return `---
 title: API reference
-description: Every public symbol in @usetheo/sdk, auto-generated from TypeDoc.
+description: Every public symbol in @theokit/sdk, auto-generated from TypeDoc.
 ---
 
 # API reference

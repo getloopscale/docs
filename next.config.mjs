@@ -13,11 +13,11 @@ const config = {
   images: {
     unoptimized: true,
   },
-  // Tree-shake `lucide-react`. `@usetheo/ui` is intentionally NOT here:
-  // Next's optimizePackageImports rewrites `import('@usetheo/ui/whiteboard')`
+  // Tree-shake `lucide-react`. `@theokit/ui` is intentionally NOT here:
+  // Next's optimizePackageImports rewrites `import('@theokit/ui/whiteboard')`
   // (and the other engine subpaths) into a barrel reference, breaking the
-  // isolated-bundle contract documented in @usetheo/ui's CLAUDE.md > Roadmap.
-  // The @usetheo/ui barrel itself is already ESM with `sideEffects: ['*.css']`,
+  // isolated-bundle contract documented in @theokit/ui's CLAUDE.md > Roadmap.
+  // The @theokit/ui barrel itself is already ESM with `sideEffects: ['*.css']`,
   // so modern bundlers tree-shake it without this experimental flag.
   experimental: {
     optimizePackageImports: ['lucide-react'],

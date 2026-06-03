@@ -4,7 +4,7 @@
  * ThemeBuilder — live preview of a custom theme.
  *
  * Three color pickers (primary / accent / background) feed `defineTheme`
- * from `@usetheo/ui`. A nested `<ThemeProvider>` re-renders the preview
+ * from `@theokit/ui`. A nested `<ThemeProvider>` re-renders the preview
  * area with the generated theme while the outer site theme keeps its
  * own `data-theme="violet-forge"`.
  *
@@ -20,11 +20,11 @@ import {
   builtinThemes,
   defineTheme,
   hex,
-} from '@usetheo/ui';
+} from '@theokit/ui';
 import dynamic from 'next/dynamic';
 import { useMemo, useState } from 'react';
 
-// `@usetheo/ui` calls React.createContext at module top — same constraint
+// `@theokit/ui` calls React.createContext at module top — same constraint
 // as the broader theoui-mdx bridge. Render the picker + preview on the
 // client only.
 function ThemeBuilderInner() {
@@ -61,7 +61,7 @@ function ThemeBuilderInner() {
     );
   }, [presetName, customTheme]);
 
-  const snippet = `import { defineTheme, hex } from '@usetheo/ui';
+  const snippet = `import { defineTheme, hex } from '@theokit/ui';
 
 export const myTheme = defineTheme({
   name: 'my-theme',

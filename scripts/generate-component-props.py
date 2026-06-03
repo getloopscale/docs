@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Parse `node_modules/@usetheo/ui/dist/index.d.ts` and emit
+Parse `node_modules/@theokit/ui/dist/index.d.ts` and emit
 `lib/component-props.json` — a per-component list of public props with
 type, required flag, default (from `@default` jsdoc), and description
 (the rest of the comment block).
@@ -26,7 +26,7 @@ import re
 import sys
 from pathlib import Path
 
-DTS = Path(__file__).parent.parent / 'node_modules/@usetheo/ui/dist/index.d.ts'
+DTS = Path(__file__).parent.parent / 'node_modules/@theokit/ui/dist/index.d.ts'
 OUT = Path(__file__).parent.parent / 'lib/component-props.json'
 USED_TXT = Path('/tmp/used.txt')
 

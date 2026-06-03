@@ -10,18 +10,18 @@
  *
  * Pattern: each wrapper accepts only serializable props (data
  * arrays, strings, booleans) and instantiates the underlying
- * @usetheo/ui component with internally-managed state.
+ * @theokit/ui component with internally-managed state.
  */
 
 import type { ReactNode } from "react";
 import { useState } from "react";
-import { ActionBar as RawActionBar } from "@usetheo/ui/action-bar";
+import { ActionBar as RawActionBar } from "@theokit/ui/action-bar";
 import {
   DataTable as RawDataTable,
   type DataTableColumn,
-} from "@usetheo/ui/data-table";
-import { PageShell as RawPageShell } from "@usetheo/ui/page-shell";
-import { PinInput as RawPinInput } from "@usetheo/ui/pin-input";
+} from "@theokit/ui/data-table";
+import { PageShell as RawPageShell } from "@theokit/ui/page-shell";
+import { PinInput as RawPinInput } from "@theokit/ui/pin-input";
 
 interface PreviewActionBarProps {
   searchPlaceholder?: string;
