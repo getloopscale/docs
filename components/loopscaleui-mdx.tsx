@@ -1112,5 +1112,6 @@ export {
   PreviewDataTable,
   PreviewPageShell,
   PreviewPinInput,
+  PreviewToastTrigger,
 } from './previews/brief-5';
 

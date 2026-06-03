@@ -15,6 +15,8 @@
 
 import type { ReactNode } from "react";
 import { useState } from "react";
+import { Button } from "loopzero-ui";
+import { useToast } from "loopzero-ui";
 import { ActionBar as RawActionBar } from "loopzero-ui/action-bar";
 import {
   DataTable as RawDataTable,
@@ -190,5 +192,36 @@ export function PreviewPageShell({
     >
       {children}
     </RawPageShell>
+  );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * Toast trigger preview
+ *
+ * <Toaster /> is mounted once at the page root by <LoopZeroUIProviderIsland>
+ * (see app/loopscaleui/layout.tsx). This client wrapper just fires the toast
+ * when the button is clicked — exercising the live useToast() hook in
+ * the docs preview pane instead of the static "live preview unavailable"
+ * placeholder we used to ship.
+ * ───────────────────────────────────────────────────────────────────── */
+
+interface PreviewToastTriggerProps {
+  label?: string;
+  title: string;
+  description?: string;
+  variant?: "default" | "success" | "info" | "warning" | "destructive";
+}
+
+export function PreviewToastTrigger({
+  label = "Fire toast",
+  title,
+  description,
+  variant = "default",
+}: PreviewToastTriggerProps) {
+  const { toast } = useToast();
+  return (
+    <Button onClick={() => toast({ title, description, variant })}>
+      {label}
+    </Button>
   );
 }
