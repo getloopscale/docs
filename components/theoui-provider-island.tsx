@@ -31,5 +31,14 @@ const TheoUIProvider = dynamic(
 );
 
 export function TheoUIProviderIsland({ children }: { children: ReactNode }) {
-  return <TheoUIProvider>{children}</TheoUIProvider>;
+  // Docs site identity is dark-first across all sections. Without these props,
+  // @theokit/ui 0.14.0 ThemeProvider (respectSystemMode default = true,
+  // ADR-0009) would flip the /theoui scope to light when the visitor's OS
+  // is in light mode, breaking the consistency with the dark Fumadocs chrome
+  // on the rest of the site. Opt out of OS detection here.
+  return (
+    <TheoUIProvider theme={{ respectSystemMode: false, defaultMode: 'dark' }}>
+      {children}
+    </TheoUIProvider>
+  );
 }
