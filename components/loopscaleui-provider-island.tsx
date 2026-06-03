@@ -31,5 +31,14 @@ const LoopZeroUIProvider = dynamic(
 );
 
 export function LoopZeroUIProviderIsland({ children }: { children: ReactNode }) {
-  return <LoopZeroUIProvider>{children}</LoopZeroUIProvider>;
+  // Docs site identity is dark-first across all sections. Without these props,
+  // loopzero-ui 0.14.0 ThemeProvider (respectSystemMode default = true,
+  // ADR-0009) would flip the /loopscaleui scope to light when the visitor's OS
+  // is in light mode, breaking the consistency with the dark Fumadocs chrome
+  // on the rest of the site. Opt out of OS detection here.
+  return (
+    <LoopZeroUIProvider theme={{ respectSystemMode: false, defaultMode: 'dark' }}>
+      {children}
+    </LoopZeroUIProvider>
+  );
 }
