@@ -20,7 +20,7 @@ export const metadata: Metadata = {
     template: '%s · LoopScale Docs',
   },
   description:
-    'Documentation for the getloopscale ecosystem: LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale.',
+    'Documentation for the LoopScale ecosystem: LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale.',
 };
 
 export default function Layout({ children }: LayoutProps<'/'>) {

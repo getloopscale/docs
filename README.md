@@ -1,6 +1,6 @@
 # loopscale-opendocs
 
-Unified documentation site for the getloopscale ecosystem — LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale — in one Next.js + Fumadocs app.
+Unified documentation site for the LoopScale ecosystem — LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale — in one Next.js + Fumadocs app.
 
 **Production:** [`https://docs.getloopscale.com`](https://docs.getloopscale.com) (Cloudflare Pages · auto-renewed TLS via Google Trust Services)
 **Preview alias:** [`https://loopscale-opendocs.pages.dev`](https://loopscale-opendocs.pages.dev) (every deploy gets its own `<hash>.loopscale-opendocs.pages.dev` URL too)

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Changed
+
+- **SR4 narrative pivot — LoopCode + LoopStacks removed from docs scope (2026-06-05)**:
+  - **Context**: Strategic Review #4 closed 13 strategic decisions. LoopCode + LoopStacks removed from the LoopScale ecosystem family of products. Docs site now only covers: LoopZero + LoopScaleCloud (paas) + loopzero-sdk + LoopZeroUI.
+  - **`content/loopcode/` + `content/loopscalecreate/`**: moved to `archive/content/` (preserved as historical reference, not scanned by Fumadocs source loader).
+  - **`app/loopcode/[[...slug]]/` + `app/loopscalecreate/[[...slug]]/`**: route folders deleted. URLs return 404 (Cloudflare-side redirects to be added).
+  - **`source.config.ts`**: `loopcode` + `loopscalecreate` `defineDocs` collections removed.
+  - **`lib/source.ts`**: `loopcode` + `loopscalecreate` loaders removed from `productSources`.
+  - **`lib/shared.ts`**: `loopcode` + `loopscalecreate` entries removed from `products` array. LoopZero tagline updated to reflect SR4 narrative ("Full-stack TypeScript framework for AI agents. RAG, memory, observability built in.").
+  - **Build verified**: `pnpm build` exit 0. Remaining routes: loopzero, loopzero-sdk, loopscaleui, paas. Funnel landing (`app/(home)/page.tsx`) copy update deferred to follow-up.
+
+- **Brand rebrand — novo logo LoopScale (T-blocks) propagado em `app/` e `brand/` (2026-06-05)**: substituídos `app/favicon.ico` (multi 16/32/48), `app/icon.png` (32×32), `app/apple-icon.png` (180×180) e `app/opengraph-image.png` — antes 1024×1024, agora 1200×630 conforme spec OG — pelos derivados dos 4 PNGs source novos. Nomes preservados; a convenção do Next.js App Router que gera as meta tags automaticamente continua válida. `brand/` regenerado a partir do master canônico em `arquivos/brand/`: PNG icon (16/32/48/64/128/180/192/256/384/512/1024), PNG lockup (256/512/1024/1536/2172), WebP, SVGs (aproximação geométrica do novo desenho), favicon set completo. `brand/BRAND.md` atualizado com nova cor canônica `#7438F1`. Demais arquivos do `app/` (layout, metadata, themes) não foram alterados.
+
 ### Added
 
 - Initial scaffold: unified docs site for LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale in a single Next.js + Fumadocs app.

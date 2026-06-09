@@ -1,6 +1,6 @@
 # CLAUDE.md — loopscale-opendocs
 
-Contract for the **unified documentation site** of the getloopscale ecosystem. Read before touching anything in this directory.
+Contract for the **unified documentation site** of the LoopScale ecosystem. Read before touching anything in this directory.
 
 This file extends the root [`../CLAUDE.md`](../CLAUDE.md). Root rules apply; this file adds project-specific layers.
 
@@ -20,7 +20,7 @@ Cloudflare Pages project: `loopscale-opendocs` (account `Adminloopscale.dev's Ac
 
 ## Mission
 
-`loopscale-opendocs` is the **single documentation surface** for the entire getloopscale ecosystem:
+`loopscale-opendocs` is the **single documentation surface** for the entire LoopScale ecosystem:
 
 - `/loopcode`     — LoopCode (Plan / Code / Infra coding agent · CLI + Desktop)
 - `/loopscalecreate`   — LoopStacks (`npm create loopscale@latest` scaffolding)

@@ -3,7 +3,7 @@ export { twMerge as cn } from 'tailwind-merge';
 export const appName = 'LoopScale Docs';
 
 export const gitConfig = {
-  user: 'getloopscale',
+  user: 'LoopScale',
   repo: 'loopscale-opendocs',
   branch: 'main',
 };
@@ -19,24 +19,11 @@ export interface Product {
 }
 
 export const products: Product[] = [
-  {
-    slug: 'loopcode',
-    name: 'LoopCode',
-    tagline: 'The coding agent with Plan / Code / Infra modes.',
-    tier: 'funnel',
-    contentDir: 'content/loopcode',
-  },
-  {
-    slug: 'loopscalecreate',
-    name: 'LoopStacks',
-    tagline: 'Scaffolding for every language and runtime.',
-    tier: 'funnel',
-    contentDir: 'content/loopscalecreate',
-  },
+  // SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
   {
     slug: 'loopzero',
     name: 'LoopZero',
-    tagline: 'The Next.js framework for Full-Stack AI Agents.',
+    tagline: 'Full-stack TypeScript framework for AI agents. RAG, memory, observability built in.',
     tier: 'funnel',
     contentDir: 'content/loopzero',
   },

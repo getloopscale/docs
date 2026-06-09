@@ -1,22 +1,11 @@
+// SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
 import {
-  loopcode as loopcodeDocs,
-  loopscalecreate as loopscalecreateDocs,
   loopzero as loopzeroDocs,
   loopzeroSdk as loopzeroSdkDocs,
   loopscaleui as loopscaleuiDocs,
   paas as paasDocs,
 } from 'collections/server';
 import { loader } from 'fumadocs-core/source';
-
-export const loopcode = loader({
-  baseUrl: '/loopcode',
-  source: loopcodeDocs.toFumadocsSource(),
-});
-
-export const loopscalecreate = loader({
-  baseUrl: '/loopscalecreate',
-  source: loopscalecreateDocs.toFumadocsSource(),
-});
 
 export const loopzero = loader({
   baseUrl: '/loopzero',
@@ -39,8 +28,6 @@ export const paas = loader({
 });
 
 export const productSources = {
-  loopcode,
-  loopscalecreate,
   loopzero,
   'loopzero-sdk': loopzeroSdk,
   loopscaleui,

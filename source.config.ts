@@ -10,17 +10,8 @@ const docsOptions = {
 
 const metaOptions = { schema: metaSchema };
 
-export const loopcode = defineDocs({
-  dir: 'content/loopcode',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
-export const loopscalecreate = defineDocs({
-  dir: 'content/loopscalecreate',
-  docs: docsOptions,
-  meta: metaOptions,
-});
+// SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
+// Content archived to archive/content/{loopcode,loopscalecreate}/ (preserved but not scanned).
 
 export const loopzero = defineDocs({
   dir: 'content/loopzero',
