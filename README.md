@@ -1,6 +1,6 @@
 # theo-opendocs
 
-Unified documentation site for the usetheo ecosystem — TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS — in one Next.js + Fumadocs app.
+Unified documentation site for the Theo ecosystem — TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS — in one Next.js + Fumadocs app.
 
 **Production:** [`https://docs.usetheo.dev`](https://docs.usetheo.dev) (Cloudflare Pages · auto-renewed TLS via Google Trust Services)
 **Preview alias:** [`https://theo-opendocs.pages.dev`](https://theo-opendocs.pages.dev) (every deploy gets its own `<hash>.theo-opendocs.pages.dev` URL too)

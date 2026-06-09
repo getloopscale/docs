@@ -10,17 +10,8 @@ const docsOptions = {
 
 const metaOptions = { schema: metaSchema };
 
-export const theocode = defineDocs({
-  dir: 'content/theocode',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
-export const theocreate = defineDocs({
-  dir: 'content/theocreate',
-  docs: docsOptions,
-  meta: metaOptions,
-});
+// SR4 narrative pivot 2026-06-05: TheoCode + TheoCreate removed from ecosystem scope.
+// Content archived to archive/content/{theocode,theocreate}/ (preserved but not scanned).
 
 export const theokit = defineDocs({
   dir: 'content/theokit',

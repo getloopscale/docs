@@ -1,6 +1,6 @@
 # CLAUDE.md — theo-opendocs
 
-Contract for the **unified documentation site** of the usetheo ecosystem. Read before touching anything in this directory.
+Contract for the **unified documentation site** of the Theo ecosystem. Read before touching anything in this directory.
 
 This file extends the root [`../CLAUDE.md`](../CLAUDE.md). Root rules apply; this file adds project-specific layers.
 
@@ -20,7 +20,7 @@ Cloudflare Pages project: `theo-opendocs` (account `Admin@usetheo.dev's Account`
 
 ## Mission
 
-`theo-opendocs` is the **single documentation surface** for the entire usetheo ecosystem:
+`theo-opendocs` is the **single documentation surface** for the entire Theo ecosystem:
 
 - `/theocode`     — TheoCode (Plan / Code / Infra coding agent · CLI + Desktop)
 - `/theocreate`   — TheoCreate (`npm create theo@latest` scaffolding)

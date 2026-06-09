@@ -20,7 +20,7 @@ export const metadata: Metadata = {
     template: '%s · Theo Docs',
   },
   description:
-    'Documentation for the usetheo ecosystem: TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS.',
+    'Documentation for the Theo ecosystem: TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS.',
 };
 
 export default function Layout({ children }: LayoutProps<'/'>) {

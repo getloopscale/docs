@@ -3,7 +3,7 @@ export { twMerge as cn } from 'tailwind-merge';
 export const appName = 'Theo Docs';
 
 export const gitConfig = {
-  user: 'usetheo',
+  user: 'Theo',
   repo: 'theo-opendocs',
   branch: 'main',
 };
@@ -19,24 +19,11 @@ export interface Product {
 }
 
 export const products: Product[] = [
-  {
-    slug: 'theocode',
-    name: 'TheoCode',
-    tagline: 'The coding agent with Plan / Code / Infra modes.',
-    tier: 'funnel',
-    contentDir: 'content/theocode',
-  },
-  {
-    slug: 'theocreate',
-    name: 'TheoCreate',
-    tagline: 'Scaffolding for every language and runtime.',
-    tier: 'funnel',
-    contentDir: 'content/theocreate',
-  },
+  // SR4 narrative pivot 2026-06-05: TheoCode + TheoCreate removed from ecosystem scope.
   {
     slug: 'theokit',
     name: 'TheoKit',
-    tagline: 'The Next.js framework for Full-Stack AI Agents.',
+    tagline: 'Full-stack TypeScript framework for AI agents. RAG, memory, observability built in.',
     tier: 'funnel',
     contentDir: 'content/theokit',
   },
