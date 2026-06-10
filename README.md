@@ -1,6 +1,6 @@
 # theo-opendocs
 
-Unified documentation site for the Theo ecosystem — TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS — in one Next.js + Fumadocs app.
+Unified documentation site for the Theo ecosystem — TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS — in one Next.js + Fumadocs app.
 
 **Production:** [`https://docs.usetheo.dev`](https://docs.usetheo.dev) (Cloudflare Pages · auto-renewed TLS via Google Trust Services)
 **Preview alias:** [`https://theo-opendocs.pages.dev`](https://theo-opendocs.pages.dev) (every deploy gets its own `<hash>.theo-opendocs.pages.dev` URL too)
@@ -9,14 +9,12 @@ Unified documentation site for the Theo ecosystem — TheoCode, TheoCreate, Theo
 
 | Path | Product | Tier |
 |---|---|---|
-| `/theocode` | TheoCode — Plan / Code / Infra coding agent | Funnel (OSS) |
-| `/theocreate` | TheoCreate — scaffolding (`npm create theo@latest`) | Funnel (OSS) |
 | `/theokit` | TheoKit — Next.js framework for Full-Stack AI Agents | Funnel (OSS) |
 | `/theokit-sdk` | TheoKit-SDK — build-your-own-agent SDK | Community auxiliary (OSS) |
 | `/theoui` | TheoUI — React components for agent UIs | Community auxiliary (OSS) |
 | `/paas` | Theo PaaS — managed deploy runtime | Apex (commercial) |
 
-The landing page is the funnel anchor: it routes developers through the journey TheoCode → TheoCreate / TheoKit → Theo PaaS.
+The landing page is the funnel anchor: it routes developers through the journey TheoKit → TheoCloud.
 
 ## Stack
 
