@@ -8,9 +8,9 @@ Logo do "T estilizado em três blocos arredondados", entregue pelo time como 4 P
 
 ## Marca primária
 
-- **Roxo Theo** (`#7438F1`) — cor primária do logo após o rebrand de 2026-06-05. Amostrada pixel-a-pixel do PNG entregue pelo time. **Não substituir por `#5818F7` (Theo legacy), `#7C3AED` (Tailwind purple-600) ou outros tons sem nova revisão de brand.**
+- **Roxo Theo** (`#A855F7`) — cor primária do logo após o rebrand de 2026-06-05. Amostrada pixel-a-pixel do PNG entregue pelo time. **Não substituir por `#5818F7` (Theo legacy), `#A855F7` (Tailwind purple-600) ou outros tons sem nova revisão de brand.**
 - **Preto** (`#000000`) — fallback monocromático. Use em READMEs neutros, impressão, ou onde a marca precisa desaparecer.
-- Em fundos escuros, o roxo `#7438F1` mantém legibilidade. Se precisar de mais contraste, use a versão `currentColor` em `svg/logo-mono.svg` e estilize via CSS.
+- Em fundos escuros, o roxo `#A855F7` mantém legibilidade. Se precisar de mais contraste, use a versão `currentColor` em `svg/logo-mono.svg` e estilize via CSS.
 
 ## Estrutura
 
@@ -32,7 +32,7 @@ brand/
 
 ## Banners sociais (`brand/social/`)
 
-Quatro composições prontas para canais sociais, todas coerentes com o OG image (mesmo gradient + roxo Theo `#7438F1` + Inter Bold/Medium). Layout horizontal: T-icon roxo à esquerda, wordmark "Theo" + subtítulo "Build AI Agents and Apps faster with Theo." à direita.
+Quatro composições prontas para canais sociais, todas coerentes com o OG image (mesmo gradient + roxo Theo `#A855F7` + Inter Bold/Medium). Layout horizontal: T-icon roxo à esquerda, wordmark "Theo" + subtítulo "Build AI Agents and Apps faster with Theo." à direita.
 
 | Asset | Tamanho | Onde usar | Notas |
 |---|---|---|---|
@@ -70,7 +70,7 @@ Para o **Product Hunt topic/thumbnail icon** (256×256), use `png/logo-purple-25
 
 ```html
 <!-- Inline SVG adapta a dark mode -->
-<div class="text-[#7438F1] dark:text-white">
+<div class="text-[#A855F7] dark:text-white">
   <!-- conteúdo de logo-mono.svg aqui -->
 </div>
 ```
@@ -85,7 +85,7 @@ Os PNGs em `png/` e `webp/` são derivados dos masters em `source/` via Lanczos 
 
 | Token | Hex | Uso |
 |---|---|---|
-| `theo-purple` | `#7438F1` | Marca primária (rebrand 2026-06-05) |
+| `theo-purple` | `#A855F7` | Marca primária (rebrand 2026-06-05) |
 | `theo-purple-light` | `#A78BFA` | Texto secundário em dark, hover (não-revisado pós-rebrand) |
 | `theo-bg-dark` | `#0A0A14` | Background dark mode |
 | `theo-bg-dark-2` | `#1A0B3A` | Gradient ponto 2 (OG image) |
@@ -94,7 +94,7 @@ Os PNGs em `png/` e `webp/` são derivados dos masters em `source/` via Lanczos 
 ## Não faça
 
 - Não distorça as proporções (ícone sempre 1:1; lockup sempre 3:1).
-- Não troque a cor do roxo "no olho" — use `#7438F1` exato.
+- Não troque a cor do roxo "no olho" — use `#A855F7` exato.
 - Não aplique sombra/glow ao logo sem revisão.
 - Não combine roxo e preto numa única peça (use um OU outro).
 - Não regenere SVGs sem alinhar com o time de design (a aproximação atual pode parecer "errada" comparada ao PNG em grandes tamanhos).
