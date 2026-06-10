@@ -1,6 +1,6 @@
 # loopscale-opendocs
 
-Unified documentation site for the LoopScale ecosystem — LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale — in one Next.js + Fumadocs app.
+Unified documentation site for the LoopScale ecosystem — LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale — in one Next.js + Fumadocs app.
 
 **Production:** [`https://docs.getloopscale.com`](https://docs.getloopscale.com) (Cloudflare Pages · auto-renewed TLS via Google Trust Services)
 **Preview alias:** [`https://loopscale-opendocs.pages.dev`](https://loopscale-opendocs.pages.dev) (every deploy gets its own `<hash>.loopscale-opendocs.pages.dev` URL too)
@@ -9,14 +9,12 @@ Unified documentation site for the LoopScale ecosystem — LoopCode, LoopStacks,
 
 | Path | Product | Tier |
 |---|---|---|
-| `/loopcode` | LoopCode — Plan / Code / Infra coding agent | Funnel (OSS) |
-| `/loopscalecreate` | LoopStacks — scaffolding (`npm create loopscale@latest`) | Funnel (OSS) |
 | `/loopzero` | LoopZero — Next.js framework for Full-Stack AI Agents | Funnel (OSS) |
 | `/loopzero-sdk` | LoopZero-SDK — build-your-own-agent SDK | Community auxiliary (OSS) |
 | `/loopscaleui` | LoopZeroUI — React components for agent UIs | Community auxiliary (OSS) |
 | `/paas` | LoopScale — managed deploy runtime | Apex (commercial) |
 
-The landing page is the funnel anchor: it routes developers through the journey LoopCode → LoopStacks / LoopZero → LoopScale.
+The landing page is the funnel anchor: it routes developers through the journey LoopZero → LoopScaleCloud.
 
 ## Stack
 
