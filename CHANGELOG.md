@@ -20,6 +20,10 @@ All notable changes to this project will be documented in this file. Format foll
 ### Added
 
 - TheoUI composites docs for the prompt family (`@theokit/ui` 0.15.0): `ChoicePrompt`, `MultiSelectPrompt`, `TextPrompt`, `ConfirmPrompt` — each with live `<ComponentPreview>` blocks and a props table under `content/theoui/composites/`. Bumped the `@theokit/ui` dependency to `^0.15.0` so the prompts resolve at build time.
+
+### Changed
+
+- **TheoUI Overview (`content/theoui/index.mdx`) refreshed for 0.15.0**: "What's new" now features the prompt family; install command drops the obsolete `@next` dist-tag (`pnpm add @theokit/ui` resolves to the published `latest`); removed dead `/theocode` links and the SR4-retired TheoCode references; reframed the opening + "Where to go next" to state design intent ("designed to pair with TheoKit / PaaS") instead of unverified integration claims, per the no-invented-integration honesty rule.
 - Initial scaffold: unified docs site for TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS in a single Next.js + Fumadocs app.
 - Six product routes (`/theocode`, `/theocreate`, `/theokit`, `/theokit-sdk`, `/theoui`, `/paas`), each with its own `defineDocs` collection and content folder.
 - Funnel landing page (`/`) anchored on the locked ecosystem pitch.
