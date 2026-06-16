@@ -1119,3 +1119,13 @@ export {
   PreviewToastTrigger,
 } from './previews/brief-5';
 
+// Prompt-family preview wrappers (Client Components — internalize the
+// onConfirm/onCancel/onValueChange callbacks so the MDX previews render
+// without "Event handlers cannot be passed" RSC errors).
+export {
+  PreviewChoicePrompt,
+  PreviewConfirmPrompt,
+  PreviewMultiSelectPrompt,
+  PreviewTextPrompt,
+} from './previews/prompts';
+

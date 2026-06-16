@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Added
 
+- LoopZeroUI composites docs for the prompt family (`loopzero-ui` 0.15.0): `ChoicePrompt`, `MultiSelectPrompt`, `TextPrompt`, `ConfirmPrompt` — each with live `<ComponentPreview>` blocks and a props table under `content/loopscaleui/composites/`. Bumped the `loopzero-ui` dependency to `^0.15.0` so the prompts resolve at build time.
 - Initial scaffold: unified docs site for LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale in a single Next.js + Fumadocs app.
 - Six product routes (`/loopcode`, `/loopscalecreate`, `/loopzero`, `/loopzero-sdk`, `/loopscaleui`, `/paas`), each with its own `defineDocs` collection and content folder.
 - Funnel landing page (`/`) anchored on the locked ecosystem pitch.
