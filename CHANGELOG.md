@@ -6,6 +6,19 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Changed
 
+- **TheoUI docs — 0.16.0 refresh + honest framework framing**:
+  - `content/theoui/index.mdx`: bumped current `latest` to 0.16.0; added a
+    "What's new in 0.16.0" section (`data-slot` on every component +
+    `data-variant`/`data-size`, per-subpath types, Server-Component-safe
+    `"use client"` directive).
+  - Removed the unsubstantiated framework compatibility claim ("React 18.2+
+    or 19 CI-verified, Next.js 14+/16, Vite, Remix, Tanstack Start"). Replaced
+    with an honest statement: a standard React + Tailwind package that pairs
+    with TheoKit or runs standalone in any React app — no framework names we
+    don't test, no false CI claims.
+  - `content/theoui/composites/page-shell.mdx`: dropped the Next.js `<Head>`
+    name-drop in the title-management example.
+
 - **SR4 narrative pivot — TheoCode + TheoCreate removed from docs scope (2026-06-05)**:
   - **Context**: Strategic Review #4 closed 13 strategic decisions. TheoCode + TheoCreate removed from the Theo ecosystem family of products. Docs site now only covers: TheoKit + TheoCloud (paas) + theokit-sdk + TheoUI.
   - **`content/theocode/` + `content/theocreate/`**: moved to `archive/content/` (preserved as historical reference, not scanned by Fumadocs source loader).
