@@ -22,14 +22,12 @@ import {
   StatTile,
   Table,
   useToast,
-} from "loopzero-ui";
-import { ActionBar as RawActionBar } from "loopzero-ui/action-bar";
-import {
+  ActionBar as RawActionBar,
   DataTable as RawDataTable,
   type DataTableColumn,
-} from "loopzero-ui/data-table";
-import { PageShell as RawPageShell } from "loopzero-ui/page-shell";
-import { PinInput as RawPinInput } from "loopzero-ui/pin-input";
+  PageShell as RawPageShell,
+  PinInput as RawPinInput,
+} from "@getloopscale/ui";
 
 interface PreviewActionBarProps {
   searchPlaceholder?: string;
