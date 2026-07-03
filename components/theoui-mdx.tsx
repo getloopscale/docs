@@ -109,13 +109,13 @@ const AutoCompactNotice = dynamic(
 export { AutoCompactNotice };
 
 const AvatarRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Avatar) as any,
+  () => import('@usetheo/ui').then((m) => m.Avatar) as any,
   { ssr: false },
 ) as any;
 export const Avatar = withDefaults(AvatarRaw, previewDefaults['Avatar']);
 
 const BadgeRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Badge) as any,
+  () => import('@usetheo/ui').then((m) => m.Badge) as any,
   { ssr: false },
 ) as any;
 export const Badge = withDefaults(BadgeRaw, previewDefaults['Badge']);
@@ -133,7 +133,7 @@ const BuildLogStreamRaw = dynamic(
 export const BuildLogStream = withDefaults(BuildLogStreamRaw, previewDefaults['BuildLogStream']);
 
 const Button = dynamic(
-  () => import('@theokit/ui').then((m) => m.Button) as any,
+  () => import('@usetheo/ui').then((m) => m.Button) as any,
   { ssr: false },
 ) as any;
 export { Button };
@@ -169,13 +169,13 @@ const ChatThreadRaw = dynamic(
 export const ChatThread = withDefaults(ChatThreadRaw, previewDefaults['ChatThread']);
 
 const CheckboxRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Checkbox) as any,
+  () => import('@usetheo/ui').then((m) => m.Checkbox) as any,
   { ssr: false },
 ) as any;
 export const Checkbox = withDefaults(CheckboxRaw, previewDefaults['Checkbox']);
 
 const CommandPaletteRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.CommandPalette) as any,
+  () => import('@usetheo/ui').then((m) => m.CommandPalette) as any,
   { ssr: false },
 ) as any;
 export const CommandPalette = withDefaults(CommandPaletteRaw, previewDefaults['CommandPalette']);
@@ -217,13 +217,13 @@ const CronJobsListRaw = dynamic(
 export const CronJobsList = withDefaults(CronJobsListRaw, previewDefaults['CronJobsList']);
 
 const DeploymentRowRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.DeploymentRow) as any,
+  () => import('@usetheo/ui').then((m) => m.DeploymentRow) as any,
   { ssr: false },
 ) as any;
 export const DeploymentRow = withDefaults(DeploymentRowRaw, previewDefaults['DeploymentRow']);
 
 const Dialog = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog) as any,
   { ssr: false },
 ) as any;
 export { Dialog };
@@ -235,19 +235,19 @@ const DiffViewerRaw = dynamic(
 export const DiffViewer = withDefaults(DiffViewerRaw, previewDefaults['DiffViewer']);
 
 const DomainConfigRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.DomainConfig) as any,
+  () => import('@usetheo/ui').then((m) => m.DomainConfig) as any,
   { ssr: false },
 ) as any;
 export const DomainConfig = withDefaults(DomainConfigRaw, previewDefaults['DomainConfig']);
 
 const EmptyStateRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.EmptyState) as any,
+  () => import('@usetheo/ui').then((m) => m.EmptyState) as any,
   { ssr: false },
 ) as any;
 export const EmptyState = withDefaults(EmptyStateRaw, previewDefaults['EmptyState']);
 
 const EnvVarEditorRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.EnvVarEditor) as any,
+  () => import('@usetheo/ui').then((m) => m.EnvVarEditor) as any,
   { ssr: false },
 ) as any;
 export const EnvVarEditor = withDefaults(EnvVarEditorRaw, previewDefaults['EnvVarEditor']);
@@ -265,7 +265,7 @@ const FolderSelectorRaw = dynamic(
 export const FolderSelector = withDefaults(FolderSelectorRaw, previewDefaults['FolderSelector']);
 
 const FormFieldRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.FormField) as any,
+  () => import('@usetheo/ui').then((m) => m.FormField) as any,
   { ssr: false },
 ) as any;
 export const FormField = withDefaults(FormFieldRaw, previewDefaults['FormField']);
@@ -283,7 +283,7 @@ const HookEventLogRaw = dynamic(
 export const HookEventLog = withDefaults(HookEventLogRaw, previewDefaults['HookEventLog']);
 
 const Input = dynamic(
-  () => import('@theokit/ui').then((m) => m.Input) as any,
+  () => import('@usetheo/ui').then((m) => m.Input) as any,
   { ssr: false },
 ) as any;
 export { Input };
@@ -295,7 +295,7 @@ const IntentSelectorRaw = dynamic(
 export const IntentSelector = withDefaults(IntentSelectorRaw, previewDefaults['IntentSelector']);
 
 const LabelRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Label) as any,
+  () => import('@usetheo/ui').then((m) => m.Label) as any,
   { ssr: false },
 ) as any;
 export const Label = withDefaults(LabelRaw, previewDefaults['Label']);
@@ -307,7 +307,7 @@ const LaneBoardRaw = dynamic(
 export const LaneBoard = withDefaults(LaneBoardRaw, previewDefaults['LaneBoard']);
 
 const LoginSplitRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.LoginSplit) as any,
+  () => import('@usetheo/ui').then((m) => m.LoginSplit) as any,
   { ssr: false },
 ) as any;
 export const LoginSplit = withDefaults(LoginSplitRaw, previewDefaults['LoginSplit']);
@@ -337,7 +337,7 @@ const MentionMenuRaw = dynamic(
 export const MentionMenu = withDefaults(MentionMenuRaw, previewDefaults['MentionMenu']);
 
 const MetricsPanelRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.MetricsPanel) as any,
+  () => import('@usetheo/ui').then((m) => m.MetricsPanel) as any,
   { ssr: false },
 ) as any;
 export const MetricsPanel = withDefaults(MetricsPanelRaw, previewDefaults['MetricsPanel']);
@@ -367,7 +367,7 @@ const PermissionModalRaw = dynamic(
 export const PermissionModal = withDefaults(PermissionModalRaw, previewDefaults['PermissionModal']);
 
 const PreviewEnvCardRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.PreviewEnvCard) as any,
+  () => import('@usetheo/ui').then((m) => m.PreviewEnvCard) as any,
   { ssr: false },
 ) as any;
 export const PreviewEnvCard = withDefaults(PreviewEnvCardRaw, previewDefaults['PreviewEnvCard']);
@@ -385,7 +385,7 @@ const ProgressChecklistRaw = dynamic(
 export const ProgressChecklist = withDefaults(ProgressChecklistRaw, previewDefaults['ProgressChecklist']);
 
 const ProjectCardRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.ProjectCard) as any,
+  () => import('@usetheo/ui').then((m) => m.ProjectCard) as any,
   { ssr: false },
 ) as any;
 export const ProjectCard = withDefaults(ProjectCardRaw, previewDefaults['ProjectCard']);
@@ -403,7 +403,7 @@ const QuickActionChipsRaw = dynamic(
 export const QuickActionChips = withDefaults(QuickActionChipsRaw, previewDefaults['QuickActionChips']);
 
 const RadioGroupRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.RadioGroup) as any,
+  () => import('@usetheo/ui').then((m) => m.RadioGroup) as any,
   { ssr: false },
 ) as any;
 export const RadioGroup = withDefaults(RadioGroupRaw, previewDefaults['RadioGroup']);
@@ -415,7 +415,7 @@ const RecentFoldersListRaw = dynamic(
 export const RecentFoldersList = withDefaults(RecentFoldersListRaw, previewDefaults['RecentFoldersList']);
 
 const RollbackUIRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.RollbackUI) as any,
+  () => import('@usetheo/ui').then((m) => m.RollbackUI) as any,
   { ssr: false },
 ) as any;
 export const RollbackUI = withDefaults(RollbackUIRaw, previewDefaults['RollbackUI']);
@@ -445,13 +445,13 @@ const RunningTasksPanelRaw = dynamic(
 export const RunningTasksPanel = withDefaults(RunningTasksPanelRaw, previewDefaults['RunningTasksPanel']);
 
 const ScrollAreaRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.ScrollArea) as any,
+  () => import('@usetheo/ui').then((m) => m.ScrollArea) as any,
   { ssr: false },
 ) as any;
 export const ScrollArea = withDefaults(ScrollAreaRaw, previewDefaults['ScrollArea']);
 
 const SelectRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Select) as any,
+  () => import('@usetheo/ui').then((m) => m.Select) as any,
   { ssr: false },
 ) as any;
 export const Select = withDefaults(SelectRaw, previewDefaults['Select']);
@@ -469,19 +469,19 @@ const SessionTimelineRaw = dynamic(
 export const SessionTimeline = withDefaults(SessionTimelineRaw, previewDefaults['SessionTimeline']);
 
 const SheetRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sheet) as any,
+  () => import('@usetheo/ui').then((m) => m.Sheet) as any,
   { ssr: false },
 ) as any;
 export const Sheet = withDefaults(SheetRaw, previewDefaults['Sheet']);
 
 const Sidebar = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sidebar) as any,
+  () => import('@usetheo/ui').then((m) => m.Sidebar) as any,
   { ssr: false },
 ) as any;
 export { Sidebar };
 
 const SkeletonRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Skeleton) as any,
+  () => import('@usetheo/ui').then((m) => m.Skeleton) as any,
   { ssr: false },
 ) as any;
 export const Skeleton = withDefaults(SkeletonRaw, previewDefaults['Skeleton']);
@@ -505,7 +505,7 @@ const SkillsListRaw = dynamic(
 export const SkillsList = withDefaults(SkillsListRaw, previewDefaults['SkillsList']);
 
 const SocialAuthRowRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.SocialAuthRow) as any,
+  () => import('@usetheo/ui').then((m) => m.SocialAuthRow) as any,
   { ssr: false },
 ) as any;
 export const SocialAuthRow = withDefaults(SocialAuthRowRaw, previewDefaults['SocialAuthRow']);
@@ -523,7 +523,7 @@ const SubAgentDispatchRaw = dynamic(
 export const SubAgentDispatch = withDefaults(SubAgentDispatchRaw, previewDefaults['SubAgentDispatch']);
 
 const Switch = dynamic(
-  () => import('@theokit/ui').then((m) => m.Switch) as any,
+  () => import('@usetheo/ui').then((m) => m.Switch) as any,
   { ssr: false },
 ) as any;
 export { Switch };
@@ -535,7 +535,7 @@ const SystemPromptEditorRaw = dynamic(
 export const SystemPromptEditor = withDefaults(SystemPromptEditorRaw, previewDefaults['SystemPromptEditor']);
 
 const TaskHeaderRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.TaskHeader) as any,
+  () => import('@usetheo/ui').then((m) => m.TaskHeader) as any,
   { ssr: false },
 ) as any;
 export const TaskHeader = withDefaults(TaskHeaderRaw, previewDefaults['TaskHeader']);
@@ -553,7 +553,7 @@ const TerminalPanelRaw = dynamic(
 export const TerminalPanel = withDefaults(TerminalPanelRaw, previewDefaults['TerminalPanel']);
 
 const Textarea = dynamic(
-  () => import('@theokit/ui').then((m) => m.Textarea) as any,
+  () => import('@usetheo/ui').then((m) => m.Textarea) as any,
   { ssr: false },
 ) as any;
 export { Textarea };
@@ -589,154 +589,154 @@ const ToolsListRaw = dynamic(
 export const ToolsList = withDefaults(ToolsListRaw, previewDefaults['ToolsList']);
 
 const TooltipRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Tooltip) as any,
+  () => import('@usetheo/ui').then((m) => m.Tooltip) as any,
   { ssr: false },
 ) as any;
 export const Tooltip = withDefaults(TooltipRaw, previewDefaults['Tooltip']);
 
 const TopNavRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.TopNav) as any,
+  () => import('@usetheo/ui').then((m) => m.TopNav) as any,
   { ssr: false },
 ) as any;
 export const TopNav = withDefaults(TopNavRaw, previewDefaults['TopNav']);
 
 // ─── compound subcomponents ───
 const AvatarFallback = dynamic(
-  () => import('@theokit/ui').then((m) => m.Avatar.Fallback) as any,
+  () => import('@usetheo/ui').then((m) => m.Avatar.Fallback) as any,
   { ssr: false },
 ) as any;
 export { AvatarFallback };
 
 const AvatarImage = dynamic(
-  () => import('@theokit/ui').then((m) => m.Avatar.Image) as any,
+  () => import('@usetheo/ui').then((m) => m.Avatar.Image) as any,
   { ssr: false },
 ) as any;
 export { AvatarImage };
 
 const CardBody = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card.Body) as any,
+  () => import('@usetheo/ui').then((m) => m.Card.Body) as any,
   { ssr: false },
 ) as any;
 export { CardBody };
 
 const CardDescription = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card.Description) as any,
+  () => import('@usetheo/ui').then((m) => m.Card.Description) as any,
   { ssr: false },
 ) as any;
 export { CardDescription };
 
 const CardFooter = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card.Footer) as any,
+  () => import('@usetheo/ui').then((m) => m.Card.Footer) as any,
   { ssr: false },
 ) as any;
 export { CardFooter };
 
 const CardHeader = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card.Header) as any,
+  () => import('@usetheo/ui').then((m) => m.Card.Header) as any,
   { ssr: false },
 ) as any;
 export { CardHeader };
 
 const CardTitle = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card.Title) as any,
+  () => import('@usetheo/ui').then((m) => m.Card.Title) as any,
   { ssr: false },
 ) as any;
 export { CardTitle };
 
 const DialogClose = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Close) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Close) as any,
   { ssr: false },
 ) as any;
 export { DialogClose };
 
 const DialogContent = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Content) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Content) as any,
   { ssr: false },
 ) as any;
 export { DialogContent };
 
 const DialogDescription = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Description) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Description) as any,
   { ssr: false },
 ) as any;
 export { DialogDescription };
 
 const DialogFooter = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Footer) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Footer) as any,
   { ssr: false },
 ) as any;
 export { DialogFooter };
 
 const DialogHeader = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Header) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Header) as any,
   { ssr: false },
 ) as any;
 export { DialogHeader };
 
 const DialogTitle = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Title) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Title) as any,
   { ssr: false },
 ) as any;
 export { DialogTitle };
 
 const DialogTrigger = dynamic(
-  () => import('@theokit/ui').then((m) => m.Dialog.Trigger) as any,
+  () => import('@usetheo/ui').then((m) => m.Dialog.Trigger) as any,
   { ssr: false },
 ) as any;
 export { DialogTrigger };
 
 const SidebarFooter = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sidebar.Footer) as any,
+  () => import('@usetheo/ui').then((m) => m.Sidebar.Footer) as any,
   { ssr: false },
 ) as any;
 export { SidebarFooter };
 
 const SidebarHeader = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sidebar.Header) as any,
+  () => import('@usetheo/ui').then((m) => m.Sidebar.Header) as any,
   { ssr: false },
 ) as any;
 export { SidebarHeader };
 
 const SidebarItem = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sidebar.Item) as any,
+  () => import('@usetheo/ui').then((m) => m.Sidebar.Item) as any,
   { ssr: false },
 ) as any;
 export { SidebarItem };
 
 const SidebarSection = dynamic(
-  () => import('@theokit/ui').then((m) => m.Sidebar.Section) as any,
+  () => import('@usetheo/ui').then((m) => m.Sidebar.Section) as any,
   { ssr: false },
 ) as any;
 export { SidebarSection };
 
 const TabsContent = dynamic(
-  () => import('@theokit/ui').then((m) => m.Tabs.Content) as any,
+  () => import('@usetheo/ui').then((m) => m.Tabs.Content) as any,
   { ssr: false },
 ) as any;
 export { TabsContent };
 
 const TabsList = dynamic(
-  () => import('@theokit/ui').then((m) => m.Tabs.List) as any,
+  () => import('@usetheo/ui').then((m) => m.Tabs.List) as any,
   { ssr: false },
 ) as any;
 export { TabsList };
 
 const TabsTrigger = dynamic(
-  () => import('@theokit/ui').then((m) => m.Tabs.Trigger) as any,
+  () => import('@usetheo/ui').then((m) => m.Tabs.Trigger) as any,
   { ssr: false },
 ) as any;
 export { TabsTrigger };
 
 // ─── Tabs (no collide with Fumadocs default) ───
 const TabsRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Tabs) as any,
+  () => import('@usetheo/ui').then((m) => m.Tabs) as any,
   { ssr: false },
 ) as any;
 export const Tabs = TabsRaw;
 
 // ─── UICard alias for @theokit/ui Card (Fumadocs Card stays default <Card>) ───
 const UICardRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Card) as any,
+  () => import('@usetheo/ui').then((m) => m.Card) as any,
   { ssr: false },
 ) as any;
 export const UICard = UICardRaw;
@@ -825,13 +825,13 @@ export const SlideEmojiDemo = makeSlideDemo(async () => {
 
 // PaaS-shape primitives + composites (0.7.0-next.0).
 const ProgressRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Progress) as any,
+  () => import('@usetheo/ui').then((m) => m.Progress) as any,
   { ssr: false },
 ) as any;
 export const Progress = withDefaults(ProgressRaw, previewDefaults['Progress']);
 
 const PlanBadgeRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.PlanBadge) as any,
+  () => import('@usetheo/ui').then((m) => m.PlanBadge) as any,
   { ssr: false },
 ) as any;
 export const PlanBadge = withDefaults(PlanBadgeRaw, previewDefaults['PlanBadge']);
@@ -843,7 +843,7 @@ const UsageMeterRaw = dynamic(
 export const UsageMeter = withDefaults(UsageMeterRaw, previewDefaults['UsageMeter']);
 
 const AccountMenuRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.AccountMenu) as any,
+  () => import('@usetheo/ui').then((m) => m.AccountMenu) as any,
   { ssr: false },
 ) as any;
 export const AccountMenu = withDefaults(AccountMenuRaw, previewDefaults['AccountMenu']);
@@ -857,27 +857,27 @@ export const AccountMenu = withDefaults(AccountMenuRaw, previewDefaults['Account
 // keep each piece as a dynamic ssr:false to avoid pulling the bundle into
 // the SSR pass.
 const TableRoot = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table) as any,
+  () => import('@usetheo/ui').then((m) => m.Table) as any,
   { ssr: false },
 ) as any;
 const TableHeader = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table.Header) as any,
+  () => import('@usetheo/ui').then((m) => m.Table.Header) as any,
   { ssr: false },
 ) as any;
 const TableBody = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table.Body) as any,
+  () => import('@usetheo/ui').then((m) => m.Table.Body) as any,
   { ssr: false },
 ) as any;
 const TableRow = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table.Row) as any,
+  () => import('@usetheo/ui').then((m) => m.Table.Row) as any,
   { ssr: false },
 ) as any;
 const TableCell = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table.Cell) as any,
+  () => import('@usetheo/ui').then((m) => m.Table.Cell) as any,
   { ssr: false },
 ) as any;
 const TableHeaderCell = dynamic(
-  () => import('@theokit/ui').then((m) => m.Table.HeaderCell) as any,
+  () => import('@usetheo/ui').then((m) => m.Table.HeaderCell) as any,
   { ssr: false },
 ) as any;
 export const Table = Object.assign(TableRoot, {
@@ -899,35 +899,35 @@ export {
 };
 
 const StatusDotRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.StatusDot) as any,
+  () => import('@usetheo/ui').then((m) => m.StatusDot) as any,
   { ssr: false },
 ) as any;
 export const StatusDot = withDefaults(StatusDotRaw, previewDefaults['StatusDot']);
 
 const CopyButtonRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.CopyButton) as any,
+  () => import('@usetheo/ui').then((m) => m.CopyButton) as any,
   { ssr: false },
 ) as any;
 export const CopyButton = withDefaults(CopyButtonRaw, previewDefaults['CopyButton']);
 
 const TimestampRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Timestamp) as any,
+  () => import('@usetheo/ui').then((m) => m.Timestamp) as any,
   { ssr: false },
 ) as any;
 export const Timestamp = withDefaults(TimestampRaw, previewDefaults['Timestamp']);
 
 const StatTileRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.StatTile) as any,
+  () => import('@usetheo/ui').then((m) => m.StatTile) as any,
   { ssr: false },
 ) as any;
 export const StatTile = withDefaults(StatTileRaw, previewDefaults['StatTile']);
 
 const DangerZoneRoot = dynamic(
-  () => import('@theokit/ui').then((m) => m.DangerZone) as any,
+  () => import('@usetheo/ui').then((m) => m.DangerZone) as any,
   { ssr: false },
 ) as any;
 const DangerZoneAction = dynamic(
-  () => import('@theokit/ui').then((m) => m.DangerZone.Action) as any,
+  () => import('@usetheo/ui').then((m) => m.DangerZone.Action) as any,
   { ssr: false },
 ) as any;
 export const DangerZone = Object.assign(DangerZoneRoot, { Action: DangerZoneAction });
@@ -935,26 +935,26 @@ export const DangerZone = Object.assign(DangerZoneRoot, { Action: DangerZoneActi
 export { DangerZoneAction };
 
 const ConfirmDialogRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.ConfirmDialog) as any,
+  () => import('@usetheo/ui').then((m) => m.ConfirmDialog) as any,
   { ssr: false },
 ) as any;
 export const ConfirmDialog = withDefaults(ConfirmDialogRaw, previewDefaults['ConfirmDialog']);
 
 const CodeBlockRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.CodeBlock) as any,
+  () => import('@usetheo/ui').then((m) => m.CodeBlock) as any,
   { ssr: false },
 ) as any;
 export const CodeBlock = withDefaults(CodeBlockRaw, previewDefaults['CodeBlock']);
 
 // Brief #3 deferred primitives (0.9.0-next.0).
 const AlertRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Alert) as any,
+  () => import('@usetheo/ui').then((m) => m.Alert) as any,
   { ssr: false },
 ) as any;
 export const Alert = withDefaults(AlertRaw, previewDefaults['Alert']);
 
 const PaginationRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.Pagination) as any,
+  () => import('@usetheo/ui').then((m) => m.Pagination) as any,
   { ssr: false },
 ) as any;
 export const Pagination = withDefaults(PaginationRaw, previewDefaults['Pagination']);
@@ -964,27 +964,27 @@ export const Pagination = withDefaults(PaginationRaw, previewDefaults['Paginatio
 // `<DropdownMenu.Trigger>` on a dynamic LoadableComponent loses property
 // access during prerender). Mirror the Table/DangerZone pattern.
 const DropdownMenuRoot = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu) as any,
   { ssr: false },
 ) as any;
 const DropdownMenuTrigger = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu.Trigger) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Trigger) as any,
   { ssr: false },
 ) as any;
 const DropdownMenuContent = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu.Content) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Content) as any,
   { ssr: false },
 ) as any;
 const DropdownMenuItem = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu.Item) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Item) as any,
   { ssr: false },
 ) as any;
 const DropdownMenuSeparator = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu.Separator) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Separator) as any,
   { ssr: false },
 ) as any;
 const DropdownMenuLabel = dynamic(
-  () => import('@theokit/ui').then((m) => m.DropdownMenu.Label) as any,
+  () => import('@usetheo/ui').then((m) => m.DropdownMenu.Label) as any,
   { ssr: false },
 ) as any;
 export const DropdownMenu = Object.assign(DropdownMenuRoot, {
@@ -997,25 +997,25 @@ export const DropdownMenu = Object.assign(DropdownMenuRoot, {
 export { DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuLabel };
 
 const ActionBarRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.ActionBar) as any,
+  () => import('@usetheo/ui').then((m) => m.ActionBar) as any,
   { ssr: false },
 ) as any;
 export const ActionBar = withDefaults(ActionBarRaw, previewDefaults['ActionBar']);
 
 const PinInputRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.PinInput) as any,
+  () => import('@usetheo/ui').then((m) => m.PinInput) as any,
   { ssr: false },
 ) as any;
 export const PinInput = withDefaults(PinInputRaw, previewDefaults['PinInput']);
 
 const DataTableRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.DataTable) as any,
+  () => import('@usetheo/ui').then((m) => m.DataTable) as any,
   { ssr: false },
 ) as any;
 export const DataTable = withDefaults(DataTableRaw, previewDefaults['DataTable']);
 
 const PageShellRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.PageShell) as any,
+  () => import('@usetheo/ui').then((m) => m.PageShell) as any,
   { ssr: false },
 ) as any;
 export const PageShell = withDefaults(PageShellRaw, previewDefaults['PageShell']);
@@ -1059,7 +1059,7 @@ export const GatewayStatusIndicator = withDefaults(
 
 // ─── @theokit/ui 0.14.0 (community-best-practices alignment) ──
 const StatusIndicatorRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.StatusIndicator) as any,
+  () => import('@usetheo/ui').then((m) => m.StatusIndicator) as any,
   { ssr: false },
 ) as any;
 export const StatusIndicator = withDefaults(
@@ -1068,13 +1068,13 @@ export const StatusIndicator = withDefaults(
 );
 
 const MetricCardRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.MetricCard) as any,
+  () => import('@usetheo/ui').then((m) => m.MetricCard) as any,
   { ssr: false },
 ) as any;
 export const MetricCard = withDefaults(MetricCardRaw, previewDefaults['MetricCard']);
 
 const UpdateBannerRaw = dynamic(
-  () => import('@theokit/ui').then((m) => m.UpdateBanner) as any,
+  () => import('@usetheo/ui').then((m) => m.UpdateBanner) as any,
   { ssr: false },
 ) as any;
 export const UpdateBanner = withDefaults(

@@ -22,14 +22,12 @@ import {
   StatTile,
   Table,
   useToast,
-} from "@theokit/ui";
-import { ActionBar as RawActionBar } from "@theokit/ui/action-bar";
-import {
+  ActionBar as RawActionBar,
   DataTable as RawDataTable,
   type DataTableColumn,
-} from "@theokit/ui/data-table";
-import { PageShell as RawPageShell } from "@theokit/ui/page-shell";
-import { PinInput as RawPinInput } from "@theokit/ui/pin-input";
+  PageShell as RawPageShell,
+  PinInput as RawPinInput,
+} from "@usetheo/ui";
 
 interface PreviewActionBarProps {
   searchPlaceholder?: string;

@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Changed
 
+- **Migrate to `@theokit/ui@1.0.0` (AI-exclusive pivot)**: bumped `@theokit/ui` `^0.15.0 → ^1.0.0`
+  and added `@usetheo/ui@^0.14.0`. The 54 generic/cloud-ops components moved to `@usetheo/ui`, so
+  the preview bridge (`theoui-mdx.tsx`, 83 dynamic imports), `brief-5.tsx` (subpath imports folded
+  into the `@usetheo/ui` barrel — it ships no per-component subpaths), `theme-builder.tsx`, and
+  `prompts.tsx` now import moved primitives from `@usetheo/ui` while AI-surface components stay on
+  `@theokit/ui`. Verified: `tsc --noEmit` 0 errors + `next build` OK (143+ pages).
 - **TheoUI docs — 0.16.0 refresh + honest framework framing**:
   - `content/theoui/index.mdx`: bumped current `latest` to 0.16.0; added a
     "What's new in 0.16.0" section (`data-slot` on every component +

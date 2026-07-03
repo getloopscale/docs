@@ -13,16 +13,7 @@
  * is owned by the component itself (uncontrolled).
  */
 
-import {
-  ChoicePrompt as RawChoicePrompt,
-  type ChoicePromptProps,
-  ConfirmPrompt as RawConfirmPrompt,
-  type ConfirmPromptProps,
-  MultiSelectPrompt as RawMultiSelectPrompt,
-  type MultiSelectPromptProps,
-  TextPrompt as RawTextPrompt,
-  type TextPromptProps,
-} from "@theokit/ui";
+import { ChoicePrompt as RawChoicePrompt, type ChoicePromptProps, ConfirmPrompt as RawConfirmPrompt, type ConfirmPromptProps, MultiSelectPrompt as RawMultiSelectPrompt, type MultiSelectPromptProps, TextPrompt as RawTextPrompt, type TextPromptProps } from "@theokit/ui";
 
 const noop = (): void => undefined;
 
