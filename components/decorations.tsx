@@ -20,7 +20,7 @@ export function GlowOrb({ className = '' }: DecorationProps) {
       className={`pointer-events-none absolute rounded-full blur-3xl ${className}`}
       style={{
         background:
-          'radial-gradient(circle at center, hsl(var(--primary) / 0.25) 0%, hsl(var(--primary) / 0.08) 40%, transparent 70%)',
+          'radial-gradient(circle at center, color-mix(in oklch, var(--primary) 25%, transparent) 0%, color-mix(in oklch, var(--primary) 8%, transparent) 40%, transparent 70%)',
       }}
       aria-hidden="true"
     />
@@ -38,7 +38,7 @@ export function AmbientGlow({ className = '' }: DecorationProps) {
       className={`pointer-events-none fixed -z-10 rounded-full blur-3xl ${className}`}
       style={{
         background:
-          'radial-gradient(circle at center, hsl(var(--primary) / 0.18) 0%, hsl(var(--primary) / 0.05) 45%, transparent 75%)',
+          'radial-gradient(circle at center, color-mix(in oklch, var(--primary) 18%, transparent) 0%, color-mix(in oklch, var(--primary) 5%, transparent) 45%, transparent 75%)',
       }}
       aria-hidden="true"
     />

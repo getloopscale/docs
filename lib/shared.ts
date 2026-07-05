@@ -43,8 +43,8 @@ export const products: Product[] = [
   },
   {
     slug: 'paas',
-    name: 'LoopScale',
-    tagline: 'From prompt to production — a live URL in minutes.',
+    name: 'LoopScaleCloud',
+    tagline: 'The managed runtime — from your project to a live URL in minutes.',
     tier: 'apex',
     contentDir: 'content/paas',
   },

@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Changed
 
+- **SOTA "never-flat" uplift — docs at marketing-site parity (2026-07-05)**: brought the docs surface up to the getloopscale.com bar.
+  - **Landing rebuilt** (`app/(home)/page.tsx`): ambient grid + violet glow (masked) + glow orbs, eyebrow pill, `Build, ship, and scale AI agents.` headline, dual CTA (Get started / Browse components), `npx create-loopzero my-app` install snippet, and a glass-depth product grid (LoopZero / LoopZero-SDK / LoopZeroUI / LoopScaleCloud with icons, tier labels, Paid badge). CSS-only `.reveal` fade-up (no motion library).
+  - **Fixed a systemic broken-atmosphere bug**: `app/global.css` used `hsl(var(--primary) / …)` throughout, but the live `loopzero-ui` token is **OKLCH** — every violet glow/grid/scrollbar was invalid CSS and rendered nothing. Converted all 13 to `color-mix(in oklch, …)` / `var(…)`; same fix in `components/decorations.tsx` (GlowOrb/AmbientGlow). Removed the two orphaned stale token files (`app/styles/loopscale-tokens.css`, `loopscale-tailwind-theme.css`) that were no longer imported.
+  - **Headings → Space Grotesk** (marketing display face) via `next/font`; body + code stay on Geist / Geist Mono (denser docs read better on Geist, the `loopzero-ui` component previews reference the Geist token, and it avoids a four-family download).
+
+### Fixed
+
+- **Honesty / accuracy pass on docs content (2026-07-05)**: removed the SR4-deleted products **LoopCode/LoopStacks** and their **broken `/loopcode` `/loopscalecreate` links** (`content/paas/index.mdx`, `content/loopzero/index.mdx`, `app/layout.tsx` meta); renamed legacy **LoopScale → LoopScaleCloud** across content + `lib/shared.ts` + `content/paas/meta.json`; softened the SR3-removed `~4 min`/`four minutes` claims. **Corrected the LoopZero framework framing**: the docs wrongly described it as *"built on Next.js"* with a fabricated `loopzero-kit/server` Route-Handler example — verified against the real repo (`loopzero-tools/loopzero`: Vite 6 + React 19 + react-router 7, file-based routing, `loopScalePlugin`) and rewrote `content/loopzero/index.mdx` with the real API (`app/layout.tsx` `<Outlet/>`, zero-config `defineAgent` in `agents/*.ts` → `POST /api/agents/<file>`, `defineRoute`, `loopzero build --target=…`). Incidental "LoopCode Desktop" mentions in LoopZeroUI examples reworded to generic agent-app framing.
+
 - **Migrate to `loopzero-ui@1.0.0` (AI-exclusive pivot)**: bumped `loopzero-ui` `^0.15.0 → ^1.0.0`
   and added `@getloopscale/ui@^0.14.0`. The 54 generic/cloud-ops components moved to `@getloopscale/ui`, so
   the preview bridge (`loopscaleui-mdx.tsx`, 83 dynamic imports), `brief-5.tsx` (subpath imports folded
