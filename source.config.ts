@@ -37,6 +37,43 @@ export const paas = defineDocs({
   meta: metaOptions,
 });
 
+// Ecosystem primitives + database (added 2026-07-05).
+export const theoKnowledge = defineDocs({
+  dir: 'content/theo-knowledge',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const theoPrompts = defineDocs({
+  dir: 'content/theo-prompts',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const theoMemory = defineDocs({
+  dir: 'content/theo-memory',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const theoGuardrails = defineDocs({
+  dir: 'content/theo-guardrails',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const theoTraces = defineDocs({
+  dir: 'content/theo-traces',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const theodb = defineDocs({
+  dir: 'content/theodb',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
 export default defineConfig({
   mdxOptions: {},
 });

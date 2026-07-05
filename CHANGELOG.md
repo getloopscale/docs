@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Doc sections for the 6 remaining ecosystem products (2026-07-05)**: added `/theo-knowledge`, `/theo-prompts`, `/theo-memory`, `/theo-guardrails`, `/theo-traces`, and `/theodb` — each wired end-to-end (`source.config.ts` `defineDocs`, `lib/source.ts` loader + `productSources`, `lib/shared.ts` product/tab, `app/<slug>/{layout,[[...slug]]/page}.tsx`, `content/<slug>/{meta.json,index.mdx}`). The top product-tab bar now covers all 10 products (horizontally scrollable). Every overview is **sourced from the real repo** under `theo-data/*` (no fabricated APIs): real install paths, real quick-start code (`createAnswerPipeline`, `PromptlyClient`, `createLocalMemory`, `createGuardrailPipeline`, `initTheoLens`, `theodb`/`ai.*` SQL), and honest status — the pre-release/not-on-npm primitives show a from-source install with a pre-release Callout (only `@usetheo/memory`, which is actually published, shows `npm install`); **TheoDB is presented as commercial early-access** (no open-source/Apache claim, no fabricated install, no speed-superiority claim, columnar/HTAP flagged as roadmap).
+
 ### Changed
 
 - **SOTA "never-flat" uplift — docs at marketing-site parity (2026-07-05)**: brought the docs surface up to the usetheo.dev bar.
