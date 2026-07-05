@@ -43,8 +43,8 @@ export const products: Product[] = [
   },
   {
     slug: 'paas',
-    name: 'Theo PaaS',
-    tagline: 'From prompt to production — a live URL in minutes.',
+    name: 'TheoCloud',
+    tagline: 'The managed runtime — from your project to a live URL in minutes.',
     tier: 'apex',
     contentDir: 'content/paas',
   },
