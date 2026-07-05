@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Doc sections for the 6 remaining ecosystem products (2026-07-05)**: added `/loopscale-knowledge`, `/loopscale-prompts`, `/loopmem`, `/loopscale-guardrails`, `/loopscale-traces`, and `/loopdb` — each wired end-to-end (`source.config.ts` `defineDocs`, `lib/source.ts` loader + `productSources`, `lib/shared.ts` product/tab, `app/<slug>/{layout,[[...slug]]/page}.tsx`, `content/<slug>/{meta.json,index.mdx}`). The top product-tab bar now covers all 10 products (horizontally scrollable). Every overview is **sourced from the real repo** under `loopscale-data/*` (no fabricated APIs): real install paths, real quick-start code (`createAnswerPipeline`, `PromptlyClient`, `createLocalMemory`, `createGuardrailPipeline`, `initLoopTrace`, `loopdb`/`ai.*` SQL), and honest status — the pre-release/not-on-npm primitives show a from-source install with a pre-release Callout (only `loopmem`, which is actually published, shows `npm install`); **LoopDB is presented as commercial early-access** (no open-source/Apache claim, no fabricated install, no speed-superiority claim, columnar/HTAP flagged as roadmap).
+
 ### Changed
 
 - **SOTA "never-flat" uplift — docs at marketing-site parity (2026-07-05)**: brought the docs surface up to the getloopscale.com bar.

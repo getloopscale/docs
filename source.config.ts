@@ -37,6 +37,43 @@ export const paas = defineDocs({
   meta: metaOptions,
 });
 
+// Ecosystem primitives + database (added 2026-07-05).
+export const loopScaleKnowledge = defineDocs({
+  dir: 'content/loopscale-knowledge',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const loopScalePrompts = defineDocs({
+  dir: 'content/loopscale-prompts',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const loopScaleMemory = defineDocs({
+  dir: 'content/loopmem',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const loopScaleGuardrails = defineDocs({
+  dir: 'content/loopscale-guardrails',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const loopScaleTraces = defineDocs({
+  dir: 'content/loopscale-traces',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
+export const loopdb = defineDocs({
+  dir: 'content/loopdb',
+  docs: docsOptions,
+  meta: metaOptions,
+});
+
 export default defineConfig({
   mdxOptions: {},
 });
