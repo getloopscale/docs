@@ -1,0 +1,106 @@
+---
+title: "loopzero-gateway-email"
+description: Email channel adapter for LoopZero gateways — inbound IMAP IDLE + outbound SMTP as a two-way bot channel, distinct from the transactional plugin-email. Reconstructs RFC 5322 threads and hardens against mail loops.
+---
+
+`loopzero-gateway-email` is the email platform adapter for `loopzero-gateway`. It turns a
+plain mailbox into a two-way bot channel: inbound mail arrives over IMAP IDLE (with a
+polling fallback), replies go out over SMTP, and threading headers are preserved so answers
+land in the same conversation thread. You construct an `EmailAdapter`, hand it to a
+`GatewayRunner`, and your handler stays platform-agnostic — `ctx.reply` routes back to the
+sender.
+
+This is **not** the transactional [`loopzero-plugin-email`](/loopzero/plugins/email) (Resend
+one-shot sends like magic links). This gateway is a conversational **inbound + outbound**
+channel — the agent reads a mailbox and answers from it. It speaks the community-standard
+2026 Node stack: [nodemailer](https://nodemailer.com/) (SMTP), [imapflow](https://imapflow.com/)
+(IMAP IDLE), and [mailparser](https://nodemailer.com/extras/mailparser/) (RFC 5322 parsing).
+
+## Install
+
+```bash
+pnpm add loopzero-gateway-email nodemailer imapflow mailparser loopzero-gateway loopzero-sdk
+```
+
+`nodemailer`, `imapflow`, and `mailparser` are peer dependencies — install the versions your
+bot needs. `loopzero-gateway` and `loopzero-sdk` are peers too, so there is exactly one copy
+in your app.
+
+## Usage
+
+Construct the adapter with SMTP + IMAP config, hand it to a `GatewayRunner`, and reply from
+the handler:
+
+```ts title="server/bot.ts"
+import { Agent } from 'loopzero-sdk'
+import { GatewayRunner } from 'loopzero-gateway'
+import { EmailAdapter } from 'loopzero-gateway-email'
+
+const adapter = new EmailAdapter({
+  address: process.env.EMAIL_ADDRESS!,     // mailbox the bot listens on + outbound From:
+  password: process.env.EMAIL_PASSWORD!,   // Gmail: an App Password, NOT the account password
+  imapHost: 'imap.gmail.com',              // inbound (default port 993 / SSL)
+  smtpHost: 'smtp.gmail.com',              // outbound (default port 587 / STARTTLS)
+  fromName: 'Acme Assistant',              // optional display name on outbound From:
+  allowedSenders: ['founder@acme.test'],   // optional allowlist (case-insensitive)
+})
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: async (event, ctx) => {
+    const agent = await Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY!,
+      model: { id: 'openai/gpt-4o-mini' },
+      systemPrompt: 'You are a concise email assistant. Plain text only.',
+    })
+    const run = await agent.send(event.text)
+    const result = await run.wait()
+    await ctx.reply(result.result ?? 'no reply')
+    await agent.dispose()
+  },
+})
+
+await runner.start()
+```
+
+`ctx.reply` routes through the same `EmailAdapter`, which looks up the inbound thread and
+prepends `Re:` plus the `In-Reply-To` / `References` headers — so the reply threads into the
+original conversation instead of starting a new one.
+
+### Options
+
+`EmailAdapterOptions` requires `address`, `password`, `imapHost`, and `smtpHost` (validated
+non-empty at construction — a missing one throws a `TypeError` immediately). The rest are
+optional: `imapPort` (default `993`), `smtpPort` (default `587`), `fromName`, `allowedSenders`,
+`allowAutomated` (default `false`), `pollIntervalMs` (default `15000`, used only when IMAP
+IDLE is unavailable), and `maxBodyChars` (default `50000`, ~12k tokens — bodies above this are
+truncated).
+
+## What you get
+
+- **`EmailAdapter`** — the nodemailer + imapflow + mailparser wrapper implementing
+  `BasePlatformAdapter` (`connect` / `disconnect` / `sendMessage` / `onInbound`). `connect()`
+  never throws on bad credentials — it logs and returns `false`.
+- **IMAP IDLE inbound** — RFC 2177 push via imapflow when the server supports it, with a 15s
+  polling fallback otherwise. Each UNSEEN message is fetched, deduplicated by UID, and
+  dispatched once.
+- **SMTP outbound with RFC 5322 threading** — replies reconstruct the thread from
+  `Message-ID` / `In-Reply-To` / `References`, so answers land in the same inbox thread as the
+  incoming mail.
+- **Loopback guard (EC-1, critical)** — messages from the bot's own address are dropped
+  before anything else, so the agent can never answer itself into an infinite mail loop.
+- **Automated-sender filter** — `noreply@` / `postmaster@` / `mailer-daemon@` / `bounce@`
+  addresses and `Auto-Submitted`, `Precedence: bulk|list`, and `X-Auto-Response-Suppress`
+  headers are dropped unless you set `allowAutomated: true`.
+- **`allowedSenders` allowlist** — case-insensitive, display-name aware (`"Alice" <a@x>`
+  matches `a@x`). Omit it for an open mailbox; an empty array closes the mailbox entirely.
+
+<Callout type="info">
+  This adapter is `0.1.x` (pre-release, ADR D338 — breaking changes allowed within `0.x`).
+  It authenticates with a plain user + password, so with Gmail you need an **App Password**
+  (2FA account, not the login password); Outlook/Office 365, Yahoo, and Fastmail work the
+  same way with their app-password + IMAP/SMTP host settings. The own-address **loopback
+  guard** is always on and non-negotiable — it is what keeps the bot from replying to itself
+  in a loop. There is a runnable `examples/email-bot` in the repo (full Gmail App Password
+  walkthrough) to copy from.
+</Callout>

@@ -1,0 +1,124 @@
+---
+title: "loopzero-gateway"
+description: The transport-agnostic core — BasePlatformAdapter, GatewayRunner, SessionRouter, DeliveryRouter, the hook chain, the MessageEvent union, and the shared chunk/error primitives every adapter builds on.
+---
+
+`loopzero-gateway` is the transport-agnostic core of the gateway cluster. It defines the
+contract every adapter implements and the orchestration that turns inbound platform
+messages into agent replies — while **composing, not reimplementing**: session
+persistence stays in `loopzero-sdk`, scheduling in `Cron`, prompt resolution in the
+SDK's resolver. Adapters live in separate peer-dependency packages; the core imports
+none of them.
+
+## Install
+
+```bash
+pnpm add loopzero-gateway loopzero-sdk
+# Plus one or more transport adapters:
+pnpm add loopzero-gateway-telegram grammy
+```
+
+## Architecture (five pieces)
+
+| Module | Responsibility |
+|---|---|
+| `BasePlatformAdapter` | The contract every adapter implements: `connect`, `disconnect`, `sendMessage`, `onInbound` (plus optional `startTyping`/`stopTyping`). Idempotent lifecycle; never throws on a platform error — returns a typed `SendResult`. |
+| `GatewayRunner` | Orchestrator: holds the adapter map, runs the hook chain, dispatches each inbound `MessageEvent` to your handler, and auto-routes `ctx.reply` by `event.platform`. Drains in-flight replies on `stop()`. |
+| `SessionRouter` | Pure `MessageEvent → agentId` strategy (composes `Agent.resume`, ADR D174). Swap the strategy for custom session keys. |
+| `DeliveryRouter` | Dispatches outbound messages by platform (composes `Cron` for scheduled delivery, ADR D175). |
+| `HookExecutor` | Runs the `pre_inbound` / `post_outbound` / `on_error` chain — the gateway's own extension contract (ADR D176), lives in `hooks/executor.ts`. |
+
+## Minimal example
+
+```ts title="server/bot.ts"
+import { Agent } from 'loopzero-sdk'
+import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
+import { TelegramAdapter } from 'loopzero-gateway-telegram'
+
+const router = new SessionRouter()
+const adapter = new TelegramAdapter({ token: process.env.TELEGRAM_BOT_TOKEN! })
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: async (event, ctx) => {
+    const agent = await Agent.resume(router.resolveAgentId(event), {
+      apiKey: process.env.OPENROUTER_API_KEY!,
+      model: { id: 'openai/gpt-4o-mini' },
+    })
+    const run = await agent.send(event.text)
+    const result = await run.wait()
+    await ctx.reply(result.result ?? 'no reply')
+    await agent.dispose()
+  },
+})
+
+await runner.start()
+```
+
+## The `MessageEvent` union
+
+Every adapter emits the same portable shape — a discriminated union keyed by `platform`
+with a `BaseMessageEvent` (id, sender, channel, text, `receivedAt`, optional `replyTo`)
+plus a platform-specific sibling field (`telegram?`, `discord?`, …) carrying the raw
+payload as an escape hatch. Narrowing is exhaustive:
+
+```ts
+switch (event.platform) {
+  case 'telegram': return event.telegram.threadId // narrowed
+  case 'discord':  return event.discord.guildId   // narrowed
+}
+```
+
+<Callout type="info">
+  The union is intentionally **closed** — all ten platform variants are declared in the
+  core so consumer `switch`es are compiler-checked for exhaustiveness. Adding an
+  eleventh platform is a bounded edit to the core union, by design (see
+  `docs/adr/0001-message-event-closed-union.md`).
+</Callout>
+
+## Hooks
+
+Three fire points let you gate, observe, and recover around the handler without touching
+it. `pre_inbound` runs sequentially — the first `{ block: true }` short-circuits (and
+its `message`, if set, is replied before the handler is skipped); a throwing hook is
+treated fail-safe as a block. `post_outbound` and `on_error` are fire-and-forget.
+
+```ts
+const hook = {
+  name: 'audit',
+  pre_inbound: async ({ event }) => { /* return { block: true } to stop */ },
+  post_outbound: async ({ event, outbound, result }) => { /* log delivery */ },
+  on_error: async ({ event, error }) => { /* report */ },
+}
+```
+
+## Shared text + error primitives
+
+The core single-sources the message-splitting and configuration-error knowledge the
+adapters used to copy:
+
+- **`chunkText(text, options)`** — boundary-preferring chunker (prefers `\n\n` → `\n` →
+  space, optional UTF-16 surrogate guard) used by the Slack/WhatsApp/Teams/Discord
+  adapters to respect per-platform length caps. Validates its inputs and throws
+  `RangeError` on misuse (positive-integer `limit`, `safeLimit <= limit`) — fail-fast,
+  never an infinite loop.
+- **`chunkByGrapheme(text, options)`** — grapheme-cluster-safe (`Intl.Segmenter`)
+  chunker used by LINE and SMS; never severs an emoji, regional-indicator pair, or
+  combining sequence.
+- **`GatewayConfigurationError`** (+ `GatewayConfigurationErrorOptions`) — the shared
+  base each adapter's `ConfigurationError` extends, so a construction-time misconfig
+  carries one consistent `code` / `detail` contract across the cluster.
+
+## Design principles
+
+- **Compose, don't reimplement.** The gateway never owns session persistence (the SDK
+  does), scheduling (`Cron`), or prompt resolution (`SystemPromptResolver`).
+- **Adapters are peer-dep packages.** Install only the transports you need.
+- **Hooks live in the gateway, not the SDK.** Transport-layer concerns don't pollute the
+  SDK's `Plugin` contract.
+
+<Callout type="info">
+  `loopzero-gateway` is versioned independently via Changesets and is a peer dependency
+  of every adapter. Keep them in step: an adapter that uses `chunkText` /
+  `GatewayConfigurationError` requires `loopzero-gateway@^0.5.0`.
+</Callout>

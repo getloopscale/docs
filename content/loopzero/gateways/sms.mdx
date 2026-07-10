@@ -1,0 +1,95 @@
+---
+title: "loopzero-gateway-sms"
+description: SMS platform adapter for loopzero-gateway — one adapter, three backends (Twilio, Plivo, Vonage) with mandatory inbound webhook signing, E.164 normalization, and grapheme-safe multipart splitting.
+---
+
+`loopzero-gateway-sms` is the SMS platform adapter for `loopzero-gateway`. You construct one
+`SMSAdapter`, pick a backend (`twilio`, `plivo`, or `vonage`) via the `backend` field, and hand
+it to a `GatewayRunner` — the handler stays platform-agnostic, so `ctx.reply` routes back to the
+same phone number. Inbound messages arrive over an Express webhook whose provider signature is
+verified **before** any handler runs; outbound replies are normalized to E.164 and split into
+`(i/N)` parts when they exceed the carrier limit.
+
+The `backend` discriminated union means the credential shape matches the provider you chose — the
+compiler tells you which fields Twilio needs versus Plivo versus Vonage. v0.1 is text-only.
+
+## Install
+
+```bash
+pnpm add loopzero-gateway-sms loopzero-gateway loopzero-sdk
+
+# Then install ONE backend SDK you actually use (each is an optional peer):
+pnpm add twilio              # for backend: "twilio"
+pnpm add plivo               # for backend: "plivo"
+pnpm add @vonage/server-sdk  # for backend: "vonage"
+```
+
+`loopzero-gateway` and `loopzero-sdk` are peers, so there is exactly one copy in your app. The
+backend SDKs (`twilio` / `plivo` / `@vonage/server-sdk`) and `express` (the webhook server) are
+**optional** peers — resolved by dynamic import on first use, so only the one you install is
+loaded. `libphonenumber-js` (E.164 normalization) is a peer as well.
+
+## Usage
+
+Construct the adapter, hand it to a `GatewayRunner`, then start an Express webhook server so the
+provider can POST inbound messages:
+
+```ts title="server/bot.ts"
+import { GatewayRunner } from 'loopzero-gateway'
+import { SMSAdapter, createWebhookServer } from 'loopzero-gateway-sms'
+
+const adapter = new SMSAdapter({
+  backend: 'twilio',
+  accountSid: process.env.TWILIO_ACCOUNT_SID!,
+  authToken: process.env.TWILIO_AUTH_TOKEN!, // also the webhook signing secret (required)
+  fromNumber: process.env.TWILIO_FROM!, // bot's own E.164 number
+  publicUrl: process.env.PUBLIC_URL!, // e.g. https://abc.ngrok.io — used to verify signatures
+})
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: async (event, ctx) => {
+    if (event.platform !== 'sms') return
+    await ctx.reply(`Echo: ${event.text}`)
+  },
+})
+
+await runner.start()
+
+// The provider POSTs inbound to `${path}/${backend}` — here POST /sms/twilio.
+const server = await createWebhookServer({ adapter, port: 3000 })
+await server.start()
+```
+
+Each backend takes its own credential fields on the same union: Plivo uses `authId` + `authToken`,
+Vonage uses `apiKey` + `apiSecret` + `signatureSecret`. All three also take `fromNumber`,
+`publicUrl`, and an optional `defaultCountry` for parsing unprefixed inbound numbers. Point the
+provider's inbound webhook at `https://<public-url>/sms/<backend>`.
+
+## What you get
+
+- **`SMSAdapter`** — one adapter implementing `BasePlatformAdapter` (`connect` / `disconnect` /
+  `sendMessage` / `onInbound`) over a backend you pick with `backend: "twilio" | "plivo" |
+  "vonage"`. Backend SDKs are lazily imported, so only the one you installed loads.
+- **Mandatory webhook signing** — the constructor throws
+  `ConfigurationError({ code: "signing_secret_required" })` if the backend's signing secret is
+  empty, and the webhook responds `401` on a missing or invalid signature **before** any handler
+  dispatch. A public webhook endpoint with no HMAC validation is refused outright.
+- **E.164 normalization** — every phone number (inbound sender, outbound recipient) is normalized
+  to E.164 via `libphonenumber-js`; a non-parseable number surfaces as an `invalid_phone_number`
+  send result rather than throwing mid-send.
+- **`(i/N)` multipart splitting** — outbound text over 1600 chars is split into `(1/N) …` parts
+  with `Intl.Segmenter`, so emoji and combining characters are never severed. Parts are sent
+  sequentially to preserve order; each part is one billable carrier message.
+- **`createWebhookServer({ adapter, port })`** — the Express helper that mounts
+  `POST /sms/<backend>`, captures the raw request body verbatim (the signature depends on exact
+  bytes), verifies the signature, and dispatches. Pass your own `app` to mount it into an
+  existing server.
+
+<Callout type="info">
+  The backend signing secret is **mandatory** — `authToken` for Twilio/Plivo, `signatureSecret`
+  for Vonage. There is no unsigned mode; the constructor refuses to build without it. This is
+  v0.1, which is **text only**: MMS (image/audio), group SMS, per-message budget, and delivery
+  status callbacks are deferred to v0.2. For a provider-specific feature meanwhile, reach the
+  underlying SDK. There is a runnable `examples/sms-bot` in the repo to copy from.
+</Callout>
