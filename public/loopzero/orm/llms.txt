@@ -1,0 +1,129 @@
+# loopzero-orm — LoopScale ORM (Drizzle)
+
+> Repository pattern + @InjectRepository + @Transactional + agent-aware columns + polyglot JSON-Schema export over drizzle-orm, wired through loopzero-di. NestJS-TypeORM-equivalent DX built on Drizzle (Apache-2.0, edge-runtime ready, zero codegen). SQLite + Postgres are first-class in v0.1; MySQL works via repo.query(). Usable WITH or WITHOUT DI. Apache-2.0.
+
+This file follows the [llms.txt convention](https://llmstxt.org/) and gives an LLM the factual ground truth of the package. Treat the bullets as contracts unless the source contradicts them — the source wins and this file is stale.
+
+## Project metadata
+
+- **npm package:** `loopzero-orm`
+- **Current version:** `0.1.0`
+- **License:** Apache-2.0
+- **Repository:** `https://github.com/getloopscale/loopzero-di` (monorepo, `packages/orm`)
+- **Docs site:** `https://docs.getloopscale.com/loopzero/orm`
+- **Module format:** dual ESM + CJS, `sideEffects: false`.
+- **Node:** `>=22.12.0`
+- **Required peers:** `loopzero-di ^0.1.0`, `drizzle-orm >=0.36.0`, `reflect-metadata ^0.2.0`.
+- **TypeScript:** `experimentalDecorators: true` + `emitDecoratorMetadata: true` (only needed for the DI path).
+
+## Install
+
+```bash
+npm install loopzero-orm loopzero-di reflect-metadata drizzle-orm
+npm install -D drizzle-kit
+```
+
+## Import paths (two subpaths)
+
+```ts
+// Main barrel:
+import {
+  Repository, createRepository, InjectRepository, getRepositoryToken,
+  OrmModule, Transactional,
+  withAgentContext, getAgentContext,
+  ORM_DATA_SOURCE_TOKEN,
+  OrmError, OrmConfigurationError, OrmValidationError, OrmSchemaExportError,
+} from "loopzero-orm";
+
+// Schema export lives on a dedicated subpath:
+import { exportSchema, exportSchemas } from "loopzero-orm/schema-export";
+```
+
+## Quick start — non-DI (plain CRUD, no decorators, no reflect-metadata)
+
+```ts
+import { createRepository } from "loopzero-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import Database from "better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+const users = sqliteTable("users", { id: text("id").primaryKey(), name: text("name").notNull() });
+const db = drizzle(new Database(":memory:"), { schema: { users } });
+
+const repo = createRepository(db, users);
+await repo.insert({ id: "u1", name: "LoopScale" });
+await repo.findById("u1"); // { id: "u1", name: "LoopScale" }
+```
+
+## Quick start — with DI
+
+```ts
+import { Container, Injectable } from "loopzero-di";
+import { OrmModule, Repository, InjectRepository } from "loopzero-orm";
+
+@Injectable()
+class UserService {
+  constructor(@InjectRepository(users) private readonly repo: Repository<typeof users>) {}
+}
+
+const container = new Container({
+  providers: [
+    ...OrmModule.forRoot({ schema: { users }, dialect: "sqlite", db }),
+    ...OrmModule.forFeature([users]), // MUST come after forRoot
+    UserService,
+  ],
+});
+```
+
+## Repository API
+
+- `findById(id): Promise<Row | null>`
+- `findMany(where?: SQL): Promise<Row[]>`
+- `insert(values): Promise<Row>` — uses Drizzle `.returning()`.
+- `update(id, patch): Promise<Row>` — uses `.returning()`.
+- `delete(id): Promise<void>`
+- `query()` — raw Drizzle select builder (joins, aggregates, composite keys, dialect-specific features).
+- PK detection: a column marked `.primaryKey()` OR literally named `id`. v0.1 = single-column PK only; else `OrmConfigurationError`.
+- `id` is validated on findById/update/delete: null/undefined/empty/non-scalar → `OrmValidationError`.
+
+## OrmModule
+
+- `OrmModule.forRoot({ schema, dialect, db, dataSourceName? }): Provider[]` — `dialect` ∈ `"sqlite" | "pg" | "mysql"`. Registers a `DataSource` under `ORM_DATA_SOURCE_TOKEN` (or `${TOKEN}:<name>`).
+- `OrmModule.forFeature(entities[], dataSourceName?): Provider[]` — one `Repository` provider per entity. Throws `OrmConfigurationError` if called before `forRoot` for that data source.
+- `@InjectRepository(entity, dataSourceName?)` = `@Inject(getRepositoryToken(entity, dataSourceName))`. Token form: `REPO:<table>` or `REPO:<dataSource>:<table>`.
+
+## @Transactional
+
+- `@Transactional({ isolationLevel? })` wraps a method in `db.transaction(...)`; nested repository calls join the active transaction via AsyncLocalStorage (no `tx` threading).
+- Reads a `DataSource` bound to the instance — arranged automatically for DI-managed classes. Designed for the DI path. No bound DataSource → `OrmConfigurationError`.
+- Non-DI transactions: use Drizzle's `db.transaction(async (tx) => { createRepository(tx, table)... })` directly.
+
+## Agent-aware columns
+
+- Tables with `agentId` / `runId` / `conversationId` columns are auto-filled on insert/update from the ambient `AgentContext`.
+- Set it: `await withAgentContext({ agentId, runId, conversationId }, async () => { ...repo writes... })`. Read it: `getAgentContext()`.
+- Fill rule: only columns present on the table, only when the value you passed is `undefined` (explicit values win). No context + tracked columns → row written unchanged (+ one-time dev `console.warn`).
+
+## Schema export (subpath `loopzero-orm/schema-export`)
+
+- `exportSchema(table): JsonSchema7` — draft-7 `object` with `properties`, `required`, `additionalProperties: false`.
+- `exportSchemas(schemaMap): Record<string, JsonSchema7>`.
+- Drop the output straight into a `loopzero-sdk` tool `inputSchema`. Un-introspectable table → `OrmSchemaExportError`.
+
+## Errors
+
+- `OrmError` (base) ⊃ `OrmConfigurationError` (setup/wiring — fail-fast, don't retry), `OrmValidationError` (bad caller input), `OrmSchemaExportError`.
+
+## Anti-patterns (avoid)
+
+- Do NOT call `OrmModule.forFeature` before `forRoot` for the same data source.
+- Do NOT use `@Transactional` on a non-DI instance — use Drizzle's `db.transaction()` directly.
+- Do NOT expect composite/custom PKs from the CRUD methods — use `repo.query()`.
+- Do NOT expect `.returning()`-based insert/update to work on drivers without it (e.g. MySQL) — use `repo.query()`.
+- `bindDataSourceToInstance` is NOT part of the public barrel — do not import it.
+
+## Source of truth
+
+- Barrel: `packages/orm/src/index.ts` (+ `src/schema-export.ts`) in `https://github.com/getloopscale/loopzero-di`.
+- Docs: `https://docs.getloopscale.com/loopzero/orm` + `/loopzero/orm/reference` (TypeDoc-generated).
+- If a bullet here disagrees with the source, the code is correct and this file is stale.
