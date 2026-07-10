@@ -1,0 +1,109 @@
+---
+title: "@theokit/auth-magic-link"
+description: Email magic-link (passwordless) provider for the @theokit/sdk defineAuth orchestrator.
+---
+
+`@theokit/auth-magic-link` is the passwordless email magic-link provider for the
+`@theokit/sdk` auth orchestrator (`defineAuth`). It has two swappable pieces: a
+pluggable token store (`MagicLinkStore` — in-memory for dev, ORM-backed for production)
+and a consumer-supplied `sendEmail` callback, so you can use any email transport.
+
+Zero runtime dependencies.
+
+## Install
+
+```bash
+pnpm add @theokit/auth-magic-link @theokit/sdk theokit
+```
+
+Peer dependencies: `@theokit/sdk >= 1.5.0`, `theokit >= 0.2.4`.
+
+## Quick start (dev)
+
+```ts title="server/auth/index.ts"
+import { defineAuth } from '@theokit/sdk/server/auth'
+import { magicLink, createMemoryStore } from '@theokit/auth-magic-link'
+import { sessionManager } from './session.js'
+
+export const auth = defineAuth({
+  session: sessionManager,
+  providers: [
+    magicLink({
+      store: createMemoryStore(), // dev only — see Notes
+      callbackBaseUrl: 'https://myapp.com',
+      sendEmail: async ({ to, magicLinkUrl, expiresAt }) => {
+        console.log(`Magic link for ${to}: ${magicLinkUrl} (expires ${expiresAt.toISOString()})`)
+      },
+    }),
+  ],
+  onSignIn: async ({ profile }) => ({ userId: profile.email, email: profile.email }),
+})
+```
+
+## Wiring
+
+Magic-link does **not** use the OAuth `startSignIn` flow — call
+`provider.startSignIn(req)` directly on the start route, then finish through the
+orchestrator on the callback:
+
+```ts title="server/routes/api/auth/magic-link/start.ts"
+import { defineRoute } from 'theokit/server'
+import { magicLinkProvider } from '../../../auth/providers.js' // your magicLink() instance
+
+export const POST = defineRoute({
+  handler: async ({ req }) => {
+    const redirect = await magicLinkProvider.startSignIn(req)
+    return Response.redirect(redirect, 303)
+  },
+})
+```
+
+```ts title="server/routes/api/auth/magic-link/callback.ts"
+import { defineRoute } from 'theokit/server'
+import { auth } from '../../../auth/index.js'
+
+export const GET = defineRoute({
+  handler: async ({ req, res }) => {
+    const { returnTo } = await auth.finishSignIn('magic-link', req, res)
+    return Response.redirect(returnTo ?? '/', 302)
+  },
+})
+```
+
+The default `resolveEmail` reads `?email=` from the URL or the `email` field of a JSON /
+form-encoded body; override via `opts.resolveEmail` for custom shapes.
+
+<Callout type="warn">
+  `createMemoryStore()` is **dev-only** — its state lives in one process and is lost on
+  restart. In production, pass an ORM-backed store (`createOrmStore(...)`) or a custom
+  `MagicLinkStore`. The store contract requires **atomic single-use** semantics: under
+  concurrent reads of the same token, exactly one `consumeToken` call wins and the rest
+  return `null` (SQL adapters use row-level locking).
+</Callout>
+
+## Production stores
+
+Implement the store's atomic `consumeAtomically` (e.g. Postgres `UPDATE … RETURNING …
+WHERE consumed_at IS NULL`) and pass it via `createOrmStore(...)`. Pair the provider with
+[`@theokit/plugin-email`](/theokit/plugins/email) — its `sendMagicLink(provider, opts)`
+helper returns a callback that satisfies the `sendEmail` contract directly. Resend,
+SendGrid, and Nodemailer/SMTP transports all fit the same callback shape.
+
+## Profile shape
+
+```ts
+interface MagicLinkProfile {
+  email: string // verified by token possession
+  verifiedAt: Date // when the callback completed
+}
+```
+
+## Notes
+
+- **Email validated at the boundary** — a malformed email throws
+  `MagicLinkConfigError(code: 'invalid_email')` *before* any token is created or stored.
+- **Token lifecycle** — 32 random bytes (43 base64url chars), 15-minute default lifetime
+  (`opts.tokenLifetimeMs`), single-use. A second callback with the same token throws
+  `invalid_or_expired_token`.
+- **Cleanup** — expired tokens reject at consume time and can be batch-deleted via
+  `store.cleanupExpired()`; run it periodically as a cron.
