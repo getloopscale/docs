@@ -1,0 +1,120 @@
+---
+title: "loopzero-plugin-payments"
+description: Stripe payments plugin for LoopZero — a typed webhook dispatcher with signature verification, idempotency, and a Checkout helper.
+---
+
+`loopzero-plugin-payments` is the Stripe payments plugin for LoopZero. It gives you a
+typed webhook dispatcher (`defineStripeWebhook`) with signature verification and
+idempotency, plus a `createCheckoutSession` helper for Stripe-hosted checkout and a pair
+of currency formatters. Handlers receive the narrowed `Stripe.Event` variant via a
+discriminated union on `event.type`.
+
+Stripe is the only supported gateway. `loopzero-orm` is an optional peer — needed only
+when you swap the default in-memory idempotency store for the production-grade one.
+
+## Install
+
+```bash
+pnpm add loopzero-plugin-payments stripe
+# Production idempotency via loopzero-orm:
+pnpm add loopzero-orm drizzle-orm reflect-metadata
+```
+
+## Usage
+
+### Register in `loopscale.config.ts`
+
+```ts title="loopscale.config.ts"
+import { payments } from 'loopzero-plugin-payments'
+import { defineConfig } from 'loopzero'
+
+export default defineConfig({
+  plugins: [
+    payments({
+      // secretKey defaults to process.env.STRIPE_SECRET_KEY
+      // webhookSecret defaults to process.env.STRIPE_WEBHOOK_SECRET
+      apiVersion: '2023-10-16',
+    }),
+  ],
+})
+```
+
+### Handle webhooks
+
+```ts title="server/routes/api/stripe/webhook.ts"
+import { defineStripeWebhook, processWebhook, WebhookRegistry, payments } from 'loopzero-plugin-payments'
+
+const plugin = payments()
+const registry = new WebhookRegistry()
+
+registry.register(
+  defineStripeWebhook('checkout.session.completed', async (event) => {
+    const session = event.data.object // typed as Stripe.CheckoutSessionCompletedEvent
+    console.log('Customer:', session.customer)
+  }),
+)
+
+export async function POST(req: Request) {
+  const rawBody = await req.text() // MUST read raw bytes FIRST
+  const result = await processWebhook({
+    stripe: plugin.getStripeClient(),
+    rawBody,
+    signatureHeader: req.headers.get('stripe-signature') ?? undefined,
+    webhookSecret: plugin.options.webhookSecret!,
+    registry,
+    store: plugin.options.idempotencyStore!,
+  })
+
+  switch (result.status) {
+    case 'ok': return Response.json({ received: true, eventId: result.eventId })
+    case 'signature_invalid': return Response.json({ error: result.message }, { status: 400 })
+    case 'handler_error': return Response.json({ error: 'handler failed' }, { status: 500 })
+  }
+}
+```
+
+### Create a Checkout session
+
+```ts title="server/actions/checkout.ts"
+import { createCheckoutSession, payments, formatAmountForStripe } from 'loopzero-plugin-payments'
+
+const plugin = payments()
+
+export async function startCheckout() {
+  const { url, sessionId } = await createCheckoutSession(plugin.getStripeClient(), {
+    mode: 'payment',
+    line_items: [{
+      quantity: 1,
+      price_data: {
+        currency: 'USD',
+        product_data: { name: 'Pro Plan' },
+        unit_amount: formatAmountForStripe(29.99, 'USD'), // → 2999 cents
+      },
+    }],
+    success_url: 'https://app.test/success?session_id={CHECKOUT_SESSION_ID}',
+    cancel_url: 'https://app.test/cancel',
+    metadata: { userId: 'u_123' }, // tie to your auth session
+  })
+  return { redirectTo: url, sessionId }
+}
+```
+
+## What you get
+
+- **`payments(opts)`** — the plugin factory (options: `secretKey`, `webhookSecret`,
+  `apiVersion`, `idempotencyStore`).
+- **`defineStripeWebhook(type, handler)` + `processWebhook` + `WebhookRegistry`** — the
+  typed dispatcher with HMAC signature verification and idempotency.
+- **`createCheckoutSession(client, params)`** — returns `{ url, sessionId }` for a
+  Stripe-hosted checkout page.
+- **`formatAmountForStripe` / `formatAmountForDisplay`** — zero-decimal vs decimal
+  currency helpers.
+
+<Callout type="warn">
+  Two production gotchas. **Raw body:** webhook routes MUST receive raw bytes before any
+  other body access — `await req.text()` first, or Stripe's HMAC breaks (on Vercel pages
+  router, disable the body parser). **Idempotency store:** the default memory store is
+  **not** multi-replica safe — swap it for `createOrmStore(repo)` (an atomic `UNIQUE`
+  constraint on `event.id`) before shipping. The plugin does not auto-correlate customers
+  to users; carry your user id in `metadata` and read it back in the handler.
+</Callout>
