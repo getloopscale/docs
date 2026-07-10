@@ -27,7 +27,7 @@ the shipped `.d.ts` + hand-written `## Notes`). Zero fabricated APIs. AI-native 
 
 **Dependencies:** —
 
-## M2 — [ ] Retire the pre-pivot `/theoui` section
+## M2 — [x] Retire the pre-pivot `/theoui` section
 
 **Objective:** remove the stale auto-generated `content/theoui/` (pre-pivot narrative:
 "cloud dashboards", 0.16.0, components that moved to `@usetheo/ui`) now that `/theokit/ui`
@@ -36,13 +36,13 @@ is authoritative. Preserve the shared preview infra (`ComponentPreview`, `PropsT
 
 **Definition of done:**
 
-- [ ] `content/theoui/` removed (or archived out of the build scan); `theoui` `defineDocs` + `lib/source.ts` loader + `productSources` entry + `app/theoui/` route removed.
-- [ ] Shared preview infra kept and still used by `/theokit/ui`.
-- [ ] `/theoui` and `/theoui/*` redirect to `/theokit/ui` (static-export-compatible) — no dead links.
-- [ ] Navigation / product tabs / landing links updated (no `/theoui` reference remains except redirects).
-- [ ] `pnpm types:check` + `next build` green.
-- [ ] CHANGELOG `[Unreleased]` entry present.
-- [ ] Release PR `develop → main` merged; tag cut.
+- [x] `content/theoui/` removed (or archived out of the build scan); `theoui` `defineDocs` + `lib/source.ts` loader + `productSources` entry + `app/theoui/` route removed.
+- [x] Shared preview infra kept and still used by `/theokit/ui`.
+- [x] `/theoui` and `/theoui/*` redirect to `/theokit/ui` (static-export-compatible) — no dead links.
+- [x] Navigation / product tabs / landing links updated (no `/theoui` reference remains except redirects).
+- [x] `pnpm types:check` + `next build` green.
+- [x] CHANGELOG `[Unreleased]` entry present.
+- [x] Release PR `develop → main` merged; tag cut.
 
 **Dependencies:** M1 (the new section must be authoritative before the old one is retired).
 

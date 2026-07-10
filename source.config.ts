@@ -25,12 +25,6 @@ export const theokitSdk = defineDocs({
   meta: metaOptions,
 });
 
-export const theoui = defineDocs({
-  dir: 'content/theoui',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
 export const paas = defineDocs({
   dir: 'content/paas',
   docs: docsOptions,
