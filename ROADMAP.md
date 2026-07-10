@@ -5,7 +5,7 @@
 > review → release). A milestone is `[x]` only after its release PR merges to `main`
 > and every Definition-of-Done bullet has recorded evidence.
 
-## M1 — [ ] `loopzero-ui` per-component reference under `/loopzero/ui`
+## M1 — [x] `loopzero-ui` per-component reference under `/loopzero/ui`
 
 **Objective:** document the post-pivot `loopzero-ui@1.0.0` (82 AI-native components +
 3 engines + theme system) as a `ui` submenu under `/loopzero`, mirroring the `/loopzero/tui`
@@ -15,15 +15,15 @@ the shipped `.d.ts` + hand-written `## Notes`). Zero fabricated APIs. AI-native 
 
 **Definition of done:**
 
-- [ ] Infra: `lib/component-props.json` regenerated against `loopzero-ui@1.0.0` (all `*Props` surfaces); `<PropsTable>` resolves for ≥ 81/82 components.
-- [ ] Infra: `app/loopzero/layout.tsx` mounts `<LoopZeroUIProviderIsland>` + the `loopzero-ui` CSS so `<ComponentPreview>` renders under `/loopzero/ui/*`.
-- [ ] `content/loopzero/ui/meta.json` — grouped menu (Getting started · Chat · Agent · Tool calls · Code · Metrics & models · Tasks · Infra · Prompts · Engines · Theming).
-- [ ] `ui` submenu wired into `content/loopzero/meta.json`.
-- [ ] `content/loopzero/ui/index.mdx` + `getting-started.mdx` + `theming.mdx` — post-pivot narrative, no emojis.
-- [ ] **82 component pages** — one `.mdx` per component (60 primitives + 22 composites), each: valid frontmatter, `<ComponentPreview>` + `<PropsTable>` + `## Notes`, props/examples sourced from the real `src/` interfaces & stories (no fabricated APIs).
-- [ ] `pnpm types:check` passes AND `next build` green — every new page rendered as a static page (0 build errors).
-- [ ] CHANGELOG `[Unreleased]` entry present.
-- [ ] Release PR `develop → main` merged; tag cut.
+- [x] Infra: `lib/component-props.json` regenerated against `loopzero-ui@1.0.0` (all `*Props` surfaces); `<PropsTable>` resolves for ≥ 81/82 components.
+- [x] Infra: `app/loopzero/layout.tsx` mounts `<LoopZeroUIProviderIsland>` + the `loopzero-ui` CSS so `<ComponentPreview>` renders under `/loopzero/ui/*`.
+- [x] `content/loopzero/ui/meta.json` — grouped menu (Getting started · Chat · Agent · Tool calls · Code · Metrics & models · Tasks · Infra · Prompts · Engines · Theming).
+- [x] `ui` submenu wired into `content/loopzero/meta.json`.
+- [x] `content/loopzero/ui/index.mdx` + `getting-started.mdx` + `theming.mdx` — post-pivot narrative, no emojis.
+- [x] **82 component pages** — one `.mdx` per component (60 primitives + 22 composites), each: valid frontmatter, `<ComponentPreview>` + `<PropsTable>` + `## Notes`, props/examples sourced from the real `src/` interfaces & stories (no fabricated APIs).
+- [x] `pnpm types:check` passes AND `next build` green — every new page rendered as a static page (0 build errors).
+- [x] CHANGELOG `[Unreleased]` entry present.
+- [x] Release PR `develop → main` merged; tag cut.
 
 **Dependencies:** —
 
