@@ -11,16 +11,8 @@
  * The snippet below the pickers is what the consumer can copy into their
  * own codebase. It uses `hex()` so the output reads exactly like the docs.
  */
-import {
-  Badge,
-  Button,
-  Card,
-  Input,
-  ThemeProvider,
-  builtinThemes,
-  defineTheme,
-  hex,
-} from 'loopzero-ui';
+import { ThemeProvider, builtinThemes, defineTheme, hex } from "loopzero-ui";
+import { Badge, Button, Card, Input } from "@getloopscale/ui";
 import dynamic from 'next/dynamic';
 import { useMemo, useState } from 'react';
 
@@ -61,7 +53,7 @@ function ThemeBuilderInner() {
     );
   }, [presetName, customTheme]);
 
-  const snippet = `import { defineTheme, hex } from 'loopzero-ui';
+  const snippet = `import { defineTheme, hex } from "loopzero-ui";
 
 export const myTheme = defineTheme({
   name: 'my-theme',

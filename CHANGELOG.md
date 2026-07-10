@@ -4,7 +4,41 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- **loopzero-ui reference docs (2026-07-10)**: added a `UI (React)` submenu under `/loopzero` documenting the post-pivot `loopzero-ui@1.0.0` React component library (Violet Forge). 85 pages: overview + getting-started + theming + a **full per-component reference of all 82 components** (60 primitives + 22 composites), grouped Chat & Agent / Tool calls & permissions / Code & files / Tasks & sessions / Metrics & models / Infra / Prompts / Engines. Hybrid page style: live `<ComponentPreview>` (real `loopzero-ui` render) + `<PropsTable>` auto-sourced from the shipped `.d.ts` + hand-written `## Notes`. Every prop and example is **sourced from the real `loopzero-ui/src/` interfaces and stories — no fabricated APIs** (the pre-pivot README's stale `AgentEvent` example was explicitly not copied). Post-pivot narrative (AI-native; generic/auth/cloud-ops components point to `@getloopscale/ui`). Wired via `content/loopzero/ui/{meta.json,*.mdx}` + a `ui` submenu entry in `content/loopzero/meta.json`; `app/loopzero/layout.tsx` now mounts `<LoopZeroUIProviderIsland>` + engine CSS so previews render under `/loopzero/ui/*`. `next build` green (582/582 static pages). Infra fixes: `scripts/generate-component-props.py` rewritten to walk the 1.0.0 barrel-of-re-exports `.d.ts` layout (was emitting 0 components) — now 107 components / 459 props; `<ComponentPreview>` default registry URL corrected to `getloopscale.github.io/loopzero-ui/r` (renamed repo).
+- **loopzero-tui reference docs (2026-07-10)**: added a `TUI (terminal)` submenu under `/loopzero` documenting the terminal component library (`loopzero-tui`, the Ink sibling of LoopZeroUI). 40 pages: an overview + getting-started (DX), theming, robustness (NO_COLOR / non-TTY / optional peers), and a **full per-component reference** (~36 components) grouped Chat / Tool calls / Agent / Code / Metrics / Stream adapter / Banner / Interaction / Agent decisions / Live progress / Terminal integration. Every page is **sourced from the real `loopzero-tui/src/` interfaces** (props, types, defaults verified against the exported `*Props` interfaces — no fabricated APIs) with runnable examples drawn from the package's `examples/`. Wired via `content/loopzero/tui/{meta.json,*.mdx}` + a `tui` submenu entry in `content/loopzero/meta.json`. `next build` green (496/496 static pages).
+- **Doc sections for the 6 remaining ecosystem products (2026-07-05)**: added `/loopscale-knowledge`, `/loopscale-prompts`, `/loopmem`, `/loopscale-guardrails`, `/loopscale-traces`, and `/loopdb` — each wired end-to-end (`source.config.ts` `defineDocs`, `lib/source.ts` loader + `productSources`, `lib/shared.ts` product/tab, `app/<slug>/{layout,[[...slug]]/page}.tsx`, `content/<slug>/{meta.json,index.mdx}`). The top product-tab bar now covers all 10 products (horizontally scrollable). Every overview is **sourced from the real repo** under `loopscale-data/*` (no fabricated APIs): real install paths, real quick-start code (`createAnswerPipeline`, `PromptlyClient`, `createLocalMemory`, `createGuardrailPipeline`, `initLoopTrace`, `loopdb`/`ai.*` SQL), and honest status — the pre-release/not-on-npm primitives show a from-source install with a pre-release Callout (only `loopmem`, which is actually published, shows `npm install`); **LoopDB is presented as commercial early-access** (no open-source/Apache claim, no fabricated install, no speed-superiority claim, columnar/HTAP flagged as roadmap).
+
 ### Changed
+
+- **SOTA "never-flat" uplift — docs at marketing-site parity (2026-07-05)**: brought the docs surface up to the getloopscale.com bar.
+  - **Landing rebuilt** (`app/(home)/page.tsx`): ambient grid + violet glow (masked) + glow orbs, eyebrow pill, `Build, ship, and scale AI agents.` headline, dual CTA (Get started / Browse components), `npx create-loopzero my-app` install snippet, and a glass-depth product grid (LoopZero / LoopZero-SDK / LoopZeroUI / LoopScaleCloud with icons, tier labels, Paid badge). CSS-only `.reveal` fade-up (no motion library).
+  - **Fixed a systemic broken-atmosphere bug**: `app/global.css` used `hsl(var(--primary) / …)` throughout, but the live `loopzero-ui` token is **OKLCH** — every violet glow/grid/scrollbar was invalid CSS and rendered nothing. Converted all 13 to `color-mix(in oklch, …)` / `var(…)`; same fix in `components/decorations.tsx` (GlowOrb/AmbientGlow). Removed the two orphaned stale token files (`app/styles/loopscale-tokens.css`, `loopscale-tailwind-theme.css`) that were no longer imported.
+  - **Headings → Space Grotesk** (marketing display face) via `next/font`; body + code stay on Geist / Geist Mono (denser docs read better on Geist, the `loopzero-ui` component previews reference the Geist token, and it avoids a four-family download).
+
+### Fixed
+
+- **Honesty / accuracy pass on docs content (2026-07-05)**: removed the SR4-deleted products **LoopCode/LoopStacks** and their **broken `/loopcode` `/loopscalecreate` links** (`content/paas/index.mdx`, `content/loopzero/index.mdx`, `app/layout.tsx` meta); renamed legacy **LoopScale → LoopScaleCloud** across content + `lib/shared.ts` + `content/paas/meta.json`; softened the SR3-removed `~4 min`/`four minutes` claims. **Corrected the LoopZero framework framing**: the docs wrongly described it as *"built on Next.js"* with a fabricated `loopzero-kit/server` Route-Handler example — verified against the real repo (`loopzero-tools/loopzero`: Vite 6 + React 19 + react-router 7, file-based routing, `loopScalePlugin`) and rewrote `content/loopzero/index.mdx` with the real API (`app/layout.tsx` `<Outlet/>`, zero-config `defineAgent` in `agents/*.ts` → `POST /api/agents/<file>`, `defineRoute`, `loopzero build --target=…`). Incidental "LoopCode Desktop" mentions in LoopZeroUI examples reworded to generic agent-app framing.
+
+- **Migrate to `loopzero-ui@1.0.0` (AI-exclusive pivot)**: bumped `loopzero-ui` `^0.15.0 → ^1.0.0`
+  and added `@getloopscale/ui@^0.14.0`. The 54 generic/cloud-ops components moved to `@getloopscale/ui`, so
+  the preview bridge (`loopscaleui-mdx.tsx`, 83 dynamic imports), `brief-5.tsx` (subpath imports folded
+  into the `@getloopscale/ui` barrel — it ships no per-component subpaths), `theme-builder.tsx`, and
+  `prompts.tsx` now import moved primitives from `@getloopscale/ui` while AI-surface components stay on
+  `loopzero-ui`. Verified: `tsc --noEmit` 0 errors + `next build` OK (143+ pages).
+- **LoopZeroUI docs — 0.16.0 refresh + honest framework framing**:
+  - `content/loopscaleui/index.mdx`: bumped current `latest` to 0.16.0; added a
+    "What's new in 0.16.0" section (`data-slot` on every component +
+    `data-variant`/`data-size`, per-subpath types, Server-Component-safe
+    `"use client"` directive).
+  - Removed the unsubstantiated framework compatibility claim ("React 18.2+
+    or 19 CI-verified, Next.js 14+/16, Vite, Remix, Tanstack Start"). Replaced
+    with an honest statement: a standard React + Tailwind package that pairs
+    with LoopZero or runs standalone in any React app — no framework names we
+    don't test, no false CI claims.
+  - `content/loopscaleui/composites/page-shell.mdx`: dropped the Next.js `<Head>`
+    name-drop in the title-management example.
 
 - **SR4 narrative pivot — LoopCode + LoopStacks removed from docs scope (2026-06-05)**:
   - **Context**: Strategic Review #4 closed 13 strategic decisions. LoopCode + LoopStacks removed from the LoopScale ecosystem family of products. Docs site now only covers: LoopZero + LoopScaleCloud (paas) + loopzero-sdk + LoopZeroUI.
@@ -19,6 +53,11 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Added
 
+- LoopZeroUI composites docs for the prompt family (`loopzero-ui` 0.15.0): `ChoicePrompt`, `MultiSelectPrompt`, `TextPrompt`, `ConfirmPrompt` — each with live `<ComponentPreview>` blocks and a props table under `content/loopscaleui/composites/`. Bumped the `loopzero-ui` dependency to `^0.15.0` so the prompts resolve at build time.
+
+### Changed
+
+- **LoopZeroUI Overview (`content/loopscaleui/index.mdx`) refreshed for 0.15.0**: "What's new" now features the prompt family; install command drops the obsolete `@next` dist-tag (`pnpm add loopzero-ui` resolves to the published `latest`); removed dead `/loopcode` links and the SR4-retired LoopCode references; reframed the opening + "Where to go next" to state design intent ("designed to pair with LoopZero / PaaS") instead of unverified integration claims, per the no-invented-integration honesty rule.
 - Initial scaffold: unified docs site for LoopCode, LoopStacks, LoopZero, LoopZero-SDK, LoopZeroUI, and LoopScale in a single Next.js + Fumadocs app.
 - Six product routes (`/loopcode`, `/loopscalecreate`, `/loopzero`, `/loopzero-sdk`, `/loopscaleui`, `/paas`), each with its own `defineDocs` collection and content folder.
 - Funnel landing page (`/`) anchored on the locked ecosystem pitch.

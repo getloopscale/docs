@@ -56,7 +56,7 @@ export function ComponentPreview({
   children,
   name,
   code,
-  registryBase = 'https://getloopscale.github.io/loopscale-ui/r',
+  registryBase = 'https://getloopscale.github.io/loopzero-ui/r',
 }: ComponentPreviewProps) {
   const installCommand = `npx shadcn@latest add ${registryBase}/${name}.json`;
 
