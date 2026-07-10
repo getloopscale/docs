@@ -25,12 +25,6 @@ export const loopzeroSdk = defineDocs({
   meta: metaOptions,
 });
 
-export const loopscaleui = defineDocs({
-  dir: 'content/loopscaleui',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
 export const paas = defineDocs({
   dir: 'content/paas',
   docs: docsOptions,

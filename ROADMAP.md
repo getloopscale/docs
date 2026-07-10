@@ -27,7 +27,7 @@ the shipped `.d.ts` + hand-written `## Notes`). Zero fabricated APIs. AI-native 
 
 **Dependencies:** —
 
-## M2 — [ ] Retire the pre-pivot `/loopscaleui` section
+## M2 — [x] Retire the pre-pivot `/loopscaleui` section
 
 **Objective:** remove the stale auto-generated `content/loopscaleui/` (pre-pivot narrative:
 "cloud dashboards", 0.16.0, components that moved to `@getloopscale/ui`) now that `/loopzero/ui`
@@ -36,13 +36,13 @@ is authoritative. Preserve the shared preview infra (`ComponentPreview`, `PropsT
 
 **Definition of done:**
 
-- [ ] `content/loopscaleui/` removed (or archived out of the build scan); `loopscaleui` `defineDocs` + `lib/source.ts` loader + `productSources` entry + `app/loopscaleui/` route removed.
-- [ ] Shared preview infra kept and still used by `/loopzero/ui`.
-- [ ] `/loopscaleui` and `/loopscaleui/*` redirect to `/loopzero/ui` (static-export-compatible) — no dead links.
-- [ ] Navigation / product tabs / landing links updated (no `/loopscaleui` reference remains except redirects).
-- [ ] `pnpm types:check` + `next build` green.
-- [ ] CHANGELOG `[Unreleased]` entry present.
-- [ ] Release PR `develop → main` merged; tag cut.
+- [x] `content/loopscaleui/` removed (or archived out of the build scan); `loopscaleui` `defineDocs` + `lib/source.ts` loader + `productSources` entry + `app/loopscaleui/` route removed.
+- [x] Shared preview infra kept and still used by `/loopzero/ui`.
+- [x] `/loopscaleui` and `/loopscaleui/*` redirect to `/loopzero/ui` (static-export-compatible) — no dead links.
+- [x] Navigation / product tabs / landing links updated (no `/loopscaleui` reference remains except redirects).
+- [x] `pnpm types:check` + `next build` green.
+- [x] CHANGELOG `[Unreleased]` entry present.
+- [x] Release PR `develop → main` merged; tag cut.
 
 **Dependencies:** M1 (the new section must be authoritative before the old one is retired).
 
