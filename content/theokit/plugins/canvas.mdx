@@ -1,0 +1,145 @@
+---
+title: "@theokit/plugin-canvas"
+description: Canvas plugin for TheoKit — agent artifact protocol, side-panel UI, and a publish_artifact agent tool.
+---
+
+`@theokit/plugin-canvas` gives your agent a canvas: an auto-opening side panel that
+renders nine artifact kinds — `markdown`, `code`, `svg`, `diff`, `whiteboard-scene`,
+`slide-deck`, `mermaid`, `html`, and `image`. The agent publishes artifacts through the
+`publish_artifact` tool; the panel reacts in real time over SSE.
+
+Each kind has a byte cap and, where relevant, sanitization (SVG strips `<script>`; HTML
+renders inside a sandboxed `<iframe>` with a closed permission enum).
+
+## Install
+
+```bash
+pnpm add @theokit/plugin-canvas @usetheo/ui @theokit/ui
+```
+
+Required peers: `@usetheo/ui >= 0.14.0` (generic primitives), `@theokit/ui >= 1.0.0`
+(AI surfaces + engines), `@theokit/sdk >= 1.0.0` (agent tool runtime), `theokit`
+(`defineAgentTool` / `defineAgentEndpoint`), and `react ^18 || ^19`.
+
+<Callout type="warn">
+  `mermaid >= 11.0.0` is an **optional** peer for SVG rendering of `mermaid` artifacts;
+  without it the renderer falls back to a `<CodeBlock language="mermaid">`. If you use it,
+  add `viteOptimizeDeps: ['mermaid']` to your `theo.config.ts` so Vite pre-bundles the
+  dynamic import in dev mode.
+</Callout>
+
+## Usage
+
+### 1. Register the agent tool
+
+Create a module-scope artifact store and bus, then expose `publish_artifact` on your
+agent endpoint. The bus bridges the tool handler (which emits) to the SSE stream (which
+forwards `tool_result` events to the browser):
+
+```ts title="server/routes/chat.ts"
+import { defineAgentEndpoint, defineAgentTool, streamAgentRun, createConversationHistory } from 'theokit/server'
+import { defineArtifactTool, createArtifactBus, createSqliteArtifactStore } from '@theokit/plugin-canvas'
+
+// Module-scope singletons — one per process
+const store = createSqliteArtifactStore({ db: yourSqliteDb })
+const bus = createArtifactBus()
+
+const publishArtifact = (convId: string) => {
+  const cfg = defineArtifactTool({
+    onPublish: async (artifact) => {
+      const stored = await store.insert(artifact)
+      bus.emit(convId, stored)
+      return stored
+    },
+  })
+  return defineAgentTool({
+    name: cfg.name,
+    description: cfg.description,
+    inputSchema: cfg.inputSchema,
+    handler: async (input) => JSON.stringify(await cfg.handler(input)),
+  })
+}
+
+export const POST = defineAgentEndpoint({
+  async *handler({ body }) {
+    const { message } = body as { message: string }
+    const { agent, conversationId } = await createConversationHistory({
+      options: { model: { id: 'openai/gpt-4o-mini' }, tools: [publishArtifact('')] },
+    })
+
+    const queue = []
+    const unsub = bus.subscribe(conversationId, (artifact) => {
+      queue.push({ type: 'tool_result', name: 'publish_artifact', data: { artifact } })
+    })
+    const run = await agent.send(message)
+    try {
+      for await (const event of streamAgentRun(run)) {
+        while (queue.length) yield queue.shift()
+        yield event
+      }
+    } finally {
+      unsub()
+    }
+  },
+})
+```
+
+### 2. Mount the panel
+
+```tsx title="app/page.tsx"
+import { CanvasPanel, useCanvas, type Artifact } from '@theokit/plugin-canvas/ui'
+import { useAgentStream } from 'theokit/client'
+import { useEffect, useRef } from 'react'
+
+export default function Page() {
+  const { events } = useAgentStream<{ message: string }>('/api/chat')
+  const canvas = useCanvas({ endpoint: '/api/canvas/artifacts' })
+
+  const seen = useRef(0)
+  useEffect(() => {
+    for (let i = seen.current; i < events.length; i++) {
+      const ev = events[i]
+      if (ev?.type === 'tool_result' && ev.name === 'publish_artifact') {
+        const artifact = (ev.data as { artifact?: Artifact })?.artifact
+        if (artifact) canvas.show(artifact)
+      }
+    }
+    seen.current = events.length
+  }, [events, canvas])
+
+  return (
+    <>
+      {/* … your chat UI … */}
+      {canvas.open && (
+        <div className="fixed inset-y-0 right-0 w-[40vw]">
+          <CanvasPanel
+            open={canvas.open}
+            onOpenChange={canvas.setOpen}
+            artifact={canvas.current}
+            versions={canvas.versions}
+            onVersionSelect={(a) => canvas.selectVersion(a.id, a.version)}
+          />
+        </div>
+      )}
+    </>
+  )
+}
+```
+
+## What you get
+
+- **`defineArtifactTool` / `defineAgentTool`** — the `publish_artifact` tool the agent
+  calls to render an artifact.
+- **`createArtifactBus()`** — a process-local pub/sub between the tool handler and the
+  SSE endpoint. Call it **once per process** at module top-level.
+- **`createSqliteArtifactStore` / a store adapter** — persistence + versioning for
+  artifacts.
+- **`CanvasPanel` + `useCanvas`** (`/ui` sub-path) — the side-panel component and hook,
+  with version history.
+
+<Callout type="info">
+  The bus is **process-local**. In multi-instance deployments (Vercel Functions,
+  multi-pod K8s) subscribers in one pod do not see emits from another — a
+  `createRedisArtifactBus()` adapter is planned. Single-instance apps (a Node server,
+  single Docker, or dev) work as-is.
+</Callout>
