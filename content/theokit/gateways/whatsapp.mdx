@@ -1,0 +1,128 @@
+---
+title: "@theokit/gateway-whatsapp"
+description: WhatsApp adapter for TheoKit gateways with two backends — the official Meta WhatsApp Business Cloud API and an unofficial whatsapp-web.js subprocess bridge — behind one BasePlatformAdapter with 4096-char splitting.
+---
+
+`@theokit/gateway-whatsapp` is the WhatsApp platform adapter for `@theokit/gateway`. It
+ships **two backends** behind one `WhatsAppAdapter` (ADR D303): **cloud** — the official
+[Meta WhatsApp Business Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api)
+(Bearer access token, signed inbound webhooks, verify-token handshake); and **web** — an
+unofficial [`whatsapp-web.js`](https://wwebjs.dev/) subprocess bridge for personal accounts
+that pairs over a QR code. You build a `WhatsAppCloudBackend` or `WhatsAppWebBackend`, hand it
+to a `WhatsAppAdapter`, and your handler stays platform-agnostic — inbound WhatsApp messages
+normalize into a portable `MessageEvent` and outbound replies auto-split at WhatsApp's
+4096-character cap.
+
+## Install
+
+```bash
+# Cloud backend (official Meta API) — no extra peer:
+pnpm add @theokit/gateway-whatsapp @theokit/gateway @theokit/sdk
+
+# Web backend adds the whatsapp-web.js peer (optional — only for the bridge):
+pnpm add whatsapp-web.js
+```
+
+`@theokit/gateway` and `@theokit/sdk` are peers, so there is exactly one copy in your app.
+`whatsapp-web.js` is an **optional** peer — install it only when you use the web bridge; the
+cloud backend never pulls it in.
+
+## Usage
+
+### Cloud backend (official Meta API)
+
+The cloud backend has no persistent connection — inbound is push over a webhook you host, and
+send is HTTP. Build the backend, wrap it in a `WhatsAppAdapter`, and drive it with a
+`GatewayRunner`:
+
+```ts title="server/whatsapp.ts"
+import { Agent } from '@theokit/sdk'
+import { GatewayRunner, SessionRouter } from '@theokit/gateway'
+import { WhatsAppAdapter, WhatsAppCloudBackend } from '@theokit/gateway-whatsapp'
+
+const router = new SessionRouter()
+
+const backend = new WhatsAppCloudBackend({
+  accessToken: process.env.WHATSAPP_ACCESS_TOKEN!,
+  phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // Meta phone-number-id, not the phone
+  appSecret: process.env.WHATSAPP_APP_SECRET!, // verifies X-Hub-Signature-256 on inbound
+})
+
+const adapter = new WhatsAppAdapter(backend, {
+  botPhoneId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // used for @mention gating in groups
+})
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: async (event, ctx) => {
+    const agent = await Agent.resume(router.resolveAgentId(event), {
+      apiKey: process.env.OPENROUTER_API_KEY!,
+      model: { id: 'openai/gpt-4o-mini' },
+    })
+    const run = await agent.send(event.text)
+    const result = await run.wait()
+    await ctx.reply(result.result ?? 'no reply')
+    await agent.dispose()
+  },
+})
+
+await runner.start()
+```
+
+Inbound is delivered by **your** HTTP route calling `backend.handleWebhookPayload(rawBody, sig)`.
+Wire two routes: a `GET /webhook` handshake with `verifyWebhookSubscription(query, verifyToken)`,
+and a `POST /webhook` that verifies the signature with `verifyWebhookSignature(rawBody, sig, appSecret)`
+before dispatching. Preserve the **raw request bytes** — the HMAC is computed over them. See
+`examples/whatsapp-bot` in the repo for the full Express wiring.
+
+### Web backend (unofficial bridge)
+
+The web backend spawns the `whatsapp-web.js` bridge as a subprocess; `connect()` prints a QR
+code (to stderr) that you scan once from **WhatsApp → Linked devices**. The session persists,
+so there is no webhook to host:
+
+```ts title="server/whatsapp-web.ts"
+import { WhatsAppAdapter, WhatsAppWebBackend } from '@theokit/gateway-whatsapp'
+
+const backend = new WhatsAppWebBackend({ sessionId: 'my-bot' })
+const adapter = new WhatsAppAdapter(backend, {
+  botPhoneId: process.env.WHATSAPP_BOT_PHONE, // required for group @mention gating in web mode
+})
+
+// same adapter.onInbound / adapter.sendMessage (or GatewayRunner) as above
+await adapter.connect() // races a 120s timeout so an unattended QR pairing fails fast
+```
+
+## What you get
+
+- **`WhatsAppAdapter`** — the `BasePlatformAdapter` façade (`connect` / `disconnect` /
+  `sendMessage` / `onInbound` / `onStatusReceipt`). It is backend-agnostic: you pass it a
+  pre-built `WhatsAppCloudBackend` or `WhatsAppWebBackend` plus `{ requireMention?, botPhoneId? }`.
+- **`WhatsAppCloudBackend`** — official Meta Cloud API backend. `connect`/`disconnect` are
+  no-ops (webhook push + HTTP send); inbound flows through `handleWebhookPayload(rawBody, sig)`.
+  Ships the webhook helpers `verifyWebhookSubscription`, `verifyWebhookSignature`,
+  `parseWebhookPayload`, `normalizeInboundMessages`, and `normalizeStatusReceipts`.
+- **`WhatsAppWebBackend`** — unofficial `whatsapp-web.js` subprocess bridge for personal
+  accounts. QR pairing, `connectTimeoutMs` (default 120000) and `sendTimeoutMs` (default 30000)
+  guards, and a `sessionId` that locks the bridge per workspace.
+- **Group `@mention` gating** — `requireMention` (default `true`) drops group messages that
+  don't mention the bot; matching uses digit-only normalization via `digitsOnly(...)`. DMs
+  always pass. Misconfigured groups (no `botPhoneId`) are dropped silently.
+- **`event.whatsapp` fields** — `wamid` (message id: `wamid.xxx` on cloud, serialized id on
+  web), `phoneNumberId` (cloud only), `contactName`, `backend` (`"cloud" | "web"`), and `raw`
+  (the backend-specific envelope) for platform-specific work.
+- **Status receipts** — `adapter.onStatusReceipt(...)` surfaces `sent` / `delivered` / `read` /
+  `failed` per `wamid`.
+- **`splitForWhatsApp(text)`** — splitting at the fixed 4096-char cap (breaks on `\n\n` → `\n`
+  → space, surrogate-pair safe, empty parts filtered). Applied automatically by `sendMessage`.
+
+<Callout type="info">
+  This adapter is `0.1.0` (pre-release) — pre-1.0 contract per ADR D314, breaking changes
+  allowed within 0.x. The **web** backend is **unofficial**: it drives a headless
+  `whatsapp-web.js` session in a subprocess and carries account-ban risk — WhatsApp does not
+  support automation of personal accounts. Use it for dev/prototypes; use **cloud** for
+  production. The **cloud** backend requires a Meta app with a WhatsApp Business phone number,
+  and you host the signed webhook yourself (`verifyWebhookSignature` over the raw request
+  bytes). There are runnable `examples/whatsapp-bot` (cloud) and `examples/whatsapp-web-bot`
+  (web) in the repo to copy from.
+</Callout>
