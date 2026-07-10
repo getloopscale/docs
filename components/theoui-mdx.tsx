@@ -1103,6 +1103,22 @@ export const StabilityBundleViewer = withDefaults(
 // Theme builder for /theoui/theming
 export { ThemeBuilder } from './theme-builder';
 
+// ─── /theokit/ui additions (theme switcher + tool renderer) ───
+const ThemeSwitcherRaw = dynamic(
+  () => import('@theokit/ui').then((m) => m.ThemeSwitcher) as any,
+  { ssr: false },
+) as any;
+export const ThemeSwitcher = withDefaults(ThemeSwitcherRaw, previewDefaults['ThemeSwitcher']);
+
+const AgentToolRendererRaw = dynamic(
+  () => import('@theokit/ui').then((m) => m.AgentToolRenderer) as any,
+  { ssr: false },
+) as any;
+export const AgentToolRenderer = withDefaults(
+  AgentToolRendererRaw,
+  previewDefaults['AgentToolRenderer'],
+);
+
 // Brief #5 preview wrappers (Client Components with internal state).
 // Next 16+ RSC cannot serialize function props to Client Components during
 // prerender. These wrappers internalize state + callbacks so MDX previews

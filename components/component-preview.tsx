@@ -56,7 +56,7 @@ export function ComponentPreview({
   children,
   name,
   code,
-  registryBase = 'https://usetheodev.github.io/theo-ui/r',
+  registryBase = 'https://usetheodev.github.io/theokit-ui/r',
 }: ComponentPreviewProps) {
   const installCommand = `npx shadcn@latest add ${registryBase}/${name}.json`;
 
