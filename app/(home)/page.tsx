@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { ArrowRight, Layers, Cpu, Palette, Cloud, Terminal, BookOpen } from 'lucide-react';
+import { ArrowRight, Layers, Cpu, Cloud, Terminal, BookOpen } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { products } from '@/lib/shared';
 import { GlowOrb } from '@/components/decorations';
@@ -13,7 +13,6 @@ const tierLabel: Record<string, string> = {
 const productIcon: Record<string, LucideIcon> = {
   theokit: Layers,
   'theokit-sdk': Cpu,
-  theoui: Palette,
   paas: Cloud,
 };
 
@@ -80,7 +79,7 @@ export default function HomePage() {
             Get started <ArrowRight size={15} />
           </Link>
           <Link
-            href="/theoui"
+            href="/theokit/ui"
             className="border-fd-border bg-fd-card/60 text-fd-foreground hover:border-fd-primary/50 inline-flex items-center justify-center gap-2 rounded-lg border px-5 py-2.5 text-sm font-medium backdrop-blur transition-colors"
           >
             <BookOpen size={15} /> Browse components

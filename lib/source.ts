@@ -2,7 +2,6 @@
 import {
   theokit as theokitDocs,
   theokitSdk as theokitSdkDocs,
-  theoui as theouiDocs,
   paas as paasDocs,
   theoKnowledge as theoKnowledgeDocs,
   theoPrompts as theoPromptsDocs,
@@ -21,11 +20,6 @@ export const theokit = loader({
 export const theokitSdk = loader({
   baseUrl: '/theokit-sdk',
   source: theokitSdkDocs.toFumadocsSource(),
-});
-
-export const theoui = loader({
-  baseUrl: '/theoui',
-  source: theouiDocs.toFumadocsSource(),
 });
 
 export const paas = loader({
@@ -66,7 +60,6 @@ export const theodb = loader({
 export const productSources = {
   theokit,
   'theokit-sdk': theokitSdk,
-  theoui,
   paas,
   'theo-knowledge': theoKnowledge,
   'theo-prompts': theoPrompts,

@@ -35,13 +35,6 @@ export const products: Product[] = [
     contentDir: 'content/theokit-sdk',
   },
   {
-    slug: 'theoui',
-    name: 'TheoUI',
-    tagline: 'React components for agent interfaces.',
-    tier: 'community',
-    contentDir: 'content/theoui',
-  },
-  {
     slug: 'paas',
     name: 'TheoCloud',
     tagline: 'The managed runtime — from your project to a live URL in minutes.',
