@@ -35,13 +35,6 @@ export const products: Product[] = [
     contentDir: 'content/loopzero-sdk',
   },
   {
-    slug: 'loopscaleui',
-    name: 'LoopZeroUI',
-    tagline: 'React components for agent interfaces.',
-    tier: 'community',
-    contentDir: 'content/loopscaleui',
-  },
-  {
     slug: 'paas',
     name: 'LoopScaleCloud',
     tagline: 'The managed runtime — from your project to a live URL in minutes.',

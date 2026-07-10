@@ -2,7 +2,6 @@
 import {
   loopzero as loopzeroDocs,
   loopzeroSdk as loopzeroSdkDocs,
-  loopscaleui as loopscaleuiDocs,
   paas as paasDocs,
   loopScaleKnowledge as loopScaleKnowledgeDocs,
   loopScalePrompts as loopScalePromptsDocs,
@@ -21,11 +20,6 @@ export const loopzero = loader({
 export const loopzeroSdk = loader({
   baseUrl: '/loopzero-sdk',
   source: loopzeroSdkDocs.toFumadocsSource(),
-});
-
-export const loopscaleui = loader({
-  baseUrl: '/loopscaleui',
-  source: loopscaleuiDocs.toFumadocsSource(),
 });
 
 export const paas = loader({
@@ -66,7 +60,6 @@ export const loopdb = loader({
 export const productSources = {
   loopzero,
   'loopzero-sdk': loopzeroSdk,
-  loopscaleui,
   paas,
   'loopscale-knowledge': loopScaleKnowledge,
   'loopscale-prompts': loopScalePrompts,
