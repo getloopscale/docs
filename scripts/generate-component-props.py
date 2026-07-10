@@ -1,24 +1,35 @@
 #!/usr/bin/env python3
 """
-Parse `node_modules/@theokit/ui/dist/index.d.ts` and emit
+Parse the per-component `.d.ts` files under
+`node_modules/@theokit/ui/dist/components/**` and emit
 `lib/component-props.json` — a per-component list of public props with
 type, required flag, default (from `@default` jsdoc), and description
 (the rest of the comment block).
 
 This is the data source for `<PropsTable name="…" />` in MDX.
 
-Approach:
-  1. Walk the file looking for `interface XxxProps` / `type XxxProps =`
-     and grab the brace-matched body.
-  2. For each member, split off the leading jsdoc comment (if any),
-     capture `name (? )?: type`, and pull `@default` from the doc.
-  3. Resolve `extends ComponentProps<typeof Foo>` shallowly by merging
-     in the parent's members (used by AgentComposerProps).
-  4. Map "Foo" → "FooProps" to associate component names with their props.
+History: @theokit/ui <= 0.x shipped every `interface XxxProps` inline in a
+single `dist/index.d.ts`. As of 1.0.0 (the AI-exclusive pivot) `index.d.ts`
+is a barrel of re-exports and each `interface XxxProps` lives next to its
+component (`dist/components/<kind>/<name>/<name>.d.ts`). This script now
+walks the whole `dist/` tree so it is agnostic to that layout change, and
+no longer depends on a `/tmp/used.txt` allowlist — it documents every
+`*Props` surface the package actually ships.
 
-Heuristic: handles ~90% of the surface — types that span multi-line
-generics or use mapped types fall through with `type = '…'` and the
-author can hand-edit if needed.
+Approach:
+  1. Concatenate every `.d.ts` under dist/ (minus test/ helpers) so brace
+     matching + extends resolution work across files.
+  2. Find every `interface XxxProps` / `type XxxProps = { … }` body via
+     brace matching.
+  3. For each member, split off the leading jsdoc comment (if any),
+     capture `name (? )?: type`, and pull `@default` from the doc.
+  4. Resolve `extends` shallowly — both `ComponentProps<typeof Foo>`
+     (→ FooProps) and a bare `FooProps` in the extends clause.
+  5. Map "XxxProps" → component "Xxx".
+
+Heuristic: handles the vast majority of the surface — types that span
+multi-line mapped generics fall through with a capped `type` string and
+the author can hand-edit the rendered table note if needed.
 """
 
 import json
@@ -26,13 +37,29 @@ import re
 import sys
 from pathlib import Path
 
-DTS = Path(__file__).parent.parent / 'node_modules/@theokit/ui/dist/index.d.ts'
+DIST = Path(__file__).parent.parent / 'node_modules/@theokit/ui/dist'
 OUT = Path(__file__).parent.parent / 'lib/component-props.json'
-USED_TXT = Path('/tmp/used.txt')
+
+
+def load_all_dts() -> str:
+    """Concatenate every shipped .d.ts (excluding test helpers)."""
+    parts: list[str] = []
+    for path in sorted(DIST.rglob('*.d.ts')):
+        rel = path.relative_to(DIST).as_posix()
+        if rel.startswith('test/'):
+            continue
+        parts.append(f'// ==== {rel} ====\n')
+        parts.append(path.read_text())
+        parts.append('\n')
+    return '\n'.join(parts)
 
 
 def find_interface_bodies(src: str) -> dict[str, str]:
-    """Return {interface_name: raw_body_text} via brace matching."""
+    """Return {interface_name: raw_body_text} via brace matching.
+
+    Also captures `type XxxProps = { … }` object-type aliases so aliased
+    prop surfaces are not silently dropped.
+    """
     out: dict[str, str] = {}
     for m in re.finditer(r'\binterface\s+(\w+)\b[^{]*\{', src):
         name = m.group(1)
@@ -45,7 +72,22 @@ def find_interface_bodies(src: str) -> dict[str, str]:
             elif src[i] == '}':
                 depth -= 1
             i += 1
-        out[name] = src[start:i - 1]
+        # First declaration wins — component .d.ts defines its own Props.
+        out.setdefault(name, src[start:i - 1])
+    for m in re.finditer(r'\btype\s+(\w+)\s*=\s*\{', src):
+        name = m.group(1)
+        if name in out:
+            continue
+        start = m.end()
+        depth = 1
+        i = start
+        while i < len(src) and depth > 0:
+            if src[i] == '{':
+                depth += 1
+            elif src[i] == '}':
+                depth -= 1
+            i += 1
+        out.setdefault(name, src[start:i - 1])
     return out
 
 
@@ -56,8 +98,6 @@ def split_members(body: str) -> list[str]:
     depth = 0  # tracks {}, [], () nesting
     for line in body.split('\n'):
         stripped = line.strip()
-        # Track nesting at end-of-line — assume each line is balanced enough
-        # for our purposes.
         buf.append(line)
         for ch in line:
             if ch in '{[(':
@@ -85,7 +125,6 @@ PROP_RE = re.compile(
 
 def parse_member(chunk: str) -> dict | None:
     """Pull jsdoc + name/type/required out of a single member chunk."""
-    # Separate leading jsdoc (/** … */) from the declaration.
     doc = ''
     decl = chunk
     jsdoc_match = re.match(r'^/\*\*([\s\S]*?)\*/\s*([\s\S]*)$', chunk)
@@ -95,6 +134,9 @@ def parse_member(chunk: str) -> dict | None:
 
     if not decl:
         return None
+
+    # Drop `readonly` modifier so `readonly foo: T` still parses.
+    decl = re.sub(r'^readonly\s+', '', decl)
 
     # Skip method signatures and index signatures — those are not React props.
     if decl.startswith('[') or '(' in decl.split(':', 1)[0]:
@@ -108,12 +150,10 @@ def parse_member(chunk: str) -> dict | None:
     required = m.group(2) != '?'
     raw_type = m.group(3).strip().rstrip(';,').strip()
 
-    # Cap super-long inline types so the table stays readable.
     type_str = re.sub(r'\s+', ' ', raw_type)
     if len(type_str) > 100:
         type_str = type_str[:97] + '…'
 
-    # Clean jsdoc: strip leading `*`, collect description, extract @default.
     lines = []
     default_val = None
     for raw_line in doc.split('\n'):
@@ -124,7 +164,6 @@ def parse_member(chunk: str) -> dict | None:
             default_val = line[len('@default'):].strip().lstrip('Value').strip()
             continue
         if line.startswith('@'):
-            # Skip other tags (@param, @returns) — props rarely use them.
             continue
         lines.append(line)
     description = ' '.join(lines).strip()
@@ -138,24 +177,40 @@ def parse_member(chunk: str) -> dict | None:
     }
 
 
-def parse_props_interface(name: str, interfaces: dict[str, str]) -> list[dict]:
-    """Resolve a *Props interface, expanding `extends ComponentProps<typeof X>`."""
-    body = interfaces.get(name, '')
-    members = []
-    seen_names = set()
-
-    # Look at the interface header line for `extends ComponentProps<typeof Foo>`
-    # — Foo's props get merged in. (AgentComposerProps does this.)
-    header_match = re.search(
-        rf'interface\s+{re.escape(name)}\b[^{{]*extends\s+([^{{]+)\{{',
-        DTS_SRC,
+def extends_clause_for(name: str, src: str) -> str:
+    m = re.search(
+        rf'interface\s+{re.escape(name)}\b([^{{]*)\{{',
+        src,
     )
-    if header_match:
-        extends_clause = header_match.group(1)
-        for inherited in re.findall(r'ComponentProps<typeof (\w+)>', extends_clause):
-            # `ComponentProps<typeof Foo>` → look up FooProps.
-            inherited_props = parse_props_interface(f'{inherited}Props', interfaces)
-            for ip in inherited_props:
+    return m.group(1) if m else ''
+
+
+def parse_props_interface(
+    name: str, interfaces: dict[str, str], src: str, _seen_ifaces: set | None = None
+) -> list[dict]:
+    """Resolve a *Props interface, expanding inherited prop interfaces shallowly."""
+    _seen_ifaces = _seen_ifaces or set()
+    if name in _seen_ifaces:  # guard against cyclic extends
+        return []
+    _seen_ifaces.add(name)
+
+    body = interfaces.get(name, '')
+    members: list[dict] = []
+    seen_names: set[str] = set()
+
+    clause = extends_clause_for(name, src)
+    if clause:
+        inherited_names: list[str] = []
+        # `ComponentProps<typeof Foo>` → FooProps
+        inherited_names += [
+            f'{x}Props' for x in re.findall(r'ComponentProps<typeof (\w+)>', clause)
+        ]
+        # bare `FooProps` (interface-to-interface inheritance)
+        inherited_names += re.findall(r'\b(\w+Props)\b', clause)
+        for iface in inherited_names:
+            if iface == name or iface not in interfaces:
+                continue
+            for ip in parse_props_interface(iface, interfaces, src, _seen_ifaces):
                 if ip['name'] not in seen_names:
                     members.append(ip)
                     seen_names.add(ip['name'])
@@ -169,23 +224,27 @@ def parse_props_interface(name: str, interfaces: dict[str, str]) -> list[dict]:
     return members
 
 
-DTS_SRC = DTS.read_text()
-interfaces = find_interface_bodies(DTS_SRC)
+def main() -> None:
+    src = load_all_dts()
+    interfaces = find_interface_bodies(src)
 
-# Build {component_name: {props: [...]}} for every component used in MDX.
-used = set(USED_TXT.read_text().split()) if USED_TXT.exists() else set()
+    # Every `*Props` interface the package ships is a documentable surface.
+    props_ifaces = sorted(n for n in interfaces if n.endswith('Props'))
 
-result: dict[str, dict] = {}
-for comp in sorted(used):
-    props_iface = f'{comp}Props'
-    if props_iface in interfaces:
-        result[comp] = {'props': parse_props_interface(props_iface, interfaces)}
-    else:
-        # No XxxProps interface — likely HTMLAttributes-only; no public props
-        # beyond the DOM ones.
-        result[comp] = {'props': []}
+    result: dict[str, dict] = {}
+    for iface in props_ifaces:
+        comp = iface[: -len('Props')]
+        if not comp:
+            continue
+        result[comp] = {'props': parse_props_interface(iface, interfaces, src)}
 
-OUT.parent.mkdir(parents=True, exist_ok=True)
-OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False))
-total = sum(len(v['props']) for v in result.values())
-print(f'wrote {OUT} — {len(result)} components, {total} props', file=sys.stderr)
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False))
+    total = sum(len(v['props']) for v in result.values())
+    print(
+        f'wrote {OUT} — {len(result)} components, {total} props', file=sys.stderr
+    )
+
+
+if __name__ == '__main__':
+    main()

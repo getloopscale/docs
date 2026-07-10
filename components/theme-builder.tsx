@@ -11,16 +11,8 @@
  * The snippet below the pickers is what the consumer can copy into their
  * own codebase. It uses `hex()` so the output reads exactly like the docs.
  */
-import {
-  Badge,
-  Button,
-  Card,
-  Input,
-  ThemeProvider,
-  builtinThemes,
-  defineTheme,
-  hex,
-} from '@theokit/ui';
+import { ThemeProvider, builtinThemes, defineTheme, hex } from "@theokit/ui";
+import { Badge, Button, Card, Input } from "@usetheo/ui";
 import dynamic from 'next/dynamic';
 import { useMemo, useState } from 'react';
 
@@ -61,7 +53,7 @@ function ThemeBuilderInner() {
     );
   }, [presetName, customTheme]);
 
-  const snippet = `import { defineTheme, hex } from '@theokit/ui';
+  const snippet = `import { defineTheme, hex } from "@theokit/ui";
 
 export const myTheme = defineTheme({
   name: 'my-theme',

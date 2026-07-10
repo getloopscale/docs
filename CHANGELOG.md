@@ -4,7 +4,41 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- **@theokit/ui reference docs (2026-07-10)**: added a `UI (React)` submenu under `/theokit` documenting the post-pivot `@theokit/ui@1.0.0` React component library (Violet Forge). 85 pages: overview + getting-started + theming + a **full per-component reference of all 82 components** (60 primitives + 22 composites), grouped Chat & Agent / Tool calls & permissions / Code & files / Tasks & sessions / Metrics & models / Infra / Prompts / Engines. Hybrid page style: live `<ComponentPreview>` (real `@theokit/ui` render) + `<PropsTable>` auto-sourced from the shipped `.d.ts` + hand-written `## Notes`. Every prop and example is **sourced from the real `theokit-ui/src/` interfaces and stories — no fabricated APIs** (the pre-pivot README's stale `AgentEvent` example was explicitly not copied). Post-pivot narrative (AI-native; generic/auth/cloud-ops components point to `@usetheo/ui`). Wired via `content/theokit/ui/{meta.json,*.mdx}` + a `ui` submenu entry in `content/theokit/meta.json`; `app/theokit/layout.tsx` now mounts `<TheoUIProviderIsland>` + engine CSS so previews render under `/theokit/ui/*`. `next build` green (582/582 static pages). Infra fixes: `scripts/generate-component-props.py` rewritten to walk the 1.0.0 barrel-of-re-exports `.d.ts` layout (was emitting 0 components) — now 107 components / 459 props; `<ComponentPreview>` default registry URL corrected to `usetheodev.github.io/theokit-ui/r` (renamed repo).
+- **@theokit/tui reference docs (2026-07-10)**: added a `TUI (terminal)` submenu under `/theokit` documenting the terminal component library (`@theokit/tui`, the Ink sibling of TheoUI). 40 pages: an overview + getting-started (DX), theming, robustness (NO_COLOR / non-TTY / optional peers), and a **full per-component reference** (~36 components) grouped Chat / Tool calls / Agent / Code / Metrics / Stream adapter / Banner / Interaction / Agent decisions / Live progress / Terminal integration. Every page is **sourced from the real `theokit-tui/src/` interfaces** (props, types, defaults verified against the exported `*Props` interfaces — no fabricated APIs) with runnable examples drawn from the package's `examples/`. Wired via `content/theokit/tui/{meta.json,*.mdx}` + a `tui` submenu entry in `content/theokit/meta.json`. `next build` green (496/496 static pages).
+- **Doc sections for the 6 remaining ecosystem products (2026-07-05)**: added `/theo-knowledge`, `/theo-prompts`, `/theo-memory`, `/theo-guardrails`, `/theo-traces`, and `/theodb` — each wired end-to-end (`source.config.ts` `defineDocs`, `lib/source.ts` loader + `productSources`, `lib/shared.ts` product/tab, `app/<slug>/{layout,[[...slug]]/page}.tsx`, `content/<slug>/{meta.json,index.mdx}`). The top product-tab bar now covers all 10 products (horizontally scrollable). Every overview is **sourced from the real repo** under `theo-data/*` (no fabricated APIs): real install paths, real quick-start code (`createAnswerPipeline`, `PromptlyClient`, `createLocalMemory`, `createGuardrailPipeline`, `initTheoLens`, `theodb`/`ai.*` SQL), and honest status — the pre-release/not-on-npm primitives show a from-source install with a pre-release Callout (only `@usetheo/memory`, which is actually published, shows `npm install`); **TheoDB is presented as commercial early-access** (no open-source/Apache claim, no fabricated install, no speed-superiority claim, columnar/HTAP flagged as roadmap).
+
 ### Changed
+
+- **SOTA "never-flat" uplift — docs at marketing-site parity (2026-07-05)**: brought the docs surface up to the usetheo.dev bar.
+  - **Landing rebuilt** (`app/(home)/page.tsx`): ambient grid + violet glow (masked) + glow orbs, eyebrow pill, `Build, ship, and scale AI agents.` headline, dual CTA (Get started / Browse components), `npx create-theokit my-app` install snippet, and a glass-depth product grid (TheoKit / TheoKit-SDK / TheoUI / TheoCloud with icons, tier labels, Paid badge). CSS-only `.reveal` fade-up (no motion library).
+  - **Fixed a systemic broken-atmosphere bug**: `app/global.css` used `hsl(var(--primary) / …)` throughout, but the live `@theokit/ui` token is **OKLCH** — every violet glow/grid/scrollbar was invalid CSS and rendered nothing. Converted all 13 to `color-mix(in oklch, …)` / `var(…)`; same fix in `components/decorations.tsx` (GlowOrb/AmbientGlow). Removed the two orphaned stale token files (`app/styles/theo-tokens.css`, `theo-tailwind-theme.css`) that were no longer imported.
+  - **Headings → Space Grotesk** (marketing display face) via `next/font`; body + code stay on Geist / Geist Mono (denser docs read better on Geist, the `@theokit/ui` component previews reference the Geist token, and it avoids a four-family download).
+
+### Fixed
+
+- **Honesty / accuracy pass on docs content (2026-07-05)**: removed the SR4-deleted products **TheoCode/TheoCreate** and their **broken `/theocode` `/theocreate` links** (`content/paas/index.mdx`, `content/theokit/index.mdx`, `app/layout.tsx` meta); renamed legacy **Theo PaaS → TheoCloud** across content + `lib/shared.ts` + `content/paas/meta.json`; softened the SR3-removed `~4 min`/`four minutes` claims. **Corrected the TheoKit framework framing**: the docs wrongly described it as *"built on Next.js"* with a fabricated `@theokit/kit/server` Route-Handler example — verified against the real repo (`theokit-tools/theokit`: Vite 6 + React 19 + react-router 7, file-based routing, `theoPlugin`) and rewrote `content/theokit/index.mdx` with the real API (`app/layout.tsx` `<Outlet/>`, zero-config `defineAgent` in `agents/*.ts` → `POST /api/agents/<file>`, `defineRoute`, `theokit build --target=…`). Incidental "TheoCode Desktop" mentions in TheoUI examples reworded to generic agent-app framing.
+
+- **Migrate to `@theokit/ui@1.0.0` (AI-exclusive pivot)**: bumped `@theokit/ui` `^0.15.0 → ^1.0.0`
+  and added `@usetheo/ui@^0.14.0`. The 54 generic/cloud-ops components moved to `@usetheo/ui`, so
+  the preview bridge (`theoui-mdx.tsx`, 83 dynamic imports), `brief-5.tsx` (subpath imports folded
+  into the `@usetheo/ui` barrel — it ships no per-component subpaths), `theme-builder.tsx`, and
+  `prompts.tsx` now import moved primitives from `@usetheo/ui` while AI-surface components stay on
+  `@theokit/ui`. Verified: `tsc --noEmit` 0 errors + `next build` OK (143+ pages).
+- **TheoUI docs — 0.16.0 refresh + honest framework framing**:
+  - `content/theoui/index.mdx`: bumped current `latest` to 0.16.0; added a
+    "What's new in 0.16.0" section (`data-slot` on every component +
+    `data-variant`/`data-size`, per-subpath types, Server-Component-safe
+    `"use client"` directive).
+  - Removed the unsubstantiated framework compatibility claim ("React 18.2+
+    or 19 CI-verified, Next.js 14+/16, Vite, Remix, Tanstack Start"). Replaced
+    with an honest statement: a standard React + Tailwind package that pairs
+    with TheoKit or runs standalone in any React app — no framework names we
+    don't test, no false CI claims.
+  - `content/theoui/composites/page-shell.mdx`: dropped the Next.js `<Head>`
+    name-drop in the title-management example.
 
 - **SR4 narrative pivot — TheoCode + TheoCreate removed from docs scope (2026-06-05)**:
   - **Context**: Strategic Review #4 closed 13 strategic decisions. TheoCode + TheoCreate removed from the Theo ecosystem family of products. Docs site now only covers: TheoKit + TheoCloud (paas) + theokit-sdk + TheoUI.
@@ -19,6 +53,11 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Added
 
+- TheoUI composites docs for the prompt family (`@theokit/ui` 0.15.0): `ChoicePrompt`, `MultiSelectPrompt`, `TextPrompt`, `ConfirmPrompt` — each with live `<ComponentPreview>` blocks and a props table under `content/theoui/composites/`. Bumped the `@theokit/ui` dependency to `^0.15.0` so the prompts resolve at build time.
+
+### Changed
+
+- **TheoUI Overview (`content/theoui/index.mdx`) refreshed for 0.15.0**: "What's new" now features the prompt family; install command drops the obsolete `@next` dist-tag (`pnpm add @theokit/ui` resolves to the published `latest`); removed dead `/theocode` links and the SR4-retired TheoCode references; reframed the opening + "Where to go next" to state design intent ("designed to pair with TheoKit / PaaS") instead of unverified integration claims, per the no-invented-integration honesty rule.
 - Initial scaffold: unified docs site for TheoCode, TheoCreate, TheoKit, TheoKit-SDK, TheoUI, and Theo PaaS in a single Next.js + Fumadocs app.
 - Six product routes (`/theocode`, `/theocreate`, `/theokit`, `/theokit-sdk`, `/theoui`, `/paas`), each with its own `defineDocs` collection and content folder.
 - Funnel landing page (`/`) anchored on the locked ecosystem pitch.
