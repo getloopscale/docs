@@ -29,7 +29,7 @@ function sandboxPackageJson(example: string): string {
       private: true,
       type: "module",
       scripts: { start: "tsx --env-file=.env index.ts" },
-      dependencies: { "@theokit/sdk": "^2.30.0", zod: "^4.0.0" },
+      dependencies: { "@theokit/sdk": "^3.0.0", zod: "^4.0.0" },
       devDependencies: { tsx: "^4.19.0" },
     },
     null,
