@@ -1,68 +1,105 @@
 ---
 title: Advanced
-description: Idempotent creation, retrieve and resume by id, structured output, shared config via a factory, disposal, and the cloud runtime split.
+description: The full agent surface — creation, running, continuation drivers, goal loops, forking, personalities, inspectors, lifecycle, and the cloud runtime.
 ---
 
 # Advanced agents
 
-The [Overview](/theokit/agents) maps the full capability surface; most capabilities have their own
-section. This page covers agent-level controls that don't.
+The complete `Agent` (static namespace) and agent-handle (instance) surface. Most methods that touch
+a whole capability (memory, subagents, guardrails…) have their own section; this page is the
+exhaustive index and the agent-level controls that live nowhere else.
 
-## Create, retrieve, resume
+## Create, retrieve, manage — `Agent.*` (static)
 
 | Call | What it does |
 | --- | --- |
 | `Agent.create(options)` | Create a fresh agent handle. |
-| `Agent.getOrCreate(options)` | Idempotent — return the existing agent for this identity, or create it. |
-| `Agent.get(id)` | Retrieve an existing agent by id. |
-| `Agent.resume(id)` | Re-attach to a persisted run and continue it. |
+| `Agent.getOrCreate(agentId, options)` | Idempotent — return the existing agent for that id, or create it. |
+| `Agent.prompt(message, options)` | One-shot: create → send → dispose, returning the result. No persistent handle. |
+| `Agent.builder()` | A fluent [`AgentBuilder`](/theokit/reference/AgentBuilder) for step-by-step configuration. |
+| `Agent.resume(agentId, options?)` | Re-attach to a persisted agent/run and continue it. |
+| `Agent.get(agentId, options?)` | Metadata for one agent (`SDKAgentInfo`). |
+| `Agent.list(options?)` | Paginated list of agents. |
+| `Agent.listRuns(agentId, options?)` / `Agent.getRun(runId, options?)` | Enumerate / fetch runs. |
+| `Agent.archive(id)` · `Agent.unarchive(id)` · `Agent.delete(id)` | Lifecycle management. |
+| `Agent.registry` | The live in-process agent registry. |
 
-`Agent.get` / `Agent.resume` auto-detect the runtime from the id prefix — `agent-…` is a local
-agent, `bc-…` is a cloud agent — so the same call works across runtimes.
+`Agent.get` / `Agent.resume` auto-detect runtime from the id prefix — `agent-…` local, `bc-…` cloud.
 
-## Structured output — `agent.generate`
+## Run
 
-When you want a validated, typed object back (not just text), call `agent.generate`. It runs the
-normal tool loop, then coerces the final answer into your Zod schema:
+| Call | Returns |
+| --- | --- |
+| `agent.send(message, options?)` | A [`Run`](/theokit/reference/Run) — the core turn. |
+| `agent.generate(message, { output })` | A validated, typed object (`{ object, result, raw, usage }`) — see [Structured output](/theokit/structured-output). |
+| `Agent.generateObject(...)` / `Agent.streamObject(...)` | Static structured-output forms (buffered / streaming). |
+| `Agent.batch(prompts, options)` | Run many prompts with bounded concurrency — see [Batch below](#batch). |
 
-```ts
-const { object, result, raw, usage } = await agent.generate("Extract the invoice fields.", {
-  output: z.object({ total: z.number(), currency: z.string() }),
-});
-object.total; // typed
-```
+## Continuation drivers
 
-See [Structured output](/theokit/structured-output) for the full how-to.
+A single `send()` can stop at the loop's iteration ceiling. These drive it to a genuine terminal
+(`done` / `step_limit` / `no_progress`), re-prompting over the stateful session. **Local only** —
+cloud agents throw `UnsupportedRunOperationError` (the cloud runtime manages continuation server-side).
 
-## Shared config — `AgentFactory.create`
+| Call | Shape |
+| --- | --- |
+| `agent.runToCompletion(message, options?)` | Buffered — resolves to the final `RunToCompletionResult`. |
+| `agent.streamToCompletion(message, options?)` | `AsyncGenerator` of `SDKMessage`s live; the result is the generator's return value. |
 
-When many agents share most options (provider, tools, hooks), build a factory once and stamp out
-agents that differ only where you say. `AgentFactory.create` (the v3.0 successor to
-`createAgentFactory`) returns a factory bound to the common options.
+## Goal loops & durable objectives
 
-## Disposal — `dispose()` and `await using`
+- **`agent.runUntil(goal?, options?)`** — a goal-driven loop: `send → judge → continuation` until an
+  auxiliary judge model returns `done`, the judge fails too often, max turns are exhausted, or you
+  abort. Yields a `GoalEvent` per transition, returns a `GoalResult`. Local only.
+- **`agent.setObjective(objective, { threadId, … })`** — set a **durable, thread-scoped** objective
+  persisted via conversation storage (survives reload); `runUntil()` reads it when no goal is passed.
+  Companions: `getObjective`, `updateObjectiveOptions`, `clearObjective` (all keyed by `threadId`).
 
-An agent owns resources (provider clients, MCP connections). Release them explicitly with
-`await agent.dispose()`, or let the language do it — the handle implements `[Symbol.asyncDispose]`:
+## Fork a sub-agent
 
-```ts
-await using agent = await Agent.create({ /* … */ });
-// disposed automatically at the end of the scope
-```
+**`agent.fork(options)`** spins up a short-lived sub-agent with the parent's credentials + a
+byte-identical system prompt (cache hit) and a restricted tool whitelist (AsyncLocalStorage
+isolation). Local only. For richer delegation see [Subagents](/theokit/subagents) and
+[Handoffs](/theokit/handoffs).
+
+## Personalities
+
+**`agent.usePersonality(name, opts?)`** activates a personality preset for the next `send`. Reserved
+names `"none"` / `"default"` / `"neutral"` clear it. `{ save: true }` persists across restarts
+(`$THEOKIT_HOME/personality.json`); `{ reset: true }` also clears the session. Returns the resolved
+`PersonalityPreset` (name, systemPrompt, tools, model, tags, source). Local only.
+
+## Inspectors (read-only, conditionally populated)
+
+| Property | Populated when | Surfaces |
+| --- | --- | --- |
+| `agent.context` | `AgentOptions.context` enabled | The `SDKContextManager`. |
+| `agent.providers` | ≥ 1 provider route configured | Provider routing inspector. |
+| `agent.skills` | project skills / `skills.enabled` | `list()` / `get(name)` of skills. |
+| `agent.plugins` | project plugins / `plugins.enabled` | `list()` of plugin metadata. |
+| `agent.memory` | a memory adapter registered via `plugins` | Direct `write` / `recall` / `delete` (fans out + dedupes across adapters). |
+
+## Lifecycle & cache
+
+- **`agent.dispose()`** / **`await using`** (`[Symbol.asyncDispose]`) — async, idempotent resource release.
+- **`agent.close()`** — fire-and-forget disposal.
+- **`agent.reload()`** — re-read filesystem config (context, hooks, project MCP, subagents) without disposing.
+- **`agent.invalidateCache(reason, { applyNow? })`** — signal a prompt-cache rebuild. Deferred to the
+  next `send` by default; a cache rebuild is a **cost regression** (the provider recharges full price),
+  so use it deliberately.
+
+## Batch
+
+`Agent.batch(prompts, options)` runs many prompts with **bounded concurrency** (a positive integer)
+— the primitive behind fan-out jobs. Invalid concurrency throws a `ConfigurationError`.
 
 ## Cloud runtime (pre-release)
 
-The cloud runtime depends on **Theo PaaS**, currently pre-release. Cloud agents (id prefix `bc-`)
-support cloud-only surfaces — `cloudPayload`, `autoCreatePR`, `envVars`, artifacts — that a local
-agent does not. `cloud.envVars` carries short-lived credentials sent to PaaS at create time over TLS
-(never in the redacted per-run `cloudPayload`). The local runtime is the primary tested path; cloud
-examples document the contract for when PaaS ships.
-
-## Where the rest lives
-
-Memory, sessions, subagents, handoffs, guardrails, permissions, hooks, schedules, evals, and cost
-each have their own section — see the [Overview](/theokit/agents) capability map.
+Cloud agents (id prefix `bc-`) add cloud-only surfaces a local agent does not:
+`agent.listArtifacts()` (local returns `[]`), `agent.downloadArtifact(path)` (local throws
+`UnsupportedRunOperationError`), plus `cloudPayload` / `autoCreatePR` / `envVars`. The cloud runtime
+depends on **Theo PaaS**, currently pre-release — the local runtime is the primary tested path.
 
 ## Reference
 
-- [`Agent`](/theokit/reference/Agent) · [`SDKAgent`](/theokit/reference/SDKAgent) · [`AgentOptions`](/theokit/reference/AgentOptions) · [`AgentFactory`](/theokit/reference/AgentFactory)
+- [`Agent`](/theokit/reference/Agent) · [`SDKAgent`](/theokit/reference/SDKAgent) · [`AgentOptions`](/theokit/reference/AgentOptions) · [`AgentFactory`](/theokit/reference/AgentFactory) · [`PersonalityPreset`](/theokit/reference/PersonalityPreset)
