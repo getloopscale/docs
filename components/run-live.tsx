@@ -3,36 +3,46 @@
 import { useRef, useState } from "react";
 
 /**
- * Primary "Run" affordance: executes the fixed example on the hosted runner and
- * streams the REAL output inline (SSE), no new tab and no API key from the
- * visitor. The runner replays a cached run with a live-typing cadence, so it
- * feels live even when it costs nothing. Configure the endpoint with
- * NEXT_PUBLIC_RUN_ENDPOINT (defaults to the production runner).
+ * Primary "Run" affordance. By default it REPLAYS the real output captured at
+ * build/CI time (components/example-outputs/<slug>.json) with a live-typing
+ * cadence — real output, zero runtime backend, no visitor key. If a hosted
+ * runner is configured via NEXT_PUBLIC_RUN_ENDPOINT, it streams a fresh LIVE run
+ * over SSE instead (opt-in). Editing + running with your own key is the separate
+ * "Edit & run in StackBlitz" affordance.
  */
-const ENDPOINT = process.env.NEXT_PUBLIC_RUN_ENDPOINT ?? "https://run.getloopscale.com";
+const ENDPOINT = process.env.NEXT_PUBLIC_RUN_ENDPOINT ?? "";
 
 type Status = "idle" | "running" | "done" | "error";
 
-export function RunLive({ example }: { example: string }) {
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export function RunLive({ example, bakedLines }: { example: string; bakedLines: string[] }) {
   const [status, setStatus] = useState<Status>("idle");
   const [lines, setLines] = useState<string[]>([]);
-  const [cached, setCached] = useState(false);
+  const [mode, setMode] = useState<"recorded" | "live">("recorded");
   const esRef = useRef<EventSource | null>(null);
+  const runId = useRef(0);
 
-  function run() {
-    esRef.current?.close();
+  async function replayBaked() {
+    const id = ++runId.current;
+    setMode("recorded");
     setLines([]);
-    setCached(false);
     setStatus("running");
+    for (const line of bakedLines) {
+      if (runId.current !== id) return; // superseded by a newer run
+      setLines((prev) => [...prev, line]);
+      await sleep(220);
+    }
+    if (runId.current === id) setStatus("done");
+  }
 
+  function runLive() {
+    esRef.current?.close();
+    setMode("live");
+    setLines([]);
+    setStatus("running");
     const es = new EventSource(`${ENDPOINT}/run?example=${encodeURIComponent(example)}`);
     esRef.current = es;
-
-    es.addEventListener("meta", (e) => {
-      try {
-        setCached(Boolean(JSON.parse((e as MessageEvent).data).cached));
-      } catch {}
-    });
     es.addEventListener("line", (e) => {
       try {
         setLines((prev) => [...prev, String(JSON.parse((e as MessageEvent).data).text)]);
@@ -43,15 +53,14 @@ export function RunLive({ example }: { example: string }) {
       es.close();
     });
     es.addEventListener("error", (e) => {
-      // A custom server error carries data; a bare connection-close does not.
       const hasData = Boolean((e as MessageEvent).data);
       setStatus((s) => (s === "done" && !hasData ? s : "error"));
       es.close();
     });
   }
 
-  const label =
-    status === "running" ? "Running…" : status === "done" || status === "error" ? "Run again" : "Run";
+  const run = ENDPOINT ? runLive : replayBaked;
+  const label = status === "running" ? "Running…" : status === "idle" ? "Run" : "Run again";
 
   return (
     <div className="flex flex-col gap-2">
@@ -80,15 +89,15 @@ export function RunLive({ example }: { example: string }) {
                 ? "running…"
                 : status === "error"
                   ? "error"
-                  : cached
-                    ? "recorded run"
-                    : "live run"}
+                  : mode === "live"
+                    ? "live run"
+                    : "recorded run"}
             </span>
           </div>
           <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-white/90">
             {lines.join("\n")}
             {status === "running" && <span className="ml-0.5 inline-block animate-pulse">▋</span>}
-            {status === "error" && lines.length === 0 && "The demo run failed — try again shortly."}
+            {status === "error" && lines.length === 0 && "The run failed — try again shortly."}
           </pre>
         </div>
       )}

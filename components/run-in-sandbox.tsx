@@ -44,6 +44,19 @@ export interface RunInSandboxProps {
   description?: string;
 }
 
+function bakedOutput(example: string): string[] {
+  try {
+    const raw = readFileSync(
+      join(process.cwd(), "components", "example-outputs", `${example}.json`),
+      "utf8",
+    );
+    const parsed = JSON.parse(raw) as { lines?: string[] };
+    return Array.isArray(parsed.lines) ? parsed.lines : [];
+  } catch {
+    return [];
+  }
+}
+
 export function RunInSandbox({ example, title, description }: RunInSandboxProps) {
   const code = readFileSync(
     join(process.cwd(), "components", "sandbox-examples", `${example}.txt`),
@@ -56,6 +69,8 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
     ".env": SANDBOX_ENV,
   };
 
+  const bakedLines = bakedOutput(example);
+
   return (
     <div className="not-prose my-6 flex flex-col gap-3 rounded-xl border border-fd-border bg-fd-card p-4">
       <div className="flex items-start gap-3">
@@ -67,8 +82,8 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
         <div className="min-w-0 flex-1">
           <p className="m-0 text-sm font-semibold text-fd-foreground">Try it live</p>
           <p className="m-0 mt-0.5 text-sm text-fd-muted-foreground">
-            Runs the real example against a live model and streams the output here — no setup,
-            no key. Want to edit and run it yourself?{" "}
+            Replays the real, captured output right here — no setup, no key. Want to edit it and
+            run it live with your own key?{" "}
             <span className="whitespace-nowrap">
               <RunInSandboxButton
                 title={title ?? `LoopZero SDK — ${example}`}
@@ -81,7 +96,7 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
           </p>
         </div>
       </div>
-      <RunLive example={example} />
+      <RunLive example={example} bakedLines={bakedLines} />
     </div>
   );
 }
