@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Added
 
+- **Tools section (2026-07-13)**: Overview (the `defineTool` anatomy — `name` / `description` / `inputSchema` / `handler` / `outputSchema` / `toModelOutput`; the automatic tool loop; `ToolError`; `@theokit/sdk/sanitize`; built-in `@theokit/sdk-tools`) + an executable **Give an agent a tool** how-to (the model calls a typed `get_weather` tool, verified against the free model) with Run replay + StackBlitz. Note: the handler property is `handler`, not `execute`.
 - **Prompts and instructions section (2026-07-13)**: Overview (static string · dynamic `systemPrompt` resolver over `SystemPromptContext` · per-send override · project instructions · personalities) + an executable **Dynamic instructions** how-to (a resolver reading `ctx.userMessage` + a per-send override, verified against the free model) with Run replay + StackBlitz.
 - **Providers and models section (2026-07-13)**: the first fully-built *Build agents* section on the new template — an **Overview** (how model selection works via the `vendor/model` id + key, a built-in providers table, the offline `@theokit/sdk/models` catalog with the real `ModelCapabilities` shape, and `defineProvider`) plus an executable **Use a model** how-to (inspect a model id offline, then run an agent) with the **Run** button (baked real output) + StackBlitz. Grounded in a deep-dive of the SDK. Also added a `tool-basics` example/output (correct `defineTool` `handler` property).
 
