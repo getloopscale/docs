@@ -1,0 +1,106 @@
+---
+title: Advanced
+description: Retry backoff tuning and abort, the semaphore acquire/release contract, ordered bounded map, and the distinct workflow-step RetryPolicy.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Advanced resilience
+
+Verified against `loopzero-sdk/retry` and `loopzero-sdk/concurrency`.
+
+## `Retry.create` — full options
+
+```ts
+import { Retry } from "loopzero-sdk/retry";
+
+await Retry.create(fn, {
+  retries: 3,               // retries AFTER the first attempt (total = retries + 1). Default 3.
+  isRetryable: (err) => …,  // which errors to retry. Default: transient only (isTransientError)
+  initialDelayMs: 100,      // base backoff for the first retry. Default 100.
+  maxDelayMs: 30_000,       // cap for a single backoff sleep. Default 30_000.
+  backoffMultiplier: 2,     // exponential multiplier per retry. Default 2.
+  rng: Math.random,         // [0,1) source for full-jitter. Inject for deterministic tests.
+  sleep: (ms, signal) => …, // sleep fn. Default an abortable setTimeout. Inject in tests.
+  signal: abortController.signal, // once aborted, the backoff sleep rejects and the loop stops.
+});
+```
+
+- **Backoff** is exponential with **full jitter**: attempt *n* sleeps a random value in
+  `[0, min(maxDelayMs, initialDelayMs * backoffMultiplier ** n))`. The `rng` + `sleep` seams make it
+  fully deterministic under test.
+- **`isRetryable` default is `isTransientError`** — it retries the SDK's own transient classification
+  (network / rate-limit), *not* arbitrary errors. Override it to retry a domain error.
+- **`signal`** cooperatively aborts mid-backoff — the pending sleep rejects and no further attempts run.
+
+## Semaphore — the acquire / release contract
+
+```ts
+import { Semaphore } from "loopzero-sdk/concurrency";
+
+const sem = Semaphore.create(2);       // N permits (positive integer, else ConfigurationError)
+const release = await sem.acquire();   // waits for a free permit; returns a release fn
+try {
+  await doWork();
+} finally {
+  release();                            // MUST be called exactly once — always in finally
+}
+```
+
+The contract is deliberate: `acquire()` resolves to a **release function** you call once when done.
+Releasing in a `finally` guarantees the permit returns even if the work throws — leaking it starves
+every waiter.
+
+## Ordered bounded map — `mapWithConcurrency`
+
+```ts
+import { mapWithConcurrency } from "loopzero-sdk/concurrency";
+
+const out = await mapWithConcurrency(
+  items,
+  2,                                    // at most 2 invocations in flight
+  async (item, index, signal) => transform(item),
+  { signal },                           // optional AbortSignal for the whole map
+);
+```
+
+`mapWithConcurrency(items, concurrency, fn, options?)` runs `fn` over `items` with at most
+`concurrency` in flight and returns results **in input order** (not completion order). The peak
+concurrency never exceeds the cap:
+
+<RunInSandbox example="concurrency-basics" title="Bound concurrency" description="Semaphore + mapWithConcurrency cap in-flight work" />
+
+```text
+Results: 10, 20, 30, 40, 50
+Peak concurrency: 2 (cap was 2)
+```
+
+## Workflow-step retry is a *different* shape — `RetryPolicy`
+
+Retry *inside a workflow step* is declarative and uses its own field names — do **not** confuse it
+with standalone `Retry.create`:
+
+```ts
+// on a workflow fn/agent step
+retry: {
+  maxAttempts: 3,             // TOTAL attempts (MIN 1, MAX 20). 1 = no retry.
+  initialBackoffMs: 200,
+  backoffCoefficient: 2,
+  maximumBackoffMs: 10_000,
+  nonRetryableErrors: ["ValidationError"], // error names that skip retry
+}
+```
+
+| | Standalone `Retry.create` | Workflow-step `RetryPolicy` |
+| --- | --- | --- |
+| Count field | `retries` (after the first) | `maxAttempts` (total, incl. first) |
+| Base backoff | `initialDelayMs` | `initialBackoffMs` |
+| Multiplier | `backoffMultiplier` | `backoffCoefficient` |
+| Cap | `maxDelayMs` | `maximumBackoffMs` |
+| Non-retry | `isRetryable` predicate | `nonRetryableErrors` name list |
+
+See [Workflows › Advanced](/loopzero/workflows/advanced) for where a `RetryPolicy` attaches.
+
+## Reference
+
+- [`Retry`](/loopzero/reference/Retry) · [`Semaphore`](/loopzero/reference/Semaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency) · [`RetryPolicy`](/loopzero/reference/RetryPolicy) · [`NetworkError`](/loopzero/reference/NetworkError)
