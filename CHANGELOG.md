@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
-### Added
+### Changed
+
+- **Docs restructure toward Diátaxis + an explanatory spine (Agents section, 2026-07-13)**: reworked the Agents section so it reads as documentation, not a usage guide. The section now leads with an **Overview** (explanation): an "anatomy of an agent" table (model / instructions / tools / memory / runtime) + a grouped **capabilities map** (Model & tools · Memory & context · Multi-agent · Control & safety · Operations · Connections) + a reference pointer — no code recipe. The runnable how-tos are the leaves under it, retitled to Diátaxis action titles (user-goal, not gerund/noun): "Creating an agent" → **Run an agent** (moved to `agents/run`), "Streaming" → **Stream a response**, "Structured output" → **Return structured output**. Nav group renamed `Build agents (SDK)` → **Core** (first step of the unified TheoKit doc IA — Core / Diátaxis / Full-stack). This is the template for every Core section: Overview + executable how-tos + Reference.
 
 - **Zero-infra example execution: baked "Run" replay + own-key StackBlitz (2026-07-13)**: the docs "Run" button now REPLAYS the real output captured at build time (`components/example-outputs/<slug>.json`) with a live-typing cadence — real output, **no runtime backend, no visitor key**. The hosted DO runner is off the critical path (dormant; `NEXT_PUBLIC_RUN_ENDPOINT` opts back into true-live SSE if ever deployed). Visitors who want to run it live with **their own key** use the secondary "Edit & run in StackBlitz" sandbox (in-browser WebContainer, key never leaves their browser). Added `scripts/capture-example-outputs.mjs` (`pnpm capture:outputs`) which runs each example against the free model and bakes its output. Cadence to add an example is now backend-free: write `run.ts` → `generate:sdk-examples` → `capture:outputs` → write the `.mdx`.
 
