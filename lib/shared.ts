@@ -28,13 +28,6 @@ export const products: Product[] = [
     contentDir: 'content/loopzero',
   },
   {
-    slug: 'loopzero-sdk',
-    name: 'LoopZero-SDK',
-    tagline: 'Build-your-own-agent toolkit.',
-    tier: 'community',
-    contentDir: 'content/loopzero-sdk',
-  },
-  {
     slug: 'paas',
     name: 'LoopScaleCloud',
     tagline: 'The managed runtime — from your project to a live URL in minutes.',

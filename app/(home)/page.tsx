@@ -12,7 +12,6 @@ const tierLabel: Record<string, string> = {
 
 const productIcon: Record<string, LucideIcon> = {
   loopzero: Layers,
-  'loopzero-sdk': Cpu,
   paas: Cloud,
 };
 
