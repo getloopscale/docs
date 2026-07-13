@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- **Providers and models section (2026-07-13)**: the first fully-built *Build agents* section on the new template — an **Overview** (how model selection works via the `vendor/model` id + key, a built-in providers table, the offline `loopzero-sdk/models` catalog with the real `ModelCapabilities` shape, and `defineProvider`) plus an executable **Use a model** how-to (inspect a model id offline, then run an agent) with the **Run** button (baked real output) + StackBlitz. Grounded in a deep-dive of the SDK. Also added a `tool-basics` example/output (correct `defineTool` `handler` property).
+
 ### Removed
 
 - **Retired the `/loopzero-sdk` doc collection — everything unified under `/loopzero` (2026-07-13)**: the SDK is one part of the LoopZero ecosystem, so it no longer gets a separate product tab/site. Migrated its content into `/loopzero` via `git mv` (history preserved): `concepts → /loopzero/concepts` (24), `cookbook → /loopzero/guides` (14), `reference → /loopzero/reference` (250); wired a **Learn more** nav band (Concepts · Guides · Reference). Removed the `loopzeroSdk` collection (`source.config.ts`), loader + `productSources` entry (`lib/source.ts`), the `LoopZero-SDK` product tab (`lib/shared.ts`), and the `app/loopzero-sdk/` route. Repointed `generate-sdk-reference` / `generate-sdk-cookbook` output at `content/loopzero/{reference,guides}`. Added `public/_redirects` mapping `/loopzero-sdk/* → /loopzero/:splat` (+ `cookbook → guides`, `getting-started → quickstart`). Internal `/loopzero-sdk/*` links rewritten to `/loopzero/*` (GitHub repo URLs left intact). `next build` green (626 pages).
