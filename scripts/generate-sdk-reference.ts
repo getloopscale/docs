@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * Generate per-symbol MDX pages under content/theokit-sdk/reference/ from
+ * Generate per-symbol MDX pages under content/theokit/reference/ from
  * the TypeDoc JSON emitted by `packages/sdk/docs:json`.
  *
  * Absorbs edge cases EC-2 (sanitize filename), EC-3 (pre-clean orphans),
@@ -18,7 +18,7 @@ const SDK_JSON = path.resolve(
 );
 const OUT_DIR = path.resolve(
   path.dirname(new URL(import.meta.url).pathname),
-  "../content/theokit-sdk/reference",
+  "../content/theokit/reference",
 );
 
 // TypeDoc kind enum (subset we care about)
@@ -203,7 +203,7 @@ function emitIndex(symbols: TypeDocNode[]): string {
           .sort((a, b) => a.name.localeCompare(b.name))
           .map(
             (s) =>
-              `- [\`${s.name}\`](/theokit-sdk/reference/${sanitizeFilename(s.name)}) — ${commentSummary(s).split("\n")[0]!.slice(0, 80) || "_no description_"}`,
+              `- [\`${s.name}\`](/theokit/reference/${sanitizeFilename(s.name)}) — ${commentSummary(s).split("\n")[0]!.slice(0, 80) || "_no description_"}`,
           )
           .join("\n")}\n`,
     )

@@ -28,13 +28,6 @@ export const products: Product[] = [
     contentDir: 'content/theokit',
   },
   {
-    slug: 'theokit-sdk',
-    name: 'TheoKit-SDK',
-    tagline: 'Build-your-own-agent toolkit.',
-    tier: 'community',
-    contentDir: 'content/theokit-sdk',
-  },
-  {
     slug: 'paas',
     name: 'TheoCloud',
     tagline: 'The managed runtime — from your project to a live URL in minutes.',

@@ -12,7 +12,6 @@ const tierLabel: Record<string, string> = {
 
 const productIcon: Record<string, LucideIcon> = {
   theokit: Layers,
-  'theokit-sdk': Cpu,
   paas: Cloud,
 };
 

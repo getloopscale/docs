@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * Generate cookbook recipes under content/theokit-sdk/cookbook/ from
+ * Generate cookbook recipes under content/theokit/guides/ from
  * the examples/ tree of the SDK repo.
  *
  * Absorbs edge case EC-5: fallback chain run.ts → src/index.ts → index.ts,
@@ -18,7 +18,7 @@ const EXAMPLES_DIR = path.resolve(
 );
 const OUT_DIR = path.resolve(
   path.dirname(new URL(import.meta.url).pathname),
-  "../content/theokit-sdk/cookbook",
+  "../content/theokit/guides",
 );
 
 // EC-5c: too complex to inline as recipe, surfaced as link only.
@@ -127,7 +127,7 @@ function emitIndex(recipes: Recipe[], excludedSeen: string[]): string {
   const items = recipes
     .map(
       (r) =>
-        `- [\`${r.name}\`](/theokit-sdk/cookbook/${r.name}) — ${r.description.slice(0, 100)}`,
+        `- [\`${r.name}\`](/theokit/guides/${r.name}) — ${r.description.slice(0, 100)}`,
     )
     .join("\n");
 

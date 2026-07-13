@@ -1,7 +1,6 @@
 // SR4 narrative pivot 2026-06-05: TheoCode + TheoCreate removed from ecosystem scope.
 import {
   theokit as theokitDocs,
-  theokitSdk as theokitSdkDocs,
   paas as paasDocs,
   theoKnowledge as theoKnowledgeDocs,
   theoPrompts as theoPromptsDocs,
@@ -17,10 +16,6 @@ export const theokit = loader({
   source: theokitDocs.toFumadocsSource(),
 });
 
-export const theokitSdk = loader({
-  baseUrl: '/theokit-sdk',
-  source: theokitSdkDocs.toFumadocsSource(),
-});
 
 export const paas = loader({
   baseUrl: '/paas',
@@ -59,7 +54,6 @@ export const theodb = loader({
 
 export const productSources = {
   theokit,
-  'theokit-sdk': theokitSdk,
   paas,
   'theo-knowledge': theoKnowledge,
   'theo-prompts': theoPrompts,
