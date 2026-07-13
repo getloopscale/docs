@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { RunInSandboxButton } from "./run-in-sandbox-button";
+import { RunLive } from "./run-live";
 
 /**
  * Server component (runs at build time / static export). Reads the verbatim
@@ -56,35 +57,31 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
   };
 
   return (
-    <div className="not-prose my-6 flex flex-col gap-4 rounded-xl border border-fd-border bg-fd-card p-4 sm:flex-row sm:items-center sm:justify-between">
+    <div className="not-prose my-6 flex flex-col gap-3 rounded-xl border border-fd-border bg-fd-card p-4">
       <div className="flex items-start gap-3">
         <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-fd-primary/10 text-fd-primary">
           <svg aria-hidden width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <polygon points="6 3 20 12 6 21 6 3" />
           </svg>
         </div>
-        <div>
+        <div className="min-w-0 flex-1">
           <p className="m-0 text-sm font-semibold text-fd-foreground">Try it live</p>
           <p className="m-0 mt-0.5 text-sm text-fd-muted-foreground">
-            Runs in your browser via a StackBlitz WebContainer — no install. Bring your own{" "}
-            <a
-              href="https://openrouter.ai/keys"
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium underline underline-offset-2"
-            >
-              OpenRouter key
-            </a>
-            ; it never leaves your browser.
+            Runs the real example against a live model and streams the output here — no setup,
+            no key. Want to edit and run it yourself?{" "}
+            <span className="whitespace-nowrap">
+              <RunInSandboxButton
+                title={title ?? `LoopZero SDK — ${example}`}
+                description={description ?? "Runnable loopzero-sdk example"}
+                files={files}
+                openFile=".env"
+                variant="link"
+              />
+            </span>
           </p>
         </div>
       </div>
-      <RunInSandboxButton
-        title={title ?? `LoopZero SDK — ${example}`}
-        description={description ?? "Runnable loopzero-sdk example"}
-        files={files}
-        openFile=".env"
-      />
+      <RunLive example={example} />
     </div>
   );
 }
