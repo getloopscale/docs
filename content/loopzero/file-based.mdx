@@ -1,0 +1,172 @@
+---
+title: File-based config
+description: Assemble an agent's skills, subagents, hooks, MCP servers, context, and cron jobs from files under .loopzero/ — discovered by a code-created agent via settingSources.
+---
+
+# File-based configuration
+
+A LoopZero agent is created in code with `Agent.create(...)`. But most of what an agent
+*uses* — skills, subagents, hooks, MCP servers, context, scheduled jobs — can live as
+**files in your repo** under `.loopzero/`. A code-created agent discovers them
+automatically, so the configuration travels with git and applies to every caller that
+starts the agent.
+
+<Callout type="info">
+This **augments a code-created agent** — it is not a bundler that discovers and
+instantiates whole agents from directories. The agent's `model` and base `systemPrompt`
+are always set in `Agent.create(...)`; the files below are discovered from the filesystem
+and merged in. `.loopzero/agents/<id>/` (with `messages.jsonl`) is runtime *state*, not an
+agent definition.
+</Callout>
+
+## Turn it on
+
+File discovery is opt-in through `local.settingSources`:
+
+```ts
+const agent = await Agent.create({
+  apiKey,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd(), settingSources: ["project"] }, // read .loopzero/ from cwd
+});
+```
+
+- `settingSources: ["project"]` — read `.loopzero/` from `local.cwd`.
+- `settingSources: ["user"]` — also read `~/.loopzero/` (user-level hooks and MCP servers).
+- Omit `settingSources` — only inline (code) config is used; nothing is read from disk.
+
+Call `agent.reload()` to re-read the files (context, skills, hooks, project MCP, subagents)
+without disposing the agent or losing conversation state. A malformed skill or context
+file raises `ConfigurationError` — it fails loudly, never silently ignored.
+
+## What can live in files
+
+```text
+.loopzero/
+├── skills/<name>/SKILL.md      # capability packs (name + description + body)
+├── agents/<name>.md            # subagents (one markdown file each)
+├── hooks.json                  # shell-command policy hooks (Claude Code shape)
+├── mcp.json                    # MCP servers
+├── context/<name>.md           # context sources (task working-set)
+└── cron/jobs.json              # scheduled agent runs (local scheduler)
+```
+
+Most files are **markdown + YAML frontmatter** (same shape as `SKILL.md`). The exception
+is **hooks**, which use JSON in the exact Claude Code `settings.json` shape (a hook's
+markdown body is inert, and Claude Code configures hooks in JSON).
+
+### Skills — `.loopzero/skills/<name>/SKILL.md`
+
+A named capability pack. Required frontmatter `name` + `description`; optional `category`
+and `dependencies`. Discovered skills are exposed to the model by name + description; read
+the full body on demand.
+
+```markdown title=".loopzero/skills/release/SKILL.md"
+---
+name: release
+description: How to cut a release — version bump, changelog, tag.
+---
+
+# Release skill
+
+1. Consume the changeset, bump the version.
+2. Move `[Unreleased]` into a dated section.
+3. Open the develop→main PR; a human merges.
+```
+
+Inspect them at runtime with `agent.skills.list()` (metadata) and `agent.skills.get(name)`
+(full body). See [Skills](/loopzero/skills).
+
+### Subagents — `.loopzero/agents/<name>.md`
+
+One markdown file per subagent: frontmatter carries the `description` (and optional `model`,
+a `tools` whitelist, and per-subagent `mcpServers`); the body becomes the subagent prompt.
+Inline definitions override a file-based subagent of the same name.
+
+```markdown title=".loopzero/agents/code-reviewer.md"
+---
+description: Reviews code for bugs and security issues.
+model: inherit
+tools: read_file, list_dir
+---
+
+You are a meticulous code reviewer. Report bugs, security issues, and unclear
+naming. Do not modify files.
+```
+
+A `tools: read_file, list_dir` subagent provably cannot call `write_file` or `shell` — the
+whitelist is enforced at dispatch. See [Subagents](/loopzero/subagents).
+
+### Hooks — `.loopzero/hooks.json`
+
+Shell-command policy hooks, in the exact Claude Code shape. Events map to the SDK's firing
+points: `PreToolUse`→preToolUse, `PostToolUse`→postToolUse, `UserPromptSubmit`→preRun,
+`Stop`→stop (unsupported Claude Code events are skipped with a warning).
+
+```json title=".loopzero/hooks.json"
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "shell",
+        "hooks": [{ "type": "command", "command": "node .loopzero/policy.js", "timeout": 30 }]
+      }
+    ]
+  }
+}
+```
+
+The command receives the payload as JSON on stdin; a non-zero exit on `PreToolUse` /
+`UserPromptSubmit` blocks. The old `.loopzero/hooks/*.md` markdown form is no longer
+supported (a stray dir warns to migrate). See [Hooks](/loopzero/hooks).
+
+### MCP servers — `.loopzero/mcp.json`
+
+Tool servers discovered from disk and merged with any inline `mcpServers`. Project servers
+come from `.loopzero/mcp.json` (with `settingSources: ["project"]`); user servers from
+`~/.loopzero/mcp.json` (with `"user"`).
+
+```json title=".loopzero/mcp.json"
+{
+  "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"] }
+}
+```
+
+See [MCP](/loopzero/mcp).
+
+### Context — `.loopzero/context/<name>.md`
+
+The task working-set offered to a run. With `context: { manager: "file" }` and
+`settingSources: ["project"]`, the file context manager reads `.loopzero/context/<name>.md`
+(alongside conventional `AGENTS.md`, `CLAUDE.md`, `LOOPSCALE.md`, `.cursor/rules/*.mdc`). Inspect
+the redacted result with `agent.context.snapshot()`. See [Context](/loopzero/context).
+
+### Scheduled jobs — `.loopzero/cron/jobs.json`
+
+Local cron jobs are persisted here and reloaded on `Cron.start({ cwd })`; they fire while
+the host process is alive. See [Schedules](/loopzero/schedules).
+
+## Local vs cloud
+
+- **Local** — files are read from `local.cwd` (and `~/.loopzero/` for user sources) when
+  `settingSources` opts in.
+- **Cloud** — commit the same `.loopzero/` files to the repo passed in `cloud.repos`;
+  SDK-created cloud agents load project skills, hooks, and subagents automatically.
+
+## Set in code (not file-based)
+
+These stay in `Agent.create(...)` — there is no file convention for them today:
+
+- **`model` and base `systemPrompt`** — the agent's identity.
+- **Tools** (`Tool.create`) — though MCP servers *are* file-based (above).
+- **Memory, guardrails, processors, workflows** — configured in code.
+
+## Migrating legacy config
+
+A standalone CLI converts legacy `.loopzero/context.json` and
+`.loopzero/plugins/<name>/plugin.json` to the markdown form (hooks migrate the other way,
+back to `.loopzero/hooks.json`):
+
+```bash
+npx loopzero-migrate-config --apply
+```
