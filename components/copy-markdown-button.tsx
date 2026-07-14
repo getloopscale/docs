@@ -30,7 +30,7 @@ export function CopyMarkdownButton({ markdown }: { markdown: string }) {
       className="not-prose mb-4 inline-flex w-fit items-center gap-1.5 rounded-md border border-fd-border bg-fd-secondary/50 px-2.5 py-1 text-xs font-medium text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-accent-foreground"
     >
       <Icon width={13} height={13} className="shrink-0" aria-hidden />
-      {copied ? 'Copied for agents' : 'Copy for agents'}
+      {copied ? 'Copied' : 'Copy'}
     </button>
   );
 }
