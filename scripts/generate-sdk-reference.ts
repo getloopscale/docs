@@ -1,6 +1,6 @@
 #!/usr/bin/env tsx
 /**
- * Generate per-symbol MDX pages under content/loopzero-sdk/reference/ from
+ * Generate per-symbol MDX pages under content/loopzero/reference/ from
  * the TypeDoc JSON emitted by `packages/sdk/docs:json`.
  *
  * Absorbs edge cases EC-2 (sanitize filename), EC-3 (pre-clean orphans),
@@ -18,7 +18,7 @@ const SDK_JSON = path.resolve(
 );
 const OUT_DIR = path.resolve(
   path.dirname(new URL(import.meta.url).pathname),
-  "../content/loopzero-sdk/reference",
+  "../content/loopzero/reference",
 );
 
 // TypeDoc kind enum (subset we care about)
@@ -176,12 +176,74 @@ ${source ? `## Source\n\n${source}\n` : ""}
 `;
 }
 
+// Curate the flat symbol list into domain groups (rendered as sidebar separators).
+const DOMAIN_ORDER = [
+  "Agent",
+  "Building blocks",
+  "Workflows",
+  "Squad",
+  "Memory",
+  "Sessions",
+  "Handoffs & subagents",
+  "Guardrails",
+  "Permissions",
+  "Scheduling",
+  "Budget & cost",
+  "Evals",
+  "Subscriptions",
+  "Server",
+  "Concurrency & retry",
+  "Errors",
+  "Other",
+];
+
+// Classify a symbol into a domain by its source file (falls back to its name).
+function domainFor(node: TypeDocNode): string {
+  const f = node.sources?.[0]?.fileName ?? "";
+  const n = node.name;
+  if (/Error$/.test(n) || f.includes("errors")) return "Errors";
+  if (f.includes("workflow")) return "Workflows";
+  if (f.includes("squad")) return "Squad";
+  if (f.includes("memory") || /^(ActiveMemory|Memory)/.test(n)) return "Memory";
+  if (f.includes("session")) return "Sessions";
+  if (f.includes("handoff") || f.includes("subagent") || f.includes("/a2a/")) return "Handoffs & subagents";
+  if (f.includes("guardrail") || f.includes("processor")) return "Guardrails";
+  if (f.includes("permission")) return "Permissions";
+  if (f.includes("cron")) return "Scheduling";
+  if (f.includes("budget")) return "Budget & cost";
+  if (f.includes("eval")) return "Evals";
+  if (f.includes("subscription")) return "Subscriptions";
+  if (f.includes("server")) return "Server";
+  if (f.includes("concurrency") || f.includes("retry")) return "Concurrency & retry";
+  if (
+    f.includes("define-tool") ||
+    f.includes("define-provider") ||
+    f.includes("plugin") ||
+    f.includes("skill")
+  )
+    return "Building blocks";
+  if (f.includes("agent") || /^(Agent|SDKAgent)/.test(n)) return "Agent";
+  return "Other";
+}
+
 function emitMeta(symbols: TypeDocNode[]): string {
-  const pages = ["index", ...symbols.map((s) => sanitizeFilename(s.name)).sort()];
+  const groups = new Map<string, string[]>();
+  for (const s of symbols) {
+    const d = domainFor(s);
+    if (!groups.has(d)) groups.set(d, []);
+    groups.get(d)!.push(sanitizeFilename(s.name));
+  }
+  const pages: string[] = ["index"];
+  for (const domain of DOMAIN_ORDER) {
+    const names = groups.get(domain);
+    if (!names || names.length === 0) continue;
+    pages.push(`---${domain}---`);
+    pages.push(...names.sort());
+  }
   return JSON.stringify(
     {
       title: "API reference",
-      description: "Auto-generated reference for every exported symbol in loopzero-sdk.",
+      description: "Auto-generated reference for every exported symbol in loopzero-sdk, grouped by domain.",
       pages,
     },
     null,
@@ -203,7 +265,7 @@ function emitIndex(symbols: TypeDocNode[]): string {
           .sort((a, b) => a.name.localeCompare(b.name))
           .map(
             (s) =>
-              `- [\`${s.name}\`](/loopzero-sdk/reference/${sanitizeFilename(s.name)}) — ${commentSummary(s).split("\n")[0]!.slice(0, 80) || "_no description_"}`,
+              `- [\`${s.name}\`](/loopzero/reference/${sanitizeFilename(s.name)}) — ${commentSummary(s).split("\n")[0]!.slice(0, 80) || "_no description_"}`,
           )
           .join("\n")}\n`,
     )

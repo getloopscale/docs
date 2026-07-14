@@ -19,11 +19,6 @@ export const loopzero = defineDocs({
   meta: metaOptions,
 });
 
-export const loopzeroSdk = defineDocs({
-  dir: 'content/loopzero-sdk',
-  docs: docsOptions,
-  meta: metaOptions,
-});
 
 export const paas = defineDocs({
   dir: 'content/paas',

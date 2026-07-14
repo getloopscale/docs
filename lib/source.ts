@@ -1,7 +1,6 @@
 // SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
 import {
   loopzero as loopzeroDocs,
-  loopzeroSdk as loopzeroSdkDocs,
   paas as paasDocs,
   loopScaleKnowledge as loopScaleKnowledgeDocs,
   loopScalePrompts as loopScalePromptsDocs,
@@ -17,10 +16,6 @@ export const loopzero = loader({
   source: loopzeroDocs.toFumadocsSource(),
 });
 
-export const loopzeroSdk = loader({
-  baseUrl: '/loopzero-sdk',
-  source: loopzeroSdkDocs.toFumadocsSource(),
-});
 
 export const paas = loader({
   baseUrl: '/paas',
@@ -59,7 +54,6 @@ export const loopdb = loader({
 
 export const productSources = {
   loopzero,
-  'loopzero-sdk': loopzeroSdk,
   paas,
   'loopscale-knowledge': loopScaleKnowledge,
   'loopscale-prompts': loopScalePrompts,
