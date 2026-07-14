@@ -13,7 +13,8 @@
  *   pnpm run run
  */
 
-import { Agent, Cache } from "loopzero-sdk";
+import { Agent } from "loopzero-sdk";
+import { Cache } from "loopzero-sdk-cache";
 
 const OPENROUTER = process.env.OPENROUTER_API_KEY;
 if (OPENROUTER === undefined || OPENROUTER.length === 0) {
