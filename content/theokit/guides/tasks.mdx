@@ -1,0 +1,160 @@
+---
+title: tasks
+description: "Demonstrates the `Task` namespace from `@theokit/sdk` (Adoption Roadmap gap #2; ADRs D361-D374)."
+---
+
+# tasks
+
+Demonstrates the `Task` namespace from `@theokit/sdk` (Adoption Roadmap gap #2; ADRs D361-D374).
+
+## Run (no LLM required)
+
+```bash
+pnpm install
+pnpm run run
+```
+
+The work functions are deterministic — no `OPENROUTER_API_KEY` needed. To use a real LLM, wrap your `agent.send(prompt, { signal: ctx.signal })` call inside the `work` callback.
+
+## What it shows
+
+- `Task.submit(kind, work, options?)` — submit a unit of async work and receive a queued `TaskHandle`.
+- `Task.subscribe(id)` — `AsyncIterable<TaskEvent>` with ring-buffer replay (D372) for late-attach safety.
+- Fan-out **batch** pattern — 1 parent task whose work spawns N children with `meta: { item }` provenance.
+- Idempotent **cancel** — `Task.cancel` returns `{ cancelled, alreadyTerminal }`; calling twice is safe.
+- **JsonFileTaskStore** opt-in via `Task.configure({ store: { backend: "json", dir } })` — handles persist across restarts; inspect them via the CLI:
+
+  ```bash
+  THEOKIT_HOME=/tmp/theokit-tasks-example-XXX pnpm exec theokit tasks list
+  ```
+
+## v1 scope cut (documented)
+
+`Agent.send` / `Agent.batch` / `Workflow.run` / `Cron.register` do **NOT** accept a `{ task: true }` option yet — that adapter integration is deferred to v0.2 (see plan v1.2). The user-side pattern in `run.ts` (`Task.submit("kind", async (ctx) => myAsyncWork(ctx))`) covers every observability use case today, with zero coupling to the underlying runtime.
+
+## Code
+
+```ts title="run.ts"
+/**
+ * Example: Task observability registry (ADRs D361-D374, Adoption Roadmap gap #2).
+ *
+ * Demonstrates the 5-state lifecycle, subscribe with ring-buffer replay,
+ * idempotent cancel, fan-out batch pattern, and JsonFileTaskStore
+ * cross-restart persistence.
+ *
+ * No LLM required — the work functions are deterministic so the example
+ * runs offline and quickly. For a real-LLM equivalent, wrap your
+ * `agent.send` call inside the `work` callback.
+ */
+
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { Task } from "@theokit/sdk";
+
+async function main(): Promise<void> {
+  // Persist tasks to a temp dir so we can also exercise the CLI verb.
+  const dir = mkdtempSync(join(tmpdir(), "theokit-tasks-example-"));
+  Task.configure({
+    store: { backend: "json", dir: join(dir, "tasks") },
+    maxConcurrent: 4,
+  });
+  console.log(`Using JsonFileTaskStore at ${dir}/tasks\n`);
+
+  // ─── 1. Submit a single task + subscribe to progress ──────────────
+  console.log("1) Single task with progress events");
+  const handle = await Task.submit("custom", async (ctx) => {
+    for (let i = 0; i < 3; i++) {
+      ctx.emit({ step: i });
+      await sleep(20);
+    }
+    return "done";
+  });
+
+  for await (const event of Task.subscribe(handle.id)) {
+    console.log("   event:", event.type, "type" in event ? JSON.stringify(event) : "");
+    if (event.type === "finished" || event.type === "errored" || event.type === "cancelled") break;
+  }
+
+  // ─── 2. Fan-out batch with parent + children ──────────────────────
+  console.log("\n2) Fan-out batch (1 parent + N children)");
+  const parent = await Task.submit("batch", async (ctx) => {
+    const items = ["alpha", "beta", "gamma"];
+    const children = await Promise.all(
+      items.map((item) =>
+        Task.submit(
+          "run",
+          async (childCtx) => {
+            childCtx.emit({ item });
+            await sleep(10);
+            return `processed:${item}`;
+          },
+          { meta: { item } },
+        ),
+      ),
+    );
+    return { childCount: children.length, ids: children.map((h) => h.id) };
+  });
+
+  await waitForTerminal(parent.id);
+  const parentFinal = await Task.get(parent.id);
+  console.log(`   parent ${parentFinal?.state}, result:`, parentFinal?.result);
+
+  // ─── 3. Cancel a running task idempotently ────────────────────────
+  console.log("\n3) Cancel mid-flight (idempotent)");
+  const cancellable = await Task.submit("custom", async (ctx) => {
+    return new Promise<string>((_resolve, reject) => {
+      ctx.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  });
+  await sleep(10);
+  const first = await Task.cancel(cancellable.id);
+  const second = await Task.cancel(cancellable.id);
+  console.log("   first cancel:", first);
+  console.log("   second cancel (idempotent):", second);
+
+  // ─── 4. List + filter ──────────────────────────────────────────────
+  console.log("\n4) List + filter");
+  const allFinished = await Task.list({ state: "finished" });
+  const allCancelled = await Task.list({ state: "cancelled" });
+  console.log(
+    `   ${allFinished.length} finished | ${allCancelled.length} cancelled`,
+  );
+
+  console.log(`\n→ Done. Inspect via:`);
+  console.log(`   THEOKIT_HOME=${dir} pnpm exec theokit tasks list`);
+  console.log(`   THEOKIT_HOME=${dir} pnpm exec theokit tasks inspect <id>`);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitForTerminal(id: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    const h = await Task.get(id);
+    if (h?.state === "finished" || h?.state === "error" || h?.state === "cancelled") return;
+    await sleep(10);
+  }
+}
+
+main().catch((err) => {
+  console.error("example failed:", err);
+  process.exit(1);
+});
+
+```
+
+## Run
+
+```bash
+cd examples/tasks
+cp .env.example .env  # fill in keys
+pnpm install
+pnpm run run
+```
+
+## Repository
+
+[examples/tasks](https://github.com/usetheodev/theokit-sdk/tree/main/examples/tasks)
