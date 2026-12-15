@@ -2,7 +2,7 @@ import { Agent } from "loopzero-sdk";
 
 const apiKey = process.env.OPENROUTER_API_KEY;
 if (apiKey === undefined || apiKey.length === 0) {
-  throw new Error("Set OPENROUTER_API_KEY (env or .env) — see https://openrouter.ai/keys");
+  throw new Error("Set OPENROUTER_API_KEY. See https://openrouter.ai/keys");
 }
 
 const agent = await Agent.create({
