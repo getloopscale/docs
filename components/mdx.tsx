@@ -33,7 +33,7 @@ export function getMDXComponents(components?: MDXComponents) {
     // T2.1: live loopzero-ui component previews in MDX content.
     ComponentPreview,
     // T4.1: typed prop reference table generated from loopzero-ui's .d.ts.
-    // See components/props-table.tsx + scripts/generate-component-props.py.
+    // See components/props-table.tsx + scripts/generate-component-props.mjs.
     PropsTable,
     // Re-exports from the client-side bridge so MDX authors write
     // `<Button>` etc. without an `import { Button } from 'loopzero-ui'`
