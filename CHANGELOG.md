@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-15
+
+### Changed
+
+- The output on an example page and the one the Run button replays now come from the same recording, `components/example-outputs/<name>.txt`. All 34 examples were recorded again with `loopzero-sdk` 0.7.0.
+
+### Fixed
+
+- The memory example stores the fact it recalls. The old message did not match the form the SDK stores, so the answer came from the conversation.
+- The context example no longer reports that its file was not found.
+
 ## [0.3.1] - 2026-12-15
 
 ### Changed

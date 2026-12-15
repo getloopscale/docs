@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { RunInSandboxButton } from "./run-in-sandbox-button";
@@ -50,16 +50,8 @@ export interface RunInSandboxProps {
 }
 
 function bakedOutput(example: string): string[] {
-  try {
-    const raw = readFileSync(
-      join(process.cwd(), "components", "example-outputs", `${example}.json`),
-      "utf8",
-    );
-    const parsed = JSON.parse(raw) as { lines?: string[] };
-    return Array.isArray(parsed.lines) ? parsed.lines : [];
-  } catch {
-    return [];
-  }
+  const file = join(process.cwd(), "components", "example-outputs", `${example}.txt`);
+  return existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n") : [];
 }
 
 export function RunInSandbox({ example, title, description }: RunInSandboxProps) {
