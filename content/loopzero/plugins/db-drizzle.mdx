@@ -1,94 +1,118 @@
 ---
 title: "loopzero-plugin-db-drizzle"
-description: Standalone DB plugin for LoopZero — wraps drizzle-kit and loopzero-orm behind a single plugin-shape factory with a seven-verb CLI.
+description: drizzle-kit helpers for LoopZero. Declare the database once and generate the drizzle-kit config and commands from it.
 ---
 
-`loopzero-plugin-db-drizzle` wraps `drizzle-kit` and `loopzero-orm` behind a single
-plugin-shape factory. One `drizzleDb(opts)` call wires Drizzle into your LoopZero app, and
-you get seven `loopzero db <verb>` CLI subcommands plus a drizzle-kit studio passthrough —
-no custom UI baggage.
+`loopzero-plugin-db-drizzle` turns one database declaration into the drizzle-kit commands
+and the `drizzle.config.ts` that your own `db` script runs.
 
-`loopzero-orm` is a required peer: this plugin **wraps** it, never duplicates it. Your
-`Repository`, `@InjectRepository`, `@Transactional`, and `OrmModule` keep working
-unchanged — the plugin re-exports the ORM's surface.
+<Callout type="info">
+  The plugin does nothing at runtime. It opens no connection, adds no CLI command and does
+  not depend on `loopzero-orm`. The `loopzero db` commands belong to the `loopzero` CLI and
+  do not use this plugin.
+</Callout>
+
+## Try `loopzero db` first
+
+The `loopzero` CLI already has the four commands most apps need. They read your project's
+own `drizzle.config.ts`:
+
+```bash
+loopzero db generate   # write a migration from the schema diff
+loopzero db migrate    # apply pending migrations
+loopzero db push       # push the schema directly (development)
+loopzero db seed       # run server/db/seed.ts
+```
+
+Use this plugin when you also want `studio`, `check` or `reset`, or a generated config.
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-db-drizzle loopzero-orm drizzle-orm reflect-metadata
-# Optional — only needed for the CLI verbs (generate/migrate/studio/...):
+pnpm add loopzero-plugin-db-drizzle drizzle-orm
 pnpm add -D drizzle-kit
 ```
 
+Peers: `drizzle-orm >= 0.37.0` and `loopzero >= 0.1.0`. `drizzle-kit` is optional; only the
+commands need it.
+
 ## Usage
 
-### Register in `loopscale.config.ts`
+### Declare the database
 
-```ts title="loopscale.config.ts"
+```ts title="server/db/plugin.ts"
 import { drizzleDb } from 'loopzero-plugin-db-drizzle'
-import { defineConfig } from 'loopzero'
 
-export default defineConfig({
-  plugins: [
-    drizzleDb({
-      driver: 'postgres',
-      url: process.env.DATABASE_URL,
-      schemaPath: './db/schema.ts',
-      migrationsPath: './db/migrations',
-    }),
-  ],
+export const db = drizzleDb({
+  driver: 'postgres',
+  url: process.env.DATABASE_URL,
+  schemaPath: './db/schema.ts',
+  migrationsPath: './db/migrations',
 })
 ```
 
-### CLI verbs
+### Write a `db` script
+
+```ts title="scripts/db.ts"
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { buildDbCommands, renderDrizzleConfig } from 'loopzero-plugin-db-drizzle'
+import { db } from '../server/db/plugin.js'
+
+const { options } = db
+const [verb, ...rest] = process.argv.slice(2)
+const command = buildDbCommands(options).find((c) => c.verb === verb)
+if (!command) throw new Error(`unknown verb ${verb}`)
+if (command.requiresForce && !rest.includes('--force')) {
+  throw new Error(`db ${verb} needs --force`)
+}
+
+if (command.kind === 'drizzle-kit-with-config') {
+  mkdirSync(dirname(options.configPath), { recursive: true })
+  writeFileSync(options.configPath, renderDrizzleConfig(options))
+}
+
+const tool = command.kind === 'user-script' ? 'tsx' : 'drizzle-kit'
+const result = spawnSync('npx', [tool, ...command.buildArgs()], {
+  stdio: 'inherit',
+  env: { ...process.env, ...command.env },
+})
+process.exit(result.status ?? 1)
+```
+
+Add `"db": "tsx scripts/db.ts"` to your `package.json` scripts, then run it:
 
 ```bash
-loopzero db generate        # Generate migration from schema diff
-loopzero db migrate         # Apply pending migrations
-loopzero db push            # Push schema directly (dev-only)
-loopzero db studio          # Open drizzle-kit studio (visual DB explorer)
-loopzero db reset --force   # Drop tables + re-apply all migrations
-loopzero db seed            # Run the user-provided seed script
-loopzero db check           # Check schema drift
+pnpm db studio
+pnpm db check
+pnpm db reset --force
 ```
 
-All verbs shell out to `drizzle-kit`. If you don't install it, your runtime app still
-works — only the CLI verbs error out with an actionable message.
-
-### Session-scoped queries (RLS / auth)
-
-The plugin re-uses `loopzero-orm`'s `withAgentContext` AsyncLocalStorage — wrap
-session-scoped queries the same way you do with the ORM directly:
-
-```ts
-import { withAgentContext } from 'loopzero-orm'
-
-await withAgentContext({ userId: session.userId }, async () => {
-  return await users.findMany()
-})
-```
+`seed` and `reset` run the scripts you name in `seedScript` and `resetScript`, because
+drizzle-kit has no such commands.
 
 ## Options reference
 
-| Option           | Type                                | Default             | Notes                                     |
-| ---------------- | ----------------------------------- | ------------------- | ----------------------------------------- |
-| `driver`         | `'sqlite' \| 'postgres' \| 'mysql'` | (required)          | Canonical drizzle-kit driver names        |
-| `url`            | `string`                            | (caller-provided)   | Connection URL — pass `process.env.DATABASE_URL` |
-| `schemaPath`     | `string`                            | `'./db/schema.ts'`  | Path to your drizzle schema file          |
-| `migrationsPath` | `string`                            | `'./db/migrations'` | Directory for generated migration files   |
-| `devtoolsTab`    | `boolean`                           | `true`              | Register a devtools-overlay tab when present |
+| Option           | Type                                | Default                           | Notes                                                |
+| ---------------- | ----------------------------------- | --------------------------------- | ---------------------------------------------------- |
+| `driver`         | `'sqlite' \| 'postgres' \| 'mysql'` | (required)                        | Becomes drizzle-kit's `--dialect`                    |
+| `url`            | `string`                            | (none)                            | Never written to the generated config                |
+| `urlEnv`         | `string`                            | `'DATABASE_URL'`                  | Variable the generated config reads the URL from     |
+| `schemaPath`     | `string`                            | `'./db/schema.ts'`                | Your Drizzle schema file                             |
+| `migrationsPath` | `string`                            | `'./db/migrations'`               | Where `generate` writes migrations                   |
+| `configPath`     | `string`                            | `'./.loopzero/drizzle.config.ts'` | Where your script writes the generated config        |
+| `seedScript`     | `string`                            | (none)                            | Script that `seed` runs                              |
+| `resetScript`    | `string`                            | (none)                            | Script that `reset` runs                             |
+| `studioHost`     | `string`                            | `'localhost'`                     | Host for `studio`                                    |
+| `studioPort`     | `number`                            | `4983`                            | Port for `studio`                                    |
+| `devtoolsTab`    | `boolean`                           | `true`                            | Passed through on `options`; nothing reads it        |
 
-## Notes
+## What you get
 
-- **Migrating from ORM-direct usage** — replace `OrmModule.forRoot({...})` in `modules`
-  with `drizzleDb({...})` in `plugins`. Your Repository / decorator usage stays identical.
-- **Devtools tab** — when the LoopZero devtools overlay is loaded, the plugin registers a
-  "Database" tab that IFRAMEs drizzle-kit studio (`http://localhost:4983`); run
-  `loopzero db studio` in another terminal to populate it. Opt out with
-  `drizzleDb({ devtoolsTab: false })`.
-
-<Callout type="info">
-  The devtools overlay is dev-only — production builds tree-shake the tab module, so no
-  IFRAME reaches your shipped bundle. For native RLS policy generation, drizzle-kit's own
-  RLS support is the canonical path; this plugin does not add a layer on top of it.
-</Callout>
+- **`drizzleDb(options)`**: your options with every default filled in, under `.options`.
+- **`buildDbCommands(options)`**: descriptors for `generate`, `migrate`, `push`, `studio`,
+  `reset`, `seed` and `check`. Deprecated in favor of `loopzero db`.
+- **`renderDrizzleConfig(options)`**: the text of a `drizzle.config.ts`.
+- **`buildDevtoolsTab(options)`**: a descriptor whose `mount(container)` shows drizzle-kit
+  studio in an `<iframe>`, for an overlay of your own.

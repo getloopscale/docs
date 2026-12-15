@@ -1,120 +1,163 @@
 ---
 title: "loopzero-plugin-payments"
-description: Stripe payments plugin for LoopZero — a typed webhook dispatcher with signature verification, idempotency, and a Checkout helper.
+description: Payments plugin for LoopZero. One contract for Stripe and AbacatePay (PIX), with signature checks and webhook idempotency.
 ---
 
-`loopzero-plugin-payments` is the Stripe payments plugin for LoopZero. It gives you a
-typed webhook dispatcher (`defineStripeWebhook`) with signature verification and
-idempotency, plus a `createCheckoutSession` helper for Stripe-hosted checkout and a pair
-of currency formatters. Handlers receive the narrowed `Stripe.Event` variant via a
-discriminated union on `event.type`.
+`loopzero-plugin-payments` gives a LoopZero app one payments contract with two gateways
+behind it: Stripe and AbacatePay (PIX). It verifies webhook signatures, processes each
+event once, and can ask the gateway where a charge stands when a webhook never arrives.
 
-Stripe is the only supported gateway. `loopzero-orm` is an optional peer — needed only
-when you swap the default in-memory idempotency store for the production-grade one.
+- `loopzero-plugin-payments` has the neutral contract, the webhook registry, the
+  idempotency stores and the currency helpers.
+- `loopzero-plugin-payments/stripe` has the Stripe provider, and typed Stripe events for
+  apps that only use Stripe.
+- `loopzero-plugin-payments/abacatepay` has the AbacatePay provider.
 
 ## Install
 
 ```bash
 pnpm add loopzero-plugin-payments stripe
-# Production idempotency via loopzero-orm:
-pnpm add loopzero-orm drizzle-orm reflect-metadata
+# Only for a database-backed idempotency store:
+pnpm add drizzle-orm
 ```
+
+`stripe ^14.8.0` is a peer dependency. The AbacatePay provider calls the REST API with
+`fetch` and needs no SDK.
 
 ## Usage
 
-### Register in `loopscale.config.ts`
+### Declare the gateways
 
-```ts title="loopscale.config.ts"
+```ts title="server/payments.ts"
+import Stripe from 'stripe'
 import { payments } from 'loopzero-plugin-payments'
-import { defineConfig } from 'loopzero'
+import { StripeProvider } from 'loopzero-plugin-payments/stripe'
+import { AbacatePayProvider } from 'loopzero-plugin-payments/abacatepay'
 
-export default defineConfig({
-  plugins: [
-    payments({
-      // secretKey defaults to process.env.STRIPE_SECRET_KEY
-      // webhookSecret defaults to process.env.STRIPE_WEBHOOK_SECRET
-      apiVersion: '2023-10-16',
-    }),
-  ],
+export const stripe = StripeProvider({
+  client: new Stripe(process.env.STRIPE_SECRET_KEY!),
+  webhookSecret: process.env.STRIPE_WEBHOOK_SECRET!,
 })
+
+export const paymentsPlugin = payments({
+  providers: {
+    stripe,
+    abacatepay: AbacatePayProvider({
+      apiKey: process.env.ABACATEPAY_API_KEY!,
+      webhookSecret: process.env.ABACATEPAY_WEBHOOK_SECRET!,
+    }),
+  },
+})
+```
+
+```ts title="loopzero.config.ts"
+import { config } from 'loopzero'
+import { paymentsPlugin } from './server/payments.js'
+
+export default config()
+  .set({ plugins: [paymentsPlugin] })
+  .build()
 ```
 
 ### Handle webhooks
 
-```ts title="server/routes/api/stripe/webhook.ts"
-import { defineStripeWebhook, processWebhook, WebhookRegistry, payments } from 'loopzero-plugin-payments'
+Register a handler for each event, then pass the raw request to the plugin. The route is
+public because the gateway has no session with you; the signature is what authenticates it.
 
-const plugin = payments()
+```ts title="server/routes/webhooks/[gateway].ts"
+import { route } from 'loopzero/server/define'
+import { definePaymentWebhook } from 'loopzero-plugin-payments'
+import { z } from 'zod'
+import { paymentsPlugin } from '../../payments.js'
+
+paymentsPlugin.registry.register(
+  definePaymentWebhook('checkout.completed', async (event) => {
+    console.log('Paid:', event)
+  }),
+)
+
+export const POST = route()
+  .policy('public')
+  .params(z.object({ gateway: z.string() }))
+  .handler(async ({ params, request }) => {
+    const result = await paymentsPlugin.handleWebhook(params.gateway, {
+      rawBody: await request.text(),
+      headers: Object.fromEntries(request.headers),
+      url: request.url,
+    })
+    if (result.status === 'signature_invalid') return new Response('invalid', { status: 401 })
+    if (result.status === 'handler_error') return new Response('retry', { status: 500 })
+    return new Response('ok')
+  })
+  .build()
+```
+
+### Create a checkout
+
+```ts title="server/checkout.ts"
+import { stripe } from './payments.js'
+
+export async function startCheckout(stripePriceId: string) {
+  const checkout = await stripe.createCheckout({
+    items: [{ ref: stripePriceId, quantity: 1 }],
+    successUrl: 'https://app.test/success',
+    cancelUrl: 'https://app.test/cancel',
+  })
+  if (checkout.uiMode !== 'hosted') throw new Error('expected a hosted checkout')
+  return { redirectTo: checkout.url }
+}
+```
+
+`createCheckout` also takes `mode: 'subscription'`, and `uiMode: 'embedded'` with a
+`returnUrl` for Stripe's embedded form.
+
+### Stripe only
+
+`stripePayments()` reads `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` from the
+environment. `defineStripeWebhook` narrows the event to its Stripe type.
+
+```ts title="server/stripe-webhook.ts"
+import {
+  defineStripeWebhook,
+  processWebhook,
+  stripePayments,
+  WebhookRegistry,
+} from 'loopzero-plugin-payments/stripe'
+
+const plugin = stripePayments()
 const registry = new WebhookRegistry()
 
 registry.register(
   defineStripeWebhook('checkout.session.completed', async (event) => {
-    const session = event.data.object // typed as Stripe.CheckoutSessionCompletedEvent
-    console.log('Customer:', session.customer)
+    console.log('Customer:', event.data.object.customer)
   }),
 )
 
-export async function POST(req: Request) {
-  const rawBody = await req.text() // MUST read raw bytes FIRST
-  const result = await processWebhook({
+export async function handleStripeWebhook(request: Request) {
+  return processWebhook({
     stripe: plugin.getStripeClient(),
-    rawBody,
-    signatureHeader: req.headers.get('stripe-signature') ?? undefined,
+    rawBody: await request.text(), // read the raw body before anything else
+    signatureHeader: request.headers.get('stripe-signature') ?? undefined,
     webhookSecret: plugin.options.webhookSecret!,
     registry,
     store: plugin.options.idempotencyStore!,
   })
-
-  switch (result.status) {
-    case 'ok': return Response.json({ received: true, eventId: result.eventId })
-    case 'signature_invalid': return Response.json({ error: result.message }, { status: 400 })
-    case 'handler_error': return Response.json({ error: 'handler failed' }, { status: 500 })
-  }
-}
-```
-
-### Create a Checkout session
-
-```ts title="server/actions/checkout.ts"
-import { createCheckoutSession, payments, formatAmountForStripe } from 'loopzero-plugin-payments'
-
-const plugin = payments()
-
-export async function startCheckout() {
-  const { url, sessionId } = await createCheckoutSession(plugin.getStripeClient(), {
-    mode: 'payment',
-    line_items: [{
-      quantity: 1,
-      price_data: {
-        currency: 'USD',
-        product_data: { name: 'Pro Plan' },
-        unit_amount: formatAmountForStripe(29.99, 'USD'), // → 2999 cents
-      },
-    }],
-    success_url: 'https://app.test/success?session_id={CHECKOUT_SESSION_ID}',
-    cancel_url: 'https://app.test/cancel',
-    metadata: { userId: 'u_123' }, // tie to your auth session
-  })
-  return { redirectTo: url, sessionId }
 }
 ```
 
 ## What you get
 
-- **`payments(opts)`** — the plugin factory (options: `secretKey`, `webhookSecret`,
-  `apiVersion`, `idempotencyStore`).
-- **`defineStripeWebhook(type, handler)` + `processWebhook` + `WebhookRegistry`** — the
-  typed dispatcher with HMAC signature verification and idempotency.
-- **`createCheckoutSession(client, params)`** — returns `{ url, sessionId }` for a
-  Stripe-hosted checkout page.
-- **`formatAmountForStripe` / `formatAmountForDisplay`** — zero-decimal vs decimal
-  currency helpers.
+- **`payments({ providers })`**: holds the gateways, one idempotency store and one event
+  registry. The key you give a provider is the name you route it under.
+- **`PaymentProvider`**: `createCheckout`, `verifyWebhook`, `retrieveCheckout` and `refund`.
+- **`supportsPix`, `supportsPartialRefund` and `supportsSubscriptions`**: guards for what
+  only some gateways do. Only AbacatePay has `createPixCharge`.
+- **`createMemoryStore` and `createOrmStore(repo)`**: idempotency stores.
+- **`formatAmountForStripe` and `formatAmountForDisplay`**: conversions for currencies with
+  and without cents.
 
 <Callout type="warn">
-  Two production gotchas. **Raw body:** webhook routes MUST receive raw bytes before any
-  other body access — `await req.text()` first, or Stripe's HMAC breaks (on Vercel pages
-  router, disable the body parser). **Idempotency store:** the default memory store is
-  **not** multi-replica safe — swap it for `createOrmStore(repo)` (an atomic `UNIQUE`
-  constraint on `event.id`) before shipping. The plugin does not auto-correlate customers
-  to users; carry your user id in `metadata` and read it back in the handler.
+  The default idempotency store lives in memory, so two replicas can process the same event
+  twice. Use `createOrmStore(repo)`, backed by a unique constraint on the event id, before
+  you run more than one. AbacatePay accepts BRL only.
 </Callout>

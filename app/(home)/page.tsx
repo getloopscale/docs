@@ -64,9 +64,10 @@ export default function HomePage() {
           className="reveal text-balance text-fd-muted-foreground mt-7 max-w-2xl text-lg"
           style={{ animationDelay: '0.1s' }}
         >
-          The full-stack TypeScript framework and managed runtime for AI agents. RAG, memory, and
-          observability — <span className="text-fd-foreground font-medium">built in</span>. Your code,
-          your repo, no lock-in.
+          The full-stack TypeScript framework for AI agents. RAG, memory, and observability{' '}
+          <span className="text-fd-foreground font-medium">built in</span>. Your code, your repo, no
+          lock-in. The managed runtime, LoopScaleCloud, is not open yet: accounts open in waves from January 5,
+          2027.
         </p>
 
         <div className="reveal mt-9 flex flex-col items-center gap-3 sm:flex-row" style={{ animationDelay: '0.15s' }}>
@@ -102,10 +103,9 @@ export default function HomePage() {
         <div className="reveal text-fd-muted-foreground/70 mb-5 text-center font-mono text-[11px] uppercase tracking-[0.2em]">
           Explore the docs
         </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {products.map((product, i) => {
             const Icon = productIcon[product.slug] ?? Layers;
-            const commercial = product.tier === 'apex';
             return (
               <Link
                 key={product.slug}
@@ -114,11 +114,7 @@ export default function HomePage() {
                 style={{ animationDelay: `${0.1 + i * 0.06}s`, boxShadow: GLASS_SHADOW }}
               >
                 <span
-                  className={`mb-3 inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors ${
-                    commercial
-                      ? 'border-fd-primary/25 text-fd-primary'
-                      : 'border-fd-border text-fd-primary'
-                  } group-hover:border-fd-primary group-hover:bg-fd-primary group-hover:text-fd-primary-foreground`}
+                  className="border-fd-border text-fd-primary mb-3 inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors group-hover:border-fd-primary group-hover:bg-fd-primary group-hover:text-fd-primary-foreground"
                   style={{ background: 'color-mix(in oklch, var(--primary) 8%, transparent)' }}
                 >
                   <Icon size={17} />
@@ -127,11 +123,6 @@ export default function HomePage() {
                   <h2 className="text-fd-foreground group-hover:text-fd-primary text-base font-semibold transition-colors">
                     {product.name}
                   </h2>
-                  {commercial && (
-                    <span className="border-fd-primary/25 text-fd-primary/80 rounded border px-1.5 py-px font-mono text-[8.5px] uppercase tracking-wider">
-                      Paid
-                    </span>
-                  )}
                 </div>
                 <span className="text-fd-muted-foreground/70 mt-1 font-mono text-[10px] uppercase tracking-[0.14em]">
                   {tierLabel[product.tier]}

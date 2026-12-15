@@ -3,69 +3,78 @@ title: OAuth orchestrator
 description: Add OAuth sign-in to an agent web server with Auth.create — the sign-in → callback → session flow, provider config, and typed errors.
 ---
 
-# OAuth orchestrator — `Auth.create`
+# OAuth orchestrator: `Auth.create`
 
-When you host an agent behind your own HTTP server, `Auth.create` (from `loopzero-sdk/server/auth`) handles the OAuth handshake — redirect to the provider, validate the callback, exchange the code, and hand you a typed session. It is the server-side auth flow, distinct from the `plugins/auth-*` magic-link/social **plugins** (which authenticate a single agent action, not a web session).
+When you host an agent behind your own HTTP server, `Auth.create` from
+`loopzero-sdk/server/auth` handles OAuth sign-in. It redirects to the provider, checks the
+callback and gives you a typed session. The providers come from the
+[auth plugins](/loopzero/plugins).
 
 ```ts
-import { Auth } from "loopzero-sdk/server/auth";
+import { Auth, type SessionManager } from "loopzero-sdk/server/auth";
+import { github } from "loopzero-auth-github";
+
+interface MySession {
+  userId: string;
+}
+
+declare const session: SessionManager<MySession>; // where you store sessions
 
 const auth = Auth.create<MySession>({
-  secret: process.env.AUTH_SECRET!,        // signs the session cookie (min length enforced)
-  returnTo: "/app",                        // default post-login redirect
-  providers: [githubProvider, googleProvider],
-  toSession: async (profile) => ({ userId: profile.id, name: profile.name }),
+  session,
+  providers: [
+    github({
+      clientId: process.env.GITHUB_CLIENT_ID!,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+      redirectUri: "https://example.com/auth/github/callback",
+    }),
+  ],
+  onSignIn: async ({ profile, provider }) => ({
+    userId: `${provider}:${(profile as { id: number }).id}`,
+  }),
 });
 ```
+
+`session` creates, reads and destroys the session cookie. `onSignIn` receives the provider's
+profile and returns what to store in it.
+
+Set `LOOPZERO_OAUTH_TX_SECRET` to a long random string. It encrypts the short-lived cookie
+that protects the sign-in. You can leave it out when your session manager implements
+`getCookieSecret()`.
 
 ## The flow
 
-`Auth.create` returns an orchestrator with the four calls a login route needs:
-
 | Method | When | What it does |
 | --- | --- | --- |
-| `startSignIn(res, providerName, { returnTo? })` | `GET /auth/:provider` | Builds the provider authorize URL (with a signed transaction) and redirects. |
-| `finishSignIn(req, res)` | `GET /auth/callback` | Validates the callback, exchanges the code, sets the session cookie, redirects to `returnTo`. |
-| `getSession(req)` | any protected route | Returns the typed session (or `null`) from the cookie. |
-| `signOut(res)` | `POST /auth/signout` | Clears the session cookie. |
+| `startSignIn(provider, req, { returnTo? })` | `GET /auth/:provider` | Returns a `Response` that redirects to the provider |
+| `finishSignIn(provider, req, res)` | `GET /auth/:provider/callback` | Checks the callback, writes the session cookie and returns `{ session, returnTo }` |
+| `getSession(req)` | Any protected route | Returns the session, or `null` |
+| `signOut(res)` | `POST /auth/signout` | Clears the session cookie |
 
-```ts
-// Express-style wiring (any Node http server works):
-app.get("/auth/:provider", (req, res) => auth.startSignIn(res, req.params.provider));
-app.get("/auth/callback",  (req, res) => auth.finishSignIn(req, res));
-app.get("/me", async (req, res) => {
-  const session = await auth.getSession(req);
-  if (!session) return res.status(401).end();
-  res.json(session);
-});
-```
-
-There is also a `signIn(profile, opts?)` escape hatch (Path A) for issuing a session without a provider round-trip — useful when you already authenticated the user another way.
-
-## Providers
-
-A provider describes one OAuth identity source (`AuthProvider`). Concrete GitHub / Google / email providers ship as opt-in helpers; you can also implement the interface yourself. `providers` is optional — an empty list leaves only the manual `signIn` escape hatch.
+`startSignInWeb` and `finishSignInWeb` do the same with the Web `Request` and `Headers`. To sign
+in a user you verified another way, call `signIn(profile, provider, req, res)`.
 
 ## Redirect safety
 
-Never redirect to an attacker-supplied URL. `validateReturnTo(url, allowlist)` returns a safe redirect target (or rejects an open-redirect attempt) — the orchestrator uses it internally, and you should use it for any `returnTo` you accept from the client.
+Never redirect to a URL the client sent without checking it. `validateReturnTo` accepts only
+targets on your own origin:
 
 ```ts
 import { validateReturnTo } from "loopzero-sdk/server/auth";
-const safe = validateReturnTo(req.query.returnTo, ["/app", "/dashboard"]);
+
+const target = validateReturnTo("/dashboard", new URL("https://example.com"));
 ```
 
 ## Errors
 
-Every failure is typed, so your error middleware can branch precisely:
+- `AuthCallbackError`: the callback was invalid or the code exchange failed.
+- `AuthCancelledError`: the user declined at the provider.
+- `AuthProviderNotFoundError`: no provider has that name.
+- `AuthConfigError`: a setting is missing or wrong.
+- `AuthSecretTooShortError`: the cookie secret is too short.
 
-- `AuthCallbackError` — the provider callback was invalid or the code exchange failed.
-- `AuthCancelledError` — the user declined at the provider.
-- `AuthProviderNotFoundError` — the requested provider name is not registered.
-- `AuthConfigError` — misconfiguration (missing client id/secret, bad URLs).
-- `AuthSecretTooShortError` — the `secret` used to sign the session cookie is too short.
-
-Pair these with [`loopzero-sdk/server/errors-envelope`](./errors-envelope) to serialize them into a consistent HTTP error body.
+To turn them into an HTTP error body, use
+[`loopzero-sdk/server/errors-envelope`](/loopzero/server/errors-envelope).
 
 ## Reference
 
