@@ -9,7 +9,7 @@ Contract for the **unified documentation site** of the LoopScale ecosystem. Read
 | What | Value | Status on 2026-12-15 |
 |---|---|---|
 | Repository | `github.com/getloopscale/docs` | Private |
-| Intended domain | `https://docs.getloopscale.com` | No DNS record. The site is not live there. |
+| Domain | `https://docs.getloopscale.com` | Live. A push to `main` publishes it through `deploy.yml`. |
 | Pages project in `wrangler.toml` | `loopscale-opendocs` | `loopscale-opendocs.pages.dev` did not answer |
 
 The Cloudflare account that will host the site is not recorded here. Confirm the account with the
@@ -80,9 +80,9 @@ source.config.ts               collections
 | Types | `pnpm types:check` |
 | Build | `pnpm build` |
 
-The generators for the SDK reference, the DI reference, the cookbook and the component props read
-sibling checkouts whose paths changed. Fix the paths before you run one. The pages under
-`content/loopzero/reference/` come from a generator, so a manual edit there is lost on the next run.
+`pnpm reference:generate` writes every API reference page (SDK, DI, DI agent, ORM) and `pnpm props:generate`
+writes the props tables of the UI pages, both from the packages installed here. Run them after a package
+update. A manual edit in a `reference/` directory or in `lib/component-props.json` is lost on the next run.
 The cookbook in `content/loopzero/guides/` is now edited by hand. Do not regenerate it.
 
 ---

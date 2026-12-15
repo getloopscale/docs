@@ -1,7 +1,7 @@
 // PropsTable — renders the typed prop surface of an loopzero-ui component.
 //
 // Data source: `lib/component-props.json`, generated from the package's
-// `index.d.ts` by `scripts/generate-component-props.py`. Re-run that
+// types by `scripts/generate-component-props.mjs`. Re-run that
 // script whenever loopzero-ui bumps to refresh the table.
 //
 // Usage in MDX:
