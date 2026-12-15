@@ -1,116 +1,119 @@
 ---
 title: "loopzero-plugin-canvas"
-description: Canvas plugin for LoopZero — agent artifact protocol, side-panel UI, and a publish_artifact agent tool.
+description: Canvas plugin for LoopZero. An artifact protocol, a side panel and a publish_artifact agent tool.
 ---
 
-`loopzero-plugin-canvas` gives your agent a canvas: an auto-opening side panel that
-renders nine artifact kinds — `markdown`, `code`, `svg`, `diff`, `whiteboard-scene`,
-`slide-deck`, `mermaid`, `html`, and `image`. The agent publishes artifacts through the
-`publish_artifact` tool; the panel reacts in real time over SSE.
+`loopzero-plugin-canvas` gives your agent a canvas: a side panel that renders 12 kinds of
+artifact (`markdown`, `code`, `svg`, `diff`, `whiteboard-scene`, `slide-deck`, `mermaid`,
+`html`, `image`, `list`, `table` and `metric`). The agent publishes through the
+`publish_artifact` tool, and your app streams each artifact to the panel.
 
-Each kind has a byte cap and, where relevant, sanitization (SVG strips `<script>`; HTML
-renders inside a sandboxed `<iframe>` with a closed permission enum).
+Text kinds have a size limit. SVG is sanitized, and HTML renders inside a sandboxed
+`<iframe>`.
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-canvas @getloopscale/ui loopzero-ui
+pnpm add loopzero-plugin-canvas loopzero-ui zod
+# Markdown rendering in loopzero-ui:
+pnpm add mdast-util-from-markdown mdast-util-gfm micromark-extension-gfm \
+  mdast-util-to-hast hast-util-sanitize hast-util-to-jsx-runtime
 ```
 
-Required peers: `loopzero-ui ^0.14.2` (generic + AI surfaces / engines),
-`loopzero-sdk >= 2.18.0` (agent tool runtime), `loopzero >= 0.1.0-alpha.5`
-(`defineAgentTool` / `defineAgentEndpoint`), and `react ^18 || ^19`. `mermaid ^11`
-is an optional peer (see below).
+Peers: `loopzero >= 0.1.0`, `loopzero-ui >= 0.3.0`, `react ^18 || ^19` and `zod ^4`.
 
-<Callout type="warn">
-  `mermaid >= 11.0.0` is an **optional** peer for SVG rendering of `mermaid` artifacts;
-  without it the renderer falls back to a `<CodeBlock language="mermaid">`. If you use it,
-  add `viteOptimizeDeps: ['mermaid']` to your `loopscale.config.ts` so Vite pre-bundles the
-  dynamic import in dev mode.
+<Callout type="info">
+  `mermaid ^11` is optional. Without it, a `mermaid` artifact shows its source in a code
+  block.
 </Callout>
 
 ## Usage
 
-### 1. Register the agent tool
+### 1. Give the agent a publish tool
 
-Create a module-scope artifact store and bus, then expose `publish_artifact` on your
-agent endpoint. The bus bridges the tool handler (which emits) to the SSE stream (which
-forwards `tool_result` events to the browser):
+Create the store and the bus once per process, then build the tool from them:
 
-```ts title="server/routes/chat.ts"
-import { defineAgentEndpoint, defineAgentTool, streamAgentRun, createConversationHistory } from 'loopzero/server'
-import { defineArtifactTool, createArtifactBus, createSqliteArtifactStore } from 'loopzero-plugin-canvas'
+```ts title="server/canvas.ts"
+import { createInMemoryArtifactStore, defineArtifactTool } from 'loopzero-plugin-canvas'
+import { createArtifactBus } from 'loopzero-plugin-canvas/server'
+import { tool } from 'loopzero/server/define'
 
-// Module-scope singletons — one per process
-const store = createSqliteArtifactStore({ db: yourSqliteDb })
-const bus = createArtifactBus()
+// One per process: a bus created per request never reaches its subscribers.
+export const store = createInMemoryArtifactStore()
+export const bus = createArtifactBus()
 
-const publishArtifact = (convId: string) => {
-  const cfg = defineArtifactTool({
+export function publishArtifact(conversationId: string) {
+  const artifactTool = defineArtifactTool({
     onPublish: async (artifact) => {
       const stored = await store.insert(artifact)
-      bus.emit(convId, stored)
+      bus.emit(conversationId, stored)
       return stored
     },
   })
-  return defineAgentTool({
-    name: cfg.name,
-    description: cfg.description,
-    inputSchema: cfg.inputSchema,
-    handler: async (input) => JSON.stringify(await cfg.handler(input)),
-  })
+  return tool(artifactTool.name)
+    .describe(artifactTool.description)
+    .input(artifactTool.inputSchema)
+    .execute(async (input) => JSON.stringify(await artifactTool.handler(input)))
+    .build()
 }
-
-export const POST = defineAgentEndpoint({
-  async *handler({ body }) {
-    const { message } = body as { message: string }
-    const { agent, conversationId } = await createConversationHistory({
-      options: { model: { id: 'openai/gpt-4o-mini' }, tools: [publishArtifact('')] },
-    })
-
-    const queue = []
-    const unsub = bus.subscribe(conversationId, (artifact) => {
-      queue.push({ type: 'tool_result', name: 'publish_artifact', data: { artifact } })
-    })
-    const run = await agent.send(message)
-    try {
-      for await (const event of streamAgentRun(run)) {
-        while (queue.length) yield queue.shift()
-        yield event
-      }
-    } finally {
-      unsub()
-    }
-  },
-})
 ```
 
-### 2. Mount the panel
+The input is validated before `onPublish` runs, so a malformed artifact comes back to the
+model as a tool error. Use `createSqliteArtifactStore({ db })` to keep artifacts across
+restarts.
+
+### 2. Stream artifacts to the browser
+
+The plugin does not register routes. Add one that forwards the bus as server-sent events:
+
+```ts title="server/routes/canvas/stream.ts"
+import { route } from 'loopzero/server/define'
+import { z } from 'zod'
+import { bus } from '../../canvas.js'
+
+export const GET = route()
+  .policy('public') // replace with your own access rule
+  .query(z.object({ conversationId: z.string() }))
+  .handler(({ query, request }) => {
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const unsubscribe = bus.subscribe(query.conversationId, (artifact) => {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(artifact)}\n\n`))
+        })
+        request.signal.addEventListener('abort', () => {
+          unsubscribe()
+          controller.close()
+        })
+      },
+    })
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+  })
+  .build()
+```
+
+`createArtifactRouteHandlers({ store })` returns `list`, `create`, `getOne`, `getVersions`
+and `remove` handlers for the endpoint that `useCanvas` reads.
+
+### 3. Mount the panel
 
 ```tsx title="app/page.tsx"
 import { CanvasPanel, useCanvas, type Artifact } from 'loopzero-plugin-canvas/ui'
-import { useAgentStream } from 'loopzero/client'
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 
 export default function Page() {
-  const { events } = useAgentStream<{ message: string }>('/api/chat')
   const canvas = useCanvas({ endpoint: '/api/canvas/artifacts' })
+  const { show } = canvas
 
-  const seen = useRef(0)
   useEffect(() => {
-    for (let i = seen.current; i < events.length; i++) {
-      const ev = events[i]
-      if (ev?.type === 'tool_result' && ev.name === 'publish_artifact') {
-        const artifact = (ev.data as { artifact?: Artifact })?.artifact
-        if (artifact) canvas.show(artifact)
-      }
-    }
-    seen.current = events.length
-  }, [events, canvas])
+    const source = new EventSource('/api/canvas/stream?conversationId=default')
+    source.onmessage = (event) => show(JSON.parse(event.data) as Artifact)
+    return () => source.close()
+  }, [show])
 
   return (
     <>
-      {/* … your chat UI … */}
+      {/* your chat UI */}
       {canvas.open && (
         <div className="fixed inset-y-0 right-0 w-[40vw]">
           <CanvasPanel
@@ -129,18 +132,14 @@ export default function Page() {
 
 ## What you get
 
-- **`defineArtifactTool` / `defineAgentTool`** — the `publish_artifact` tool the agent
-  calls to render an artifact.
-- **`createArtifactBus()`** — a process-local pub/sub between the tool handler and the
-  SSE endpoint. Call it **once per process** at module top-level.
-- **`createSqliteArtifactStore` / a store adapter** — persistence + versioning for
-  artifacts.
-- **`CanvasPanel` + `useCanvas`** (`/ui` sub-path) — the side-panel component and hook,
-  with version history.
+- **`defineArtifactTool`**: the name, description, schema and handler of the
+  `publish_artifact` tool.
+- **`createArtifactBus()`** (`/server`): publish and subscribe inside one process.
+- **`createInMemoryArtifactStore` and `createSqliteArtifactStore`**: storage with version
+  history.
+- **`CanvasPanel` and `useCanvas`** (`/ui`): the side panel and its state.
 
 <Callout type="info">
-  The bus is **process-local**. In multi-instance deployments (Vercel Functions,
-  multi-pod K8s) subscribers in one pod do not see emits from another — a
-  `createRedisArtifactBus()` adapter is planned. Single-instance apps (a Node server,
-  single Docker, or dev) work as-is.
+  The bus works inside one process. With several instances, a subscriber on one does not see
+  artifacts published on another.
 </Callout>

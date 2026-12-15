@@ -1,6 +1,6 @@
 import type { BaseLayoutProps, LayoutTab } from 'fumadocs-ui/layouts/shared';
 import { Home } from 'lucide-react';
-import { appName, gitConfig, products } from './shared';
+import { appName, githubUrl, products } from './shared';
 
 export function baseOptions(): BaseLayoutProps {
   return {
@@ -13,7 +13,7 @@ export function baseOptions(): BaseLayoutProps {
       ),
       url: '/',
     },
-    githubUrl: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,
+    githubUrl,
   };
 }
 

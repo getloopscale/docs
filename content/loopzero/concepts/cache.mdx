@@ -1,81 +1,93 @@
 ---
 title: Semantic cache
-description: Cache.semantic — embedding-based prompt cache with KV exact pre-filter.
+description: Cache.semantic, a prompt cache that matches by meaning and checks for an exact match first.
 ---
 
 import { Cards, Card } from 'fumadocs-ui/components/card';
 
-> **Canonical contract:** [`packages/sdk/docs.md`](https://github.com/getloopscale/loopzero-sdk/blob/main/packages/sdk/docs.md) — "Semantic cache (v1.18+)".
+A cache that recognizes prompts that mean the same thing, not only identical ones. It ships
+in its own package:
 
-A cache that recognizes *semantically equivalent* prompts, not just byte-equal ones. Cuts cost 30-70% in workloads with repetitive queries.
+```bash
+pnpm add loopzero-sdk loopzero-sdk-cache
+```
 
-## Plugin mode (recall + inject)
+## Skip the model call
+
+Look the prompt up before you call the model. `consult` and `remember` are the only path
+that avoids a provider request:
 
 ```ts
-import { Cache, Agent } from "loopzero-sdk";
+import { Agent } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const model = { id: "openai/gpt-4o-mini" };
 
 const cache = Cache.semantic({
-  embedder: "openai/text-embedding-3-small",
+  embedder: createLexicalEmbedder(), // no API calls; see "Embedders"
   threshold: 0.85,
-  ttl: 60 * 60 * 1000, // 1 hour
-  namespace: "weather-bot",
+  ttl: { default: "1h", exclude: /weather|today|now/i },
+  namespace: "support-bot",
+  modelId: model.id,
 });
 
-const agent = await Agent.create({
-  apiKey, model,
-  plugins: [cache.asPlugin()],
-});
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model });
+
+async function answer(prompt: string): Promise<string> {
+  const cached = await cache.consult(prompt);
+  if (cached.hit) return cached.response;
+
+  const result = await (await agent.send(prompt)).wait();
+  const text = result.result ?? "";
+  await cache.remember(prompt, text);
+  return text;
+}
 ```
 
-When a prompt arrives, the cache:
+`consult` returns `{ hit: false }` on a miss. On a hit, `source` is `"kv"` for an exact
+match or `"semantic"` for a similar one.
 
-1. Looks up exact KV match (composite key: `namespace:embedderId:modelId:hash(prompt)`).
-2. If miss, embeds the prompt and runs vector similarity against stored entries.
-3. If a match scores ≥ threshold, injects the cached response as a hint (the LLM still runs, but with a strong nudge).
+## Use it as a plugin
 
-## Direct mode (true short-circuit)
-
-For zero-LLM-call short-circuit:
+`cache.asPlugin()` reads the cache before each turn and writes to it after each reply:
 
 ```ts
-const cached = await cache.consult(prompt);
-if (cached) return cached;
-
-const result = await /* expensive LLM call */;
-await cache.remember(prompt, result);
+const agent = await Agent.create({ apiKey, model, plugins: [cache.asPlugin()] });
 ```
 
-`consult` returns `null` on miss. `remember` stores after the fact.
+<Callout type="warn">
+  The plugin does not skip the model call. On a hit it adds the cached answer to the prompt
+  as context, and the request still goes to the provider.
+</Callout>
 
-## Composition
+## Embedders
 
-The composite key (ADR D253) ensures changing the embedder or model invalidates the cache automatically (ADR D258).
+`embedder` is required. `createLexicalEmbedder()` compares words, not meaning, and needs no
+API key. For real paraphrases, pass an object with `id`, `model`, `dimension` and `embed(texts)`
+that calls your embedding provider. The embedder's `id` is part of the cache key, so
+changing it starts a new cache.
 
-## Skipped automatically
+## What is not cached
 
-The cache skips storing runs that invoked tools (ADR D266). Tool-use turns aren't semantically equivalent enough — they have side effects.
+- Turns that called a tool. Replaying the answer would not repeat the tool's effect.
+- Prompts that match `ttl.exclude`.
+- Empty prompts and empty answers.
 
 ## Persistence
 
-Default: in-memory LRU (1000 entries, ADR D261). JSON-on-disk opt-in:
+The cache lives in memory by default and keeps 1000 entries. To write it to disk:
 
 ```ts
-Cache.semantic({
-  // ...
+const cache = Cache.semantic({
+  embedder,
   persistence: { backend: "json", dir: ".loopzero/cache" },
 });
+
+await cache.flush(); // before a short-lived process exits
 ```
 
-## Telemetry
-
-OTel events `cache.lookup` / `cache.store` with hit/miss labels (ADR D262).
-
-## Composes with Anthropic prompt caching
-
-Anthropic's prompt_caching (cache_control breakpoints) is orthogonal. The SDK semantic cache runs above that layer (ADR D263).
-
-## API reference
+## Read more
 
 <Cards>
-  <Card title="Cache" href="/loopzero/reference/Cache" description="Cache.semantic + .consult + .remember." />
+  <Card title="Cache" href="/loopzero/cache" description="Options, counters and a runnable example." />
 </Cards>

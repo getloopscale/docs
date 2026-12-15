@@ -1,15 +1,12 @@
 'use client';
 
-// `loopzero-ui` is a client-only ESM package that calls `React.createContext`
-// at module top. The single `<LoopZeroUIProviderIsland>` lifted into
-// `app/loopscaleui/layout.tsx` shields SSR — every `<ComponentPreview>` on the
-// page now relies on the shared provider above it. This component itself
-// stays purely presentational (Tabs + footer chrome), which trims the
-// hydration cost: previously every preview mounted its own provider,
-// blowing Lighthouse TBT on pages with multiple preview blocks.
+// `loopzero-ui` calls `React.createContext` at module top, so it only loads in the browser.
+// The provider wraps the preview and nothing else: the page text around it has to stay in the
+// static HTML, which is what search engines and AI crawlers read.
 import { DynamicCodeBlock } from 'fumadocs-ui/components/dynamic-codeblock';
 import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 import type { ReactNode } from 'react';
+import { LoopZeroUIProviderIsland } from './loopscaleui-provider-island';
 import { PreviewErrorBoundary } from './preview-error-boundary';
 import {
   generatePreviewCode,
@@ -32,10 +29,8 @@ import {
  *   </ComponentPreview>
  *
  * Props:
- *   - children: the rendered preview (live React). Must be wrapped in
- *     a LoopZeroUIProvider somewhere up the tree — this is guaranteed by
- *     `app/loopscaleui/layout.tsx` mounting `<LoopZeroUIProviderIsland>` once
- *     per page.
+ *   - children: the rendered preview (live React). Rendered inside
+ *     `<LoopZeroUIProviderIsland>`, which this component mounts.
  *   - name: registry item name (used for the install command + URL)
  *   - code: source string shown in the Code tab. Kept as a prop instead
  *     of read from children at build time because Fumadocs MDX runs in
@@ -78,7 +73,7 @@ export function ComponentPreview({
            * One broken preview must NOT take down the rest of the page. */}
           <PreviewErrorBoundary name={name}>
             <div className="flex min-h-[180px] items-center justify-center bg-fd-background p-8">
-              {children}
+              <LoopZeroUIProviderIsland>{children}</LoopZeroUIProviderIsland>
             </div>
           </PreviewErrorBoundary>
         </Tab>

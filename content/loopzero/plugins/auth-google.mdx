@@ -14,13 +14,13 @@ primitives — with zero runtime dependencies and a roughly 5 KB ESM bundle.
 pnpm add loopzero-auth-google loopzero-sdk loopzero
 ```
 
-Peer dependencies: `loopzero-sdk >= 2.18.0`, `loopzero >= 0.2.4`.
+Peer dependencies: `loopzero-sdk >= 0.1.0` and `loopzero >= 0.1.0`.
 
 ## Usage
 
 ```ts title="server/auth/index.ts"
 import { Auth } from 'loopzero-sdk/server/auth'
-import { google } from 'loopzero-auth-google'
+import { google, type GoogleProfile } from 'loopzero-auth-google'
 import { sessionManager } from './session.js'
 
 export const auth = Auth.create({
@@ -33,34 +33,69 @@ export const auth = Auth.create({
     }),
   ],
   onSignIn: async ({ profile }) => {
-    // profile is GoogleProfile { sub, email, email_verified, name?, picture?, locale? }
-    return { userId: profile.sub, email: profile.email }
+    // onSignIn is generic over the profile, so name the provider's type here.
+    const { sub, email } = profile as GoogleProfile
+    return { userId: sub, email }
   },
 })
 ```
 
-Wire the start and callback routes with `defineRoute`:
+### Use it in LoopZero routes
 
-```ts title="server/routes/api/auth/google/start.ts"
-import { defineRoute } from 'loopzero/server'
-import { auth } from '../../../auth/index.js'
+`Auth.create` works with Node's `IncomingMessage` and `ServerResponse`, so it fits a Node
+HTTP server. A LoopZero route receives a Web `Request`. There, call the provider directly
+and keep the session with `createSessionManagerWeb`:
 
-export const GET = defineRoute({
-  handler: async ({ req }) => auth.startSignIn('google', req),
-})
+```ts title="server/routes/auth/google/start.ts"
+import { generateOAuthState, generatePkceChallenge } from 'loopzero/server/auth'
+import { route } from 'loopzero/server/define'
+import { provider, transactions } from '../../../auth/google.js'
+
+export const GET = route()
+  .policy('public') // the visitor has no session yet
+  .handler(async () => {
+    const pkce = await generatePkceChallenge()
+    const tx = {
+      state: generateOAuthState(),
+      pkceVerifier: pkce.codeVerifier,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 600_000,
+    }
+    const headers = new Headers()
+    await transactions.createSession(headers, tx)
+    headers.set('location', (await provider.createAuthorizationURL(tx)).href)
+    return new Response(null, { status: 302, headers })
+  })
+  .build()
 ```
 
-```ts title="server/routes/api/auth/google/callback.ts"
-import { defineRoute } from 'loopzero/server'
-import { auth } from '../../../auth/index.js'
+```ts title="server/routes/auth/google/callback.ts"
+import { route } from 'loopzero/server/define'
+import { provider, sessions, transactions } from '../../../auth/google.js'
 
-export const GET = defineRoute({
-  handler: async ({ req, res }) => {
-    const { returnTo } = await auth.finishSignIn('google', req, res)
-    return Response.redirect(returnTo ?? '/', 302)
-  },
-})
+export const GET = route()
+  .policy('public')
+  .handler(async ({ request }) => {
+    const tx = await transactions.getSession(request)
+    if (!tx) return new Response('sign-in expired', { status: 400 })
+
+    const { profile } = await provider.handleCallback(request, tx)
+    const headers = new Headers({ location: '/' })
+    await sessions.createSession(headers, { userId: profile.sub, email: profile.email })
+    return new Response(null, { status: 302, headers })
+  })
+  .build()
 ```
+
+`provider` is your `google()` instance. `sessions` and `transactions` are two
+`createSessionManagerWeb(...)` cookies: the user's session, and the OAuth state that has to
+survive the redirect. [Getting started](/loopzero/plugins/getting-started) shows the file
+that creates them. `handleCallback` rejects a callback whose `state` does not match.
+
+<Callout type="warn">
+  In production, `Auth.create` needs `LOOPZERO_OAUTH_TX_SECRET` set to at least 32 random
+  characters. It encrypts the transaction cookie, and the SDK refuses to run without it.
+</Callout>
 
 Create an OAuth 2.0 Client ID (type **Web application**) in the Google Cloud Console,
 add your callback URI, and set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in `.env`.
