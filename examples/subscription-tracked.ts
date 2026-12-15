@@ -1,0 +1,10 @@
+import { tracked, isTrackedEnvelope } from "loopzero-sdk/subscription";
+
+// A server handler yields `tracked(id, payload)` so each event carries a resume token.
+const event = tracked("evt-42", { message: "hello" });
+console.log("envelope:   ", JSON.stringify(event));       // [id, payload]
+console.log("id:         ", event[0]);
+console.log("payload:    ", JSON.stringify(event[1]));
+
+console.log("isTracked(envelope):", isTrackedEnvelope(event));
+console.log("isTracked(plain):   ", isTrackedEnvelope({ message: "hi" }));

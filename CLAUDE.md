@@ -59,6 +59,7 @@ app/
   (home)/                      landing page
   <product>/[[...slug]]/       one catch-all per product
 components/                    MDX components, live previews
+examples/                      runnable examples, one .ts file each
 content/<product>/             pages (.mdx) and sidebars (meta.json)
 lib/shared.ts                  product list and site constants
 lib/source.ts                  one loader() per product
@@ -93,6 +94,10 @@ The cookbook in `content/loopzero/guides/` is now edited by hand. Do not regener
 3. A live preview goes inside `<ComponentPreview>`. It loads in the browser only; the text around it
    is in the static HTML.
 4. Type check every code sample against the published package before you add it.
+5. A runnable example is one file, `examples/<name>.ts`. The page shows it with
+   `<include cwd lang="ts" meta='title="run.ts"'>examples/<name>.ts</include>` and opens it with
+   `<RunInSandbox example="<name>" />`. `pnpm types:check` compiles it against the installed
+   `loopzero-sdk`. `pnpm capture:outputs <name>` records the output that the Run button replays.
 
 ---
 

@@ -62,6 +62,16 @@ const STANDALONE_JSX = /^\s*<\/?[A-Z][\w.]*(\s[^>]*)?\/?>\s*$/;
 const IMPORT_LINE = /^\s*import\s.+from\s+['"].+['"];?\s*$/;
 const EXPORT_LINE = /^\s*export\s+(const|default|function)\s/;
 
+const CODE_INCLUDE = /^<include cwd lang="(\w+)"[^>]*>([^<]+)<\/include>$/gm;
+
+/** Replace `<include>` tags with the code file they point at, as a fence. */
+function inlineCodeIncludes(body: string): string {
+  return body.replace(CODE_INCLUDE, (_tag, lang: string, file: string) => {
+    const code = fs.readFileSync(path.join(ROOT, file.trim()), "utf-8").trimEnd();
+    return `\`\`\`${lang}\n${code}\n\`\`\``;
+  });
+}
+
 /** Strip MDX machinery while preserving code fences verbatim. */
 function mdxToText(body: string): string {
   const lines = body.split("\n");
@@ -110,7 +120,7 @@ let skipped = 0;
 for (const file of files) {
   const raw = fs.readFileSync(file, "utf-8");
   const { fm, body } = splitFrontmatter(raw);
-  const text = mdxToText(body);
+  const text = mdxToText(inlineCodeIncludes(body));
   if (text.length === 0) {
     skipped += 1;
     continue;
