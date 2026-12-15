@@ -1,20 +1,28 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
-const agent = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: "./.memory" },   // where the memory store lives
-  memory: { enabled: true },
-  systemPrompt: "You are concise. Recall from memory when asked.",
-});
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the memory store lives under cwd
 
-// Turn 1 — tell the agent a fact.
-const t1 = await (await agent.send("Remember this fact: my project's deploy command is 'make ship'.")).wait();
-console.log("Turn 1:", t1.status);
+const createAgent = () =>
+  Agent.create({
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd },
+    memory: { enabled: true },
+    systemPrompt: "You are concise. Recall from memory when asked.",
+  });
 
-// Turn 2 — a fresh question; memory recalls the fact.
-const t2 = await (await agent.send("What is my project's deploy command? Answer with just the command.")).wait();
-console.log("Turn 2:", t2.status);
+// Agent 1: "Remember: <fact>" is the form that stores a fact.
+const first = await createAgent();
+const t1 = await (await first.send("Remember: my project's deploy command is 'make ship'.")).wait();
+console.log("Agent 1:", t1.status);
+await first.dispose();
+
+// Agent 2: a new agent with an empty conversation finds the fact in the store.
+const second = await createAgent();
+const t2 = await (await second.send("What is my project's deploy command? Answer with just the command.")).wait();
+console.log("Agent 2:", t2.status);
 console.log("Recalled:", t2.result);
-
-await agent.dispose();
+await second.dispose();

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Runs examples/<slug>.ts against the installed loopzero-sdk and records the output that the docs
-// "Run" button replays (components/example-outputs/<slug>.json).
+// "Run" button replays and its page shows (components/example-outputs/<slug>.txt).
 //
 //   node scripts/capture-example-outputs.mjs               # every example
 //   node scripts/capture-example-outputs.mjs quickstart    # only the named ones
 //
 // Examples that call a model need OPENROUTER_API_KEY. An example that fails keeps its old record
-// and makes the command exit 1.
+// and makes the command exit 1. SDK warnings are printed, because an example can exit 0 without
+// doing what its page says.
 
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
@@ -36,7 +37,8 @@ function runExample(slug) {
       if (code !== 0) return reject(new Error(err.trim() || `exit ${code ?? signal}`));
       const lines = out.trimEnd().split("\n").filter((line) => !line.startsWith("[loopzero-sdk]"));
       if (lines.join("").trim() === "") return reject(new Error("the example printed nothing"));
-      resolve(lines);
+      const warnings = err.split("\n").filter((line) => line.startsWith("[loopzero-sdk]"));
+      resolve({ lines, warnings });
     });
   });
 }
@@ -47,15 +49,14 @@ const slugs = requested.length
   : readdirSync(join(ROOT, "examples"))
       .filter((file) => file.endsWith(".ts"))
       .map((file) => file.slice(0, -".ts".length));
-const capturedAt = new Date().toISOString().slice(0, 10);
 mkdirSync(OUT_DIR, { recursive: true });
 
 for (const slug of slugs) {
   try {
-    const lines = await runExample(slug);
-    const record = JSON.stringify({ slug, capturedAt, lines }, null, 2);
-    writeFileSync(join(OUT_DIR, `${slug}.json`), `${record}\n`);
+    const { lines, warnings } = await runExample(slug);
+    writeFileSync(join(OUT_DIR, `${slug}.txt`), `${lines.join("\n")}\n`);
     console.log(`ok      ${slug} (${lines.length} lines)`);
+    for (const warning of warnings) console.warn(`        ${warning}`);
   } catch (error) {
     console.error(`FAILED  ${slug}: ${error.message.slice(0, 300)}`);
     process.exitCode = 1;

@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 
 /**
  * Primary "Run" affordance. By default it REPLAYS the real output captured at
- * build/CI time (components/example-outputs/<slug>.json) with a live-typing
+ * build/CI time (components/example-outputs/<slug>.txt) with a live-typing
  * cadence — real output, zero runtime backend, no visitor key. If a hosted
  * runner is configured via NEXT_PUBLIC_RUN_ENDPOINT, it streams a fresh LIVE run
  * over SSE instead (opt-in). Editing + running with your own key is the separate
