@@ -5,14 +5,19 @@ import { RunInSandboxButton } from "./run-in-sandbox-button";
 import { RunLive } from "./run-live";
 
 /**
- * Server component (runs at build time / static export). Reads the verbatim
- * example source from `components/sandbox-examples/<example>.txt` and seeds a
- * standalone StackBlitz project that installs the PUBLISHED `loopzero-sdk` from
- * npm — validated to boot inside a WebContainer (7 deps, ~17s install).
+ * Server component (runs at build time). `examples/<example>.ts` is the only copy of an example:
+ * `tsc` checks it against the installed `loopzero-sdk`, the page includes it as its code block, and
+ * this component opens the same file in StackBlitz with the same SDK version.
  *
- * `zod` is required even for examples that don't use it directly: the published
- * SDK bundle imports it as an (optional) peer dependency.
+ * `zod` is required even for examples that do not import it: the published SDK bundle imports it
+ * as a peer dependency.
  */
+
+const SDK_VERSION = (
+  JSON.parse(
+    readFileSync(join(process.cwd(), "node_modules", "loopzero-sdk", "package.json"), "utf8"),
+  ) as { version: string }
+).version;
 
 const SANDBOX_ENV = [
   "# 1. Paste your OpenRouter API key below (https://openrouter.ai/keys).",
@@ -29,7 +34,7 @@ function sandboxPackageJson(example: string): string {
       private: true,
       type: "module",
       scripts: { start: "tsx --env-file=.env index.ts" },
-      dependencies: { "loopzero-sdk": "^3.0.0", zod: "^4.0.0" },
+      dependencies: { "loopzero-sdk": SDK_VERSION, zod: "^4.0.0" },
       devDependencies: { tsx: "^4.19.0" },
     },
     null,
@@ -38,7 +43,7 @@ function sandboxPackageJson(example: string): string {
 }
 
 export interface RunInSandboxProps {
-  /** Basename of a file under `components/sandbox-examples/` (without `.txt`). */
+  /** Basename of a file under `examples/` (without `.ts`). */
   example: string;
   title?: string;
   description?: string;
@@ -58,10 +63,7 @@ function bakedOutput(example: string): string[] {
 }
 
 export function RunInSandbox({ example, title, description }: RunInSandboxProps) {
-  const code = readFileSync(
-    join(process.cwd(), "components", "sandbox-examples", `${example}.txt`),
-    "utf8",
-  );
+  const code = readFileSync(join(process.cwd(), "examples", `${example}.ts`), "utf8");
 
   const files: Record<string, string> = {
     "index.ts": code,
@@ -82,8 +84,9 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
         <div className="min-w-0 flex-1">
           <p className="m-0 text-sm font-semibold text-fd-foreground">Try it live</p>
           <p className="m-0 mt-0.5 text-sm text-fd-muted-foreground">
-            Replays the real, captured output right here — no setup, no key. Want to edit it and
-            run it live with your own key?{" "}
+            {bakedLines.length > 0
+              ? "Run replays the recorded output here, with no setup and no key. To edit the code and run it with your own key: "
+              : "Edit the code and run it with your own key: "}
             <span className="whitespace-nowrap">
               <RunInSandboxButton
                 title={title ?? `LoopZero SDK — ${example}`}
@@ -96,7 +99,7 @@ export function RunInSandbox({ example, title, description }: RunInSandboxProps)
           </p>
         </div>
       </div>
-      <RunLive example={example} bakedLines={bakedLines} />
+      {bakedLines.length > 0 && <RunLive example={example} bakedLines={bakedLines} />}
     </div>
   );
 }
