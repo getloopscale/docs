@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Changed
+
+- Each runnable example is now one file under `examples/`. The page, the Run button and StackBlitz all read that file, and `pnpm types:check` compiles it against the installed `loopzero-sdk`.
+
+### Fixed
+
+- "Edit & run in StackBlitz" installs the `loopzero-sdk` version the docs are checked against. It asked for `^3.0.0`, which is not on npm.
+- The Run button no longer appears on an example that has no recorded output.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
