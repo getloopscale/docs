@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Added
 
 - **Connect an AI agent (2026-12-09)**: new `/paas` page for the platform MCP server. How to add it to Claude Code, claude.ai and other MCP clients, the browser sign-in with the team choice, the three scopes, the tools by area, the limits of one call, and how to revoke a client under Settings, Connected apps. It points at the staging server, the only one running.
