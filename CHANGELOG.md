@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-15
+
 ### Changed
 
 - Each runnable example is now one file under `examples/`. The page, the Run button and StackBlitz all read that file, and `pnpm types:check` compiles it against the installed `loopzero-sdk`.
