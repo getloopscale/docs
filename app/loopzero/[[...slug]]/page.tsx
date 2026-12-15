@@ -1,13 +1,6 @@
 import { notFound } from 'next/navigation';
 import type { Metadata } from 'next';
-import {
-  DocsBody,
-  DocsDescription,
-  DocsPage,
-  DocsTitle,
-} from 'fumadocs-ui/layouts/docs/page';
-import { createRelativeLink } from 'fumadocs-ui/mdx';
-import { getMDXComponents } from '@/components/mdx';
+import { DocPage } from '@/components/doc-page';
 import { loopzero } from '@/lib/source';
 
 export default async function Page(props: PageProps<'/loopzero/[[...slug]]'>) {
@@ -15,23 +8,7 @@ export default async function Page(props: PageProps<'/loopzero/[[...slug]]'>) {
   const page = loopzero.getPage(params.slug);
   if (!page) notFound();
 
-  const MDX = page.data.body;
-
-  return (
-    <DocsPage toc={page.data.toc} full={page.data.full}>
-      <DocsTitle>{page.data.title}</DocsTitle>
-      <DocsDescription className="mb-0">
-        {page.data.description}
-      </DocsDescription>
-      <DocsBody>
-        <MDX
-          components={getMDXComponents({
-            a: createRelativeLink(loopzero, page),
-          })}
-        />
-      </DocsBody>
-    </DocsPage>
-  );
+  return <DocPage page={page} source={loopzero} />;
 }
 
 export async function generateStaticParams() {

@@ -1,113 +1,100 @@
 ---
 title: Workflows
-description: Declarative multi-step pipelines — Workflow.create with 7 control-flow primitives.
+description: Multi-step pipelines built with Workflow.create, from sequential steps to suspend and resume.
 ---
 
 import { Cards, Card } from 'fumadocs-ui/components/card';
 
-> **Canonical contract:** [`packages/sdk/docs.md`](https://github.com/getloopscale/loopzero-sdk/blob/main/packages/sdk/docs.md) — "Workflows (v1.17+)".
+`Workflow` describes a pipeline as a list of steps. Use it when a chain of `agent.send`
+calls gets hard to follow.
 
-`Workflow` is a declarative DSL for multi-step pipelines. Inspired by Mastra + Temporal. Use when imperative `agent.send` loops get awkward.
-
-## Build + run
+## Build and run
 
 ```ts
-import { Workflow, Agent } from "loopzero-sdk";
+import { fn, Workflow } from "loopzero-sdk";
 
-const triage = Workflow
-  .create({ name: "support-triage" })
-  .then("fetch", async (input: { ticketId: string }) => {
-    return { text: await db.getTicket(input.ticketId) };
-  })
-  .branch("route", [
-    [(s) => s.text.includes("refund"), {
-      step: { kind: "fn", id: "refund-flow", fn: async (s) => ({ result: "refund handled" }) },
-    }],
-    [(s) => s.text.includes("bug"), {
-      step: { kind: "fn", id: "bug-flow", fn: async (s) => ({ result: "bug logged" }) },
-    }],
-  ])
+const triage = Workflow.create<{ text: string }>({ name: "support-triage" })
+  .then(fn("clean", (input: { text: string }) => input.text.trim().toLowerCase()))
+  .branch(
+    [
+      [(text) => String(text).includes("refund"), [fn("refund", () => "refund handled")]],
+      [(text) => String(text).includes("bug"), [fn("bug", () => "bug logged")]],
+    ],
+    { id: "route", fallback: [fn("other", () => "sent to a person")] },
+  )
   .commit();
 
-const result = await Workflow.run(triage, { ticketId: "T-1234" });
-console.log(result.output);
+const run = await triage.run({ text: "I want a refund" });
+console.log(run.status, run.output); // "completed" "refund handled"
 ```
 
-## 7 primitives
+`fn(id, handler)` is a plain function step. `agentStep(id, agent, prompt)` sends a prompt to
+an agent.
 
-| Primitive | Purpose |
+## Steps
+
+| Step | Purpose |
 |---|---|
-| `.then(id, fn)` | Sequential step |
-| `.parallel([...], { errorPolicy })` | Run N steps concurrently |
-| `.branch(id, [[pred, branch], ...])` | First-match-wins routing |
-| `.foreach(id, items, fn, { concurrency })` | Map over a collection |
-| `.dowhile(id, predicate, body)` | Loop until predicate false |
-| `.sleep(id, ms)` | Wait |
-| `.suspend(payload?)` | Pause; resume via `Workflow.resume(...)` |
+| `.then(step)` | Run a step after the previous one |
+| `.parallel([[...], [...]], { concurrency, errorPolicy })` | Run branches at the same time |
+| `.branch([[test, steps], ...], { fallback })` | Run the first branch whose test passes |
+| `.foreach(stepId, step, { concurrency })` | Run a step for each item another step returned |
+| `.dowhile(step, condition, { maxIterations })` | Repeat a step while the condition holds |
+| `.sleep(ms)` | Wait |
+| `.suspend({ payloadSchema })` | Stop until you resume it |
 
-## Suspend / resume
+## Suspend and resume
 
-For long-running flows (human in the loop, external webhook):
+Suspend a run when it has to wait for a person or for another system:
 
 ```ts
-const wf = Workflow.create({ name: "pr-review" })
-  .then("draft", draftReview)
-  .suspend()                              // ← pause here
-  .then("publish", publishReview)
+const review = Workflow.create<{ title: string }>({ name: "pr-review" })
+  .then(fn("draft", (input: { title: string }) => `Draft: ${input.title}`))
+  .suspend({ id: "approval" })
+  .then(fn("publish", (decision) => ({ published: decision })))
   .commit();
 
-const run = await Workflow.run(wf, input);
-// run.status === "suspended", run.suspendPayload visible
+const pending = await review.run({ title: "Release notes" });
+// pending.status is "suspended"
 
-// Later, after the human reviews:
 const finished = await Workflow.resume({
-  workflowId: run.workflowId,
-  runId: run.runId,
-  resumeInput: { approved: true },
+  runId: pending.id,
+  workflow: review,
+  payload: { approved: true },
 });
 ```
 
-## Retry policies
-
-Per-step Temporal-style retry (ADR D237):
+## Retry a step
 
 ```ts
-.then("flaky", flakyApiCall, {
-  retry: { maxAttempts: 3, backoffMs: 500, coef: 2 },
-})
+const charge = fn("charge", callPaymentApi, {
+  retry: { maxAttempts: 3, initialBackoffMs: 500, backoffCoefficient: 2 },
+});
 ```
 
-## Cancellation
-
-`AbortSignal` is honored at step boundaries (ADR D245). Pass via options:
+## Cancel
 
 ```ts
-const ctrl = new AbortController();
-const run = Workflow.run(wf, input, { signal: ctrl.signal });
-// elsewhere: ctrl.abort();
+const controller = new AbortController();
+const running = triage.run({ text: "..." }, { signal: controller.signal });
+controller.abort();
 ```
 
 ## Persistence
 
-Default: in-memory. Opt-in JSON snapshots:
+A suspended run lives in memory by default. To keep it across restarts, write snapshots to
+disk:
 
 ```ts
-Workflow.run(wf, input, {
+const durable = Workflow.create({
+  name: "pr-review",
   persistence: { backend: "json", dir: ".loopzero/workflows" },
 });
 ```
 
-## Telemetry
-
-OTel spans `workflow.run` + `workflow.step.<id>` via the existing telemetry seam (ADR D241).
-
-## CloudAgent
-
-Workflow steps throw `UnsupportedRunOperationError` on CloudAgent — local-only in v1 (ADR D244).
-
-## API reference
+## Read more
 
 <Cards>
-  <Card title="Workflow" href="/loopzero/reference/Workflow" description="Static façade — create / run / resume." />
-  <Card title="WorkflowBuilder" href="/loopzero/reference/WorkflowBuilder" description="Mutable builder returned by Workflow.create." />
+  <Card title="Workflows" href="/loopzero/workflows" description="Runnable examples and the advanced options." />
+  <Card title="WorkflowBuilder" href="/loopzero/reference/WorkflowBuilder" description="Reference for the builder." />
 </Cards>

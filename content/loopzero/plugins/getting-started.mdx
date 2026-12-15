@@ -1,120 +1,147 @@
 ---
 title: Getting started
-description: The common adoption pattern for LoopZero plugins — install with peers, register in loopscale.config.ts or Auth.create, then wire routes with defineRoute.
+description: How to add a LoopZero plugin. Install it with its peers, register it in loopzero.config.ts or Auth.create, then add the routes it needs.
 ---
 
-Every LoopZero plugin follows the same shape. Install it with its peer dependencies,
-register it once (in `loopscale.config.ts` for capability plugins, or inside `Auth.create`
-for auth providers), and wire any endpoints it exposes with `defineRoute`. Below are
-the two worked examples — a capability plugin and an auth provider.
+Adding a LoopZero plugin takes three steps. Install it with its peer dependencies, register
+it once (in `loopzero.config.ts` for capability plugins, or in `Auth.create` for auth
+providers), then add any route it needs with `route()`. This page shows one example of each.
 
-## Peer-dependency discipline
+## Peer dependencies
 
-Plugins never bundle the framework. `loopzero` and, for most, `loopzero-sdk` are peer
-dependencies you install alongside the plugin so there is exactly one copy in your app.
-Each plugin's own doc lists its full peer set (some add `zod`, `react`, `drizzle-orm`,
-`stripe`, or `resend`); install the ones the feature you use requires.
+Plugins never bundle the framework. You install `loopzero`, and for most plugins
+`loopzero-sdk`, next to the plugin, so your app has one copy of each. Every plugin page
+lists its own peers (some add `zod`, `react`, `drizzle-orm`, `stripe` or `resend`).
 
 ```bash
 pnpm add loopzero loopzero-sdk
 ```
 
-## Capability plugin — register in `loopscale.config.ts`
+## Capability plugin: register in `loopzero.config.ts`
 
-Capability plugins register through the `plugins` array of your LoopZero config. The
-Drizzle DB plugin is a compact example — one `drizzleDb(...)` call:
+Capability plugins go in the `plugins` array of your config. Voice is a short example:
 
 ```bash
-pnpm add loopzero-plugin-db-drizzle loopzero-orm drizzle-orm reflect-metadata
+pnpm add loopzero-plugin-voice
 ```
 
-```ts title="loopscale.config.ts"
-import { drizzleDb } from 'loopzero-plugin-db-drizzle'
-import { defineConfig } from 'loopzero'
+```ts title="loopzero.config.ts"
+import { config } from 'loopzero'
+import voicePlugin from 'loopzero-plugin-voice'
 
-export default defineConfig({
-  plugins: [
-    drizzleDb({
-      driver: 'postgres',
-      url: process.env.DATABASE_URL,
-      schemaPath: './db/schema.ts',
-      migrationsPath: './db/migrations',
-    }),
-  ],
-})
-```
-
-Some capability plugins expose an HTTP surface instead of (or in addition to) a config
-registration. The canvas plugin, for example, is mounted through an agent endpoint and
-an SSE route — see [Canvas](/loopzero/plugins/canvas) for the full wiring. When a plugin
-gives you a handler, expose it with `defineRoute`:
-
-```ts title="server/routes/api/canvas/artifacts.ts"
-import { defineRoute } from 'loopzero/server'
-
-export const GET = defineRoute({
-  handler: async ({ req }) => {
-    // forward the plugin's SSE / list handler here
-    return new Response('…')
-  },
-})
+export default config()
+  .set({
+    plugins: [voicePlugin({ tts: { provider: 'openai', voice: 'alloy' } })],
+  })
+  .build()
 ```
 
 <Callout type="info">
-  Not every plugin auto-registers its routes. Voice, for instance, validates config in
-  `loopscale.config.ts` but you wire each endpoint yourself with `defineRoute` calling
-  `handleSttRequest` / `handleTtsRequest`. Each plugin's doc states whether routes are
-  automatic.
+  A plugin cannot register a route. When one ships a request handler, you expose it from
+  `server/routes/`, and `policy` states who may call it.
 </Callout>
 
-## Auth provider — add to `Auth.create`
+```ts title="server/routes/voice/tts.ts"
+import { route } from 'loopzero/server/define'
+import { handleTtsRequest, resolveVoiceConfig } from 'loopzero-plugin-voice'
+import { z } from 'zod'
 
-Auth providers are factories you pass into the `providers` array of `Auth.create` from
-`loopzero-sdk/server/auth`. GitHub is the canonical example:
+const voice = resolveVoiceConfig({ tts: { provider: 'openai', voice: 'alloy' } })
+
+export const POST = route()
+  .policy('public') // replace with your own access rule
+  .body(z.object({ text: z.string().min(1) }))
+  .handler(({ body }) => handleTtsRequest(body, voice.tts))
+  .build()
+```
+
+This file answers at `POST /api/voice/tts`.
+
+## Auth provider: call it from your routes
+
+Install the provider with its peers:
 
 ```bash
 pnpm add loopzero-auth-github loopzero-sdk loopzero
 ```
 
-```ts title="server/auth/index.ts"
-import { Auth } from 'loopzero-sdk/server/auth'
+Create the provider and a session manager:
+
+```ts title="server/auth/github.ts"
 import { github } from 'loopzero-auth-github'
-import { sessionManager } from './session.js'
+import { createSessionManagerWeb } from 'loopzero/server/auth'
 
-export const auth = Auth.create({
-  session: sessionManager,
-  providers: [
-    github({
-      clientId: process.env.GITHUB_CLIENT_ID!,
-      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
-      redirectUri: 'https://myapp.com/api/auth/github/callback',
-    }),
-  ],
-  onSignIn: async ({ profile }) => {
-    return { userId: String(profile.id), email: profile.email, login: profile.login }
-  },
+export const provider = github({
+  clientId: process.env.GITHUB_CLIENT_ID!,
+  clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+  redirectUri: 'https://myapp.com/api/auth/github/callback',
 })
+
+export const sessions = createSessionManagerWeb<{ userId: string; email?: string | null }>({
+  secret: process.env.SESSION_SECRET!,
+})
+
+// Carries the OAuth state from the start route to the callback.
+export const transactions = createSessionManagerWeb<{
+  state: string
+  createdAt: number
+  expiresAt: number
+}>({ secret: process.env.SESSION_SECRET!, cookieName: 'oauth_tx' })
 ```
 
-The orchestrator drives a `start` and a `callback` route per provider — wire them with
-`defineRoute`:
+Then add the two routes. The first sends the visitor to GitHub:
 
-```ts title="server/routes/api/auth/github/callback.ts"
-import { defineRoute } from 'loopzero/server'
-import { auth } from '../../../auth/index.js'
+```ts title="server/routes/auth/github/start.ts"
+import { generateOAuthState } from 'loopzero/server/auth'
+import { route } from 'loopzero/server/define'
+import { provider, transactions } from '../../../auth/github.js'
 
-export const GET = defineRoute({
-  handler: async ({ req, res }) => {
-    const { returnTo } = await auth.finishSignIn('github', req, res)
-    return Response.redirect(returnTo ?? '/', 302)
-  },
-})
+export const GET = route()
+  .policy('public') // the visitor has no session yet
+  .handler(async () => {
+    const tx = {
+      state: generateOAuthState(),
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 600_000,
+    }
+    const headers = new Headers()
+    await transactions.createSession(headers, tx)
+    headers.set('location', (await provider.createAuthorizationURL(tx)).href)
+    return new Response(null, { status: 302, headers })
+  })
+  .build()
 ```
+
+The second receives the callback and creates the session:
+
+```ts title="server/routes/auth/github/callback.ts"
+import { route } from 'loopzero/server/define'
+import { provider, sessions, transactions } from '../../../auth/github.js'
+
+export const GET = route()
+  .policy('public')
+  .handler(async ({ request }) => {
+    const tx = await transactions.getSession(request)
+    if (!tx) return new Response('sign-in expired', { status: 400 })
+
+    const { profile } = await provider.handleCallback(request, tx)
+    const headers = new Headers({ location: '/' })
+    await sessions.createSession(headers, {
+      userId: String(profile.id),
+      email: profile.email,
+    })
+    return new Response(null, { status: 302, headers })
+  })
+  .build()
+```
+
+On a plain Node HTTP server you can pass the same provider to
+[`Auth.create`](/loopzero/server/auth), which runs both steps for you.
 
 ## Next
 
 <Cards>
-  <Card href="/loopzero/plugins/auth-github" title="GitHub auth" description="OAuth 2.0 provider with GitHub Enterprise Server override." />
-  <Card href="/loopzero/plugins/canvas" title="Canvas" description="Stream agent artifacts into an auto-opening side panel." />
-  <Card href="/loopzero/plugins/db-drizzle" title="DB (Drizzle)" description="One-call Drizzle + loopzero-orm wiring with a CLI and studio." />
+  <Card href="/loopzero/plugins/auth-github" title="GitHub auth" description="OAuth 2.0 provider, with support for GitHub Enterprise Server." />
+  <Card href="/loopzero/plugins/canvas" title="Canvas" description="Show agent artifacts in a side panel." />
+  <Card href="/loopzero/plugins/payments" title="Payments" description="Stripe and AbacatePay behind one contract." />
 </Cards>

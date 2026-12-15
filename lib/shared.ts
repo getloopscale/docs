@@ -2,11 +2,7 @@ export { twMerge as cn } from 'tailwind-merge';
 
 export const appName = 'LoopScale Docs';
 
-export const gitConfig = {
-  user: 'LoopScale',
-  repo: 'loopscale-opendocs',
-  branch: 'main',
-};
+export const githubUrl = 'https://github.com/getloopscale';
 
 export type ProductTier = 'apex' | 'funnel' | 'community';
 
@@ -19,7 +15,6 @@ export interface Product {
 }
 
 export const products: Product[] = [
-  // SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
   {
     slug: 'loopzero',
     name: 'LoopZero',
@@ -30,16 +25,9 @@ export const products: Product[] = [
   {
     slug: 'paas',
     name: 'LoopScaleCloud',
-    tagline: 'The managed runtime — from your project to a live URL in minutes.',
+    tagline: 'The managed runtime for agents and apps. Accounts open in waves from January 5, 2027.',
     tier: 'apex',
     contentDir: 'content/paas',
-  },
-  {
-    slug: 'loopscale-knowledge',
-    name: 'LoopScale Knowledge',
-    tagline: 'RAG with citations — drop documents in, get cited answers out.',
-    tier: 'community',
-    contentDir: 'content/loopscale-knowledge',
   },
   {
     slug: 'loopscale-prompts',
@@ -61,19 +49,5 @@ export const products: Product[] = [
     tagline: 'Composable inline guardrails — mask credentials, redact PII, block.',
     tier: 'community',
     contentDir: 'content/loopscale-guardrails',
-  },
-  {
-    slug: 'loopscale-traces',
-    name: 'LoopScale Traces',
-    tagline: 'OpenTelemetry-native trace explorer for AI agents.',
-    tier: 'community',
-    contentDir: 'content/loopscale-traces',
-  },
-  {
-    slug: 'loopdb',
-    name: 'LoopDB',
-    tagline: 'AI + vector search as SQL, inside Postgres.',
-    tier: 'apex',
-    contentDir: 'content/loopdb',
   },
 ];

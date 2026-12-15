@@ -10,9 +10,6 @@ const docsOptions = {
 
 const metaOptions = { schema: metaSchema };
 
-// SR4 narrative pivot 2026-06-05: LoopCode + LoopStacks removed from ecosystem scope.
-// Content archived to archive/content/{loopcode,loopscalecreate}/ (preserved but not scanned).
-
 export const loopzero = defineDocs({
   dir: 'content/loopzero',
   docs: docsOptions,
@@ -26,13 +23,7 @@ export const paas = defineDocs({
   meta: metaOptions,
 });
 
-// Ecosystem primitives + database (added 2026-07-05).
-export const loopScaleKnowledge = defineDocs({
-  dir: 'content/loopscale-knowledge',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
+// Ecosystem primitives.
 export const loopScalePrompts = defineDocs({
   dir: 'content/loopscale-prompts',
   docs: docsOptions,
@@ -47,18 +38,6 @@ export const loopScaleMemory = defineDocs({
 
 export const loopScaleGuardrails = defineDocs({
   dir: 'content/loopscale-guardrails',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
-export const loopScaleTraces = defineDocs({
-  dir: 'content/loopscale-traces',
-  docs: docsOptions,
-  meta: metaOptions,
-});
-
-export const loopdb = defineDocs({
-  dir: 'content/loopdb',
   docs: docsOptions,
   meta: metaOptions,
 });

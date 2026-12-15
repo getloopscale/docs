@@ -6,7 +6,7 @@
  * Three color pickers (primary / accent / background) feed `defineTheme`
  * from `loopzero-ui`. A nested `<ThemeProvider>` re-renders the preview
  * area with the generated theme while the outer site theme keeps its
- * own `data-theme="violet-forge"`.
+ * own `data-theme="loopscale"`.
  *
  * The snippet below the pickers is what the consumer can copy into their
  * own codebase. It uses `hex()` so the output reads exactly like the docs.

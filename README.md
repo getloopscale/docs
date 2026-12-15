@@ -44,7 +44,6 @@ Open [http://localhost:3000](http://localhost:3000).
 | `pnpm types:check` | Run `fumadocs-mdx`, generate Next types, then `tsc --noEmit` |
 | `pnpm clean` | Remove `.next/`, `.source/`, and `out/` |
 | `pnpm pages:build` | Static export build (`out/`) + `.nojekyll` marker |
-| `pnpm pages:deploy` | Upload `out/` to Cloudflare Pages (`loopscale-opendocs` project) |
 | `pnpm pages:dev` | Preview the export locally at `http://127.0.0.1:8788` |
 
 ## Adding Content
@@ -69,14 +68,9 @@ Live on **Cloudflare Pages** as a fully static export (`output: 'export'`).
 | Pages project alias | https://loopscale-opendocs.pages.dev |
 | Per-deploy preview | `https://<hash>.loopscale-opendocs.pages.dev` |
 
-### Redeploy
+### Publish
 
-```bash
-PATH="$HOME/.nvm/versions/node/v22.22.2/bin:$PATH" pnpm run pages:build
-PATH="$HOME/.nvm/versions/node/v22.22.2/bin:$PATH" pnpm run pages:deploy
-```
-
-The `.env` already carries `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, so no manual export is required.
+Merging into `main` publishes the site: `.github/workflows/deploy.yml` checks the types, builds and uploads `out/`. Pull requests run the same build without publishing. The workflow needs the secret `CLOUDFLARE_API_TOKEN` (Pages edit) and the variable `CLOUDFLARE_ACCOUNT_ID`.
 
 When the site needs server-side features (dynamic search, OG generation, ISR), the path is [OpenNext for Cloudflare](https://opennext.js.org/cloudflare) — the codebase is compatible (no `runtime: 'edge'`, Shiki JavaScript regex engine).
 

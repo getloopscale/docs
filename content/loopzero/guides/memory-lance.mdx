@@ -1,344 +1,78 @@
 ---
-title: memory-lance
-description: "> Ships with `loopzero-sdk@1.4.0` (lancedb-backend-ship-v1-1 plan). Closes"
+title: LanceDB memory
+description: Move an agent's SQLite memory index to LanceDB and search it from there.
 ---
 
-# memory-lance
+# LanceDB memory
 
-> Ships with `loopzero-sdk@1.4.0` (lancedb-backend-ship-v1-1 plan). Closes
-> ADR D12 ("LanceDB deferred to v1.1") via fulfillment of D43.
+By default the built-in memory keeps its search index in SQLite. LanceDB is an alternative
+for large indexes. You fill it by copying an existing SQLite index, then point the agent at it.
 
-## What this shows
+<Callout type="warn">
+  The SDK does not write new facts to a LanceDB index. It only searches it. Run the migration
+  again when you need newer facts, or stay on SQLite if the agent learns all the time.
+</Callout>
 
-How to opt into the **Lance backend** for `Memory.create` instead of the
-default SQLite-vec. Lance scales to >100k embeddings with HNSW-grade
-vector search — relevant when SQLite-vec p95 latency starts hurting
-(typically above ~10k facts).
-
-Two modes:
-
-1. **Dry-run (default)** — `pnpm run`: prints what the real path would
-   do, exits 0. No LLM call, no Lance install required. Honored by ADR
-   D50 — example must work even without the optional dep.
-2. **Real** — `LANCE_REAL=1 pnpm run` (with `OPENROUTER_API_KEY` set
-   and `@lancedb/lancedb` peer dep installed): seeds 3 facts with real
-   OpenRouter embeddings, runs semantic recall, asserts a non-empty hit.
-
-## Setup (real mode)
+## Install
 
 ```bash
-# 1. Install the peer deps (NOT bundled in loopzero-sdk — opt-in).
-pnpm add @lancedb/lancedb apache-arrow@^18.1.0
-
-# 2. Get a free OpenRouter key at https://openrouter.ai/keys and copy
-#    .env.example to .env. Fill OPENROUTER_API_KEY and LANCE_REAL=1.
-cp .env.example .env
-# Edit .env
-
-# 3. Run.
-pnpm run
+pnpm add loopzero-sdk @lancedb/lancedb "apache-arrow@^18.1.0"
 ```
 
-Expected output:
-
-```
-=== loopzero-sdk Lance backend example — REAL MODE ===
-[1/4] Opening Lance index with real embedder...
-[2/4] Seeding 3 synthetic facts...
-[3/4] Recalling via semantic search...
-      Got 3 hits. Top match:
-        score=0.6XX
-        snippet="LanceDB is a columnar vector database..."
-[4/4] Closing index...
-=== SUCCESS — Lance E2E validated with real LLM + real Lance. ===
-```
-
-## Gotchas
-
-### Native binding prebuilds (ADR D43 consequences)
-
-`@lancedb/lancedb` ships prebuilt binaries for:
-- `linux-x64-gnu`
-- `darwin-arm64`
-- `darwin-x64`
-- `win32-x64-msvc`
-
-**Not covered:** Alpine/musl Linux, ARM-Linux. On those platforms the
-peer install attempts a source build via `node-gyp` and fails without
-toolchain. **Workaround:** stay on SQLite default (omit `backend: "lance"`).
-
-### Bundler externalization (consumers of SDK)
-
-If your consumer app bundles `loopzero-sdk` (Next.js, Vite, webpack,
-rollup), you MUST externalize `@lancedb/lancedb`:
-
-- **Next.js:**
-  ```js
-  // next.config.js
-  experimental: { serverComponentsExternalPackages: ["@lancedb/lancedb"] }
-  ```
-- **Vite:**
-  ```js
-  // vite.config.js
-  optimizeDeps: { exclude: ["@lancedb/lancedb"] },
-  ssr: { external: ["@lancedb/lancedb"] }
-  ```
-- **webpack/rollup:** add to `externals` array.
-
-Without this, the bundler tries to process the `.node` binding and
-crashes at build time.
-
-### apache-arrow peer pin
-
-`@lancedb/lancedb@0.30.0` requires `apache-arrow >=15.0.0 <=18.1.0`.
-If your app already pins a newer `apache-arrow`, you'll see an
-`unmet peer` warning — downgrade to `^18.1.0` or accept the warning
-(Lance still works at v21 in practice, but it's not officially supported).
-
-## When to use Lance vs SQLite
-
-| Scale | Recommended backend | Why |
-|---|---|---|
-| < 1k facts | SQLite-vec (default) | Zero deps, fast startup |
-| 1k–10k facts | SQLite-vec (default) | Still under p95 threshold |
-| 10k–100k facts | Lance (opt-in) | SQLite-vec p95 > 100ms; Lance HNSW wins |
-| > 100k facts | Lance (recommended) | Columnar storage + vector indices designed for this |
-
-See `.claude/knowledge-base/benchmarks/memory-backends-2026-05-31.md`
-in the SDK repo for the numerical methodology behind these thresholds.
-
-## Migration SQLite → Lance
-
-If you already have an SQLite memory index and want to migrate:
-
-```bash
-# Built-in CLI (shipped with loopzero-sdk).
-npx loopzero-migrate-memory --from sqlite --to lance
-```
-
-See ADR D44 for migration design + `migrate-sqlite-to-lance.ts` for
-implementation. Dry-run is the default — no destructive writes without
-`--confirm`.
+`@lancedb/lancedb` 0.30 has prebuilt binaries for Linux and Windows on x64 and arm64, and for
+macOS on Apple silicon. It has none for macOS on Intel.
 
 ## Code
 
+The agent must have used SQLite memory in this folder before, with the same embedding
+provider. Save this as `run.ts`:
+
 ```ts title="run.ts"
-/**
- * loopzero-sdk — Lance backend memory example.
- *
- * Mode A (default — dry-run, no install required): prints a walkthrough
- * of what the real path WOULD do. Exit 0.
- *
- * Mode B (LANCE_REAL=1 + OPENROUTER_API_KEY): runs the actual flow with
- * `@lancedb/lancedb` peer + real OpenRouter embeddings + real chat
- * completion. Verifies that recall returns at least one seeded fact.
- *
- * Ships with the lancedb-backend-ship-v1-1 plan (close ADR D12).
- * ADR D50 honored: graceful degradation when the peer dep is absent.
- */
+import { Agent, migrateSqliteToLance } from "loopzero-sdk";
 
-import { createRequire } from "node:module";
+const cwd = process.cwd();
 
-const LANCE_REAL = process.env.LANCE_REAL === "1";
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+// Reads the SQLite index and reports what would be copied.
+const plan = await migrateSqliteToLance({ cwd, dryRun: true });
+console.log(`${plan.countSqlite} entries in the SQLite index`);
 
-function dryRun(): void {
-  console.log("=== loopzero-sdk Lance backend example — DRY-RUN MODE ===\n");
-  console.log("This run did NOT touch a real LLM or write to a Lance index.\n");
-  console.log("In real mode (LANCE_REAL=1 + OPENROUTER_API_KEY), the script:");
-  console.log("  1. Confirms `@lancedb/lancedb` peer dep is installed.");
-  console.log("  2. Opens a Lance index in a fresh tmpdir.");
-  console.log("  3. Seeds 3 facts with real OpenRouter embeddings.");
-  console.log("  4. Runs `Memory.recall()` to confirm semantic retrieval.");
-  console.log("  5. Disposes the index cleanly.\n");
-  console.log("To run for real:");
-  console.log("  $ pnpm add @lancedb/lancedb apache-arrow@^18.1.0");
-  console.log("  $ cp .env.example .env  # then fill OPENROUTER_API_KEY");
-  console.log("  $ LANCE_REAL=1 pnpm run\n");
-  console.log("Gotchas (ADR D43 + D50):");
-  console.log("  - @lancedb/lancedb ships prebuilds for linux-x64-gnu,");
-  console.log("    darwin-arm64, darwin-x64, win32-x64-msvc. Alpine/musl/ARM");
-  console.log("    Linux require node-gyp toolchain. SQLite default covers");
-  console.log("    these cases — use `Memory.create()` without `backend: \"lance\"`.");
-  console.log("  - Bundlers (Next.js/Vite/webpack) must externalize the");
-  console.log("    `@lancedb/lancedb` native binding — see SDK CHANGELOG 1.4.0.");
-}
+const result = await migrateSqliteToLance({ cwd });
+if (!result.committed) throw new Error("The migration was not committed");
+console.log(`${result.countLance} entries in ${result.lancePath}`);
 
-function checkPeerInstalled(): boolean {
-  try {
-    const require = createRequire(import.meta.url);
-    require("@lancedb/lancedb");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function realRun(): Promise<void> {
-  if (OPENROUTER_API_KEY === undefined || OPENROUTER_API_KEY === "") {
-    console.error("ERROR: LANCE_REAL=1 requires OPENROUTER_API_KEY in env.");
-    console.error("  Copy .env.example to .env and fill it in.");
-    process.exit(1);
-  }
-  if (!checkPeerInstalled()) {
-    console.error("ERROR: LANCE_REAL=1 requires @lancedb/lancedb peer dep.");
-    console.error("  Install: pnpm add @lancedb/lancedb apache-arrow@^18.1.0");
-    process.exit(1);
-  }
-
-  console.log("=== loopzero-sdk Lance backend example — REAL MODE ===\n");
-  console.log("Peer dep present + OPENROUTER_API_KEY set. Proceeding...\n");
-
-  // Dynamic imports so the dry-run path never executes any of this.
-  const { mkdtempSync, rmSync } = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
-  const { IndexManager } = await import(
-    "loopzero-sdk/internal/memory/index-manager.js" as string
-  ).catch(async () => {
-    // The SDK does not (yet) expose IndexManager as a public sub-export.
-    // For this example we use the public Memory facade if available, OR
-    // demonstrate the dispatch via direct internal import for educational
-    // purposes only (NOT a stable API contract).
-    return await import("../../packages/sdk/src/internal/memory/index-manager.js");
-  });
-  const { MEMORY_EMBEDDING_ADAPTERS } = await import(
-    "../../packages/sdk/src/internal/memory/adapters/catalog.js"
-  );
-
-  const tmp = mkdtempSync(join(tmpdir(), "lance-example-"));
-  console.log(`Lance storage: ${tmp}/.loopzero/memory/lance/\n`);
-
-  try {
-    // For demo purposes we use a deterministic hash-based embedder so the
-    // example runs reliably without depending on a specific embedding
-    // provider's availability (OpenRouter embedding endpoints are gated
-    // by scope; OpenAI requires a separate API key). This proves the
-    // Lance dispatch + roundtrip end-to-end with REAL Lance.
-    //
-    // To use a real embedding provider: replace this with
-    // `MEMORY_EMBEDDING_ADAPTERS.openai.create({ apiKey: process.env.OPENAI_API_KEY })`.
-    void MEMORY_EMBEDDING_ADAPTERS; // catalog browseable for users
-    const { createHash } = await import("node:crypto");
-    const embedding = {
-      id: "demo-mock-embedder",
-      model: "demo",
-      dimension: 64,
-      async embed(texts: ReadonlyArray<string>): Promise<number[][]> {
-        return texts.map((text) => {
-          const hash = createHash("sha256").update(text).digest();
-          const v: number[] = new Array(64);
-          for (let i = 0; i < 64; i++) {
-            const byte = hash[i % hash.length] as number;
-            v[i] = (byte / 127.5) - 1;
-          }
-          const norm = Math.sqrt(v.reduce((s, x) => s + x * x, 0));
-          return v.map((x) => x / (norm || 1));
-        });
-      },
-      stats() {
-        return { cacheHits: 0, cacheMisses: 0, httpCalls: 0, retries: 0 };
-      },
-    };
-
-    console.log("[1/4] Opening Lance index with real embedder...");
-    const index = await IndexManager.open({
-      cwd: tmp,
-      embedding,
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd },
+  memory: {
+    enabled: true,
+    index: {
       backend: "lance",
-    });
-    console.log("      Lance index opened successfully.\n");
-
-    console.log("[2/4] Seeding 3 synthetic facts...");
-    // We use the underlying LanceIndex via the adapter unwrap for direct
-    // addFacts (the MemoryIndex interface does not expose addFact —
-    // Memory facade does, via MEMORY.md markdown writes that get synced).
-    // For this example we want to demonstrate Lance E2E without the
-    // markdown corpus layer.
-    const { LanceMemoryAdapter } = await import(
-      "../../packages/sdk/src/internal/memory/lance-memory-adapter.js"
-    );
-    if (!(index instanceof LanceMemoryAdapter)) {
-      throw new Error("Expected LanceMemoryAdapter — dispatch failed");
-    }
-    const lance = index.unwrap();
-    const now = Date.now();
-    await lance.addFacts([
-      {
-        id: "fact-1",
-        text: "TypeScript was created by Microsoft and released in 2012.",
-        source: "memory",
-        namespace: "default",
-        scope: "user",
-        user_id: "demo",
-        timestamp: now,
-      },
-      {
-        id: "fact-2",
-        text: "LanceDB is a columnar vector database optimized for embeddings.",
-        source: "memory",
-        namespace: "default",
-        scope: "user",
-        user_id: "demo",
-        timestamp: now + 1,
-      },
-      {
-        id: "fact-3",
-        text: "Apache Arrow is the in-memory format used by Lance for fast IO.",
-        source: "memory",
-        namespace: "default",
-        scope: "user",
-        user_id: "demo",
-        timestamp: now + 2,
-      },
-    ]);
-    console.log("      3 facts written with deterministic demo embedder (real Lance).\n");
-
-    console.log("[3/4] Recalling via semantic search...");
-    const hits = await index.search("Which database does Lance use?", {
-      maxResults: 3,
-    });
-    if (hits.length === 0) {
-      throw new Error("Recall returned ZERO hits — semantic search broken");
-    }
-    console.log(`      Got ${hits.length} hits. Top match:`);
-    console.log(`        score=${hits[0]?.score?.toFixed(3)}`);
-    console.log(`        snippet="${hits[0]?.snippet}"\n`);
-
-    console.log("[4/4] Closing index...");
-    await index.close();
-    console.log("      Index closed.\n");
-
-    console.log("=== SUCCESS — Lance E2E validated with real LLM + real Lance. ===");
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
-async function main(): Promise<void> {
-  if (LANCE_REAL) {
-    await realRun();
-  } else {
-    dryRun();
-  }
-}
-
-main().catch((err) => {
-  console.error("FATAL:", err instanceof Error ? err.message : err);
-  process.exit(1);
+      embedding: { provider: "openai", model: "text-embedding-3-small" },
+    },
+  },
 });
 
+const run = await agent.send("Search your memory: what do you know about this project?");
+console.log((await run.wait()).result);
+await agent.dispose();
 ```
-
-## Run
 
 ```bash
-cd examples/memory-lance
-cp .env.example .env  # fill in keys
-pnpm install
-pnpm run run
+export OPENROUTER_API_KEY=sk-or-...
+export OPENAI_API_KEY=sk-...   # embeddings
+npx tsx run.ts
 ```
 
-## Repository
+## If you bundle your server
 
-[examples/memory-lance](https://github.com/getloopscale/loopzero-sdk/tree/main/examples/memory-lance)
+Keep `@lancedb/lancedb` out of the bundle, because it loads a native binary:
+
+- **Next.js:** `serverExternalPackages: ["@lancedb/lancedb"]` in `next.config.js`
+- **Vite:** `ssr: { external: ["@lancedb/lancedb"] }` in `vite.config.js`
+- **webpack and Rollup:** add it to `externals` or `external`
+
+## Read more
+
+- [Memory](/loopzero/concepts/memory)
+- [`migrateSqliteToLance`](/loopzero/reference/migrateSqliteToLance)

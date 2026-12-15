@@ -1,78 +1,71 @@
 ---
 title: Advanced
-description: The full SessionManager API, the SessionSummary shape, capability results, storage adapters, and how it ties to agent persistence.
+description: The native transcript record shape, write/read/compaction semantics, scoped conversation ids, and Claude Code CLI interop.
 ---
 
 # Advanced sessions
 
-Verified against the SDK.
+Verified against the SDK. Conversation persistence is the native Claude Code `.jsonl` transcript —
+the file on disk is the store.
 
-## The API — `Session.create(storage)`
+## The record shape
 
-```ts
-const s = Session.create(storage); // SessionManager over a ConversationStorageAdapter
+Records are a `uuid` / `parentUuid` DAG. Each line is one record with:
 
-await s.listSessions(opts?);                 // → SessionCapabilityResult<readonly SessionSummary[]>
-await s.getSessionMessages(id, { offset?, limit? }); // → readonly StoredMessage[]
-await s.renameSession(id, title);            // → SessionCapabilityResult<void>
-await s.tagSession(id, tag | null);          // → SessionCapabilityResult<void> (null clears)
-```
+- a `type` — `"user"`, `"assistant"`, or `"system"`;
+- an envelope — `sessionId`, `timestamp`, `cwd`, `version`;
+- a `message.content` array of structured blocks — `text`, `thinking`, `tool_use { id, name, input }`,
+  `tool_result { tool_use_id, content, is_error }`.
 
-## `SessionSummary`
+A `system` record with `subtype: "compact_boundary"` is a new root (`parentUuid: null`) carrying
+`compactMetadata`.
 
-Light metadata derived from the transcript — no raw store rows leak out:
+## Write / read / compaction
 
-```ts
-interface SessionSummary {
-  readonly id: string;              // the conversation id (verbatim, incl. any scope prefix)
-  readonly messageCount: number;
-  readonly firstPrompt?: string;    // the opening user message, when present
-  readonly lastModified?: number;   // largest StoredMessage.at seen
-  readonly title?: string;          // host-set via renameSession
-  readonly tag?: string;            // host-set via tagSession
-}
-```
+- **WRITE** — after each send, the whole turn (user text + assistant text/thinking + paired
+  `tool_use` / `tool_result` blocks, taken from `run.conversation()`) is appended as native records
+  under a cross-process file lock. Secrets are redacted before disk.
+- **READ / resume** — hydration parses the lines, builds the uuid index, finds the most-recent leaf
+  (a uuid never used as a `parentUuid`), and walks `parentUuid` back to a root. Tool turns fold into
+  assistant-role context so a resumed agent keeps its tool history.
+- **COMPACTION** — append-only. A `compact_boundary` record is appended; the transcript is never
+  shrunk. A resume after a boundary replays only the post-boundary continuation.
+- A torn last line (a crash mid-write) is skipped on read — the rest of the DAG still reconstructs.
 
-`firstPrompt` is only set when a non-empty first user message exists — an empty prompt never leaks as
-`firstPrompt: ""`.
+## Scoped conversation ids
 
-## `SessionCapabilityResult` — graceful degradation
-
-Management calls return a typed capability result rather than throwing on an incapable adapter:
+A conversation id can be namespaced by scope so app-durable, user-durable, and ephemeral session
+data stay separated:
 
 ```ts
-// listing-incapable / write-only adapters report supported: false
-const res = await s.listSessions();
-if (!res.supported) { /* the backend can't list — degrade the UI */ }
-else { for (const session of res.value) { /* … */ } }
+import { scopedConversationId, sessionScopePrefix } from "loopzero-sdk";
+
+scopedConversationId("user", "abc");  // → "user__abc"  (scope ∈ "app" | "user" | "temp")
+sessionScopePrefix("user");           // → "user__"
 ```
 
-`getSessionMessages` returns the messages directly (reads are the baseline every adapter supports).
+These are pure id helpers (the `__` separator is path-safe). Scope pruning against a storage backend
+is no longer part of the SDK.
 
-## Storage adapters
+## Claude Code CLI interop
 
-| Adapter | Use |
-| --- | --- |
-| `FileSystemConversationStorage({ root: cwd })` | Default — append-only JSONL under `cwd`. |
-| `InMemoryConversationStorage` | Tests / ephemeral runs. |
-| Custom `ConversationStorageAdapter` | A DB, an object store — implement the port. |
-
-Pass one to **both** the agent and the session manager so they share state:
+`local.baseDir` controls the root. The default `~/.loopzero` isolates the SDK's sessions; set
+`~/.claude` to write sessions the Claude Code CLI can `--continue`:
 
 ```ts
-const storage = new FileSystemConversationStorage({ root: cwd });
-const agent = await Agent.create({ /* … */, conversationStorage: storage });
-const sessions = Session.create(storage);
+const agent = await Agent.create({
+  apiKey,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd(), baseDir: "~/.claude" },
+});
+// writes to ~/.claude/projects/<encoded-cwd>/<agentId>.jsonl
 ```
 
-## Ties to agent persistence
-
-- The default (no `conversationStorage`) writes to a `FileSystemConversationStorage` under
-  `<cwd>/.loopzero/agents/<id>/`. Pass your own to relocate or swap the backend.
-- **Resume caveat** — an agent created with a *custom* `conversationStorage` must be resumed with the
-  same storage; resuming without it throws.
-- Session scoping (`user__…` prefixes) is preserved verbatim in `SessionSummary.id`.
+Extended-thinking signatures are written but dropped on read, so functional `--continue` for
+extended thinking is out of scope for now (tracked as issue #122).
 
 ## Reference
 
-- [`Session`](/loopzero/reference/Session) · [`SessionManager`](/loopzero/reference/SessionManager) · [`SessionSummary`](/loopzero/reference/SessionSummary) · [`ConversationStorageAdapter`](/loopzero/reference/ConversationStorageAdapter)
+- [`Agent`](/loopzero/reference/Agent) — `Agent.create` / `Agent.resume`
+- [`LocalOptions`](/loopzero/reference/LocalOptions) — `cwd` and `baseDir`
+- [`scopedConversationId`](/loopzero/reference/scopedConversationId) · [`sessionScopePrefix`](/loopzero/reference/sessionScopePrefix) · [`SessionScope`](/loopzero/reference/SessionScope)

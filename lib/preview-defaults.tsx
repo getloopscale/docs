@@ -568,7 +568,7 @@ export const previewDefaults: Record<string, Record<string, unknown>> = {
   },
   Slide: {
     markdown: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Hello, LoopScale
@@ -581,7 +581,7 @@ Slides rendered with sanitized Markdown.
   },
   SlideDeck: {
     slides: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Welcome
@@ -603,7 +603,7 @@ Use ← / → / Space, or click the thumbnails.
   },
   SlideShikiDemo: {
     markdown: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Shiki plugin
@@ -622,7 +622,7 @@ export async function login(email: string, password: string) {
   },
   SlideMathDemo: {
     markdown: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Math plugin
@@ -636,7 +636,7 @@ $$`,
   },
   SlideMermaidDemo: {
     markdown: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Mermaid plugin
@@ -651,7 +651,7 @@ flowchart LR
   },
   SlideEmojiDemo: {
     markdown: `---
-theme: violet-forge
+theme: loopscale
 ---
 
 # Release notes :rocket:
