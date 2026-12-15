@@ -97,7 +97,8 @@ The cookbook in `content/loopzero/guides/` is now edited by hand. Do not regener
 5. A runnable example is one file, `examples/<name>.ts`. The page shows it with
    `<include cwd lang="ts" meta='title="run.ts"'>examples/<name>.ts</include>` and opens it with
    `<RunInSandbox example="<name>" />`. `pnpm types:check` compiles it against the installed
-   `loopzero-sdk`. `pnpm capture:outputs <name>` records the output that the Run button replays.
+   `loopzero-sdk`. `pnpm capture:outputs <name>` records the output that the page shows and the Run button replays.
+   Read the SDK warnings it prints: an example can exit 0 without doing what its page says.
 
 ---
 
