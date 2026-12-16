@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file. Format foll
 
 ## [Unreleased]
 
+### Added
+
+- The header links to the LoopScale website and to the console. Until the console opens, its link goes to the website.
+- The "Copy page" button has a menu that opens the page in Claude or ChatGPT.
+- Install commands show npm, pnpm, yarn and bun tabs, and the site remembers the one you pick.
+
+### Changed
+
+- New layout in the LoopScale brand: the docs fill the whole window, with the product tabs in a second header row and LoopScaleCloud set apart on the right.
+- The products are named LoopPrompt and LoopGuardrails, as in the brand kit, in place of "LoopScale Prompts" and "LoopScale Guardrails". Their URLs did not change.
+- The home page uses the same header as the docs and drops the glow and fade-in effects.
+
+### Fixed
+
+- The favicon, the touch icon and the share image showed the old Theo logo and the "Theo Docs" name. They now use the LoopScale mark.
+
 ## [0.3.2] - 2026-12-15
 
 ### Changed

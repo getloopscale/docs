@@ -4,6 +4,11 @@ export const appName = 'LoopScale Docs';
 
 export const githubUrl = 'https://github.com/getloopscale';
 
+export const websiteUrl = 'https://www.getloopscale.com/';
+
+/** The LoopScale console is not open yet, so its link goes to the website until it is. */
+export const consoleUrl = websiteUrl;
+
 export type ProductTier = 'apex' | 'funnel' | 'community';
 
 export interface Product {
@@ -31,7 +36,7 @@ export const products: Product[] = [
   },
   {
     slug: 'loopscale-prompts',
-    name: 'LoopScale Prompts',
+    name: 'LoopPrompt',
     tagline: 'Versioned prompts, resolved at runtime — promote without a redeploy.',
     tier: 'community',
     contentDir: 'content/loopscale-prompts',
@@ -45,7 +50,7 @@ export const products: Product[] = [
   },
   {
     slug: 'loopscale-guardrails',
-    name: 'LoopScale Guardrails',
+    name: 'LoopGuardrails',
     tagline: 'Composable inline guardrails — mask credentials, redact PII, block.',
     tier: 'community',
     contentDir: 'content/loopscale-guardrails',
