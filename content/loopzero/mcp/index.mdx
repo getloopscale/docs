@@ -1,39 +1,108 @@
 ---
 title: Overview
-description: Connect Model Context Protocol servers — stdio or HTTP — and their tools become the agent's tools, namespaced under mcp_.
+description: What an MCP server is, when an agent should use one instead of a tool of its own, how a server's tools reach the model on each run, and what LoopZero can serve over MCP.
 ---
 
-# MCP (Model Context Protocol)
+# MCP
 
-Point an agent at one or more **MCP servers** and their tools become the agent's tools — the model
-calls them like any other. Configure them inline via `mcpServers`.
+MCP (Model Context Protocol) is an open protocol between AI applications and programs that offer
+them tools. A program that speaks it is an MCP server. Many services publish one: a file system, a
+browser, an issue tracker, a database. A LoopZero agent is an MCP client. You list servers in
+`mcpServers`, and their tools become tools the model can call, next to the ones you define in code.
 
-```ts
+```ts title="agent.ts"
+// Needs: OPENROUTER_API_KEY, and network access so npx can download the file system server
+import { Agent } from "loopzero-sdk";
+
 const agent = await Agent.create({
-  apiKey, model,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
   mcpServers: {
-    filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/data"] },
-    github: { type: "http", url: "https://mcp.example.com", headers: { Authorization: `Bearer ${token}` } },
+    files: {
+      command: "npx",
+      args: ["-y", "@modelcontextprotocol/server-filesystem", process.cwd()],
+    },
   },
 });
+
+const result = await (await agent.send("Which files are in this folder?")).wait();
+console.log(result.result);
+
+await agent.dispose();
 ```
 
-- **Stdio server** — `{ command, args?, env?, cwd? }`. The SDK spawns the process and speaks MCP over
-  stdio; the spawned env is **secret-scrubbed** by default.
-- **HTTP / SSE server** — `{ type: "http" | "sse", url, headers?, auth? }`. Reaches a remote MCP
-  endpoint (with optional OAuth).
-- **Discovered from disk**: with `local: { settingSources: ["project"] }`, the servers of a project
-  `.loopzero/mcp.json` reach the model too. An inline server of the same name wins.
+The SDK starts `npx`, asks the server for its tools, and offers them to the model under names that
+start with `mcp_files_`. When the model calls one, the SDK
+forwards the call to the server and hands the answer back to the model.
 
-MCP tools surface under the `mcp_` namespace. A request that gets no reply
-within the timeout rejects with a typed `NetworkError` (`code: "mcp_timeout"`) instead of hanging the
-loop.
+## When to use an MCP server
+
+An MCP server is one of three ways to give an agent a capability. They solve different problems.
+
+| | MCP server | [Tool](/loopzero/tools) | [Skill](/loopzero/skills) |
+| --- | --- | --- | --- |
+| What it is | A separate program with tools, reached over stdio or HTTP | A function in your code | Instructions the model reads |
+| Who usually writes it | The vendor of a service, or another team | You | You |
+| Where it runs | Its own process, or a remote host | Inside your process | Nowhere: it is text |
+| Cost per run | A handshake, plus a process start for a stdio server unless you [keep it for the session](/loopzero/mcp/configure-servers#keep-servers-across-turns) | None | One catalog line in the prompt |
+| Good for | Reusing an integration that exists, tools written in another language, tools shared by several apps | Logic and data of your own app | Procedures and house rules |
+
+Reach for an MCP server when the integration already exists as one, or when several applications
+should share the same tools. When you write the logic yourself for one app, a `Tool` is simpler:
+no process, no protocol, and errors stay in your stack traces.
+
+## How it works
+
+On every `agent.send()` of a local agent, the SDK:
+
+1. Collects the servers: those of `.loopzero/mcp.json` files when `local.settingSources` allows
+   them, then `mcpServers` of `Agent.create`. A `mcpServers` passed to `send()` replaces the
+   `Agent.create` ones for that run. A server named in code wins over a file server of the same name.
+2. Connects to each server in turn: it spawns a stdio server, or opens an HTTP connection, and
+   agrees on a protocol revision.
+3. Asks each server for its tools, drops the ones your `tools` filter excludes, and names the rest
+   `mcp_<server>_<tool>`. It reports `mcp_server_ready` (with the tool names) or `mcp_server_failed`
+   to `onRunEvent`.
+4. Runs the model. A call to an MCP tool goes to its server under the server's own tool name. The
+   text, images or resources in the answer become the tool result. A failure becomes the tool
+   result too, so the model can react to it, and the run goes on.
+5. Closes the connections when the run ends, which stops a stdio server's process. With
+   `mcpLifecycle: "session"` a stdio server's process stays up for the next turn instead. An HTTP
+   server is connected again, with a new handshake, at the start of every turn in both cases.
+
+A server that cannot start does not fail the run: its tools are missing, and `onRunEvent` receives
+`mcp_server_failed`. Today `result.error` stays `undefined` in that case, so watch the event if
+a missing server matters to you ([Connect an MCP server](/loopzero/mcp/connect-an-mcp-server#check-that-a-server-came-up)).
+
+## LoopZero as an MCP server
+
+The other direction works too. `loopzero/server/agent` serves a list of LoopZero tools to any MCP
+client, over HTTP or stdio, and a LoopZero app serves an agent's tools at
+`/api/agents/<name>/mcp` when the agent file says `export const mcp = true`. See
+[Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp). To let another agent talk to your
+agent as a whole, rather than call its tools, use [A2A](/loopzero/a2a); to drive it from an editor,
+use [ACP](/loopzero/acp).
+
+## Limits
+
+- Local agents connect to servers themselves. A cloud agent sends the server list to the platform,
+  which connects; headers, `env` and `auth` do not travel
+  ([details](/loopzero/mcp/configure-servers#cloud-agents)).
+- `Agent.resume()` does not restore `mcpServers`, even when you pass them again. Pass them to
+  `send()` on a resumed agent ([details](/loopzero/mcp/advanced#resumed-agents)).
 
 ## Next
 
-- [Connect an MCP server](/loopzero/mcp/connect-an-mcp-server) — the stdio + HTTP config, step by step.
-- [Advanced](/loopzero/mcp/advanced) — auth, timeouts, the env-scrub policy, config files, and typed errors.
-
-## Reference
-
-- [`McpServerConfig`](/loopzero/reference/McpServerConfig) · [`McpStdioServerConfig`](/loopzero/reference/McpStdioServerConfig) · [`McpHttpServerConfig`](/loopzero/reference/McpHttpServerConfig) · [`McpAuthConfig`](/loopzero/reference/McpAuthConfig)
+- [Connect an MCP server](/loopzero/mcp/connect-an-mcp-server): a complete agent that spawns a
+  server and calls its tool, with the output.
+- [Configure servers](/loopzero/mcp/configure-servers): every option, tool names and filters,
+  timeouts, the environment of a stdio server, config files.
+- [Authenticate](/loopzero/mcp/authenticate): headers and the OAuth sign-in flow.
+- [Call a server from code](/loopzero/mcp/call-a-server-from-code): tools, resources, prompts and
+  skills without an agent.
+- [Notifications](/loopzero/mcp/notifications): react when a server says something changed.
+- [Answer a server's questions](/loopzero/mcp/elicitation): a server that asks the user for input
+  in the middle of a tool call.
+- [Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp): LoopZero on the server side.
+- [Advanced](/loopzero/mcp/advanced): OAuth building blocks, server events, diagnostics and every
+  error code.

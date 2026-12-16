@@ -1,0 +1,493 @@
+---
+title: Configure servers
+description: Every option of a stdio and an HTTP MCP server, how tool names are built and filtered, the environment a stdio server gets, timeouts and restarts, servers kept across turns, mcp.json files, and the rules for cloud agents.
+---
+
+# Configure servers
+
+`mcpServers` maps a name of your choice to a server's configuration. The name appears in the tool
+names the model sees and in every error about that server. An entry with `command` is a stdio
+server; an entry with `url` is a remote one.
+
+## Stdio server options
+
+`McpStdioServerConfig`: the SDK spawns `command` and speaks MCP over its stdin and stdout.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `command` | `string` | required | The program to run. Looked up on `PATH` like any command |
+| `args` | `string[]` | `[]` | Its arguments |
+| `type` | `"stdio"` | inferred from `command` | Optional marker |
+| `env` | `Record<string, string>` | none | Variables added to the server's environment, after `envPolicy`. They always win |
+| `envPolicy` | `"inherit-scrubbed" \| "core" \| "all"` | `"inherit-scrubbed"` | Which of your process's variables the server inherits ([below](#the-environment-of-a-stdio-server)) |
+| `cwd` | `string` | the process's working directory | The server's working directory. Local agents only |
+| `requestTimeoutMs` | `number` | `30000` | How long one request may wait for an answer ([below](#timeouts-and-restarts)) |
+| `tools` | `{ include?: string[]; exclude?: string[] }` | all tools | Which of the server's tools the model gets ([below](#tool-names-and-filters)) |
+| `sequential` | `boolean` | `false` | Run this server's calls of one model step one at a time ([below](#parallel-calls)) |
+| `protocolVersion` | `"2026-07-28" \| "2025-06-18" \| "2025-03-26" \| "2024-11-05"` | negotiated | The revision to ask for first. `"2026-07-28"` is a strict pin; a 2025 or 2024 value is a first offer and still accepts any other 2025 or 2024 revision the server answers with ([below](#protocol-revisions)) |
+| `clientInfo` | `{ name: string; version: string; title?: string }` | `{ name: "loopzero-sdk", version: <SDK version> }` | How the client names itself to the server |
+
+The server's stderr is discarded. One message on stdout may be at most 8 MiB; a server that writes a
+larger one is stopped, and the request fails with `NetworkError` code `mcp_buffer_overflow`.
+
+## HTTP server options
+
+`McpHttpServerConfig`: a server reached over the network.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `url` | `string` | required | The server's endpoint, such as `https://mcp.example.com/mcp` |
+| `type` | `"http" \| "sse"` | `"http"` | `"http"` is Streamable HTTP. `"sse"` is the older HTTP+SSE transport, where a `GET` on `url` opens the event stream |
+| `headers` | `Record<string, string>` | none | Sent with every request, after the protocol's own headers, so they win. `Authorization` works here |
+| `auth` | `McpAuthConfig` | none | An OAuth sign-in, on a local agent ([Authenticate](/loopzero/mcp/authenticate)) |
+| `requestTimeoutMs` | `number` | `30000` | How long one request may wait for an answer |
+| `tools` | `{ include?: string[]; exclude?: string[] }` | all tools | Which of the server's tools the model gets |
+| `sequential` | `boolean` | `false` | Run this server's calls of one model step one at a time |
+| `protocolVersion` | as above | negotiated | The revision to ask for first, as above |
+| `clientInfo` | as above | as above | How the client names itself to the server |
+
+## Tool names and filters
+
+The model sees each MCP tool as `mcp_<server>_<tool>` when three things hold: the server name has
+only letters, digits and `-`, the tool name has only letters, digits, `-` and `_`, and the result
+is at most 64 characters, the limit providers set on tool names. Any other pair gets
+`mcp__<readable part>_<32 hex characters>`, a name derived from a hash of the server and tool names.
+So prefer server names without `_`.
+
+`tools.include` keeps only the listed tools; `tools.exclude` removes tools, after `include`. Both use
+the server's own tool names. A filtered tool is not offered to the model, and a call to it is
+refused before anything reaches the server.
+
+```ts title="names.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with three tools. It only lists them.
+  const tools = ["read_file", "write_file", "delete_file"].map((name) => ({
+    name,
+    description: `The ${name} tool.`,
+    inputSchema: { type: "object" },
+  }));
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result =
+      method === "initialize"
+        ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "files", version: "1.0.0" } }
+        : method === "tools/list"
+          ? { tools }
+          : undefined;
+    const answer = result ? { result } : { error: { code: -32601, message: "Method not found" } };
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
+  }
+} else {
+  const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
+  const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
+  const agent = await Agent.create({
+    apiKey: "test",
+    model: model.model,
+    mcpServers: {
+      files: { ...server, tools: { exclude: ["delete_file"] } },
+      my_files: { ...server, tools: { include: ["read_file"] } },
+    },
+  });
+
+  await (await agent.send("hello")).wait();
+  const offered = (model.requests[0]?.tools ?? []) as { function: { name: string } }[];
+  for (const tool of offered) console.log(tool.function.name);
+
+  await agent.dispose();
+  await model.close();
+}
+```
+
+```text
+mcp_files_read_file
+mcp_files_write_file
+mcp__my_files_read_file_d67589a248b353147917cd4ae097a4ad
+```
+
+- `Agent.create` checks the filter: `tools` must be an object and each list an array of non-empty
+  strings, or it throws `ConfigurationError` with code `invalid_mcp_tool_filter`.
+- A name in `include` that the server does not list is not an error. The SDK writes one diagnostic
+  line about it, which you see only with a [diagnostics sink](/loopzero/mcp/advanced#diagnostics).
+- When the model calls a tool the filter removed, or an `mcp_` name no server offers, nothing reaches
+  a server and the tool result is two lines:
+  `[stderr]` and `Unknown tool mcp_files_delete_file (not offered by any connected MCP server)`.
+- The agent asks for the tool list once per run, when the run starts. A server that adds a tool
+  mid-run is seen on the next run.
+
+[Tool search](/loopzero/tools/tool-search) also applies to MCP tools, with its own threshold. With
+`toolSearch: {}`, MCP tools and your own tools are held back only when there are more than 30 of
+them (`threshold`), not counting those in `alwaysLoaded` and those the conversation already called.
+At 30 or fewer, the model gets every tool at once. `mode: "always"` holds them back whatever their
+number.
+
+## The environment of a stdio server
+
+A server you did not write should not see your API keys. By default a stdio server inherits your
+environment minus every variable whose name looks like a secret.
+
+| `envPolicy` | The server inherits |
+| --- | --- |
+| `"inherit-scrubbed"` (default) | Every variable except those whose name matches, ignoring case, `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `_PWD` or `-PWD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE`, `CONNECTION_STRING`, or a database name followed by `URL`, `URI`, `DSN` or `CONNECTION` (such as `DATABASE_URL`, `REDIS_URL`, `MONGODB_URI`) |
+| `"core"` | Only `PATH`, `HOME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, `TEMP`, `USER` and `LOGNAME` |
+| `"all"` | Everything, secrets included |
+
+`env` is added after the policy, so a server gets exactly the secret you hand it. The filter reads
+names only: a secret inside a variable with an innocent name, such as a URL with a password in
+`APP_SETTINGS`, still reaches the server. Use `"core"` for a server you do not trust.
+
+```ts title="env.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { connectMcpServer } from "loopzero-sdk/mcp";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server whose one tool reports three variables of its own environment.
+  const reply = (id: unknown, result: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "env", version: "1.0.0" } });
+    } else if (method === "tools/list") {
+      reply(id, { tools: [{ name: "show_env", description: "Show some variables.", inputSchema: { type: "object" } }] });
+    } else if (method === "tools/call") {
+      const show = (name: string) => `${name}=${process.env[name] ?? "(unset)"}`;
+      reply(id, { content: [{ type: "text", text: ["GREETING", "SERVICE_TOKEN", "REGION"].map(show).join(" ") }] });
+    } else if (id !== undefined) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })}\n`);
+    }
+  }
+} else {
+  process.env.GREETING = "hello";
+  process.env.SERVICE_TOKEN = "secret-value";
+  const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
+
+  for (const envPolicy of ["inherit-scrubbed", "core", "all"] as const) {
+    const connection = await connectMcpServer("env", { ...server, envPolicy, env: { REGION: "eu-west-1" } });
+    const result = await connection.callTool("show_env", {});
+    console.log(`${envPolicy}: ${result.content.map((part) => (part.type === "text" ? part.text : "")).join("")}`);
+    await connection.close();
+  }
+}
+```
+
+```text
+inherit-scrubbed: GREETING=hello SERVICE_TOKEN=(unset) REGION=eu-west-1
+core: GREETING=(unset) SERVICE_TOKEN=(unset) REGION=eu-west-1
+all: GREETING=hello SERVICE_TOKEN=secret-value REGION=eu-west-1
+```
+
+### Working directory
+
+An absolute `cwd` is used as given. A relative one is joined to the working directory of your
+process (`process.cwd()`), not to `local.cwd`, and must stay inside it: `cwd: "../shared"` fails
+with `PathTraversalError` (code `path_traversal`). Inside an agent run that failure shows as
+[`mcp_server_failed`](/loopzero/mcp/connect-an-mcp-server#check-that-a-server-came-up).
+
+## Timeouts and restarts
+
+Each request to a server, including a tool call, has `requestTimeoutMs` to get its answer, 30
+seconds by default. When it runs out:
+
+- In an agent run, the model gets the message as the tool result after a `[stderr]` line, such as
+  `[stderr]` then `MCP jobs request timed out after 1000ms`, and the run goes on.
+- From [`connectMcpServer`](/loopzero/mcp/call-a-server-from-code), the call rejects with
+  `NetworkError` code `mcp_timeout`.
+
+A stdio server that missed a deadline is killed with `SIGKILL`, so a server that hangs cannot keep
+running. Other calls still waiting on it fail too. The next request starts the server again:
+
+```ts title="timeout.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { NetworkError } from "loopzero-sdk";
+import { connectMcpServer } from "loopzero-sdk/mcp";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with a tool that never answers in time, and one that answers at once.
+  const reply = (id: unknown, result: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (method === "initialize") {
+      reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "jobs", version: "1.0.0" } });
+    } else if (method === "tools/call" && params.name === "slow_report") {
+      setTimeout(() => reply(id, { content: [{ type: "text", text: "report ready" }] }), 5_000);
+    } else if (method === "tools/call") {
+      reply(id, { content: [{ type: "text", text: "pong" }] });
+    } else if (id !== undefined) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })}\n`);
+    }
+  }
+} else {
+  const jobs = await connectMcpServer("jobs", {
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
+    requestTimeoutMs: 1_000,
+  });
+
+  try {
+    await jobs.callTool("slow_report", {});
+  } catch (error) {
+    if (!(error instanceof NetworkError)) throw error;
+    console.log(`${error.code}: ${error.message}`);
+  }
+
+  // The server that missed the deadline was stopped. The next call starts a new one.
+  const answer = await jobs.callTool("ping", {});
+  console.log(`after the restart: ${answer.content.map((part) => (part.type === "text" ? part.text : "")).join("")}`);
+  await jobs.close();
+}
+```
+
+```text
+mcp_timeout: MCP jobs request timed out after 1000ms
+after the restart: pong
+```
+
+The same restart happens when a stdio server exits on its own. The SDK tries twice, with a short
+random wait before each try, and gives the restart's handshake at least 10 seconds whatever
+`requestTimeoutMs` says. When both tries fail, the request fails with `NetworkError` code
+`mcp_disconnected` (message `MCP <name> reconnect exhausted`). The next request starts a new round of
+tries.
+
+An HTTP server is not reconnected: after a failure the next request tries the same connection
+again. An `sse` server whose event stream ended opens a new one on the next request.
+
+A tool that takes two minutes needs `requestTimeoutMs: 120_000` or more. The send option
+`perToolTimeoutMs` bounds every tool call of a run, MCP or not: when it runs out first, the model
+gets `tool execution timed out` and the run moves on, while the MCP request itself keeps waiting
+for its own `requestTimeoutMs`.
+
+## Parallel calls
+
+When the model asks for several tools in one step, the SDK sends the calls at once. For a server
+whose tools share state, such as a browser where a screenshot must wait for the page to load, set
+`sequential: true`: that server's calls of one step then run one at a time, in the order the model
+listed them. Calls to other servers and to your own tools in the same step still run alongside.
+
+## Keep servers across turns
+
+By default every `send()` starts its own servers and stops them when the run ends. That costs a
+process start and a handshake on each turn, and a stateful server forgets everything between turns.
+`mcpLifecycle: "session"` keeps a stdio server's process up across the turns of one agent:
+
+```ts title="lifecycle.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server whose one tool answers with the id of its own process.
+  const reply = (id: unknown, result: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "proc", version: "1.0.0" } });
+    } else if (method === "tools/list") {
+      reply(id, { tools: [{ name: "pid", description: "The server's process id.", inputSchema: { type: "object" } }] });
+    } else if (method === "tools/call") {
+      reply(id, { content: [{ type: "text", text: String(process.pid) }] });
+    } else if (id !== undefined) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })}\n`);
+    }
+  }
+} else {
+  const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
+
+  for (const mcpLifecycle of ["run", "session"] as const) {
+    // Two turns; in each the model calls the tool once.
+    const model = await startScriptedModelServer({
+      steps: [
+        { toolCalls: [{ name: "mcp_proc_pid", input: {} }] },
+        { text: "first" },
+        { toolCalls: [{ name: "mcp_proc_pid", input: {} }] },
+        { text: "second" },
+      ],
+    });
+    const agent = await Agent.create({ apiKey: "test", model: model.model, mcpServers: { proc: server }, mcpLifecycle });
+    await (await agent.send("turn 1")).wait();
+    await (await agent.send("turn 2")).wait();
+    // The last request to the model holds both tool results: the pid seen in each turn.
+    const pids = (model.requests.at(-1)?.messages ?? []).filter((m) => m.role === "tool").map((m) => String(m.content));
+    console.log(`${mcpLifecycle}: ${pids[0] === pids[1] ? "same server process in both turns" : "a new server process each turn"}`);
+    await agent.dispose();
+    await model.close();
+  }
+}
+```
+
+```text
+run: a new server process each turn
+session: same server process in both turns
+```
+
+- This holds for stdio servers only. An HTTP or `sse` server is connected again at the start of
+  every turn, even with `"session"`: the client negotiates again (`server/discover` on
+  `2026-07-28`, which has no `initialize`; `initialize` on an older revision), lists the tools
+  again and drops its previous connection, so the server sees a new connection each turn.
+- The pool is keyed by agent ID, server name and configuration. Two agents never share a server,
+  and changing a server's configuration starts a new one.
+- `agent.dispose()` stops the agent's servers. A server left unused for 10 minutes is stopped when
+  a `send()` with `mcpLifecycle: "session"` and at least one server starts; there is no timer, and
+  runs with the default `"run"` lifecycle do not check. Call `agent.dispose()` when you are done.
+- A server that dies mid-session is restarted on the next request, as above. Its state is lost.
+- One-shot jobs gain nothing from `"session"`; keep the default for them.
+
+## Change the servers for one run
+
+`send(message, { mcpServers })` replaces the `mcpServers` of `Agent.create` for that run. The two
+are not merged, so pass every server the run needs. Servers from `mcp.json` files still join.
+
+## Declare servers in a file
+
+With `local.settingSources`, the SDK reads servers from JSON files and adds them to those in code:
+
+| File | Read when `settingSources` includes |
+| --- | --- |
+| `<local.cwd>/.loopzero/mcp.json` | `"project"` or `"all"` |
+| `$LOOPZERO_HOME/mcp.json`, or `~/.loopzero/mcp.json` without `LOOPZERO_HOME` | `"user"` or `"all"` |
+
+Each file holds a `servers` object of the same shape as `mcpServers`:
+
+```json title=".loopzero/mcp.json"
+{
+  "servers": {
+    "files": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] },
+    "tracker": { "url": "https://mcp.example.com/mcp" }
+  }
+}
+```
+
+A project server wins over a user server of the same name, and a server in code wins over both. The
+files are read again on every `send()`, so an edit applies to the next run without `reload()`. A
+missing file declares nothing. A file that is not valid makes `send()` reject:
+
+```ts title="file.ts"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent, ConfigurationError } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with one tool. It only lists it.
+  const reply = (id: unknown, result: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1.0.0" } });
+    } else if (method === "tools/list") {
+      reply(id, { tools: [{ name: "search_notes", description: "Search the notes.", inputSchema: { type: "object" } }] });
+    } else if (id !== undefined) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })}\n`);
+    }
+  }
+} else {
+  // A project folder with .loopzero/mcp.json. The server entry runs this same file with "serve".
+  const project = mkdtempSync(join(tmpdir(), "project-"));
+  mkdirSync(join(project, ".loopzero"));
+  const configFile = join(project, ".loopzero", "mcp.json");
+  const notes = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
+  writeFileSync(configFile, JSON.stringify({ servers: { notes } }, null, 2));
+
+  const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
+  const agent = await Agent.create({
+    apiKey: "test",
+    model: model.model,
+    local: { cwd: project, settingSources: ["project"] },
+  });
+
+  await (await agent.send("hello")).wait();
+  const offered = (model.requests[0]?.tools ?? []) as { function: { name: string } }[];
+  console.log("tools from the file:", offered.map((tool) => tool.function.name));
+
+  // The file is read again on every send, so a broken file fails the next one.
+  writeFileSync(configFile, JSON.stringify({ servers: { notes: { args: ["--port", "3000"] } } }));
+  try {
+    await agent.send("hello again");
+  } catch (error) {
+    if (!(error instanceof ConfigurationError)) throw error;
+    console.log(`${error.code}: ${error.message.replace(project, "<project>")}`);
+  }
+
+  await agent.dispose();
+  await model.close();
+}
+```
+
+```text
+tools from the file: [ 'mcp_notes_search_notes' ]
+mcp_config_invalid: Invalid <project>/.loopzero/mcp.json: server "notes" needs a "command" or a "url"
+```
+
+| Code | When |
+| --- | --- |
+| `mcp_config_invalid` | The file is not JSON, its top level or `servers` is not an object, or a server has neither `command` nor `url` |
+| `mcp_config_unreadable` | The file exists and cannot be read, for example for lack of permission |
+
+The file's servers are not checked the way `Agent.create` checks `mcpServers`: a bad `tools` filter
+in a file is not reported as `invalid_mcp_tool_filter`. `loopzero doctor` looks for a `.mcp.json`
+at the project root, a file the SDK does not read; trust the SDK's errors above.
+
+## Protocol revisions
+
+The client speaks MCP revisions `2026-07-28`, `2025-06-18`, `2025-03-26` and `2024-11-05`.
+
+- Without `protocolVersion`, on `type: "http"` and stdio, it first asks the server whether it speaks
+  `2026-07-28`. When the server does not, it opens with the `initialize` handshake of the older
+  revisions, offering `2025-06-18`. A stdio server that ignores the question costs up to 10 seconds
+  (or `requestTimeoutMs`, if lower) before the fallback. Once a client has met an older server, its
+  reconnects skip the question.
+- Without `protocolVersion`, a `type: "sse"` server never gets the question: the transport predates
+  `2026-07-28`, so the client goes straight to `initialize`. With `protocolVersion: "2026-07-28"`
+  the pin wins and the client sends `server/discover` over SSE too.
+- `protocolVersion: "2026-07-28"` is a strict pin, with no fallback.
+- `protocolVersion: "2025-06-18"`, `"2025-03-26"` or `"2024-11-05"` skips the question and offers
+  that revision first in `initialize`, but the client still accepts any other 2025 or 2024 revision
+  the server answers with, newer or older. It is a first offer, not an upper bound: configured with
+  `"2024-11-05"`, a server that answers `2025-06-18` connects on `2025-06-18`. Read
+  `connection.protocolVersion` to see what was agreed. Set it for a stdio server that ignores the
+  question.
+
+A server that shares no revision with the client fails with `NetworkError` code
+`mcp_protocol_unsupported`.
+
+## Cloud agents
+
+A cloud agent does not connect to servers itself: it sends the list to the platform. What crosses
+is limited, and some settings are refused at `Agent.create`. This was checked in the SDK's code and
+payload, not against the live platform.
+
+| Setting | On a cloud agent |
+| --- | --- |
+| Stdio `command`, `args` | Sent. A command that is a path on your disk (starting with `/`, `~/`, `./` or `../`) throws `ConfigurationError` code `cloud_incompatible_mcp_stdio_local`; use a command such as `npx` or `uvx` |
+| Stdio `cwd` | Throws `ConfigurationError` code `cloud_stdio_cwd_rejected` |
+| Stdio `env`, `envPolicy` | Not sent |
+| HTTP `url` with `type: "http"` | Sent |
+| HTTP `headers` | Not sent, so a token in `Authorization` does not reach the platform |
+| `auth.oauth` | Throws `ConfigurationError` code `mcp_auth_unsupported` |
+| `tools.include`, `tools.exclude` | Sent |
+| `requestTimeoutMs`, `sequential`, `protocolVersion`, `clientInfo` | Not sent |
+
+Today a remote server without an explicit `type: "http"`, and any `type: "sse"` server, is left out
+of the cloud payload without an error. Write `type: "http"` on every remote server of a cloud
+agent.
+
+## Next
+
+- [Authenticate](/loopzero/mcp/authenticate): headers and OAuth for remote servers.
+- [Call a server from code](/loopzero/mcp/call-a-server-from-code): the same configuration, used
+  without an agent.
+- [Advanced](/loopzero/mcp/advanced): diagnostics and the full list of error codes.

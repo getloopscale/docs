@@ -1,0 +1,168 @@
+---
+title: Notifications
+description: Listen to what an MCP server pushes, subscribe to a resource, set the server's log level, and turn each change into an agent turn with routeMcpNotificationsToAgent.
+---
+
+# Notifications
+
+A server can push messages without being asked: a resource changed, its list of tools changed, a
+log line, the progress of a long call. An agent run ignores them. `mcpNotifications(connection)`
+gives your code access to them, and `routeMcpNotificationsToAgent` turns them into agent turns, so
+a server can start work: a new mail arrives, the agent triages it.
+
+```ts title="inbox.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+import { connectMcpServer, mcpNotifications, routeMcpNotificationsToAgent } from "loopzero-sdk/mcp";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with one resource. Soon after a client subscribes to it, it says it changed.
+  const send = (message: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue;
+    if (method === "initialize") {
+      send({ id, result: { protocolVersion: "2025-06-18", capabilities: { resources: { subscribe: true } }, serverInfo: { name: "inbox", version: "1.0.0" } } });
+    } else if (method === "resources/subscribe") {
+      send({ id, result: {} });
+      setTimeout(() => send({ method: "notifications/resources/updated", params: { uri: params.uri } }), 100);
+    } else {
+      send({ id, error: { code: -32601, message: `Method not found: ${method}` } });
+    }
+  }
+} else {
+  // A local stand-in for the model, for one turn.
+  const model = await startScriptedModelServer({ steps: [{ text: "Two new messages, both from Sam." }] });
+  const agent = await Agent.create({ apiKey: "test", model: model.model });
+
+  const inbox = await connectMcpServer("inbox", {
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
+  });
+  const notifications = mcpNotifications(inbox);
+
+  // Each resource change becomes one agent turn.
+  const route = await routeMcpNotificationsToAgent(notifications, {
+    agent,
+    onRun: (result, notification) => console.log(`${notification.kind}: ${result.status}, "${result.result}"`),
+  });
+  await notifications.subscribeResource("mail://inbox");
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  route.stop();
+  await route.idle();
+
+  const turn = model.requests[0]?.messages.find((message) => message.role === "user");
+  console.log(`the agent was told: ${turn?.content}`);
+
+  await inbox.close();
+  await agent.dispose();
+  await model.close();
+}
+```
+
+```text
+resource_updated: finished, "Two new messages, both from Sam."
+the agent was told: MCP server "inbox" reports that the resource mail://inbox was updated.
+```
+
+The turn message names the change, not the new content. The agent reads the resource with its own
+tools if it needs to, or you pass a `prompt` function that builds a richer message.
+
+## Listen yourself
+
+`mcpNotifications(connection)` takes a connection made by `connectMcpServer` and returns:
+
+| Method | What it does |
+| --- | --- |
+| `watchNotifications(listener, { onStreamLost? })` | Calls `listener` for every notification. Resolves, once the channel is open, to a function that stops listening |
+| `subscribeResource(uri)` | Asks the server to send `resource_updated` when `uri` changes. Needs `resources.subscribe: true` in the server's capabilities |
+| `unsubscribeResource(uri)` | Stops those updates |
+| `setLogLevel(level)` | The lowest level of `log_message` the server should send: `"debug"`, `"info"`, `"notice"`, `"warning"`, `"error"`, `"critical"`, `"alert"` or `"emergency"`. Needs the `logging` capability |
+
+A missing capability throws `ConfigurationError` code `mcp_capability_missing` before anything is
+sent. A connection not made by `connectMcpServer` throws `mcp_notifications_unavailable`.
+
+Each notification (type `McpServerNotification`, a union discriminated by `kind`) has
+`serverName: string`, the configured name, and `method: string`, the protocol's method name, plus a
+`kind`. All fields are `readonly`; a field marked optional may be absent:
+
+| `kind` | Protocol method | Extra fields and their types |
+| --- | --- | --- |
+| `resource_updated` | `notifications/resources/updated` | `uri: string` |
+| `resource_list_changed` | `notifications/resources/list_changed` | none |
+| `tool_list_changed` | `notifications/tools/list_changed` | none |
+| `prompt_list_changed` | `notifications/prompts/list_changed` | none |
+| `log_message` | `notifications/message` | `level: McpLogLevel` (one of the eight levels above), `data: unknown` (any JSON value the server sent), `logger?: string` |
+| `progress` | `notifications/progress` | `progressToken: string \| number`, `progress: number`, `total?: number`, `message?: string` |
+| `cancelled` | `notifications/cancelled` | `requestId: string \| number`, `reason?: string` |
+| `other` | anything else | `params: unknown`, as sent |
+
+A listener has the type `(notification: McpServerNotification) => void | Promise<void>`. Switch on
+`kind` and TypeScript narrows the fields; treat `progressToken` and `requestId` as either a string
+or a number, and check the shape of `data` and `params` before you use them.
+
+A known method whose params do not match the protocol arrives as `other`, with a line on the
+[diagnostics sink](/loopzero/mcp/advanced#diagnostics).
+
+### Over HTTP
+
+A stdio server's notifications arrive on its stdout, so watching starts at once. A `type: "sse"`
+server's notifications arrive on the event stream the connection already holds, so watching also
+starts at once, with no extra request. On a `type: "http"` server, the first watcher opens a stream:
+
+- On a 2025 or 2024 revision, a `GET` on the server URL.
+  - A `405` answer means the server has no such stream: `watchNotifications` rejects with
+    `NetworkError` code `mcp_notification_stream_unsupported`
+    (`MCP <name> does not offer a server-to-client stream (GET <url> answered 405), ...`).
+  - Another status, an answer that is not `text/event-stream`, or a network failure rejects with
+    `mcp_notification_stream_failed`.
+- On revision 2026-07-28, a `subscriptions/listen` request that stays open.
+  - A server that refuses it with a protocol error rejects with `mcp_notification_stream_unsupported`
+    (`MCP <name> does not offer notifications: <the server's message>`).
+  - Any other failure rejects with `mcp_notification_stream_failed`
+    (`MCP <name> notification stream could not be opened`).
+- A stream that ends and cannot be reopened calls `onStreamLost` with `NetworkError` code
+  `mcp_notification_stream_lost` (`MCP <name> notification stream was lost`).
+
+Listeners survive a restart of a stdio server. `close()` removes them all.
+
+## Route notifications to an agent
+
+`routeMcpNotificationsToAgent(source, options)` watches a source and calls `agent.send()` for each
+notification that passes. Turns run one at a time, in arrival order, so a burst of changes never
+starts two turns on one agent at once. It resolves when the channel is open.
+
+Pass `mcpNotifications(connection)` as the source. Passing the connection itself works at run
+time, but does not compile: the type `McpConnection` has no `watchNotifications`.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agent` | an agent | required | The agent that runs one turn per notification. Without a `send` method, `ConfigurationError` code `mcp_route_invalid` |
+| `kinds` | `kind[]` | `resource_updated`, `resource_list_changed`, `tool_list_changed`, `prompt_list_changed` | The kinds that start a turn. Logs and progress are left out unless you add them |
+| `filter` | `(notification) => boolean` | none | A further test; return `false` to skip |
+| `prompt` | `(notification) => string \| SDKUserMessage \| undefined` | `describeMcpNotification` | The message of the turn. Return `undefined` to skip |
+| `sendOptions` | `SendOptions` | none | Passed to every `send()` |
+| `onRun` | `(result, notification) => void` | none | Called with the `RunResult` of every turn that returned one, including a turn whose `result.status` is `"error"` |
+| `onError` | `(error, notification \| undefined) => void` | a line on the diagnostics sink | Called when `send()` or `wait()` throws, or the HTTP stream is lost (`notification` is `undefined` then). A failure never stops the route |
+
+A turn that ends with `status: "error"` goes to `onRun`, not to `onError`. Check `result.status` in
+`onRun` to catch failed turns.
+
+It returns `{ stop(), idle() }`. `stop()` stops listening; turns already queued still run, and
+`idle()` resolves when they are done.
+
+`describeMcpNotification(notification)` is the default message, exported for reuse. It reads, for
+each kind: `MCP server "<name>" reports that the resource <uri> was updated.`, `... that its list of
+resources changed.`, `... logged at <level>: <data as JSON>`, `... reports progress 3 of 10: <message>.`,
+`... cancelled request <id>: <reason>.`, and `... sent <method>: <params as JSON>` for `other`.
+
+## Next
+
+- [Call a server from code](/loopzero/mcp/call-a-server-from-code): the connection these methods
+  work on.
+- [Advanced](/loopzero/mcp/advanced#server-events): the events extension, for servers that deliver
+  events by webhook or polling.
+- [Agents](/loopzero/agents): how an agent queues turns.

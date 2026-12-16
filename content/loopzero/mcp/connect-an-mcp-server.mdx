@@ -1,78 +1,165 @@
 ---
 title: Connect an MCP server
-description: Wire a stdio or HTTP MCP server via mcpServers so its tools join the agent — with the exact config shape for each transport.
+description: A complete agent that spawns a stdio MCP server and calls its tool, then the same for a remote server over HTTP, how to tell that a server came up, and what the model receives from a tool call.
 ---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Connect an MCP server
 
-`mcpServers` is a map of `name → McpServerConfig`. The SDK connects to each server at run time and
-adds its tools to the agent's toolset. A tool is named `mcp_<server>_<tool>` when the server name has only
-letters, digits and `-`, the tool name has only those and `_`, and the result fits in 64 characters; otherwise
-it gets a hashed `mcp__…` name (for example, server `my_files`). Two transports:
+This program is an agent and an MCP server in one file. Started with `serve`, it is a small server
+with one tool, `order_status`. Started without it, it creates an agent whose `mcpServers` spawns the
+same file as its server. A local scripted model stands in for the real one, so the output is the
+same on every run and no key is needed.
 
-## Stdio — spawn a local server
+<RunInSandbox example="mcp-stdio-agent" title="Connect an MCP server" description="An agent spawns a stdio MCP server and calls its tool" />
 
-```ts title="run.ts"
+<include cwd lang="ts" meta='title="orders.ts"'>examples/mcp-stdio-agent.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/mcp-stdio-agent.txt</include>
+
+## What it shows
+
+- A stdio server is `{ command, args }`. The SDK spawns it for the run, talks to it over its stdin
+  and stdout, and stops it when the run ends.
+- The server names its tool `order_status`; the model sees `mcp_orders_order_status`, the server
+  name and the tool name joined under `mcp_`. The description is the server's own. The SDK sends the
+  call back to the server under the original name.
+- `onRunEvent` receives `mcp_server_ready` with the server's own tool names once the server
+  answered, before the model is called.
+- The server's answer, `shipped on 2 May`, is the tool result the model reads on its next step.
+
+With a real model, drop the scripted server and pass `apiKey` and a model id such as
+`{ id: "openai/gpt-4o-mini" }`. Everything else stays the same.
+
+## Use a server someone published
+
+Most servers are started the same way, with `npx` for one written in JavaScript or `uvx` for one in
+Python. The SDK runs the command you give, so it must be on `PATH`:
+
+```ts title="files.ts"
+// Needs: OPENROUTER_API_KEY, and network access so npx can download the file system server
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({
   apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
   mcpServers: {
-    filesystem: {
+    files: {
       command: "npx",
-      args: ["-y", "@modelcontextprotocol/server-filesystem", "/data"],
-      // env?: extra vars for the spawned process   ·   cwd?: working dir (local only)
-      requestTimeoutMs: 30_000,
+      args: ["-y", "@modelcontextprotocol/server-filesystem", process.cwd()],
     },
   },
 });
 
-const result = await (await agent.send("List the files under /data.")).wait();
+const result = await (await agent.send("List the Markdown files in this folder.")).wait();
 console.log(result.result);
 
 await agent.dispose();
 ```
 
-The SDK spawns `npx …`, speaks MCP over stdio, and exposes the server's tools to the model. The
-spawned process's environment is **secret-scrubbed** by default (see [Advanced](/loopzero/mcp/advanced)).
+The server's process gets your environment minus every variable whose name looks secret, such as
+`OPENROUTER_API_KEY`. Pass what it needs in `env`
+([details](/loopzero/mcp/configure-servers#the-environment-of-a-stdio-server)).
 
-## HTTP: reach a remote server
+## Connect to a remote server
 
-```ts
-mcpServers: {
-  github: {
-    type: "http",
-    url: "https://mcp.example.com",
-    headers: { Authorization: `Bearer ${token}` },  // Authorization works here
-    requestTimeoutMs: 30_000,
+A server on the network takes a `url`. `type` defaults to `"http"` (Streamable HTTP). A static
+token goes in `headers`:
+
+```ts title="remote.ts"
+// Needs: OPENROUTER_API_KEY, an MCP server at MCP_URL, and its token in MCP_TOKEN
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  mcpServers: {
+    tracker: {
+      url: process.env.MCP_URL ?? "https://mcp.example.com/mcp",
+      headers: { Authorization: `Bearer ${process.env.MCP_TOKEN}` },
+    },
   },
-}
+});
+
+const result = await (await agent.send("What are my open issues?")).wait();
+console.log(result.result);
+
+await agent.dispose();
 ```
 
-For a server on the older HTTP+SSE transport, use `type: "sse"`: the SDK opens the event stream with a `GET` on `url`.
+For a server on the older HTTP+SSE transport, add `type: "sse"`. A server that signs users in with
+OAuth takes `auth` instead of a header: see [Authenticate](/loopzero/mcp/authenticate).
 
-## Or declare them in a file
+## Check that a server came up
 
-Drop a `.loopzero/mcp.json` in your project (with `local: { settingSources: ["project"] }`):
+A server that cannot start, or does not answer, does not stop the run. The run goes on without
+its tools, and today `result.error` stays `undefined`. The one place the failure shows is the
+`mcp_server_failed` event:
 
-```json title=".loopzero/mcp.json"
-{
-  "servers": {
-    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data"] }
-  }
-}
+```ts title="check.ts"
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [{ text: "I have no tools for that." }] });
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  mcpServers: { tracker: { command: "a-command-that-does-not-exist" } },
+});
+
+const failed: string[] = [];
+const run = await agent.send("What are my open issues?", {
+  onRunEvent: (event) => {
+    if (event.type === "mcp_server_failed") failed.push(`${event.serverName}: ${event.message}`);
+  },
+});
+const result = await run.wait();
+
+console.log("status:", result.status);
+console.log("error:", result.error);
+console.log("failed servers:", failed);
+
+await agent.dispose();
+await model.close();
 ```
 
-<Callout type="info">
-MCP tools come from a real running server (spawned or remote), so this connects live rather than in
-the docs sandbox. Copy the snippet into your own project with a server of your choice.
-</Callout>
+```text
+status: finished
+error: undefined
+failed servers: [ 'tracker: MCP tracker reconnect exhausted' ]
+```
 
-## What it shows
+If the agent is useless without the server, check the event and stop or retry. To test a server on
+its own, connect to it with [`connectMcpServer`](/loopzero/mcp/call-a-server-from-code), which
+throws instead: here `NetworkError` with code `mcp_crashed`.
 
-- **`mcpServers: { name: config }`** — each entry is a stdio (`command`/`args`) or HTTP (`type`/`url`)
-  server; its tools join the agent's toolset under the `mcp_` namespace.
-- **Timeouts are bounded**: a stalled MCP tool call fails after `requestTimeoutMs` (default 30 seconds) and
-  the model gets the timeout error as the tool result, never hanging the loop.
-- **Discovery**: a project `.loopzero/mcp.json` lists servers under `"servers"`; an inline server of the same name wins.
+## What the model receives
+
+A tool call's answer is a list of content parts. The SDK turns it into the tool result like this:
+
+| Part the server sends | What the model gets |
+| --- | --- |
+| `text` | The text. A result made only of text parts is one string, parts joined by a new line |
+| `image` | An image block, on an Anthropic model. A provider that takes text only as a tool result (the OpenAI-compatible chat completions API, the OpenAI Responses API, native Ollama) gets the line `[image result (image/png) not forwarded to the model]` |
+| `audio` | The line `[audio result (audio/wav) not forwarded to the model]`, with the part's type |
+| `resource` with `text` | The text of the resource |
+| `resource` with a binary `blob` | `[binary resource <uri> (<type>) not forwarded to the model]` |
+| `resource_link` | `[resource link <name> (<type>): <uri>]` |
+
+When the server sets `isError: true`, or refuses the call with a JSON-RPC error, the model gets the
+text of the answer, and the call's `tool_call` message in `run.stream()` has `status: "error"`. When the call cannot reach the server, for
+example after a [timeout](/loopzero/mcp/configure-servers#timeouts-and-restarts), the model gets
+a line `[stderr]` followed by the error message, such as `MCP tracker request timed out after 30000ms`.
+A call to a tool no server offers gets `[stderr]` and `Unknown tool <name> (not offered by any connected MCP server)`. In every case the run
+goes on, and the model may retry or answer without the tool.
+
+## Next
+
+- [Configure servers](/loopzero/mcp/configure-servers): the options of a server, tool filters,
+  timeouts and config files.
+- [Authenticate](/loopzero/mcp/authenticate): servers that need a token or an OAuth sign-in.
+- [Call a server from code](/loopzero/mcp/call-a-server-from-code): use a server's tools,
+  resources and prompts without an agent.
