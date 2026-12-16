@@ -1,7 +1,7 @@
 import { Retry } from "loopzero-sdk/retry";
 
 let attempts = 0;
-const value = await Retry.create(
+const value = await Retry.run(
   async () => {
     attempts += 1;
     if (attempts < 3) throw new Error(`transient (attempt ${attempts})`);
