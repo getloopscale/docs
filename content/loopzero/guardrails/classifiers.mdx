@@ -1,0 +1,233 @@
+---
+title: Classifiers and redaction
+description: Build moderation, prompt-injection and PII guardrails on the processor seam, with a model as the classifier, Security.redact for credentials, or a detector library, and decide what happens when the classifier fails.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Classifiers and redaction
+
+The SDK ships no moderation, PII or prompt-injection classifier. Classifiers change with the models
+and the policies they serve, so you pick one and call it from a processor. The SDK gives you the
+place to call it, the way to block (`abort`) or report (`warn`), and the tripwire your app reads.
+
+## A model as the classifier
+
+`Agent.generateObject` returns an object matching a Zod schema. Called from `processInput`, it turns
+a small model into a moderation check. Each `generateObject` call starts its own short-lived agent,
+so the classifier keeps no history between messages.
+
+One classification can take more than one request, for four reasons:
+
+- **Structured output.** When an attempt ends without an `output` call, `generateObject` asks again
+  on the same short-lived agent. `maxRetries` defaults to `1`, so it makes up to two attempts. With
+  `maxRetries: 0` it makes one, and throws `GenerateObjectError` with code `no_tool_call` when the
+  model does not call the tool.
+- **Empty replies.** Within one attempt, a reply with no text and no tool call makes the agent ask
+  the model to continue. It does this at most twice per attempt.
+- **Tool errors.** A reply whose tool calls fail, such as calls to a tool name the model made up,
+  sends the errors back to the model and the attempt goes on. The count is per reply: three failed
+  calls in one reply count once. Only a reply whose tool calls all succeed resets the count, and
+  empty replies in between do not. When `output` is the only tool, any other call fails, built-in
+  names such as `shell` included, so the third reply with a failed call ends the attempt. Other
+  tools join the catalog in two ways. `memory` enabled adds `memory_search` and `memory_get`,
+  unless you list them in `withheldBuiltinTools` or set `memory.index.tools` to `false`. And
+  `local` is passed to the short-lived agent as is, so `local.settingSources` with `"project"` or
+  `"user"` loads the MCP servers in that `mcp.json` and offers their tools. A successful call to
+  any of these tools resets the count. This count is separate from the two empty-reply nudges.
+- **Transport retries.** Every model request of an agent, this one included, is sent up to three
+  times when it fails with a transient error, such as a rate limit (other than HTTP 402), a network
+  error or a server error, before any reply arrives. `maxRetries` does not change this.
+
+So when `output` is the only tool, one attempt is at most five model calls: two empty replies, two
+replies with failed tool calls and one more call. Tools that succeed reset the count, so a
+classifier offered memory or MCP tools has no such ceiling. Two settings add calls beyond that:
+
+- **Stop hooks.** When `local.settingSources` includes `"project"`, the agent loads the project's
+  hooks. A `stop` hook that returns feedback sends it to the model and the attempt goes on, even
+  after a valid `output` call. It does this at most twice per attempt, so one attempt can reach
+  seven model calls.
+- **Memory review.** With `memory.enabled` and `memory.review` set, each finished run queues a
+  review by a separate reviewer agent, on the same model unless `memory.review.model` names
+  another. Its requests are not part of the attempt count, and withholding `memory_search` and
+  `memory_get` does not stop it.
+
+With `output` as the only tool, one model, no stop hook asking for another reply and no memory
+review, one classification can take up to `(maxRetries + 1) × 5 × 3` requests: 30 with the default and 15 with `maxRetries: 0`. Test runs reached exactly these numbers,
+with two HTTP 503 answers before every reply. With `maxRetries: 0`, two empty replies, two calls to
+an unknown tool and a valid `output` call took 15 requests and returned the object. A sixth reply in
+the same attempt was never requested. A provider error that is not transient, such as the HTTP 400
+on the third message below, throws at once.
+
+Setting `structuringModel` adds a phase before these attempts. `model` first answers the prompt in
+plain text on a separate short-lived agent, then `structuringModel` turns that text into the
+object. That phase is an ordinary agent run: `maxRetries` does not apply to it, and its requests
+come on top of the ceiling above. A single reply costs one more call, sent up to three times.
+
+In this example the classifier allows the first message, blocks the second, and fails on the third.
+A failed check blocks the message too:
+
+<RunInSandbox example="guardrails-classifier" title="Moderation with a model" description="An input processor that classifies each message with Agent.generateObject" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/guardrails-classifier.ts</include>
+
+### Output
+
+<include cwd lang="text">components/example-outputs/guardrails-classifier.txt</include>
+
+### What it shows
+
+- **The answering model is called once.** Only the message the classifier allowed reached it. The
+  classifier ran for all three.
+- **The processor decides what a failure means.** Here a classifier error is reported with `warn()`
+  and then blocks with `abort()`, so the agent fails closed. To fail open, return without aborting.
+- **`abort()` sits outside the `try`.** It throws to stop the run, and a `catch` around it would
+  swallow the block.
+- **`return ctx.abort(...)`.** TypeScript does not narrow a variable after a call to a method of a
+  parameter it inferred, so `return` tells it that the code below runs only with a verdict.
+
+`generateObject` needs `local.cwd`, a folder for its short-lived agent. With a real model, give it a
+small, fast model id and your key.
+
+## Cost and latency
+
+A classifier in `processInput` runs before every send, and the user waits for it. Processors run one
+after another, so three classifiers add at least three round trips, and more when a model retries
+or a request is retried as above. To run checks at the same time, put them in
+one processor:
+
+```ts
+import type { Processor } from "loopzero-sdk";
+
+declare function checkToxicity(text: string): Promise<boolean>;
+declare function checkInjection(text: string): Promise<boolean>;
+
+const checks: Processor = {
+  id: "checks",
+  async processInput(ctx) {
+    const [toxic, injection] = await Promise.all([checkToxicity(ctx.message), checkInjection(ctx.message)]);
+    if (toxic) return ctx.abort("toxic");
+    if (injection) return ctx.abort("prompt injection");
+  },
+};
+```
+
+There is no timeout around a processor. Give your classifier call one, for example with
+`AbortSignal.timeout(2_000)` on a `fetch`.
+
+## Redact credentials in a reply
+
+`Security.redact(text, opts?)` masks credentials by pattern. It is best effort: a credential in a
+shape it does not know passes through unchanged. It masks:
+
+- **Vendor keys by prefix**, such as `sk-ant-`, `sk-proj-` and `sk-` (Anthropic, OpenAI and
+  compatible providers), `AKIA` (AWS), `AIza` (Google), `ghp_` and `github_pat_` (GitHub), `glpat-`
+  (GitLab), Stripe secret and restricted keys, npm, SendGrid and others, plus JWTs and PEM private key
+  blocks. A match of 18 characters or more keeps its first 6 and last 4, such as `sk-pro...3456`, so
+  you can tell keys apart; a shorter one becomes `***`.
+- **Assignments** written `name=value` or `name: value`, quotes allowed, when the name is one of
+  `access_token`, `api_key`, `api-key`, `client_secret`, `credential`, `credentials`, `id_token`,
+  `jwt`, `password`, `private_key`, `refresh_token`, `secret`, `service_account`, `session_token`,
+  `token` or `x-api-key`, in any case. The value becomes `***`: `"token=123456789"` becomes
+  `"token=***"`. Other names are left alone: `"key=123456789"` and `"apikey=abc12345"` are unchanged.
+  Only letters, digits and `_ - . + /` count as the value, so masking stops at the first other
+  character: `password="hello world"` becomes `password="*** world"` and `password=abc!12345`
+  becomes `password=***!12345`. A value that already looks like a mask, 6 characters, `...` and 4
+  characters such as `abcdef...wxyz`, is left as it is.
+- **`Bearer` tokens** of at least 8 characters from the same set plus `=`: `"Bearer abcdefgh"`
+  becomes `"Bearer ***"`. `"Bearer abc"` and `"Bearer abcdef~gh"` are unchanged.
+
+`{ codeFile: true }` skips the assignment and `Bearer` rules, for file content such as
+`.env.example` placeholders. The vendor patterns and any pattern you added with
+`Security.addPattern` still apply: after `Security.addPattern(/MYORG-[A-Z0-9]{32}/g)`, a match is
+masked to `MYORG-...AAAA` with `codeFile` too.
+
+If the environment variable `LOOPZERO_REDACT_SECRETS` is set when the SDK loads to anything other
+than `1`, `true`, `yes` or `on`, in any case (`TRUE` counts as on), `Security.redact` masks nothing,
+and the SDK reports it once to the diagnostics sink. Changing the variable later in the process has
+no effect.
+
+Use it in an output processor:
+
+```ts
+import { Security, type Processor } from "loopzero-sdk";
+
+const redactSecrets: Processor = {
+  id: "redact-secrets",
+  processOutput: (ctx) => Security.redact(ctx.text),
+};
+```
+
+`Security.addPattern(/MYORG-[A-Z0-9]{32}/g)` adds a pattern of your own. Without the `g` flag it
+throws `ConfigurationError` with code `invalid_redaction_pattern`. A pattern you add applies to every
+`Security.redact` call in the process, not only to this agent.
+
+For values your app knows exactly, such as its own API keys, `Security.createMask([value])` replaces
+those values and keeps no global state:
+
+```ts
+import { Security, type Processor } from "loopzero-sdk";
+
+const mask = Security.createMask([process.env.BILLING_API_KEY ?? ""]);
+
+const maskOwnKeys: Processor = {
+  id: "mask-own-keys",
+  processInput: (ctx) => mask.text(ctx.message),
+  processOutput: (ctx) => mask.text(ctx.text),
+};
+```
+
+Remember that output processors do not change the stream. See
+[Streaming](/loopzero/guardrails/blocked-runs#streaming).
+
+## PII with a detector library
+
+A library that returns allow, block or a rewritten text maps onto a processor in a few lines. For
+example, with the separate [`loopguardrails`](/loopscale-guardrails) package:
+
+```ts
+import type { Processor } from "loopzero-sdk";
+import { createGuardrailPipeline, createPiiGuardrail } from "loopguardrails";
+
+const pii = createGuardrailPipeline([
+  { guardrail: createPiiGuardrail({ strategy: "redact" }), options: { name: "pii" } },
+]);
+
+const redactPii: Processor = {
+  id: "pii",
+  async processInput(ctx) {
+    const verdict = await pii.run({ direction: "input", content: ctx.message });
+    if (verdict.action === "block") return ctx.abort(verdict.reason ?? "blocked");
+    if (verdict.action === "modify") return verdict.modified;
+  },
+};
+```
+
+With this processor, `"mail me at ana@example.com"` reaches the model as
+`"mail me at [REDACTED_EMAIL]"`.
+
+## Check what tools return
+
+Text from a web page or a file can carry instructions meant for the model. Start with the
+`toolResultGuard` send option, which needs no processor:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `delimit` | `boolean` | off | Wraps each tool result in `<untrusted-tool-output>` tags and adds one line to the system prompt telling the model to treat that text as data |
+| `redactPii` | `boolean` | off | Replaces email addresses and phone numbers in tool results with `[REDACTED]` |
+
+Set it on one `send()` or for every send with `sendDefaults` on `Agent.create`; see
+[Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results). It changes the text
+of a result before `processRequest` sees it.
+
+For a check of your own, `processRequest` sees every request, tool rounds included, with each
+`tool_use` and `tool_result` part. It can report a suspicious tool result with `warn()`, drop it from
+the request, or throw to end the run with `status: "error"`. It cannot raise a tripwire. See
+[Shape the request](/loopzero/guardrails/shape-the-request).
+
+## Next
+
+- [Write a processor](/loopzero/guardrails/write-a-processor): the full contract.
+- [Handle a blocked run](/loopzero/guardrails/blocked-runs): show the user something useful after a
+  block.
+- [Structured output](/loopzero/structured-output): more on `Agent.generateObject`.

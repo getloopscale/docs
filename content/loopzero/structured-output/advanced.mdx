@@ -1,65 +1,179 @@
 ---
 title: Advanced
-description: Retries and validation-failure strategy, the full result shape, the static generate/stream forms, and streaming a typed object.
+description: Which agent settings reach the structuring step of agent.generate, building the two steps yourself, token accounting, the error classes, testing structured output without a model, cloud agents, and the errors table.
 ---
 
 # Advanced structured output
 
-Verified against the SDK.
+## What each step of `agent.generate` receives
 
-## `GenerateOptions`
+`agent.generate` runs the agent, then a temporary structuring agent. The second one is built from
+three settings of your agent and nothing else:
 
-`agent.generate` takes a `SendOptions` (so `model`, `tools`, `systemPrompt`, etc. all apply) plus:
+| Setting | The agent's run | The structuring step |
+| --- | --- | --- |
+| Model | The agent's model, or the per-call `model` | The agent's model when `generate` was called. A per-call `model` on an earlier call has replaced it |
+| API key | The agent's | The agent's |
+| `local` | The agent's | The agent's `local`, or `{ cwd: process.cwd() }` when it has none |
+| System prompt | The agent's, or the per-call `systemPrompt` | A fixed prompt: "You produce structured output by calling the `output` tool exactly once. Match the JSON schema." |
+| Tools | The agent's and the per-call `tools` | Only `output` |
+| History | The agent's conversation | None. It sees only the final answer text |
+| `providers` | The agent's | Not passed |
+| `withheldBuiltinTools` | The agent's | Not passed |
+| `memory` | The agent's | Not passed. The temporary agent has no memory tools and writes a session summary |
+
+Two consequences:
+
+- An agent created with `memory: { enabled: false }` still leaves a session summary of the
+  structuring step under `<cwd>/.loopzero/memory/sessions/`. It contains the agent's answer.
+- An agent that needs `providers` to reach its model gives the structuring step no routing. That
+  step is untested here against a real gateway.
+
+When either matters, run the two steps yourself.
+
+Because `memory` is not passed, your agent's `memory.directory` and `memory.userId` do not move this
+summary. It always goes under `<cwd>/.loopzero/memory/sessions/`. Here `cwd` is your agent's
+`local.cwd` when it is a string. When `local.cwd` is an array, only its first entry counts, and an
+empty array or no `local.cwd` means the process directory.
+
+Separately, the temporary structuring agent is always a local agent, and it records a session
+transcript whatever `memory` says. It uses your agent's `local`, so the transcript goes to
+`local.sessionStore` when you supply one, otherwise to
+`<sessionDir>/projects/<encoded cwd>/<uuid>.jsonl`, where `<uuid>` is derived from the temporary
+agent's `agent-...` id by a hash, so the file name does not contain the agent id. The run of a cloud agent is not stored there;
+only the structuring step's transcript is local.
+
+When the temporary agent is disposed, it calls `dispose()` on that `local.sessionStore`, which is the
+same object your agent uses. A store that closes a connection pool in `dispose()` is closed after
+`agent.generate` returns, while your agent still holds it. Give such a store a `dispose()` that does
+nothing, and close the pool yourself when you are done. See
+[what the call leaves behind](/loopzero/structured-output/generate-object#what-the-call-leaves-behind).
+
+## Build the two steps yourself
+
+`agent.send` followed by `Agent.generateObject` does what `agent.generate` does, with every option of
+the structuring step in your hands:
 
 ```ts
-{
-  output,                 // the Zod schema — the structuring contract
-  maxRetries: 1,          // parse-failure retries on the structuring phase (default 1)
-  errorStrategy: "throw", // what happens when validation still fails after retries:
-                          //   "throw"          → throw (default)
-                          //   "return-partial" → return the fields that validate in `object`
-                          //   "return-raw"     → return the unvalidated value in `object`
+import { Agent, GenerateObjectError } from "loopzero-sdk";
+import { z } from "zod";
+
+const Quote = z.object({ sku: z.string(), price: z.number(), currency: z.string() });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  memory: { enabled: false },
+});
+
+const result = await (await agent.send("How much is the KT-100 kettle? State SKU, price and currency.")).wait();
+if (result.status !== "finished" || !result.result) {
+  throw new Error(`The run ended with ${result.status} and no answer to structure`);
+}
+
+const { object } = await Agent.generateObject({
+  model: "openai/gpt-4o-mini",
+  local: { cwd: process.cwd() },
+  memory: { enabled: false },
+  systemPrompt: "Extract a price quote. Call the `output` tool once.",
+  schema: Quote,
+  prompt: result.result,
+});
+```
+
+This also lets you add context to the structuring prompt, such as the user's question, or pick a
+cheaper model for the second step. `memory: { enabled: false }` here skips the session summaries; the
+session transcripts are still written.
+
+## Token accounting
+
+| Call | Where tokens are reported | What is missing |
+| --- | --- | --- |
+| `agent.generate` | `result.usage` for the agent's run, `usage` for the structuring step | Failed structuring attempts before the last one |
+| `Agent.generateObject` | `usage` | Failed attempts before the last one, and the reasoning call of `structuringModel` |
+| `Agent.streamObject` | `usage` on the `complete` event | Failed attempts before the last one. It includes every request of the last attempt, the ones after `output` too |
+
+`agent.generate` accepts `onRunEvent`, as `send()` does, and passes it to the agent's run only. The
+structuring step gets no callback, and run events carry no per-request token usage, so the SDK gives
+you no way to count the missing requests. Treat these fields as a lower bound, and take exact figures
+from your provider's usage reports.
+
+## Error classes
+
+```text
+LoopZeroAgentError                 (loopzero-sdk)
+└── StructuredOutputError          (loopzero-sdk/errors)
+    ├── GenerateObjectError        (loopzero-sdk)  agent.generate, Agent.generateObject
+    └── StreamObjectError          (loopzero-sdk)  Agent.streamObject
+```
+
+`GenerateObjectError` and `StreamObjectError` are separate classes: neither is an `instanceof` the
+other. Catch `StructuredOutputError` to handle both:
+
+```ts
+import { StructuredOutputError } from "loopzero-sdk/errors";
+
+function describeFailure(error: unknown): string {
+  if (error instanceof StructuredOutputError) return `${error.name} ${error.code}: ${error.message}`;
+  return String(error);
 }
 ```
 
-## The result — `GenerateRunResult`
+`code` is typed as the union `StructuredOutputErrorCode`, exported from `loopzero-sdk/errors`, so a
+`switch (error.code)` is checked for exhaustiveness.
 
-```ts
-interface GenerateRunResult<O> {
-  object: O;              // the validated object, typed from `output`
-  result: RunResult;      // the underlying tool-loop run (phase 1) — status, usage, cost
-  raw: unknown;           // the model's raw input to the synthetic output tool, before Zod parse
-  usage: { inputTokens: number; outputTokens: number };  // tokens of the last structuring attempt only
-}
-```
+## Test structured output without a model
 
-Note the two token counts: `result.usage` is the tool-loop turn; the top-level `usage` covers only the
-last structuring attempt, so tokens spent on earlier failed attempts are not counted.
+`startScriptedModelServer` from `loopzero-sdk/testing` answers each model request with the next
+scripted step. Pass `apiKey: "test"` and `model: server.model`. Script the structuring step as a call
+of the `output` tool:
 
-## Static forms — no persistent agent
-
-| Call | Use |
+| Call | Steps per attempt |
 | --- | --- |
-| `Agent.generateObject(options)` | Buffered structured output without creating a long-lived agent. |
-| `Agent.streamObject(options)` | Streaming structured output — an `AsyncGenerator` of events for a live UI. |
+| `agent.generate` | The steps of the agent's run, ending in a `{ text }`, then `{ toolCalls: [{ name: "output", input }] }` for each structuring attempt |
+| `Agent.generateObject` | `{ toolCalls: [{ name: "output", input }] }`, or a `{ text }` to simulate a model that does not call the tool |
+| `Agent.streamObject` | The `output` call, then a `{ text }` for the model's reply to the tool result |
 
-## Streaming a typed object — `Agent.streamObject`
+`server.requests` holds every request body, so a test can check what the structuring model received:
+`requests[i].tools` has the `output` tool with the converted schema as `function.parameters`, and
+`requests[i].messages` has the system prompt and the text to structure.
+`server.assertConsumed()` throws when the SDK made fewer or more calls than scripted. The three
+examples of this section work this way:
+[Return structured output](/loopzero/structured-output/return-structured-output),
+[Retries and failures](/loopzero/structured-output/retries-and-failures) and
+[Stream an object](/loopzero/structured-output/stream-an-object).
 
-`Agent.streamObject` yields `partial` events only when the model writes parseable JSON in its text (a tool call alone yields none), then a final `complete` event:
+A scripted `{ text: "" }` in the agent's run does not end it: the SDK asks the model again. Give the
+last step of the run some text.
 
-```ts
-for await (const ev of Agent.streamObject({ prompt: question, schema, model, local })) {
-  if (ev.type === "partial") render(ev.partial);   // DeepPartial<T>, plus ev.attempt
-  if (ev.type === "complete") done(ev.object);      // T, plus ev.raw / ev.usage / ev.finishReason
-}
-```
+## Cloud agents
 
-- **`{ type: "partial"; partial: DeepPartial<T>; attempt }`**: a partially-filled object, parsed from the model's text when there is any.
-- **`{ type: "complete"; object: T; raw; usage; finishReason }`** — the validated final object.
+`agent.generate` exists on a cloud agent too, with the same code path: the agent's run happens on the
+platform, then the structuring step runs as a temporary local agent in this process, with the agent's
+model and key and `local` or `process.cwd()`. This was read in the code and is untested against the
+platform.
 
-A model that refuses the synthetic tool, or fails every retry, throws a `StreamObjectError` (same
-code taxonomy as `GenerateObjectError`).
+## Errors
+
+| Code | Class | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `parse_failed` | `GenerateObjectError`, `StreamObjectError` | all three calls | The last attempt's `output` arguments failed validation, and `errorStrategy` is `"throw"`. Also a negative or fractional `maxRetries` |
+| `no_tool_call` | `GenerateObjectError`, `StreamObjectError` | all three calls | The last attempt answered in text, or a structuring run failed before `output` was called (the message then starts with `Agent run failed before the model could reply`) |
+| `upstream_run_failed` | `GenerateObjectError` | `agent.generate` | The agent's run ended in `error`, including an aborted `signal`. With `throwOnError: true`, only when the run carries no typed error |
+| `run_cancelled` | `GenerateObjectError` | `agent.generate` | The agent's run was cancelled |
+| `no_text_answer` | `GenerateObjectError` | `agent.generate` | The agent's run finished with no text |
+| `tool_invalid_schema_type` | `ConfigurationError` | all three calls | The converted schema's `type` is not `"object"` |
+| The run's own code, such as `lmstudio_invalid_request` | The run's typed error, such as `ConfigurationError` | `agent.generate` | The agent's run failed with a typed error and the agent was created with `throwOnError: true` |
+| none | Zod's error | all three calls | The schema has an async refinement or transform |
+| none | `Error` | `Agent.streamObject` | The top-level object has a refinement and the model's text holds a JSON object |
+
+The exact messages are on [Retries and failures](/loopzero/structured-output/retries-and-failures#errors).
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`GenerateOptions`](/loopzero/reference/GenerateOptions) · [`GenerateRunResult`](/loopzero/reference/GenerateRunResult) · [`StreamObjectEvent`](/loopzero/reference/StreamObjectEvent)
+- [`GenerateOptions`](/loopzero/reference/GenerateOptions) · [`GenerateRunResult`](/loopzero/reference/GenerateRunResult) · [`GenerateObjectOptions`](/loopzero/reference/GenerateObjectOptions) · [`GenerateObjectResult`](/loopzero/reference/GenerateObjectResult) · [`GenerateObjectError`](/loopzero/reference/GenerateObjectError) · [`StreamObjectOptions`](/loopzero/reference/StreamObjectOptions) · [`StreamObjectEvent`](/loopzero/reference/StreamObjectEvent) · [`StreamObjectError`](/loopzero/reference/StreamObjectError) · [`DeepPartial`](/loopzero/reference/DeepPartial) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)
+
+## Next
+
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): messages and recovery.
+- [Errors](/loopzero/errors): every typed error the SDK throws.
+- [Tools](/loopzero/tools): typed input for a tool the model calls mid-run.

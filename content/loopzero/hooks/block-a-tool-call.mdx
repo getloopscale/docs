@@ -1,0 +1,155 @@
+---
+title: Block a tool call
+description: Write a plugin whose pre_tool_call hook refuses a dangerous tool call, see what the model reads back, and watch the denial as a run event. Runs locally with a scripted model.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Block a tool call
+
+The most common hook is a guard: a rule your code checks before a tool runs. This page builds one
+for a `delete_file` tool that may only delete files under `tmp/`.
+
+## 1. Write the plugin
+
+A plugin is an object made with `Plugin.create`. Its `register(ctx)` runs once, when the agent is
+created, and attaches handlers with `ctx.on`:
+
+```ts
+import { posix } from "node:path";
+import { Plugin } from "loopzero-sdk";
+
+export const protectData = Plugin.create({
+  kind: "general",
+  name: "protect-data",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) => {
+      if (call.name !== "delete_file") return undefined;
+      const raw = typeof call.args.path === "string" ? call.args.path : "";
+      // "\" separates folders on Windows: refuse it. Then "tmp/../data/x" becomes "data/x".
+      const path = raw.includes("\\") ? "" : posix.normalize(raw);
+      if (path.startsWith("tmp/")) return undefined;
+      return { block: true, message: `Only files under tmp/ may be deleted, not "${raw}". Ask the user instead.` };
+    });
+  },
+});
+```
+
+- Return `undefined` to let the call run.
+- Return `{ block: true, message }` to refuse it. `block` must be the literal `true`; there is no
+  `{ block: false }`.
+- `call.args` are the model's arguments after the SDK's
+  [repair step](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs) and before the tool's
+  schema checks them. The repair can parse a JSON string or turn `"12"` into `12` for a number
+  field, so they are not always the model's exact text. A field can still be missing or of another
+  type, so check it before you trust it.
+- Normalize a path before you compare it. A plain `startsWith("tmp/")` lets
+  `tmp/../data/customers.db` through. `posix.normalize` removes the `..`, but it treats `\` as an
+  ordinary character, while Windows reads it as a folder separator: `tmp/..\data\customers.db`
+  is `data\customers.db` there. The guard refuses any path with a `\`. Normalizing does not
+  follow symbolic links either, so a handler that touches real files should also check the
+  resolved path itself.
+
+## 2. Attach it to the agent
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { protectData } from "./protect-data";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [deleteFile],
+  plugins: [protectData],
+});
+```
+
+`plugins` takes an array of plugins. They need no `settingSources`.
+
+## 3. What the model sees
+
+The tool does not run. The model gets a tool result that reads
+`Plugin blocked this tool call: <message>`, and the run goes on: the model can try another way or
+explain the refusal. When the refused tool is a
+[terminal tool](/loopzero/tools/define-a-tool#end-the-run-from-a-tool) (`endsRun: true`), the
+refusal usually ends the run as `finished` with the refusal text as `result.result`. Three cases
+change that:
+
+- Another call of the same step was deferred, by a `{ defer: true }` hook or a tool that needs
+  approval. The run ends with status `deferred`, `result.result` is `undefined`, and it waits for
+  a decision on that call.
+- A file [`Stop` hook](/loopzero/hooks/add-a-file-based-hook#stop-can-re-prompt) prints feedback.
+  `Stop` runs before a terminal tool ends the run. The model is called again and its next answer
+  becomes `result.result`, but only when no `Stop` command denies, the run has used fewer than
+  two feedbacks, and an iteration is left. On the last iteration the refusal text is dropped and
+  `result.stoppedAtIterationLimit` is `true`. The run ends as `finished` with the last non-empty
+  assistant text of the run, after `transform_llm_output`, as `result.result`. When no turn kept
+  non-empty text after that transform, it ends as `error` with code `iteration_limit_reached`.
+- The model wrote the name in another case, `DELETE_FILE` for `delete_file`. The SDK repairs the
+  name, so your guard sees `delete_file` and blocks it, but the terminal check compares the name
+  the model wrote, and the run goes on to another model call.
+
+So do not rely on the refusal being the final reply. The result is not marked as an error, so it does not count toward the limit of
+consecutive tool errors that ends a run. Write `message` for the model: what was refused and what
+to do instead.
+
+## Try it
+
+A local scripted model asks for four deletes in one step. The guard lets `tmp/cache.json` through
+and refuses the other three, including `tmp/../data/customers.db` and `tmp\..\data\customers.db`. No real model is called.
+
+<RunInSandbox example="hooks-veto" title="Block a tool call" description="A pre_tool_call plugin refuses three of four calls" />
+
+<include cwd lang="ts" meta='title="hooks-veto.ts"'>examples/hooks-veto.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-veto.txt</include>
+
+## What it shows
+
+- Only the allowed call reached its handler: `onToolEnd` fired once. A refused call fires none of
+  `onToolStart`, `onToolEnd` or `onToolError`.
+- The other calls of the same step still run. Each call is checked on its own.
+- `onRunEvent` received a `permission_denied` event with `source: "plugin"`, the tool name and your
+  message. Use it to count or alert on refusals without parsing tool results.
+
+## Several plugins
+
+Handlers run in the order of the `plugins` array, and within a plugin in the order of the `ctx.on`
+calls. The first handler that returns a block decides; the handlers after it are not called. To
+refuse a call no hook may let through, block it: no later handler can override a block.
+
+## When the guard itself fails
+
+A `pre_tool_call` handler that throws is not caught. The run stops with status `error`,
+`result.error.code` is `agent_loop_failed`, and `result.error.message` is your exception's
+message. By default `wait()` resolves with that result. With `throwOnError: true` on
+`Agent.create`, `wait()` rejects instead, with `result.error.cause`: an `UnknownAgentError` with
+code `agent_loop_failed` when you threw a plain `Error`, or your own error unchanged when it is
+already an SDK error (a `ConfigurationError` with code `policy_failed` rejects as that). If your rule reads a database or an API, catch its
+errors and return a block:
+
+```ts
+ctx.on("pre_tool_call", async (call) => {
+  try {
+    return (await policy.allows(call.name, call.args)) ? undefined : { block: true, message: "Not allowed by policy." };
+  } catch {
+    return { block: true, message: "The policy service is unavailable, so this call was not run." };
+  }
+});
+```
+
+The SDK sets no timeout on a hook. A slow handler holds the tool call until it returns.
+
+## Other ways to refuse
+
+- `{ defer: true, reason }` instead of a block ends the run with status `deferred` and waits for a
+  person's decision. See [Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first).
+- [Permissions](/loopzero/permissions) give you allow, ask and deny rules without writing the hook.
+- A [file-based `PreToolUse` hook](/loopzero/hooks/add-a-file-based-hook) refuses from a shell
+  command, without code in your application.
+
+## Next
+
+- [Plugin hooks](/loopzero/hooks/plugin-hooks): every hook point and its context.
+- [Advanced](/loopzero/hooks/advanced#the-order-of-refusals): the order in which the floor, plugins
+  and file hooks refuse.

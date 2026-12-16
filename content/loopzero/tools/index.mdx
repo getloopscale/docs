@@ -1,13 +1,17 @@
 ---
 title: Overview
-description: Give an agent typed functions the model can call — defined once, validated automatically.
+description: What a tool is, how a tool call travels from the model to your handler and back, where tools come from, and when to use a tool instead of a skill, a subagent, an MCP server or code mode.
 ---
 
 # Tools
 
-A **tool** is a typed function the model can call. You define it once with `Tool.create`;
-the agent decides *when* to call it based on the description and the user's message, and
-the SDK validates the arguments before your code runs.
+A tool is a function your code runs when the model asks for it. You give it a name, a description
+and an input schema. The model reads those three, decides when a call would help, and writes the
+arguments. The SDK checks the arguments, runs your handler, and sends what it returns back to the
+model, which then answers or calls another tool.
+
+Tools are how an agent does anything outside the text it writes: read a database, call an API,
+write a file, send a message.
 
 ```ts
 import { Agent, Tool } from "loopzero-sdk";
@@ -22,47 +26,90 @@ const getWeather = Tool.create({
   },
 });
 
-await Agent.create({ apiKey, model, tools: [getWeather] });
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [getWeather],
+});
+const result = await (await agent.send("What's the weather in Tokyo?")).wait();
+console.log(result.result);
 ```
 
-## Anatomy of a tool
+`Tool.create` comes from `loopzero-sdk`. The schema is written with Zod 4: `loopzero-sdk` depends on
+`zod@^4.2.0`, and since your own code imports `z`, add `zod` to your project's dependencies too.
+Custom tools run in the local runtime only: a cloud agent refuses a non-empty `tools` array with
+`cloud_custom_tools_rejected`.
 
-| Field | What it is |
-| --- | --- |
-| `name` | the tool name the model sees |
-| `description` | what it does — the model uses this to decide when to call it |
-| `inputSchema` | a Zod `z.object(...)`; converted to JSON Schema and **validated before `handler` runs** |
-| `handler` | your function — receives the parsed, typed input (2nd arg `ctx` carries the run's `AbortSignal`) |
-| `outputSchema?` | optional Zod schema for a structured return; validated and serialized into the tool result |
-| `toModelOutput?` | optional — shape what the *model* sees, keeping the full result for your app |
+## How a tool call works
 
-<Callout type="warn">
-The handler property is `handler`, not `execute`. `execute` type-errors.
-</Callout>
+`agent.send()` runs the whole loop. You never send a tool result yourself.
 
-## The tool loop
+1. The SDK sends the conversation and every declared tool to the model. Each tool goes out as its
+   name, its description and the JSON Schema converted from your Zod schema.
+2. The model answers with text, or with one or more tool calls. Text ends the run.
+3. For each call, the SDK repairs common slips: a tool name in the wrong case, arguments sent as a
+   JSON string, and a top-level `"5"` where the schema wants a number. See
+   [arguments the SDK repairs](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs).
+4. The call passes the gates: `activeTools`, then a
+   [built-in floor](/loopzero/tools/results-and-errors#the-built-in-floor) that always runs (it
+   refuses, for example, a `write_*` tool aimed at `.git` or `.loopzero`, and `rm -rf ~`), then
+   permission rules, `pre_tool_call` plugins and file hooks. A blocked call gets a message as its
+   result and does not run.
+5. The handler runs with the parsed, typed input. Up to 4 calls of one step run at the same time,
+   and the results go back in the order the model asked for them.
+6. The return value becomes the tool result: a string, JSON for an object, or text and image blocks.
+   A thrown error becomes an error result that the model reads.
+7. The SDK calls the model again with the results. The loop repeats until the model answers in
+   text, a tool marked `endsRun` succeeds, or a limit stops it: three rounds in a row that each
+   hold an error result end the run with status `error`, and `maxIterations` (8 by default) allows
+   at most one model request more than its value per model attempt. With `modelFallback`, each
+   fallback model tried gets its own budget.
 
-`agent.send()` runs the loop for you: the model requests a tool, the SDK validates the
-input and runs your `handler`, feeds the result back, and the model continues until it
-produces a final answer. You never orchestrate the round-trips.
+[Results and errors](/loopzero/tools/results-and-errors) lists the exact text the model gets for
+every kind of failure.
 
-## Errors
+## Tools, skills, subagents, MCP and code mode
 
-Throw `ToolError` (or any error) from a handler — it becomes a `tool_result` marked as an
-error the model can react to, rather than crashing the run.
+Each of these gives the model something to call or read. They do different jobs.
 
-## Related
+| | What the model gets | Runs | Use it for |
+| --- | --- | --- | --- |
+| Custom tool (`Tool.create`) | A function to call with typed arguments | Your handler, in your process | Data and side effects your code owns |
+| [Built-in tools](/loopzero/tools/built-in-tools) | Ready-made tools: files, shell, git, web, planning | The package's handler | Coding and research agents, without writing the tools |
+| [MCP server](/loopzero/mcp) | The tools another process exposes | The MCP server | Tools that already exist as a server, or are shared between apps |
+| [Subagent](/loopzero/subagents) | A tool that hands a task to another agent | A whole agent run | Work that needs its own context, model or tools |
+| [Workflow as a tool](/loopzero/workflows/advanced) | A tool that runs a fixed pipeline | The workflow's steps | Several steps that must always run in the same order |
+| [Code mode](/loopzero/tools/code-mode) | One tool that runs a script calling your tools | A sandbox you supply | Many small calls the model can combine in one step |
+| [Skill](/loopzero/skills) | Instructions to read | Nothing | Procedures and house rules, often telling the model which tools to use |
 
-- **Sanitize model args** — `loopzero-sdk/sanitize` (`sanitizeToolInput`) trims / coerces /
-  json-repairs shaky model arguments before validation.
-- **Built-in tools** — `loopzero-sdk-tools` ships file-system, git, shell, and search tools
-  for coding agents.
-- **MCP** — connect an agent to external [MCP](/loopzero/mcp) tool servers.
+A tool is the right choice when the model has to get data or change something. When the model
+only needs to know how to do a task, write a skill.
+
+## Where tools come from
+
+- **Your code.** `Tool.create` in `tools: [...]` on `Agent.create`, or on one `send()` to replace
+  the list for that run. See [Define a tool](/loopzero/tools/define-a-tool).
+- **The SDK.** `shell` when you pass `builtinTools: ["shell"]`, `memory_search` and `memory_get`
+  when memory is on, `decision_evaluate` when `decisions` is set, and `tool_search`,
+  `skill_search` and `skill_read` when those searches are on. Nothing is declared by default.
+- **`loopzero-sdk-tools`.** Factories for files, shell, git, web fetch and search, planning and
+  more. See [Built-in tools](/loopzero/tools/built-in-tools).
+- **MCP servers** in `mcpServers`. A tool is named `mcp_<server>_<tool>` when the server name
+  has only letters, digits and `-`, the tool name only letters, digits, `_` and `-`, and the whole
+  name fits in 64 characters. Any other pair, a server name with `_` included, gets
+  `mcp__<readable part>_<32 hex characters of a hash>`. See [MCP](/loopzero/mcp).
+- **Other primitives** turned into tools: subagents, workflows and the skill reader. See
+  [Advanced](/loopzero/tools/advanced#tools-built-from-other-primitives).
 
 ## Next
 
-- [Give an agent a tool](/loopzero/tools/give-an-agent-a-tool) — a runnable example.
-
-## Reference
-
-- [`Tool.create`](/loopzero/reference/DefineToolSpec) · [`CustomTool`](/loopzero/reference/CustomTool)
+- [Give an agent a tool](/loopzero/tools/give-an-agent-a-tool): a complete example you can run
+  without a model key.
+- [Define a tool](/loopzero/tools/define-a-tool): every field of `Tool.create`, naming rules,
+  schemas and output shaping.
+- [Results and errors](/loopzero/tools/results-and-errors): what the model sees, `ToolError`,
+  timeouts, cancellation and the tool context.
+- [Control tool calls](/loopzero/tools/control-tool-calls): per-send subsets, `toolChoice`,
+  iteration limits and result guards.
+- [Tool search](/loopzero/tools/tool-search): keep a large catalog out of the request.
+- [Built-in tools](/loopzero/tools/built-in-tools) and [Code mode](/loopzero/tools/code-mode).
+- [Advanced](/loopzero/tools/advanced): building blocks and the errors table.

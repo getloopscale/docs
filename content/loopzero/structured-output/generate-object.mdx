@@ -1,0 +1,144 @@
+---
+title: Structure without an agent
+description: Agent.generateObject turns one prompt into one typed object with no long-lived agent. Every option, the result, a separate structuring model, and what the call leaves behind.
+---
+
+# Structure without an agent
+
+`Agent.generateObject` is the structuring step on its own. It creates a temporary agent with the
+`output` tool, sends your prompt, validates the call, and deletes the agent. There is no history, no
+tool of yours and no run before it, so it usually costs one model call per attempt.
+
+Use it when the input is already in hand: classify a support email, extract fields from a document
+you loaded, turn a transcript into action items.
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { z } from "zod";
+
+const Triage = z.object({
+  category: z.enum(["billing", "bug", "feature", "other"]),
+  urgent: z.boolean(),
+  summary: z.string().describe("One sentence, at most 20 words"),
+});
+
+const { object } = await Agent.generateObject({
+  model: "openai/gpt-4o-mini",
+  apiKey: process.env.OPENROUTER_API_KEY,
+  local: { cwd: process.cwd() },
+  schema: Triage,
+  prompt: "Email: 'I was charged twice for March, please fix this today.'",
+  memory: { enabled: false },
+});
+
+object.category; // "billing" | "bug" | "feature" | "other"
+```
+
+## Options
+
+From `GenerateObjectOptions`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `schema` | `ZodType` | required | The schema. It must convert to a JSON Schema with `"type": "object"`, such as a `z.object` or a `z.record` ([details](/loopzero/structured-output/write-the-schema#the-top-level-must-be-an-object)) |
+| `prompt` | `string` | required | The text to structure. The SDK appends "Respond by calling the `output` tool with the structured answer that matches the schema." |
+| `model` | `string \| ModelSelection` | required | The model, as an id such as `"openai/gpt-4o-mini"` or a `{ id, ... }` selection |
+| `local` | `LocalOptions` | required | Local runtime settings of the temporary agent, such as `cwd`. Pass at least `{ cwd: process.cwd() }` |
+| `systemPrompt` | `string` | "You produce structured output by calling the `output` tool exactly once. Match the JSON schema." | Replaces the default system prompt. The instruction appended to `prompt` stays |
+| `apiKey` | `string` | from the environment | The key of the temporary agent |
+| `providers` | `ProviderRoutingSettings` | none | Provider routing for the temporary agent, for example to send a prefixed model id through a gateway key |
+| `maxRetries` | `number` | `1` | Extra attempts after the first, when the model does not call `output` or the arguments fail validation. Use a whole number of 0 or more; other values are not rejected ([details](/loopzero/structured-output/retries-and-failures#maxretries)) |
+| `errorStrategy` | `"throw" \| "return-partial" \| "return-raw"` | `"throw"` | What to return when every attempt failed validation ([details](/loopzero/structured-output/retries-and-failures#errorstrategy)) |
+| `structuringModel` | `string \| ModelSelection` | none | A second model for the structuring step. See [below](#a-separate-structuring-model) |
+| `withheldBuiltinTools` | `readonly BuiltinToolName[]` | none | Built-in tools removed from the temporary agents. With `memory` enabled these are `memory_search` and `memory_get`; the temporary agents never get `shell`. The `output` tool is never withheld |
+| `memory` | `MemorySettings` | unset | Memory of the temporary agents. Unset, they have no memory tools and each call writes a session summary under `<cwd>/.loopzero/memory/sessions/`. `{ enabled: false }` skips that summary. `{ enabled: true }` also gives every temporary agent the `memory_search` and `memory_get` tools. None of these stops the session transcript. With `memory.directory` or `memory.userId`, the summary moves ([below](#what-the-call-leaves-behind)) |
+
+## The result
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `object` | `z.infer<typeof schema>` | The value Zod returned. With `errorStrategy` other than `"throw"` it may not match the schema |
+| `raw` | `unknown` | The arguments of the model's `output` call, before validation |
+| `usage` | `{ inputTokens: number; outputTokens: number }` | Tokens of the last attempt only. With `structuringModel`, the reasoning call is not counted |
+| `finishReason` | `"tool_use" \| "error"` | `"tool_use"` on every value the call returns. Failures throw instead |
+
+## A separate structuring model
+
+With `structuringModel`, the call runs in two steps. `model` first answers `prompt` in free text, on a
+temporary agent with no tools (unless `memory: { enabled: true }` adds the memory tools). Then `structuringModel` fills the schema from that text. Use it to let
+a strong model do the thinking and a small, cheap model do the extraction:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { z } from "zod";
+
+const { object } = await Agent.generateObject({
+  model: "openai/gpt-4o",                        // answers the question in text
+  structuringModel: "openai/gpt-4o-mini",        // turns that text into the object
+  apiKey: process.env.OPENROUTER_API_KEY,
+  local: { cwd: process.cwd() },
+  schema: z.object({ verdict: z.enum(["approve", "reject"]), reasons: z.array(z.string()) }),
+  prompt: "Review this refund request against our policy: ...",
+});
+```
+
+- `systemPrompt` is sent to both models.
+- Retries repeat only the structuring step. The reasoning step runs once.
+- If the reasoning run fails, today the SDK does not report it: it structures your original `prompt`
+  instead of an answer, and the call can succeed.
+- The schema is converted to JSON Schema before the reasoning run, so a conversion error, such as
+  two fields with the same `.meta({ id })`, throws before any model call. The other checks come
+  after it: a schema whose top level is not an object, or a negative `maxRetries`, fails only after
+  the reasoning model has been called and paid for.
+
+## What the call leaves behind
+
+- The temporary agent is created once per call and reused across retries. It is disposed and deleted
+  when the call returns or throws, so `Agent.list()` does not grow.
+- Each temporary agent records a session transcript, whatever `memory` says. It holds the prompt
+  and the model's reply. With `local.sessionStore`, the transcript goes to that store. Otherwise it
+  is the file `<sessionDir>/projects/<encoded cwd>/<uuid>.jsonl`. The `<uuid>` is a hash of the
+  temporary agent's `agent-...` id, so searching for the agent id does not find the file. `sessionDir` is
+  `local.sessionDir`, or the deprecated `local.baseDir` when `sessionDir` is unset, or
+  `$LOOPZERO_HOME`, or `~/.loopzero`. Deleting the agent does not delete it.
+- Each temporary agent calls `dispose()` on `local.sessionStore` when it is disposed. A store you
+  share with another agent is closed by the call, if its `dispose()` closes it. With
+  `structuringModel` it is worse: the reasoning agent closes the store before the structuring agent
+  starts, and the call then fails with whatever error your store throws on its next read, after the
+  reasoning model has been paid for. Pass a store whose `dispose()` does nothing, and close the
+  resources yourself.
+- Unless `memory` is `{ enabled: false }`, a session summary is also written under
+  `<cwd>/.loopzero/memory/sessions/`, or under `memory.directory` when set, inside `users/<userId>`
+  when `memory.userId` is set.
+- When the prompt holds data that must not stay on disk, pass `memory: { enabled: false }`, leave
+  `local.sessionStore` unset, and point `local.sessionDir` at a directory you remove after the call:
+
+```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { z } from "zod";
+
+const sessionDir = await mkdtemp(join(tmpdir(), "structuring-"));
+try {
+  const { object } = await Agent.generateObject({
+    model: "openai/gpt-4o-mini",
+    local: { cwd: process.cwd(), sessionDir },
+    memory: { enabled: false },
+    schema: z.object({ diagnosis: z.string() }),
+    prompt: "Patient note: ...",
+  });
+  console.log(object.diagnosis);
+} finally {
+  await rm(sessionDir, { recursive: true, force: true });
+}
+```
+
+## Next
+
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): `maxRetries`,
+  `errorStrategy` and the errors this call throws.
+- [Stream an object](/loopzero/structured-output/stream-an-object): the same step as an async
+  iterator.
+- [Write the schema](/loopzero/structured-output/write-the-schema): what the model sees.

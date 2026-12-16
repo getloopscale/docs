@@ -1,0 +1,200 @@
+---
+title: Code mode
+description: Give the model one run_code tool that runs a JavaScript script calling your tools inside a sandbox, with a permission check on every call. createCodeMode from loopzero-agents.
+---
+
+# Code mode
+
+With ordinary tools the model can ask for several independent calls in one step, and the SDK runs
+up to 4 at a time. But every result goes back into the context, and a call that depends on an
+earlier result needs another step. A task like "find the 30 products in this category, then add up
+their prices" takes several round trips, and every price passes through the context.
+
+Code mode gives the model a single tool, `run_code`. The model writes a short JavaScript script
+that calls your tools as functions, loops, adds and filters, and returns one result. The script
+runs in a sandbox you provide, and every tool call it makes passes a permission check you write.
+
+`createCodeMode` comes from `loopzero-agents/code-mode` (`loopzero-agents` 0.8.1).
+
+```bash
+npm install loopzero-agents @jitl/quickjs-wasmfile-release-sync@0.32.0 quickjs-emscripten-core@0.32.0
+```
+
+The two QuickJS packages are optional peers, needed only for the sandbox below.
+
+## When to use it
+
+| Use code mode | Use ordinary tools |
+| --- | --- |
+| Many calls whose results the model only needs to combine | Few calls, each needing the model's judgement |
+| Arithmetic, sorting, filtering over tool results | Results the model must read in full |
+| Tools that are safe to call without a person watching each call | Calls that need an approval in the run |
+
+Code mode adds a sandbox to run and secure. Start with ordinary tools, and move a group of tools
+into code mode when round trips or context size become the problem.
+
+## Set it up
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { createCodeMode } from "loopzero-agents/code-mode";
+import { createQuickJsSandbox } from "loopzero-agents/code-mode-quickjs";
+import { z } from "zod";
+
+const getPrice = Tool.create({
+  name: "get_price",
+  description: "Price of a product in cents.",
+  inputSchema: z.object({ sku: z.string() }),
+  handler: async ({ sku }) => String(sku.length * 100),
+});
+const deleteProduct = Tool.create({
+  name: "delete_product",
+  description: "Delete a product.",
+  inputSchema: z.object({ sku: z.string() }),
+  handler: async ({ sku }) => `deleted ${sku}`,
+});
+
+const codeMode = createCodeMode({
+  tools: [getPrice, deleteProduct],
+  sandbox: createQuickJsSandbox({ timeoutMs: 5_000 }),
+  onPermissionRequest: ({ tool }) =>
+    tool === "get_price" ? { granted: true } : { granted: false, reason: "read-only session" },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: `You help with the product catalog.\n\n${codeMode.instructions}`,
+  tools: [codeMode.tool],
+});
+```
+
+`createCodeMode` returns two things. Add both: `tool` goes in `tools`, and `instructions` goes in
+the system prompt. The instructions list the functions the script may call, with their arguments.
+For the two tools above, the list has one line per tool: the call `await api.get_price({ sku: string })`
+followed by its description "Price of a product in cents.", then the call
+`await api.delete_product({ sku: string })` followed by "Delete a product.". The text around the
+list reads:
+
+```text
+The `run_code` tool runs your code in a sandbox. Your code may call ONLY these functions (each bridges to a real, validated tool on the host):
+
+The code is JavaScript (ECMAScript), not Python. It runs as the body of an async function: call the functions above with `await api.<name>(input)` and return exactly ONE structured, JSON-serializable result. Prefer `Promise.all` for independent calls; do arithmetic and aggregation in code, not in prose.
+```
+
+A script the model might write:
+
+```js
+const prices = await Promise.all(["ab", "abcd"].map((sku) => api.get_price({ sku })));
+return prices.reduce((sum, p) => sum + Number(p), 0);
+```
+
+The tool result the model receives is `600`.
+
+## `createCodeMode` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `tools` | `CustomTool[]` | required, not empty | The tools the script may call, as `api.<name>` |
+| `sandbox` | `Sandbox` | required | Runs the script. Use `createQuickJsSandbox()` or your own vetted isolation |
+| `onPermissionRequest` | `({ tool, args }) => { granted, reason? }`, may be async | required | Decides every call the script makes. There is no default allow |
+| `plugins` | `Plugin[]` | none | Their `pre_tool_call` hooks run after `onPermissionRequest`. A block, or a hook that throws, refuses the call. A defer does not: the call runs |
+| `hookContext` | `{ agentId, runId? }` | `agentId: "code-mode"` | Identity passed to those hooks |
+| `allowedTools` | `string[]` | all of `tools` | Only these names are put in `api` and the instructions |
+| `maxResultChars` | `number`, integer of 0 or more | no limit | Longest result text the tool returns |
+| `name` | `string` | `run_code` | The tool name |
+| `description` | `string` | a fixed text | The tool description |
+
+The tool takes one input, `code`, a string. Its result is the script's return value: a string as
+is, anything else as JSON. When the sandbox reports logs, the result continues with
+`console output:` and what the script logged.
+
+## What happens on each `api` call
+
+1. The arguments are checked against the tool's JSON Schema: they must be an object, every
+   `required` property must be there, and a top-level property declared as `string`, `number`,
+   `integer` or `boolean` must have that type. Nested values are not checked here.
+2. `onPermissionRequest` decides. A refusal throws in the script.
+3. The `pre_tool_call` hooks of `plugins` run. Only `{ block: true }` stops the call. A hook that
+   returns `{ defer: true }` to wait for a person has no effect here: code mode runs the call at
+   once. Do not reuse an approval plugin that defers as the gate of code mode; refuse such calls in
+   `onPermissionRequest` instead.
+4. Your handler runs, with the parsed input, and the script gets what it returns.
+
+The script gets what the tool's `handler` returns when called directly, which for a `Tool.create`
+tool is what the model would see:
+
+| The tool | The script gets |
+| --- | --- |
+| No `outputSchema` | The returned string |
+| `outputSchema`, no `toModelOutput` | JSON text of the validated value, or the string itself when the value is a string |
+| `toModelOutput` | Whatever `toModelOutput` returns: its string, or its content blocks |
+
+Strings pass through unchanged, so whether `JSON.parse` works depends on the text the script gets.
+It works on the JSON text from a non-string `outputSchema` value, and on any tool that returns a
+string such as `{"n":42}`, with or without `outputSchema`. With `outputSchema: z.string()`, a
+handler returning `summary` hands the script `summary`, and `JSON.parse` throws. A tool with `toModelOutput` hands the script the
+short form, not the full output. Describe each tool's result format in its description so the
+model writes the right script.
+
+These calls do not go through the agent's tool loop. The agent's `activeTools`,
+`perToolTimeoutMs`, argument repair, permission rules and `onToolStart`/`onToolEnd` hooks apply to
+the `run_code` call, not to the calls inside the script. The inner handlers get only a `signal`
+in `ctx`, no `context` or `threadId`.
+
+## The QuickJS sandbox
+
+`createQuickJsSandbox(options?)` from `loopzero-agents/code-mode-quickjs` runs the script in
+QuickJS compiled to WebAssembly. The script sees the standard JavaScript globals and `api`, and no
+`require`, `process`, `fetch` or timers. Only JSON crosses the boundary.
+
+| Option | Type, valid values | Default | What it bounds |
+| --- | --- | --- | --- |
+| `timeoutMs` | `number`, finite and greater than 0 | `10000` | The whole run, host calls included |
+| `memoryLimitBytes` | `number`, finite and greater than 0 | `33554432` (32 MiB) | The VM's memory |
+| `maxCalls` | `number`, integer of 0 or more | `16` | `api` calls in one run. `0` allows none |
+| `maxStackSizeBytes` | `number`, finite and greater than 0 | `262144` (256 KiB) | Recursion depth |
+| `maxLogBytes` | `number`, integer of 0 or more | `16384` | `console.*` output kept, in UTF-8 bytes. `0` keeps none |
+| `isolation` | `"in-process" \| "worker"` | `"in-process"` | `"worker"` runs each script on its own worker thread, so a script that never awaits cannot hold your event loop until its deadline |
+
+A run that fails throws `CodeModeSandboxError`, whose `code` is one of `script_error`, `timeout`,
+`memory_limit`, `stack_limit`, `call_limit`, `unserialisable_result`, `cancelled`,
+`host_call_unsettled` or `worker_failed`, and whose message is
+`code-mode sandbox: <code>: <reason>`. An option outside its rules makes `createQuickJsSandbox`
+throw `CodeModeSandboxConfigError` at once, before any script runs. Its `code` is
+`CODE_MODE_SANDBOX_CONFIG`, it carries `option` and `value`, and its message reads
+`code-mode sandbox: option <option> must be <expected> (got <value>)`, for example
+`code-mode sandbox: option maxCalls must be an integer of at least 0 (got -1)`. Importing the module
+without the two QuickJS peers installed fails with `ERR_MODULE_NOT_FOUND`.
+
+The QuickJS sandbox was checked against its code and types only: its peers are not installed where
+these pages were tested.
+
+### Your own sandbox
+
+A `Sandbox` is an object with `run(code, api, options?)`, which runs `code` as the body of an async
+function that sees only `api`, and resolves its result. An optional `runWithLogs` also returns what
+the script logged. `node:vm` is not a security boundary: never use it, or `new Function`, for code
+a model wrote.
+
+## Errors
+
+A thrown error inside `run_code` reaches the model as an error result, like any tool error. The
+script itself can catch the errors of `api` calls.
+
+| Error | `code` | Message |
+| --- | --- | --- |
+| `CodeModePermissionDeniedError` | `CODE_MODE_PERMISSION_DENIED` | `code-mode: tool 'delete_product' denied by permission gate: read-only session` |
+| `CodeModeInvalidArgumentsError` | `CODE_MODE_INVALID_ARGUMENTS` | `code-mode: tool 'get_price' refused its arguments: sku expected string` |
+| `CodeModeResultTooLongError` | `CODE_MODE_RESULT_TOO_LONG` | `code-mode: the script's result is 80 characters, over the limit of 50 (maxResultChars). Return less data.` |
+| `CodeModeSandboxConfigError` | `CODE_MODE_SANDBOX_CONFIG` | `code-mode sandbox: option timeoutMs must be a finite number greater than 0 (got 0)`. Thrown by `createQuickJsSandbox`, not by a run |
+
+`createCodeMode` itself throws a plain `Error` when `onPermissionRequest` is missing, when
+`sandbox` has no `run` method, when `tools` is empty
+(the message starts `createCodeMode requires a non-empty tools[]` and says the restricted API would be empty) or when
+`maxResultChars` is not a non-negative integer.
+
+## Next
+
+- [Built-in tools](/loopzero/tools/built-in-tools): tools you can hand to code mode.
+- [Results and errors](/loopzero/tools/results-and-errors): how the `run_code` result reaches the model.
+- [Sandbox](/loopzero/sandbox): isolation for commands and files.

@@ -1,69 +1,233 @@
 ---
 title: Advanced
-description: The full Processor contract, the input/output contexts, violations, the deterministic in-tree processors, and the streaming and cloud caveats.
+description: The full processor types, where processors run against hooks, memory and the transcript, the cases they do not cover, how to unit-test a processor, and every error.
 ---
 
 # Advanced guardrails
 
-Verified against the SDK.
+## The types
 
-## The `Processor` contract
+Every type below is exported from `loopzero-sdk`.
 
 ```ts
 interface Processor {
   id: string;
-  processInput?(ctx: InputProcessorContext): string | Promise<string> | void;
-  processOutput?(ctx: OutputProcessorContext): string | Promise<string> | void;
-  onViolation?(violation: ProcessorViolation): void; // a synchronous throw here is swallowed; a rejected promise is not
+  processInput?(ctx: InputProcessorContext): string | void | Promise<string | void>;
+  processOutput?(ctx: OutputProcessorContext): string | void | Promise<string | void>;
+  processRequest?(ctx: RequestProcessorContext): ProcessedRequestParts | undefined | Promise<ProcessedRequestParts | undefined>;
+  onViolation?(violation: ProcessorViolation): void;
 }
+
+interface ProcessorControls {
+  abort(reason: string): never; // throws
+  warn(message: string, detail?: unknown): void;
+}
+
+interface InputProcessorContext extends ProcessorControls { message: string; agentId: string }
+interface OutputProcessorContext extends ProcessorControls { text: string; agentId: string }
+
+interface RequestProcessorContext extends Pick<ProcessorControls, "warn"> {
+  messages: readonly RequestMessage[];
+  agentId: string;
+  runId: string;
+  signal?: AbortSignal;
+  complete(completion: RequestCompletion): Promise<string>;
+}
+
+interface ProcessedRequestParts { messages?: readonly RequestMessage[]; system?: string }
+interface RequestCompletion { system: string; prompt: string; model?: string }
+
+interface ProcessorViolation { processorId: string; message: string; detail?: unknown }
+interface ProcessorTripwire { reason: string; processorId: string }
+interface RunTripwireEvent { readonly type: "tripwire"; readonly reason: string; readonly processorId: string }
 ```
 
-- Return a string → replace the payload. Return nothing (`void`) → observe-only, payload unchanged.
-- `processInput` / `processOutput` may be `async`, but an async handler must return a string: TypeScript rejects `Promise<void>`.
-- Processors run **in array order**.
+On `AgentOptions`, `inputProcessors` and `outputProcessors` are both
+`readonly Processor[]`, optional. An empty list is the same as no list. `RunResult.tripwire` is a
+`ProcessorTripwire`, set only on a blocked run.
 
-## The contexts
+The functions behind the built-in processors are also exported: `createUnicodeNormalizer(options?)`
+and `createTokenLimiter(options)` return the same processors as `UnicodeNormalizer.create` and
+`TokenLimiter.create`, and `estimateTokens(text)` is the count `TokenLimiter` uses.
 
-Both contexts extend `ProcessorControls` (`abort(reason): never`, `warn(message, detail?): void`):
+## Order within a send
+
+The input pipeline runs first, before any other step of `send()`. Everything after it sees the text
+the processors returned:
+
+1. `inputProcessors` (`processInput`), in order. An `abort()` ends the send here.
+2. `onBeforeSend`, which receives only `conversationId` and `previousMessageCount`, then plugin
+   `pre_user_send` hooks, which receive the rewritten text.
+3. The message is added to the in-memory conversation and to memory, and a `skills` or `systemPrompt` function
+   receives it as the user message.
+4. For each model call: `processRequest` of the input processors, in order, then the call.
+5. When the run finishes with text: `outputProcessors` (`processOutput`), in order.
+6. Plugin `post_assistant_reply` hooks and a `completionCheck` see the processed reply.
+
+A run that ends with `error` or `cancelled`, or finishes with no text, skips step 5: the output
+processors run only on a finished run with text.
+
+## The conversation and the transcript
+
+| What happened | Next turn in this process | Transcript on disk | `run.stream()` | `run.conversation()` |
+| --- | --- | --- | --- | --- |
+| Input rewritten | Holds the rewritten message | Original message | The `user` event holds the rewritten message | Holds no user message at all, only assistant and tool steps |
+| Input blocked | Message left out | Original message | Empty | `[]` |
+| Output rewritten | Holds the processed reply if the turn made no tool calls. If it made tool calls, holds the original reply | Original reply | Original reply | Original reply |
+| Output blocked | Reply left out, the user message stays | Original reply | Original reply | Original reply |
+
+The tool-call case is a defect today. After a turn with tool calls, the SDK keeps the whole turn
+for the next request, tool rounds and the model's own last message included, so a reply your
+output processor redacted goes back to the model on the very next `send()`, without any resume. If
+a reply can hold something the model must not read again, apply the same redaction to the
+assistant messages of every request:
 
 ```ts
-interface InputProcessorContext extends ProcessorControls {
-  message: string;   // the user message for this send
-  agentId: string;
-}
-// OutputProcessorContext carries the model's final text plus the same controls.
+import { Security, type Processor, type RequestMessage } from "loopzero-sdk";
+
+const redact = (text: string) => Security.redact(text);
+
+const redactHistory: Processor = {
+  id: "redact-history",
+  processRequest: (ctx) => ({
+    messages: ctx.messages.map((m): RequestMessage =>
+      m.role !== "assistant"
+        ? m
+        : { ...m, content: m.content.map((p) => (p.type === "text" ? { ...p, text: redact(p.text) } : p)) },
+    ),
+  }),
+};
+
+// inputProcessors: [redactHistory], outputProcessors: [{ id: "redact", processOutput: (ctx) => redact(ctx.text) }]
 ```
 
-## Violations
+To audit the message the model got after an input rewrite, read the `user` event of `run.stream()`
+or keep the value your processor returned.
 
-`abort()` and `warn()` produce a `ProcessorViolation` delivered to `onViolation`:
+Today the transcript file is written from the text you passed to `send()` and the text the model
+wrote, whatever the processors did. An agent reopened with `Agent.resume` loads that file, so the
+model then gets the unredacted message, the blocked message and the redacted or blocked reply. If
+that text must never reach the model or rest on disk, keep `local.sessionDir` on storage you control,
+do not resume a conversation that had a block, and redact secrets before you call `send()`.
 
-- **`abort(reason)`** → the run stops; `RunResult.status = "cancelled"`, `RunResult.tripwire =
-  { reason, processorId }`, and a `tripwire` run-event fires. An input abort never reaches the model.
-- **`warn(message, detail?)`** → non-blocking; the run continues.
+## What processors do not cover
 
-## Deterministic in-tree processors
+- **Steered messages.** A `send()` with `queueMode: "steer"` that joins a running turn is added to
+  that turn without passing through `inputProcessors`. Today that lets a steered message reach the
+  model unchecked. `processRequest` still sees it, in the messages of the next call. Until this
+  changes, do not offer steering to users whose messages need an input check, or check them in your
+  own code before you call `send()`.
+- **Subagents.** A subagent runs as its own agent with its own options. The parent's
+  `inputProcessors` do not see the task it delegates, and its `outputProcessors` see only the
+  parent's final reply.
+- **Tool calls and results.** Use [permissions](/loopzero/permissions) to allow or deny a call.
+  `processRequest` sees each call and its result in the next request, and can change or drop them
+  before the model reads them. For framing results as untrusted data and masking emails and phone
+  numbers, the `toolResultGuard` send option does it without a processor; see
+  [Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results).
+- **Cloud agents.** `Agent.create` with `cloud` and a non-empty processor list throws. Put the check in
+  a local agent or in a service in front of the cloud agent. This rule is in the SDK's validation;
+  it was not tested against a live cloud account.
 
-No LLM, no external service:
+## State in a processor
 
-| Processor | What it does |
-| --- | --- |
-| `UnicodeNormalizer.create({ stripControlChars?, collapseWhitespace? })` | Unicode NFC + optional control-char strip / whitespace collapse. |
-| `TokenLimiter.create({ limit, strategy? })` | Char-based token estimate (`estimateTokens` is exported); `truncate` cuts to `limit * 4` code points, so text with emoji can still exceed the estimate; `block` aborts. Caps input or output by placement. |
+A processor object can be shared by many agents. Any state you keep in it, such as a counter, is
+shared too. Key it by `ctx.agentId` when it belongs to one conversation:
 
-## LLM-classifier processors — delegated
+```ts
+import type { Processor } from "loopzero-sdk";
 
-Moderation / PII / prompt-injection / language classifiers are **not** in core (they churn; the seam
-does not). Build them on the same `Processor` seam using a specialist library, or your own model
-call.
+const sends = new Map<string, number>();
 
-## Caveats
+const rateLimit: Processor = {
+  id: "rate-limit",
+  processInput: (ctx) => {
+    const count = (sends.get(ctx.agentId) ?? 0) + 1;
+    sends.set(ctx.agentId, count);
+    if (count > 50) ctx.abort("too many messages in this conversation");
+  },
+};
+```
 
-- **Streaming output redaction** — `processOutput` runs on the buffered `wait()` path in v1; a
-  token-stream redaction seam is deferred. Redact on `wait()`, or gate the stream at your UI.
-- **Cloud** — cloud agents reject processors: function handlers don't serialize across the network.
-  Guardrails are a local-runtime feature.
+## Unit-test a processor
+
+A processor is a plain object, so a test can call its handler with a context it builds:
+
+```ts
+import type { InputProcessorContext, Processor } from "loopzero-sdk";
+
+class Aborted extends Error {}
+
+async function runInput(processor: Processor, message: string) {
+  const warnings: string[] = [];
+  const ctx: InputProcessorContext = {
+    message,
+    agentId: "test",
+    abort: (reason) => {
+      throw new Aborted(reason);
+    },
+    warn: (text) => {
+      warnings.push(text);
+    },
+  };
+  try {
+    const out = await processor.processInput?.(ctx);
+    return { text: typeof out === "string" ? out : message, warnings };
+  } catch (error) {
+    if (error instanceof Aborted) return { blocked: error.message, warnings };
+    throw error;
+  }
+}
+
+const noPasswords: Processor = {
+  id: "no-passwords",
+  processInput: (ctx) => {
+    if (/password/i.test(ctx.message)) ctx.abort("asks for a password");
+  },
+};
+
+console.log(await runInput(noPasswords, "What is my password?")); // { blocked: "asks for a password", warnings: [] }
+console.log(await runInput(noPasswords, "Hello")); // { text: "Hello", warnings: [] }
+```
+
+To test the processors inside an agent, with no key and no network, run the agent against
+`startScriptedModelServer` from `loopzero-sdk/testing`, as the examples of this section do. Its
+`requests` list shows what reached the model.
+
+## See `onViolation` failures
+
+The SDK reports an `onViolation` that throws through its diagnostics, which print nothing until you
+install a sink:
+
+```ts
+import { setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => process.stderr.write(message));
+// [loopzero-sdk] processor "no-passwords" onViolation failed: <error message>
+```
+
+The sink receives every SDK diagnostic, not only those of processors.
+
+## Errors
+
+| Code or outcome | Thrown by | Cause | Message |
+| --- | --- | --- | --- |
+| `invalid_processor_options` | `TokenLimiter.create`, `createTokenLimiter` | `limit` is not a positive integer | ``createTokenLimiter: `limit` must be a positive integer.`` |
+| `cloud_incompatible_function_resolver` | `Agent.create` | Processors on a cloud agent | <code>{"Cloud agents can't run guardrail processors \u2014 a Processor carries function handlers that don't survive serialization to PaaS. Run processors on a local agent, or move the guardrail into a server-side gateway in front of LoopScaleCloud."}</code> |
+| `invalid_redaction_pattern` | `Security.addPattern` | A pattern without the `g` flag | `Security.addPattern: regex must have /g flag for replace-all semantics` |
+| Your error | `agent.send()` rejects | `processInput` threw something other than `abort()` | Your error's message |
+| Your error | `run.wait()` rejects | `processOutput` threw something other than `abort()` | Your error's message |
+| `status: "error"` | `run.wait()` resolves (rejects with `throwOnError: true`) | `processRequest` threw, or `complete()` failed and was not caught | `result.error.message` is the thrown message |
+
+All the coded errors are `ConfigurationError`, from `loopzero-sdk/errors`. A tripwire is not an
+error; see [Handle a blocked run](/loopzero/guardrails/blocked-runs).
+
+## Next
+
+- [Overview](/loopzero/guardrails): when to use a processor and when to use something else.
+- [Write a processor](/loopzero/guardrails/write-a-processor): the contract with examples.
+- [Shape the request](/loopzero/guardrails/shape-the-request): `processRequest` and `complete()`.
 
 ## Reference
 
-- [`Processor`](/loopzero/reference/Processor) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation) · [`TokenLimiter`](/loopzero/reference/TokenLimiter) · [`UnicodeNormalizer`](/loopzero/reference/UnicodeNormalizer)
+- [`Processor`](/loopzero/reference/Processor) · [`ProcessorControls`](/loopzero/reference/ProcessorControls) · [`InputProcessorContext`](/loopzero/reference/InputProcessorContext) · [`OutputProcessorContext`](/loopzero/reference/OutputProcessorContext) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation) · [`ProcessorTripwire`](/loopzero/reference/ProcessorTripwire) · [`RunTripwireEvent`](/loopzero/reference/RunTripwireEvent) · [`TokenLimiter`](/loopzero/reference/TokenLimiter) · [`UnicodeNormalizer`](/loopzero/reference/UnicodeNormalizer) · [`estimateTokens`](/loopzero/reference/estimateTokens)
