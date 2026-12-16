@@ -1,56 +1,101 @@
 ---
 title: Overview
-description: Run a team of agents as a sequential pipeline — each agent's output feeds the next.
+description: What a squad is, how a run passes work from one agent to the next, and when to use a workflow, subagents or handoffs instead.
 ---
 
 # Squad
 
-A **squad** is a team of agents that run in order: the first agent's reply becomes the second
-agent's input, and so on. It's the thin, zero-ceremony way to express the common "research → write
-→ edit" shape without building a full [workflow](/loopzero/workflows).
+A squad is a fixed line of agents. The first agent gets your input, each agent after it gets the
+reply of the agent before it, and the reply of the last agent is the result. Use it for chains whose
+order never changes: outline, then draft, then edit; extract, then check, then summarize.
 
-```ts
+```ts title="squad.ts"
+// Needs: an OpenRouter key in OPENROUTER_API_KEY
 import { Agent, Squad } from "loopzero-sdk";
 
-const squad = Squad.create({ agents: [researcher, writer, editor] });
-const run = await squad.run("Write a post about TypeScript agents.");
+const writer = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Write a three-sentence product description for the item you are given.",
+});
+const editor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Tighten the text you are given. Reply with the edited text only.",
+});
 
-run.result; // the last agent's output
-run.status; // "completed" | "failed" | …
-run.steps;  // one StepResult per agent that ran
+const squad = Squad.create({ agents: [writer, editor] });
+const run = await squad.run("A desk lamp with a USB-C port and three color temperatures.");
+
+console.log(run.status);       // "completed"
+console.log(run.steps.length); // 2, one per agent
+console.log(run.result);       // the editor's reply
+
+await writer.dispose();
+await editor.dispose();
 ```
 
-## The result
+Pass the provider key as `apiKey`. The only variable the SDK reads by itself is `LOOPZERO_API_KEY`:
+with neither set, `Agent.create` throws an `AuthenticationError` with the code `missing_api_key`,
+even when `OPENROUTER_API_KEY` is set. `run.result` is the editor's reply, so its text changes from
+run to run.
 
-`squad.run(input)` returns a `SquadRun`:
+## When to use a squad
 
-| Field | What it is |
-| --- | --- |
-| `result` | The final agent's output (the end of the pipeline). |
-| `status` | `"completed"` \| `"failed"` \| `"suspended"` \| `"cancelled"` \| `"running"`. |
-| `steps` | One `StepResult` per agent that ran, in order. A run stops at the first failed agent, so the agents after it have no entry. |
-
-`run()` does not throw on a mid-pipeline failure; it returns `status: "failed"` with the error
-captured in `steps`.
-
-## Sequential only — by design
-
-`Squad.create` supports exactly one process: **sequential**. It's a convenience wrapper over the
-[`Workflow`](/loopzero/workflows) engine (each agent becomes an `agentStep`). For anything richer,
-reach for the primitive that already fits:
+A squad decides nothing at run time. The order is the array order, each array position runs once, and the
+only thing passed along is text. When you need more than that, use the primitive built for it:
 
 | You need | Use |
 | --- | --- |
-| A team that runs in order | **Squad** (this page). |
-| Branching, parallelism, retries, suspend/resume | [**Workflow**](/loopzero/workflows). |
-| A manager agent that delegates to workers | [**Subagents**](/loopzero/subagents) or [**Handoffs**](/loopzero/handoffs). |
+| Agents that always run in the same order, each one working on the previous reply | **Squad** |
+| Branches, parallel agents, loops, retries, a pause for approval, or a later agent that also sees the original input | [Workflow](/loopzero/workflows) with [`agentStep`](/loopzero/workflows/steps#agentstep) |
+| One agent that decides at run time which helper to call, and gets the answer back | [Subagents](/loopzero/subagents) |
+| One agent that decides at run time to hand the latest user message to another agent, which answers it | [Handoffs](/loopzero/handoffs) |
+| One agent doing the whole task | A single [agent](/loopzero/agents) |
 
-Passing `process: "hierarchical"` is rejected at runtime with guidance — the SDK points you at
-subagents / handoffs rather than shipping a second, weaker orchestration model.
+A squad is a shortcut for a [workflow](/loopzero/workflows) of `agentStep`s, so moving to a workflow
+later does not change how each agent is called. [Advanced](/loopzero/squad/advanced#what-a-squad-builds)
+shows the workflow a squad builds.
+
+Each agent in a squad is a full model run, with its own system prompt and tools. Three agents cost
+at least three model calls. If one agent with a good prompt can do the job, it is cheaper and faster.
+
+## How a run works
+
+1. `Squad.create({ agents })` checks the options and returns at once. It throws a
+   `ConfigurationError` when `agents` is empty, when `process` is `"hierarchical"`, or when an
+   [agent definition](/loopzero/squad/members#agent-definitions) sets `tools`, `withheldBuiltinTools`
+   or `sandbox` without a `parent`. It creates no agent.
+2. `squad.run(input)` builds a workflow with one step per agent, named `agent-0`, `agent-1` and so
+   on. Members given as definitions are created now, one new agent each.
+3. The first agent is sent `String(input)`. Pass a string: an object arrives as `"[object Object]"`.
+4. Each later agent is sent the final reply text of the agent before it as a new message. The
+   squad adds nothing else. An agent instance listed at two positions runs at both and keeps its
+   history, so its second turn also sees the message it was sent at its first position and its
+   reply. Only `agent-0` is sent the original input by the squad. Any other agent sees it only
+   inside a message it was sent: from the agent just before it, or, for a repeated instance, from
+   an earlier turn in its history where the agent before it repeated the input.
+5. The run stops at the first agent that fails or is cancelled. The agents after it are not called.
+6. The squad disposes the agents it created from definitions, and the agents you passed in when
+   `ownsMembers` is `true`.
+7. `run()` resolves with a `SquadRun`: `status`, the last reply as `result`, and one entry per
+   agent that was reached in `steps`. A failed agent does not make `run()` throw. A timeout or abort
+   while a definition member is still being created resolves with `steps: []`; see
+   [Results and failures](/loopzero/squad/results-and-failures#timeouts-while-members-are-created).
+
+The agents you pass in keep their conversation between runs. Running the same squad twice gives
+each agent the first run's messages as history. [Members](/loopzero/squad/members#agents-you-create)
+explains when that matters and how to avoid it.
 
 ## Next
 
-- [Run a squad](/loopzero/squad/run-a-squad) — a runnable two-agent example.
+- [Run a squad](/loopzero/squad/run-a-squad): a three-agent pipeline end to end, with what each
+  agent received.
+- [Results and failures](/loopzero/squad/results-and-failures): `SquadRun`, step results, timeouts
+  and cancellation.
+- [Members](/loopzero/squad/members): agents you create, agent definitions, ownership and disposal.
+- [Advanced](/loopzero/squad/advanced): the workflow a squad builds, how to go past it, and every
+  error.
 
 ## Reference
 

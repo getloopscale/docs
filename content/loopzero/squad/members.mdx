@@ -1,0 +1,242 @@
+---
+title: Members
+description: Give a squad agents you created or agent definitions, control who disposes them, and know what carries over between runs.
+---
+
+# Members
+
+`agents` takes two kinds of member, in any mix:
+
+| Member | What it is | Created | Disposed |
+| --- | --- | --- | --- |
+| An agent you created (`SDKAgent`) | The value `Agent.create` returns | By you, before `Squad.create` | By you, or by the squad after each run when `ownsMembers` is `true` |
+| An agent definition (`AgentDefinition`) | Plain data: `{ description, prompt, model?, ... }`, the same shape a subagent file describes | By the squad, at the start of each `run()` | By the squad, at the end of that run |
+
+The squad tells them apart by shape: anything with a `send` function is an agent, anything else is
+a definition.
+
+## `SquadOptions`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agents` | `ReadonlyArray<SDKAgent \| AgentDefinition>` | required | The members, in run order. An empty array, or a value that is not an array, throws `invalid_squad` |
+| `process` | `"sequential" \| "hierarchical"` | `"sequential"` | Only `"sequential"` works. `"hierarchical"` throws `squad_process_unsupported` |
+| `name` | `string` | `"squad"` | The name of the workflow the squad builds, seen in [tracing](/loopzero/squad/advanced#tracing). 1 to 128 characters, checked when `run()` is called |
+| `ownsMembers` | `boolean` | `false` | `true` disposes the agents you passed in at the end of every run, whatever its status |
+| `onDisposeError` | `(error: unknown, memberIndex: number) => void` | writes a diagnostic | Called when a member's `dispose()` fails. A disposal failure never changes the run's result, and an error thrown by this callback is ignored |
+| `parent` | `SubagentParent` | none | What agent definitions inherit: key, model, tools, plugins, folders. Required when a definition sets `tools`, `withheldBuiltinTools` or `sandbox` |
+
+## Agents you create
+
+An agent you pass in is used as it is: its model, system prompt, tools, plugins and memory all
+apply. The squad only calls `send()` on it and waits for the run to finish.
+
+The agent keeps its conversation after the run. Running the same squad again sends each agent its
+next message on top of the previous run's messages. Two runs started at the same time on the same
+agents queue on each agent and share that history too. When runs must be independent, create fresh
+agents for each one:
+
+```ts title="fresh-agents.ts"
+import { Agent, Squad } from "loopzero-sdk";
+import { startFakeModelServer } from "loopzero-sdk/testing";
+
+// The local model replies with how many user messages the agent's conversation holds.
+const model = await startFakeModelServer({
+  reply: (request) => `history: ${request.messages.filter((m) => m.role === "user").length} message(s)`,
+});
+
+// Shared agents: the second run sees the first run's message.
+const shared = await Agent.create({ apiKey: "test", model: model.model });
+const sharedSquad = Squad.create({ agents: [shared] });
+console.log("shared, run 1:", (await sharedSquad.run("first topic")).result);
+console.log("shared, run 2:", (await sharedSquad.run("second topic")).result);
+await shared.dispose();
+
+// Fresh agents per run: build the squad inside a function and let it dispose the agents.
+async function runFresh(input: string) {
+  const agent = await Agent.create({ apiKey: "test", model: model.model });
+  return Squad.create({ agents: [agent], ownsMembers: true }).run(input);
+}
+console.log("fresh, run 1: ", (await runFresh("first topic")).result);
+console.log("fresh, run 2: ", (await runFresh("second topic")).result);
+
+await model.close();
+```
+
+```text
+shared, run 1: history: 1 message(s)
+shared, run 2: history: 2 message(s)
+fresh, run 1:  history: 1 message(s)
+fresh, run 2:  history: 1 message(s)
+```
+
+Keeping the history is useful when the squad is one conversation that goes on, such as a writer and
+an editor that revise the same document across several requests.
+
+A [cloud agent](/loopzero/cloud) cannot be a member. Its step fails with `attempts: 0` and an
+`UnsupportedRunOperationError` whose message starts with
+`Workflow agent steps not supported on CloudAgent yet`. The step fails before any request, so this
+was checked with a fixture-mode cloud agent; it was not run against the platform.
+
+## Who disposes the agents
+
+Without `ownsMembers`, the squad never disposes an agent you passed in. Call `dispose()` on each
+one when you are done, or the process keeps their resources.
+
+With `ownsMembers: true`, the squad disposes them in the `finally` of every run, so the squad works
+once. A second `run()` resolves with `status: "failed"` and an `AgentDisposedError` on `agent-0`:
+
+```ts title="owns-members.ts"
+import { Agent, Squad } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [{ text: "first answer" }] });
+const agent = await Agent.create({ apiKey: "test", model: model.model });
+const squad = Squad.create({
+  agents: [agent],
+  ownsMembers: true,
+  onDisposeError: (error, index) => console.error(`member ${index} did not dispose:`, error),
+});
+
+const first = await squad.run("Hello");
+console.log("run 1:", first.status, first.result);
+
+const second = await squad.run("Hello again");
+console.log("run 2:", second.status, second.steps[0]?.error?.name);
+
+await model.close();
+```
+
+```text
+run 1: completed first answer
+run 2: failed AgentDisposedError
+```
+
+Members are disposed together, with `Promise.allSettled`. A failure goes to `onDisposeError` with the
+member's index in `agents`; without the callback the SDK writes a diagnostic line with the message.
+
+## Agent definitions
+
+A definition is data that describes an agent. You can write it inline or load it from subagent
+files with `discoverSubagents` from `loopzero-sdk/subagents-loader`. The squad creates one agent per
+definition when `run()` starts, with the id `squad-member-<index>`, and disposes it when the run
+ends.
+
+<Callout type="warn" title="A squad with definitions runs once">
+  The agent id `squad-member-<index>` is the same on every run and is kept in the agent registry
+  after the agent is disposed, in memory and in `<cwd>/.loopzero/agents/registry.json`. Today the
+  second `run()` in a process rejects with `agent_id_already_exists`, and so does the first run in a
+  folder where a definition squad ran before. Until this is fixed, pass agents you create with
+  `Agent.create`.
+</Callout>
+
+`AgentDefinition` (from `loopzero-sdk`) has two required fields and seven optional ones. What the
+squad does with each:
+
+| Field | Type | Required | Without `parent` | With `parent` |
+| --- | --- | --- | --- | --- |
+| `description` | `string` | yes | Not used | Not used |
+| `prompt` | `string` | yes | The agent's system prompt | The agent's system prompt |
+| `model` | `ModelSelection \| "inherit"` | no | The agent's model. Absent or `"inherit"` rejects `run()` with `missing_model` | The agent's model. Absent or `"inherit"` uses `parent.model`; with no `parent.model` too, `run()` rejects with `missing_model` |
+| `tools` | `string[]` | no | Not allowed: throws `squad_definition_scope_needs_parent` | A non-empty list keeps only the `parent.tools` it names and withholds the built-ins (`shell`, `memory_search`, `memory_get`) it does not name. An empty list `[]` restricts nothing: the member gets every parent tool |
+| `withheldBuiltinTools` | `readonly BuiltinToolName[]` | no | Not allowed: throws `squad_definition_scope_needs_parent` | Added to `parent.withheldBuiltinTools`; a definition can withhold more, never less |
+| `sandbox` | `boolean` | no | Not allowed: throws `squad_definition_scope_needs_parent` | Runs the agent's shell in the sandbox. A sandboxed parent sandboxes every member |
+| `mcpServers` | `Array<string \| Record<string, McpServerConfig>>` | no | Not used | Not used |
+| `memory` | `string` | no | Not used | Not used |
+| `source` | `string` | no | Not used | Not used |
+
+On a definition, `model` takes a `ModelSelection` object such as `{ id: "openai/gpt-4o-mini" }`. A
+bare model id string is not part of the type; only `parent.model` accepts one. So the smallest
+definition that runs is `{ description, prompt, model: { id } }` plus a key, or
+`{ description, prompt }` under a `parent` that sets `model`.
+
+To deny a member every parent tool, name a tool the parent does not have, such as
+`tools: ["none"]`. That keeps no custom tools and withholds the three built-ins.
+
+### Keys for definition members
+
+A definition member gets its key from `parent.apiKey`. Without one, it reads `LOOPZERO_API_KEY`, the
+only variable the SDK reads by itself. With neither, a model from a provider that needs a key, such
+as `openai/...`, makes `run()` reject with an `AuthenticationError` whose code is `missing_api_key`,
+and no agent runs. Local providers that need no key (`ollama`, `lmstudio`, `llamacpp`) are created
+without one, and the run goes on to call them. A provider variable such as
+`OPENROUTER_API_KEY` is not read, even when it is set; pass it as `parent.apiKey`. Catch the error
+around `run()`, because a missing key is a creation failure, not a failed step:
+
+```ts title="definition-key.ts"
+import { Squad } from "loopzero-sdk";
+
+// No parent and LOOPZERO_API_KEY unset for this program, so the member has no key.
+delete process.env.LOOPZERO_API_KEY;
+
+const squad = Squad.create({
+  agents: [{ description: "Drafts", prompt: "You draft.", model: { id: "openai/gpt-4o-mini" } }],
+});
+
+try {
+  await squad.run("A post about tides.");
+} catch (error) {
+  const { name, code } = error as { name: string; code?: string };
+  console.log(name, code); // AuthenticationError missing_api_key
+}
+```
+
+`parent` (`SubagentParent`, from `loopzero-sdk/a2a`) has these fields, all optional:
+
+| Field | Type | What a definition member gets |
+| --- | --- | --- |
+| `apiKey` | `string` | The key |
+| `model` | `string \| ModelSelection` | The model, unless the definition sets one |
+| `tools` | `readonly CustomTool[]` | All of them, or only the ones a non-empty definition `tools` list names |
+| `withheldBuiltinTools` | `readonly BuiltinToolName[]` | Withheld, together with the definition's own |
+| `builtinTools` | `readonly "shell"[]` | The same built-in opt-in |
+| `plugins` | `readonly Plugin[]` | All of them, unfiltered |
+| `local` | `{ cwd?, settingSources?, compatSources?, sandboxOptions? }` | The working folder, the setting sources and the sandbox posture |
+
+This example runs a squad of two definitions under a parent. The first run works; the second shows
+the defect above:
+
+```ts title="definitions.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Squad } from "loopzero-sdk";
+import { startFakeModelServer } from "loopzero-sdk/testing";
+
+// The local model replies with the start of the system prompt it was given.
+const model = await startFakeModelServer({
+  reply: (request) => `I am: ${String(request.messages.find((m) => m.role === "system")?.content).slice(0, 12)}`,
+});
+
+const squad = Squad.create({
+  agents: [
+    { description: "Drafts the post", prompt: "You draft." },
+    { description: "Edits the post", prompt: "You edit." },
+  ],
+  // A new folder, so the first run is not refused by a registry entry from an earlier run.
+  parent: { apiKey: "test", model: model.model, local: { cwd: mkdtempSync(join(tmpdir(), "squad-")) } },
+});
+
+for (const attempt of [1, 2]) {
+  try {
+    const run = await squad.run("A post about tides.");
+    console.log(attempt, run.status, run.steps.map((step) => step.output));
+  } catch (error) {
+    const { code, message } = error as { code?: string; message: string };
+    console.log(attempt, code, message);
+  }
+}
+
+await model.close();
+```
+
+```text
+1 completed [ 'I am: You draft.', 'I am: You edit.' ]
+2 agent_id_already_exists Agent "squad-member-0" already exists. Use Agent.resume("squad-member-0") to reattach, or pick a different agentId.
+```
+
+## Next
+
+- [Results and failures](/loopzero/squad/results-and-failures): statuses, timeouts and cancellation.
+- [Advanced](/loopzero/squad/advanced): build the pipeline as a workflow when you need more control.
+- [Subagents](/loopzero/subagents): the same definitions, used by an agent that delegates.
