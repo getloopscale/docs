@@ -1,0 +1,141 @@
+---
+title: The loopzero-acp command
+description: Serve the agent a file exports with npx loopzero-acp, every flag and its default, what the entry file may export, TypeScript entries, exit codes, and what the command cannot set.
+---
+
+# The `loopzero-acp` command
+
+`loopzero-acp` ships a command of the same name. It imports an entry file, takes its default
+export as the agent, and calls `serveAcp` with the permission flags you give. It is the command you
+register in an editor when you do not need a server file of your own.
+
+```bash
+npx loopzero-acp --entry ./agent.ts --permission ask --trusted-tools read_file,list_dir
+```
+
+It needs no other LoopZero package installed beyond `loopzero-acp`, `loopzero-sdk` and the peer
+`@agentclientprotocol/sdk`.
+
+## Flags
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--entry <path>` | `src/index.ts` | The file to import. A relative path is resolved against the folder the command starts in, which an editor chooses, so give an absolute path in editor settings |
+| `--permission ask\|auto\|deny` | `ask` | Sets `permissionDefault` ([Tool permissions](/loopzero/acp/permissions)) |
+| `--trusted-tools a,b` | none | Sets `trustedTools`. Names are split on commas and trimmed; empty names are dropped |
+| `--permission-timeout-ms <n>` | `60000` (the `serveAcp` default) | Sets `permissionTimeoutMs`. Read with `parseInt`: `1.5` becomes `1` and `30s` becomes `30`. Refused with exit 2 when `parseInt` does not give a finite number above 0: text that does not start with a number, 0 or below, or a number too long to fit, such as 310 nines, which `parseInt` reads as `Infinity`. A negative value must be written `--permission-timeout-ms=-1`: with a space, the argument parser stops first (see [Exit codes](#exit-codes)) |
+| `--help` | | Prints the usage to stderr and exits with 0 once the arguments have parsed. It does not start a server |
+
+The command has no flag for `info`, `capabilities`, `maxPromptBytes` or `log`. It never sends
+`agentInfo` in the handshake, the size cap stays at 2 MiB, and diagnostics go to stderr. For any
+of those, write a [server file](/loopzero/acp/serve-an-acp-agent#serve-from-your-own-code) that
+calls `serveAcp` yourself.
+
+## The entry file
+
+The command reads the module's default export. When there is none, it uses the module object
+itself, which is what a CommonJS `module.exports = factory` gives. The value must be one of:
+
+- A function `(sessionId) => agent`, sync or async. Recommended: one agent per session.
+- One agent object, with a string `agentId` and a `send` function. Every session shares it
+  ([what that means](/loopzero/acp/sessions#a-single-agent-shares-everything)).
+
+```ts title="agent.ts"
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+
+// npx loopzero-acp --entry ./agent.ts
+export default async function createAgent(sessionId: string) {
+  return Agent.create({
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    agentId: sessionId,
+    local: { cwd: process.cwd() },
+  });
+}
+
+// npx tsx agent.ts: check the factory once. Under the command, argv[1] is the command's script,
+// so this part does not run there.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const agent = await createAgent(`smoke-${randomUUID()}`);
+  const result = await (await agent.send("Say hello.")).wait();
+  console.log(`${result.status}: ${result.result}`);
+  await agent.dispose();
+}
+```
+
+Run directly with a `loopzero_test_` key in `LOOPZERO_API_KEY`, it prints `finished: Done.`. The
+command imports the file once, when it starts, and any other top-level code runs then too, so keep
+it free of `console.log`: stdout is the protocol channel.
+
+### TypeScript entries
+
+The command imports the entry with Node's own `import()`. On Node 22.19 or later, the minimum the
+package supports, Node removes type annotations from a `.ts` file as it loads it, so the file above
+works as is. Syntax that needs compiling, such as `enum`, `namespace` or parameter properties,
+fails to load. Compile such a file to JavaScript first, or run your own server file with
+`npx tsx`.
+
+## Environment
+
+The command reads no environment variable and no config file of its own. Your agent still reads
+what it needs, such as `OPENROUTER_API_KEY` or `LOOPZERO_API_KEY`. An editor starts the command with
+the environment its settings give, which may not include your shell's variables, so set the keys in
+the editor's agent settings.
+
+## Exit codes
+
+| Code | When | Message on stderr |
+| --- | --- | --- |
+| `0` | stdin closed and every stored session's agent was disposed | `[acp] stdin closed; disposing <n> session(s)` |
+| `0` | `--help` | The usage text |
+| `1` | Node's `parseArgs` rejects the arguments: an unknown flag, a positional argument, a flag with no value, or a value of two or more characters that starts with `-` given after a space (a lone `-` is accepted as the value: `--permission-timeout-ms -` and `--permission -` then exit 2, while `--trusted-tools -` trusts a tool named `-`) | An uncaught `TypeError` with its stack, for example `TypeError [ERR_PARSE_ARGS_UNKNOWN_OPTION]: Unknown option '--bogus'` or `Option '--permission-timeout-ms' argument is ambiguous.` (code `ERR_PARSE_ARGS_INVALID_OPTION_VALUE`) |
+| `2` | The entry file does not exist | `loopzero-acp: entry not found: <absolute path>` |
+| `2` | `--permission` is not `ask`, `auto` or `deny` | `loopzero-acp: invalid --permission: <value>` |
+| `2` | `--permission-timeout-ms` does not read as a finite number above 0, including a lone `-` | `loopzero-acp: invalid --permission-timeout-ms` |
+| `1` | Importing the entry failed, for example a syntax error | `loopzero-acp: failed to import <path>: <message>` |
+| `1` | `loopzero-acp` itself cannot load, usually because the peer `@agentclientprotocol/sdk` is not installed | `loopzero-acp: cannot resolve loopzero-acp: Cannot find package '@agentclientprotocol/sdk' imported from <path>` |
+| `1` | The export is neither a function nor an agent object, including a module with no default export | `loopzero-acp: serveAcp({ agent }) must receive an SDKAgent or a factory (sessionId) => SDKAgent \| Promise<SDKAgent>` |
+
+The checks run in this order: Node's `parseArgs` reads every flag, then `--help`, the entry path exists, import the entry, the permission
+mode, the timeout, load `loopzero-acp`, then `serveAcp` checks the export. The entry is imported
+before the flags are checked, so an invalid `--permission` or timeout still runs the entry's
+top-level code first. A missing peer is found only after the entry has loaded. A parser error comes before all of them, so `--help --permission` (a flag with no value) exits 1 without printing the usage.
+
+Errors after start-up, such as a factory that throws, do not stop the command. The editor gets them
+as JSON-RPC errors on the request that caused them.
+
+## Check it from a terminal
+
+None of these checks builds an agent or reads stdin. This program runs the installed command with bad arguments and prints each exit code and the first line
+of stderr. It calls no model.
+
+<include cwd lang="ts" meta='title="cli-checks.ts"'>examples/acp-cli-checks.ts</include>
+
+<include cwd lang="text">components/example-outputs/acp-cli-checks.txt</include>
+
+The same from a shell, with an entry that fails to load:
+
+```bash
+npx loopzero-acp --entry ./missing.ts; echo "exit $?"
+npx loopzero-acp --entry ./with-enum.ts < /dev/null; echo "exit $?"
+```
+
+```text
+loopzero-acp: entry not found: /home/me/project/missing.ts
+exit 2
+loopzero-acp: failed to import /home/me/project/with-enum.ts: TypeScript enum is not supported in strip-only mode
+exit 1
+```
+
+`--help` prints the flags and the shape the entry must export. It refers to a
+`docs/recipes/serve-as-acp-agent.md` file that the npm package does not contain;
+[Serve an agent to an editor](/loopzero/acp/serve-an-acp-agent) covers the same ground.
+
+## Next
+
+- [Serve an agent to an editor](/loopzero/acp/serve-an-acp-agent): register the command in an editor
+  and test it.
+- [Tool permissions](/loopzero/acp/permissions): what `--permission` and `--trusted-tools` change.
+- [Advanced](/loopzero/acp/advanced): the options only `serveAcp` takes.

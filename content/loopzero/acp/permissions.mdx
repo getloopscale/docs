@@ -1,0 +1,206 @@
+---
+title: Tool permissions
+description: How serveAcp asks the editor before a tool runs, the ask, auto and deny modes, trusted tools, the timeout, what the editor's permission request contains, every answer and what the model sees, and why some agents are refused.
+---
+
+# Tool permissions
+
+Before your agent runs a tool, `serveAcp` can ask the person in the editor. The editor shows the
+tool's name with Allow and Deny. Deny, a cancelled request, no answer in time or a failed request
+blocks the call. Any other selected option, Allow included, lets it run.
+
+## The three modes
+
+| `permissionDefault` | Tool calls | `trustedTools` | `permissionTimeoutMs` |
+| --- | --- | --- | --- |
+| `"ask"` (default) | Each call sends `session/request_permission` to the editor and waits | Listed names run without asking | Applies |
+| `"auto"` | Run without asking | Ignored | Ignored |
+| `"deny"` | Every call is blocked without asking | Ignored: trusted tools are blocked too | Ignored |
+
+`trustedTools` matches the exact tool name, case included. `permissionTimeoutMs` defaults to
+`60000`. The `loopzero-acp` command sets the same options with `--permission`, `--trusted-tools`
+and `--permission-timeout-ms`.
+
+## How the check is installed
+
+On every prompt in `"ask"` or `"deny"` mode, the server registers a plugin named
+`acp-permission-<sessionId>` on the session's agent, through the agent's `pluginManager()`. The
+plugin has one `pre_tool_call` hook that returns the decision. It is the same hook your own plugins
+can use ([Block a tool call](/loopzero/hooks/block-a-tool-call)).
+
+The hook is registered before the run starts. If the agent has no `pluginManager()`, or it returns
+nothing, the prompt is refused ([Agents that cannot be checked](#agents-that-cannot-be-checked)).
+If the manager it returns has neither a `register` nor an `initialize` method, the server installs
+nothing and does not say so: the prompt runs and tools run unchecked, even in `"deny"`. An
+`Agent.create` agent's manager has `register`; this matters only for an `AgentLike` you write yourself.
+
+## Try it
+
+This program trusts `read_file`, approves `write_file`, and never answers for `delete_file`. A
+500 ms timeout keeps it short.
+
+```ts title="permissions.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { serveAcp } from "loopzero-acp";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+const fileTool = (name: string) =>
+  Tool.create({
+    name,
+    description: `${name} in the workspace`,
+    inputSchema: z.object({ path: z.string() }),
+    handler: ({ path }) => `${name} ${path}: ok`,
+  });
+
+// The model calls three tools, one per step, then answers.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "read_file", input: { path: "notes.txt" } }] },
+    { toolCalls: [{ name: "write_file", input: { path: "notes.txt" } }] },
+    { toolCalls: [{ name: "delete_file", input: { path: "notes.txt" } }] },
+    { text: "Read and wrote notes.txt; the delete was not approved." },
+  ],
+});
+
+const toServer = new PassThrough();
+const fromServer = new PassThrough();
+const served = serveAcp({
+  agent: (sessionId) =>
+    Agent.create({
+      apiKey: "test",
+      model: model.model,
+      agentId: sessionId,
+      tools: ["read_file", "write_file", "delete_file"].map(fileTool),
+    }),
+  permissionDefault: "ask",
+  trustedTools: ["read_file"],
+  permissionTimeoutMs: 500,
+  stdin: toServer,
+  stdout: fromServer,
+  log: () => {},
+});
+
+const waiting = new Map<number, (reply: any) => void>();
+createInterface({ input: fromServer }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "session/request_permission") {
+    const { toolCall, options } = message.params;
+    console.log(`asked: ${toolCall.title}, kind ${toolCall.kind}, options ${options.map((o: any) => `${o.optionId}/${o.kind}`).join(" ")}`);
+    // This editor approves writes and never answers anything else.
+    if (toolCall.title === "write_file") {
+      const answer = { outcome: { outcome: "selected", optionId: "allow" } };
+      toServer.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: answer })}\n`);
+    }
+  } else if (message.method === "session/update") {
+    const update = message.params.update;
+    if (update.sessionUpdate === "tool_call_update" && update.content) {
+      console.log(`tool ${update.status}: ${update.content[0].content.text}`);
+    }
+    if (update.sessionUpdate === "agent_message_chunk") console.log(`agent: ${update.content.text}`);
+  } else if (message.id !== undefined) {
+    waiting.get(message.id)?.(message);
+  }
+});
+let nextId = 1;
+function call(method: string, params: object): Promise<any> {
+  const id = nextId++;
+  toServer.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  return new Promise((resolve) => waiting.set(id, resolve));
+}
+
+await call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+const { sessionId } = (await call("session/new", { cwd: process.cwd(), mcpServers: [] })).result;
+const reply = await call("session/prompt", { sessionId, prompt: [{ type: "text", text: "Tidy notes.txt" }] });
+console.log("stop reason:", reply.result.stopReason);
+
+toServer.end();
+await served;
+await model.close();
+```
+
+```text
+tool completed: {"stdout":"read_file notes.txt: ok","stderr":"","exitCode":0}
+asked: write_file, kind edit, options allow/allow_once deny/reject_once
+tool completed: {"stdout":"write_file notes.txt: ok","stderr":"","exitCode":0}
+asked: delete_file, kind other, options allow/allow_once deny/reject_once
+tool failed: {"stdout":"","stderr":"permission timed out after 500ms","exitCode":126}
+agent: Read and wrote notes.txt; the delete was not approved.
+stop reason: end_turn
+```
+
+A blocked tool does not end the turn. The model gets the refusal as the tool's result and carries on.
+
+## The request the editor gets
+
+```text
+session/request_permission
+{
+  sessionId: "<the session>",
+  toolCall: {
+    toolCallId: "acp-perm-<random uuid>",
+    title: "<tool name>",
+    kind: "read" | "edit" | "execute" | "fetch" | "other",
+    status: "pending"
+  },
+  options: [
+    { optionId: "allow", name: "Allow", kind: "allow_once" },
+    { optionId: "deny",  name: "Deny",  kind: "reject_once" }
+  ]
+}
+```
+
+Limits to know before you rely on it:
+
+- The request carries the tool's name only, not its arguments. The person approving cannot see
+  which file a `write_file` targets.
+- `toolCallId` is made for the request. It does not match the `toolCallId` of the
+  `tool_call_update` messages for the same call.
+- There is no "always allow" option. Every call of an untrusted tool asks again; use
+  `trustedTools` for tools that should never ask.
+- `kind` comes from the tool name, as on [tool updates](/loopzero/acp/prompts-and-updates#tool-kinds).
+
+## Every answer and its effect
+
+| What happens | Tool | Reason the model and the editor see |
+| --- | --- | --- |
+| Editor selects `allow` | Runs | |
+| Editor selects any `optionId` other than `deny` | Runs | |
+| Editor selects `deny` | Blocked | `denied by user` |
+| Editor answers `cancelled` | Blocked | `permission cancelled by client` |
+| No answer within `permissionTimeoutMs` | Blocked | `permission timed out after <ms>ms` |
+| The request fails, for example the editor disconnected | Blocked | `permission request failed (client disconnected?): <message>` |
+| `permissionDefault: "deny"` | Blocked | `denied (permissionDefault=deny)` |
+
+For a blocked call, the model's tool result is `Plugin blocked this tool call: <reason>` and the
+editor gets a `failed` `tool_call_update` with the reason in `stderr` and exit code `126`.
+
+## Agents that cannot be checked
+
+The check needs the agent to expose `pluginManager()`. An agent from `Agent.create` with local
+options has one. An object you wrote yourself that only implements `agentId` and `send` does not,
+and the code says a cloud agent does not either (not tested against the cloud here).
+
+With `"ask"` or `"deny"`, such an agent is refused at `session/new` with JSON-RPC `-32603`, a
+message that starts `permission enforcement unavailable on this runtime (no plugin manager)`, and
+`data: { code: "permission_enforcement_unavailable" }`. The server never falls back to running
+tools unchecked. Use `"auto"` for such an agent, and only when its tools are safe to run without
+asking.
+
+## With a single shared agent
+
+When `agent` is one object rather than a factory, every session that has sent a prompt leaves its
+own permission plugin on that agent. The SDK runs those hooks one after another and stops at the
+first one that blocks. One tool call asks the first session; if that session allows it, the next
+session is asked, and so on. A refusal or timeout blocks the call, and the sessions after it never
+see the question. Pass a factory to avoid this
+([Sessions](/loopzero/acp/sessions#a-single-agent-shares-everything)).
+
+## Next
+
+- [Prompts and updates](/loopzero/acp/prompts-and-updates): the updates around a tool call.
+- [Hooks](/loopzero/hooks): `pre_tool_call` and the other hooks the check is built on.
+- [The loopzero-acp command](/loopzero/acp/cli): the permission flags.
