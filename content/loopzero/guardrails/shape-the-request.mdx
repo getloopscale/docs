@@ -1,0 +1,188 @@
+---
+title: Shape the request
+description: Use processRequest to see and change what each model call sends, tool rounds included, add a system block, or call a model for the processor's own use.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Shape the request
+
+`processInput` sees the user message once per send. `processRequest` sees the whole request before
+**every** model call of the run: the history, this send's message, and the tool calls and results of
+earlier rounds. It can replace the messages of that one call and add text after the system prompt.
+
+Use it to keep old turns out of a request, to drop or shorten tool results before the model reads
+them, or to add a note that depends on the conversation so far.
+
+A processor with `processRequest` goes in `inputProcessors`. In `outputProcessors` the SDK never calls
+it.
+
+## Example
+
+This agent keeps the request short and adds one line of instructions. The third send makes two
+tool calls in a row, so `processRequest` runs three times for it:
+
+<RunInSandbox example="guardrails-request" title="Shape the request" description="processRequest trims each model call and adds a system block" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/guardrails-request.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/guardrails-request.txt</include>
+
+- `processRequest` saw 1, 3, 5, 7 and 9 messages: the conversation keeps growing, because a returned
+  `messages` changes only the call it was returned for. The transcript and the next call start from
+  the full history again.
+- Each tool round counts as a model call. Its request holds the `tool_use` parts and their
+  `tool_result` parts.
+- `keepRecent` cuts only where a turn opens, at a user message that is not a tool result. A request
+  that opens with a tool result, or holds a `tool_use` without its result, is rejected by most
+  providers.
+- On the last call the current turn alone is 5 messages, more than the limit of 3. `keepRecent`
+  sends it whole: cutting inside it would drop the question or a tool result.
+- The text in `system` was added after the system prompt.
+
+## The context
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `messages` | `readonly RequestMessage[]` | What the call would send, without the system prompt. Tool results the SDK has already pruned for age are pruned here too |
+| `agentId` | `string` | The conversation's id: the id given to `Agent.getOrCreate`, or the agent's own |
+| `runId` | `string` | The id of the run, the same on every call of one send |
+| `signal` | `AbortSignal`, optional | The run's signal. Pass it to your own `fetch` so a cancelled run stops your call too |
+| `complete` | `(completion: RequestCompletion) => Promise<string>` | Calls a model through the run's provider, see below |
+| `warn` | `(message: string, detail?: unknown) => void` | Reports to `onViolation`, as in `processInput` |
+
+There is no `abort`. To stop the run from here, throw: the run ends with `status: "error"` and the
+error's message in `result.error.message`, and no model is called for that request. To block with a
+tripwire, check the message in `processInput` instead.
+
+A `RequestMessage` has a `role` (`"system"`, `"user"` or `"assistant"`) and `content`, a
+`readonly RequestMessagePart[]`. Every field is `readonly`, so build a new object to change a part.
+
+| Part `type` | Field | Type | Note |
+| --- | --- | --- | --- |
+| `"text"` | `text` | `string` | |
+| `"tool_use"` | `id` | `string` | On an assistant message |
+| | `name` | `string` | The tool's name |
+| | `input` | `Record<string, unknown>` | The arguments the model chose |
+| `"tool_result"` | `toolUseId` | `string` | On a user message, answers the `tool_use` with the same `id` |
+| | `content` | `string \| ReadonlyArray<ToolResultContentBlock>` | Plain text, or a list of text and image blocks |
+| | `isError` | `boolean`, optional | `true` when the tool failed |
+| `"image"` | `source` | `{ type: "base64"; media_type: string; data: string }` or `{ type: "url"; url: string }` | `media_type` such as `"image/png"`, `data` the base64 bytes |
+| `"thinking"` | `text` | `string` | Keep the part as it is, or remove its whole message |
+| | `signature` | `string`, optional | The provider's signature |
+
+A `ToolResultContentBlock` is `{ type: "text"; text: string }` or
+`{ type: "image"; source: { type: "base64"; media_type: string; data: string } }`. A tool result
+image is always base64. To shorten a result, handle both shapes of `content` and keep the image
+blocks:
+
+```ts
+import type { RequestMessagePart } from "loopzero-sdk";
+
+const MAX = 2_000;
+const cut = (text: string) => (text.length > MAX ? `${text.slice(0, MAX)} [cut]` : text);
+
+function shortenResult(part: RequestMessagePart): RequestMessagePart {
+  if (part.type !== "tool_result") return part;
+  if (typeof part.content === "string") return { ...part, content: cut(part.content) };
+  return {
+    ...part,
+    content: part.content.map((block) => (block.type === "text" ? { ...block, text: cut(block.text) } : block)),
+  };
+}
+```
+
+Map it over `message.content` of each message, as `keepRecent` maps over messages above.
+
+## What to return
+
+Return `undefined` to send the request as it is, or an object with either field:
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `messages` | `readonly RequestMessage[]` | Replaces the messages of this call. Every `tool_use` needs its `tool_result` |
+| `system` | `string` | Added after the system prompt. An empty string is ignored |
+
+Several request processors run in list order. Each one sees the `messages` the one before returned,
+and every `system` text is added, in order. With an Anthropic-family model and a non-empty
+`systemPrompt`, each added text is its own system block, and the first three get their own cache
+mark. Otherwise, on other models or with no `systemPrompt` or an empty one, the texts are joined to
+the system prompt with a blank line, with no cache marks of their own. Text in `system` reaches the model as instructions, so escape any part of it that
+came from a user or a tool.
+
+## Call a model from a processor
+
+`ctx.complete({ system, prompt, model? })` sends one request outside the conversation and returns the
+reply text. It uses the run's provider and credentials.
+
+| Field | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `system` | `string` | Required | The system prompt of this call |
+| `prompt` | `string` | Required | The one user message of this call |
+| `model` | `string` | `"auto"` | A model id of the run's provider. `"auto"` picks a cheaper model of the same family, or the run's own model when the SDK knows no cheaper one |
+
+Its tokens are added to the run's `usage`. The call is left out of `usage` when the provider
+reports no token counts for it. For the run's `cost`, those tokens are priced at the run's model,
+even when `"auto"` or `model` picked a cheaper one, unless the provider reports what it charged, as
+OpenRouter does. So with a cheaper model and no charge reported, the run's cost overstates what the
+call cost. An error from the provider rejects the promise; if you do not catch it, the run ends with
+`status: "error"`.
+
+This processor summarizes the older part of a long conversation before each call:
+
+```ts
+import type { Processor, RequestMessage } from "loopzero-sdk";
+
+const text = (m: RequestMessage) =>
+  m.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+const opensTurn = (m: RequestMessage | undefined) =>
+  m?.role === "user" && !m.content.some((part) => part.type === "tool_result");
+
+// One entry per run: the tool rounds of a send reuse its cut and its summary.
+const summaries = new Map<string, { cut: number; summary: string }>();
+
+const summarizeOld: Processor = {
+  id: "summarize-old",
+  async processRequest(ctx) {
+    let saved = summaries.get(ctx.runId);
+    if (saved === undefined) {
+      if (ctx.messages.length <= 20) return undefined;
+      // Keep at least the last 10 messages, and cut where a turn opens, so no tool_use loses its result.
+      let cut = ctx.messages.length - 10;
+      while (cut > 0 && !opensTurn(ctx.messages[cut])) cut -= 1;
+      if (cut === 0) return undefined;
+      const summary = await ctx.complete({
+        system: "Summarize this conversation in five bullet points.",
+        prompt: ctx.messages.slice(0, cut).map((m) => `${m.role}: ${text(m)}`).join("\n"),
+      });
+      saved = { cut, summary };
+      summaries.set(ctx.runId, saved);
+    }
+    return { messages: ctx.messages.slice(saved.cut), system: `Earlier in this conversation:\n${saved.summary}` };
+  },
+};
+```
+
+In a plain text conversation, the first 10 sends go through unchanged. From the 11th send on, the
+request holds the last 11 messages and the summary, and each send pays for one summary call.
+
+`processRequest` runs again before each tool round, and every round adds two messages. Computed
+afresh each round, `length - 10` moves forward and can land on a later turn, so each round would pay
+for a new summary. The cache keeps the first cut of the run instead: in a test run, a send with two
+tool rounds made one summary call, and its three requests kept 11, 13 and 15 messages.
+The map grows by one entry per send; clear it when a conversation ends.
+
+## Next
+
+- [Write a processor](/loopzero/guardrails/write-a-processor): `processInput`, `processOutput` and
+  `onViolation`.
+- [Classifiers and redaction](/loopzero/guardrails/classifiers): check text with a model.
+- [Advanced](/loopzero/guardrails/advanced): where `processRequest` runs against hooks and memory.
+
+## Reference
+
+- [`Processor`](/loopzero/reference/Processor) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation)
+- `RequestProcessorContext`, `ProcessedRequestParts`, `RequestMessage`, `RequestMessagePart` and
+  `RequestCompletion` are exported as types from `loopzero-sdk`; the tables above list their fields.

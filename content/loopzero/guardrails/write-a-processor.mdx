@@ -1,0 +1,207 @@
+---
+title: Write a processor
+description: The Processor contract field by field, the input and output contexts, rewriting, abort, warn and onViolation, async processors, and what happens when a processor throws.
+---
+
+# Write a processor
+
+A processor is a plain object. Only `id` is required. Every handler is optional, and the SDK accepts
+a processor with none, such as `{ id: "noop" }`, which then does nothing. You can write it inline in
+`Agent.create`, or as a function that returns one when it takes settings:
+
+```ts
+import type { Processor } from "loopzero-sdk";
+
+export function blockWords(id: string, words: readonly string[]): Processor {
+  const pattern = new RegExp(`\\b(${words.join("|")})\\b`, "i");
+  return {
+    id,
+    processInput: (ctx) => {
+      const match = pattern.exec(ctx.message);
+      if (match) ctx.abort(`message contains "${match[1]}"`);
+    },
+  };
+}
+```
+
+## The `Processor` object
+
+| Field | Type | Required | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | Yes | Names the processor in `ProcessorViolation.processorId` and `RunResult.tripwire.processorId`. The SDK does not check that ids are unique. |
+| `processInput` | `(ctx: InputProcessorContext) => string \| void \| Promise<string \| void>` | No | Runs on the user message when the processor is in `inputProcessors`. |
+| `processOutput` | `(ctx: OutputProcessorContext) => string \| void \| Promise<string \| void>` | No | Runs on the final reply when the processor is in `outputProcessors`. |
+| `processRequest` | `(ctx: RequestProcessorContext) => ProcessedRequestParts \| undefined \| Promise<…>` | No | Runs before each model call when the processor is in `inputProcessors`. See [Shape the request](/loopzero/guardrails/shape-the-request). |
+| `onViolation` | `(violation: ProcessorViolation) => void` | No | Called when this processor calls `abort()` or `warn()`. |
+
+The list decides which handler runs. In `inputProcessors` the SDK calls `processInput` and
+`processRequest`; in `outputProcessors` it calls only `processOutput`. A processor without the
+handler for its list is skipped. One object can sit in both lists. Its `onViolation` fires once for
+every `warn()` and `abort()` call it makes, in either list: two warnings on input and one on output
+are three calls.
+
+## The contexts
+
+`processInput` gets an `InputProcessorContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `message` | `string` | The user message, as the previous processor left it |
+| `agentId` | `string` | The id of the agent that is sending |
+| `abort` | `(reason: string) => never` | Blocks the run |
+| `warn` | `(message: string, detail?: unknown) => void` | Reports a violation without blocking |
+
+`processOutput` gets an `OutputProcessorContext` with the same fields, except that the reply is in
+`text` instead of `message`. `text` is the final assistant text of the run, the same string that
+`result.result` would hold.
+
+For a message with images (`SDKUserMessage`), the processors see and rewrite only its `text`. The
+images go to the model unchanged.
+
+## Rewrite the text
+
+Return a string and it replaces the text for the next processor. Return nothing, or anything that is
+not a string, and the text stays as it was:
+
+```ts
+import type { Processor } from "loopzero-sdk";
+
+const maskCardNumbers: Processor = {
+  id: "mask-cards",
+  processInput: (ctx) => ctx.message.replace(/\b(?:\d[ -]?){13,16}\b/g, "[card]"),
+};
+
+const logOnly: Processor = {
+  id: "log",
+  processInput: (ctx) => {
+    console.log(`${ctx.agentId}: ${ctx.message.length} chars`);
+  },
+};
+```
+
+An empty string is a string, and the SDK keeps it. What reaches the model then depends on the
+provider's wire format:
+
+- **OpenAI-compatible** (OpenRouter, OpenAI and the scripted test server): a user message with no
+  text and no images is left out. The request still carries the system message when the agent has
+  a `systemPrompt`, and any earlier turns. Images attached to the send still go as a user message.
+- **Anthropic** (also on Bedrock and Vertex): the user message is sent with an empty text block,
+  plus any images. Whether the API accepts it is untested live.
+
+Call `abort()` when you want to stop the run instead.
+
+## Block with `abort()`
+
+`ctx.abort(reason)` throws. Code after it does not run, the rest of the pipeline is skipped, and the
+run ends with a tripwire:
+
+- On input, no model is called and `wait()` returns `status: "cancelled"` with
+  `tripwire: { reason, processorId }`.
+- On output, the model already ran. `wait()` returns `status: "cancelled"` with the tripwire, and
+  `result` is removed.
+
+[Handle a blocked run](/loopzero/guardrails/blocked-runs) shows both results in full.
+
+`abort()` returns `never`, but TypeScript does not narrow a variable after calling a method of an
+inferred `ctx` parameter. Write `return ctx.abort(reason)` when the code below relies on the check,
+for example after `if (verdict === undefined)`.
+
+Because `abort()` works by throwing, a `try`/`catch` around it catches it. The SDK then never learns
+of the block, and the run goes on:
+
+```ts
+import type { Processor } from "loopzero-sdk";
+
+declare function lookUpPolicy(text: string): Promise<boolean>;
+
+const careful: Processor = {
+  id: "policy",
+  async processInput(ctx) {
+    let allowed: boolean;
+    try {
+      allowed = await lookUpPolicy(ctx.message);
+    } catch {
+      allowed = false; // fail closed if the policy service is down
+    }
+    if (!allowed) ctx.abort("not allowed by policy"); // outside the try
+  },
+};
+```
+
+## Report with `warn()`
+
+`ctx.warn(message, detail?)` calls the processor's `onViolation` with
+`{ processorId, message, detail }` and lets the run continue. `detail` is any value you want to pass
+along, such as a score; the key is absent when you leave it out. Nothing else records a warning: it
+is not on the run result and it is not a run event. Use it to measure a rule before you make it
+block:
+
+```ts
+import type { Processor, ProcessorViolation } from "loopzero-sdk";
+
+declare function report(violation: ProcessorViolation): void;
+
+const shadowLength: Processor = {
+  id: "long-message",
+  processInput: (ctx) => {
+    if (ctx.message.length > 4_000) ctx.warn("message over 4000 characters", { length: ctx.message.length });
+  },
+  onViolation: report,
+};
+```
+
+## `onViolation`
+
+`onViolation` receives a `ProcessorViolation`:
+
+| Field | Type | Set by |
+| --- | --- | --- |
+| `processorId` | `string` | The processor's `id` |
+| `message` | `string` | The `reason` of `abort()` or the `message` of `warn()` |
+| `detail` | `unknown`, optional | The `detail` of `warn()`. `abort()` never sets it |
+
+Each processor has its own `onViolation`, which fires only for that processor's calls. To see every
+violation in one place, give each processor the same function.
+
+The SDK calls `onViolation` without waiting for it. If it throws, or returns a promise that rejects,
+the run is not affected; the SDK reports
+`[loopzero-sdk] processor "<id>" onViolation failed: <message>` to the diagnostics sink, which is
+silent until you install one with `setDiagnosticsSink`.
+
+## Async processors
+
+A handler may return a promise; the SDK awaits it before the next processor. There is no timeout. A
+slow classifier delays every `send()` by its own latency, so give your call its own timeout and
+decide whether a timeout blocks or passes.
+
+## When a processor throws
+
+An error other than `abort()` is treated as a bug in the processor and is not turned into a
+tripwire:
+
+| Where | What happens |
+| --- | --- |
+| `processInput` | `agent.send()` rejects with the error. No model is called |
+| `processOutput` | `run.wait()` rejects with the error, also on an agent without `throwOnError` |
+| `processRequest` | The run ends with `status: "error"` and `error.message` set to the message. With `throwOnError: true`, `wait()` rejects |
+| `onViolation` | Ignored, see above |
+
+If a processor depends on a service that can fail, catch the failure inside the processor and decide
+there.
+
+## Several messages at once
+
+With `queueMode: "collect"`, messages sent while a turn runs are joined with a blank line between
+them and go through `inputProcessors` once, as one message. With `queueMode: "steer"`, a message that
+joins the running turn does not go through `inputProcessors` today.
+
+## Next
+
+- [Handle a blocked run](/loopzero/guardrails/blocked-runs): what your code sees after `abort()`.
+- [Classifiers and redaction](/loopzero/guardrails/classifiers): processors that call a model or a
+  library.
+- [Advanced](/loopzero/guardrails/advanced): the full types and the errors table.
+
+## Reference
+
+- [`Processor`](/loopzero/reference/Processor) · [`InputProcessorContext`](/loopzero/reference/InputProcessorContext) · [`OutputProcessorContext`](/loopzero/reference/OutputProcessorContext) · [`ProcessorControls`](/loopzero/reference/ProcessorControls) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation)

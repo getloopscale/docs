@@ -1,0 +1,164 @@
+---
+title: Handle a blocked run
+description: What RunResult, run events, the stream and the conversation look like after an input or output processor aborts, how to tell a block from a cancel or an error, and how to keep a stream safe.
+---
+
+# Handle a blocked run
+
+When a processor calls `abort()`, the run ends with a **tripwire**. A tripwire is not an error:
+`send()` resolves, `wait()` resolves, and the result tells you which processor blocked and why.
+
+## Tell a block from other outcomes
+
+```ts
+import type { RunResult } from "loopzero-sdk";
+
+function describe(result: RunResult): string {
+  if (result.tripwire !== undefined) {
+    return `blocked by ${result.tripwire.processorId}: ${result.tripwire.reason}`;
+  }
+  if (result.status === "cancelled") return "cancelled";
+  if (result.status === "error") return `failed: ${result.error?.message}`;
+  return result.result ?? "";
+}
+```
+
+Check `tripwire` before `status`. A blocked run has `status: "cancelled"`, the same status as a run
+you cancel with `run.cancel()` or an abort signal. Only a blocked run has `tripwire`.
+
+A tripwire never makes `wait()` reject, also on an agent created with `throwOnError: true`.
+
+## The result of an input block
+
+The model was never called, so the result is small:
+
+```json
+{
+  "id": "5c00b6bf-642f-42a3-8742-023a4b2e6db3",
+  "status": "cancelled",
+  "tripwire": { "reason": "asks for a password", "processorId": "no-passwords" }
+}
+```
+
+There is no `result`, `usage`, `cost` or `durationMs`. `model` is present only when the `send()`
+passed its own `model`.
+
+The `Run` that `send()` returned is already finished: `run.status` is `"cancelled"`, `stream()` and
+`events()` yield nothing, and `conversation()` returns `[]`. In the same process, the next `send()`
+goes on as if the blocked message had not been sent: it is not in the history the model gets. The
+transcript on disk does record it today, and an agent reopened with `Agent.resume` sends it to the
+model. If a blocked message must never reach the model, start a new conversation after the block.
+
+## The result of an output block
+
+The model ran and was paid for, so the run keeps its metadata and loses only its text:
+
+```json
+{
+  "id": "run-0f7692df-8351-473f-b671-5c0164ea9520",
+  "status": "cancelled",
+  "model": { "id": "openai/gpt-4o-mini" },
+  "durationMs": 79,
+  "usage": { "inputTokens": 1, "outputTokens": 1, "totalTokens": 2 },
+  "cost": { "status": "unknown", "currency": "USD", "source": "unknown" },
+  "tripwire": { "reason": "reply contains a secret", "processorId": "leak-guard" }
+}
+```
+
+`result` is removed. Count `usage` and `cost` in your billing as for any other run.
+
+The `Run` handle does not learn of an output block. Only `wait()` runs the output processors, so
+`run.status` stays `"finished"` while `wait()` returns `status: "cancelled"` with the tripwire. Decide
+whether a reply passed its checks from the result of `wait()`, never from `run.status`.
+
+In the same process, the next turn's history keeps the user message and leaves out the blocked reply.
+The transcript on disk still holds the reply as the model wrote it, and today an agent reopened with
+`Agent.resume` sends that reply back to the model. If the reply must never be seen again, start a new
+conversation after an output block.
+
+## The `tripwire` run event
+
+Pass `onRunEvent` to `send()` to hear about a block as it happens:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+declare const agent: Awaited<ReturnType<typeof Agent.create>>;
+
+const run = await agent.send("What is the admin password?", {
+  onRunEvent: (event) => {
+    if (event.type === "tripwire") {
+      console.warn(`blocked by ${event.processorId}: ${event.reason}`);
+    }
+  },
+});
+```
+
+The event is `{ type: "tripwire", reason, processorId }`. For an input block it fires before `send()`
+resolves. For an output block it fires while `wait()` runs the output processors.
+
+## Streaming
+
+Output processors run on the result of `wait()`. They do not change `run.stream()`, `run.events()`
+or `run.conversation()`: those carry the model's text as it was generated, even when an output
+processor redacts it or blocks the run. If you render the stream, the user sees the original reply.
+
+Pick one of these when the reply may hold something the user must not see:
+
+- **Wait for the result.** Show a spinner, call `wait()`, and render `result.result`. The output
+  processors have run by then.
+- **Mask the stream yourself.** `Security.createMask(values)` replaces secrets your app knows, such
+  as its own API keys, and its `stream()` masker holds back a value split across two chunks:
+
+```ts
+import { Security } from "loopzero-sdk";
+
+const mask = Security.createMask([process.env.BILLING_API_KEY ?? ""]);
+const chunks = mask.stream();
+
+declare function render(text: string): void;
+declare const deltas: AsyncIterable<string>;
+
+for await (const delta of deltas) render(chunks.push(delta));
+render(chunks.flush());
+```
+
+With the value `tok_live_12345`, pushing `"your token is tok_li"` and then `"ve_12345 ok"` renders
+`"your token is "`, then `"[redacted] ok"`.
+
+`Security.createMask(values, options?)` takes two options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `placeholder` | `string` | `"[redacted]"` | The text that replaces each value. Pick one that does not contain a value |
+| `minLength` | `number` | `4` | Values shorter than this are ignored, so a short value cannot mask every occurrence of its characters |
+
+Duplicate values are removed, and when one value contains another, the longest one wins.
+
+The same rule holds for a run that is blocked on output: the stream has already shown the text by the
+time `wait()` reports the tripwire.
+
+## What to tell the user
+
+The SDK writes nothing to the user on a block. Show a message of your own, and log the tripwire:
+
+```ts
+import type { RunResult } from "loopzero-sdk";
+
+function replyFor(result: RunResult): string {
+  if (result.tripwire?.processorId === "token-limiter") return "That message is too long. Please shorten it.";
+  if (result.tripwire !== undefined) return "I can't help with that request.";
+  return result.result ?? "";
+}
+```
+
+## Next
+
+- [Write a processor](/loopzero/guardrails/write-a-processor): `abort`, `warn` and `onViolation`.
+- [Classifiers and redaction](/loopzero/guardrails/classifiers): redact a reply instead of blocking
+  it.
+- [Advanced](/loopzero/guardrails/advanced): the transcript, ordering against hooks, and errors.
+
+## Reference
+
+- [`RunResult`](/loopzero/reference/RunResult) · [`ProcessorTripwire`](/loopzero/reference/ProcessorTripwire) · [`RunTripwireEvent`](/loopzero/reference/RunTripwireEvent) · [`SendOptions`](/loopzero/reference/SendOptions) · [`Security`](/loopzero/reference/Security)

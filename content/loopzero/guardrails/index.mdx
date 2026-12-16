@@ -1,63 +1,126 @@
 ---
 title: Overview
-description: Normalize, validate, block, or redact the user message and the model's reply with an ordered pipeline of processors.
+description: What a guardrail processor is, where it runs in a send, what it can and cannot see, and when to use a processor instead of permissions, hooks or Security.redact.
 ---
 
 # Guardrails
 
-A **processor** runs on the way in (before the model) or on the way out (on the result of `run.wait()`). Use
-them to normalize input, block a policy violation, or redact the model's reply, in an ordered pipeline
-you control. Today `run.stream()` yields the model's reply unprocessed, so redact on `wait()`, not on the stream.
+A guardrail is a check your code runs on the text going into the model and on the text coming
+back. In LoopZero a guardrail is a **processor**: a plain object with an `id` and one or more
+functions. You give the agent two ordered lists of them:
+
+- `inputProcessors` run on the user message of each `send()`, before anything else happens.
+- `outputProcessors` run on the model's final reply, before `run.wait()` returns it.
+
+Each processor can do one of three things with the text it gets:
+
+| It wants to | It does | Result |
+| --- | --- | --- |
+| Rewrite the text | Returns a new string | The next processor, and then the model or the caller, get the new string |
+| Block the run | Calls `ctx.abort(reason)` | The run ends with `status: "cancelled"` and a `tripwire` |
+| Report and go on | Calls `ctx.warn(message, detail?)` | `onViolation` fires, the text goes on unchanged |
+
+Returning nothing leaves the text as it was.
 
 ```ts
-await Agent.create({
-  apiKey, model,
-  inputProcessors: [ /* run before the LLM */ ],
-  outputProcessors: [ /* run on the model's reply */ ],
+import { Agent, UnicodeNormalizer, type Processor } from "loopzero-sdk";
+
+const noPasswords: Processor = {
+  id: "no-passwords",
+  processInput: (ctx) => {
+    if (/password/i.test(ctx.message)) ctx.abort("asks for a password");
+  },
+};
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  inputProcessors: [UnicodeNormalizer.create(), noPasswords],
+  outputProcessors: [{ id: "no-emails", processOutput: (ctx) => ctx.text.replace(/\S+@\S+/g, "[email]") }],
 });
+
+const result = await (await agent.send("What is the admin password?")).wait();
+console.log(result.status, result.tripwire); // "cancelled" { reason: "asks for a password", processorId: "no-passwords" }
 ```
 
-## A processor
+The SDK runs the pipeline. It does not decide what is allowed: there is no built-in moderation, PII
+or prompt-injection classifier. It ships two deterministic processors, `UnicodeNormalizer` and
+`TokenLimiter`, and you write the rest, often as a call to a classifier you already use.
 
-```ts
-interface Processor {
-  id: string;                              // surfaced on violations + tripwires
-  processInput?(ctx: InputProcessorContext): string | void | Promise<string | void>;   // transform/block the user message
-  processOutput?(ctx: OutputProcessorContext): string | void | Promise<string | void>; // transform/redact the model's reply
-  onViolation?(violation: ProcessorViolation): void;                             // fires on abort() and warn()
-}
-```
+## When to use a processor
 
-Return a (rewritten) string to transform; return nothing to leave the payload unchanged.
+Use a processor when the decision depends on the text of a turn: refuse a topic, strip invisible
+characters, cap the length of a message, mask a secret in a reply. LoopZero has other places to put a
+check. Pick by what you want to check:
 
-## Two controls
+| You want to check | Use | Why |
+| --- | --- | --- |
+| The user message, or the final reply | `inputProcessors` / `outputProcessors` | They see the text of the turn and can rewrite or block it |
+| What each model call sends, tool rounds included | `processRequest` on an input processor ([Shape the request](/loopzero/guardrails/shape-the-request)) | It sees the whole message list, on every call |
+| Whether a tool may run with these arguments | [Permissions](/loopzero/permissions) | A processor sees a tool call only in the next request, after the tool ran |
+| Tool results that may carry injected instructions, emails or phone numbers | The `toolResultGuard` send option ([Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results)) | `{ delimit: true }` frames each result as untrusted data, `{ redactPii: true }` masks emails and phone numbers, with no code of yours |
+| Lifecycle events: tool calls, session start and end | [Hooks](/loopzero/hooks) | They observe or veto steps inside the run |
+| Secrets in your own logs or in a stream you show | `Security.redact` / `Security.createMask` ([Security](/loopzero/concepts/security)) | Output processors do not touch `run.stream()` |
 
-The `processInput` and `processOutput` contexts carry both; the `processRequest` context carries only `warn`:
+A processor and a permission rule often work together: the processor refuses a request before the
+model plans anything, and the permission rule still stops the tool call if a request gets through.
 
-- **`ctx.abort(reason)`** — stop the run **immediately** with a tripwire. `RunResult.status` becomes
-  `"cancelled"` and `RunResult.tripwire` carries `{ reason, processorId }`. An input `abort` never
-  reaches the model.
-- **`ctx.warn(message, detail?)`** — report a **non-blocking** violation (fires `onViolation`); the
-  run continues.
+## How a send goes through the pipeline
 
-## Built-in, deterministic processors
+1. You call `agent.send(message)`.
+2. The SDK runs `inputProcessors` in array order on the message text. Each one gets the text the
+   previous one returned.
+3. If a processor calls `abort()`, the SDK stops there. The remaining processors do not run, no model
+   is called, the message stays out of the history of the next turn, and `send()` resolves to a run
+   that is already `cancelled`. A `tripwire` run event fires first.
+4. Otherwise the rewritten text becomes the user message: it is what plugin hooks, memory and the
+   model receive. `onBeforeSend` fires next, with only `conversationId` and `previousMessageCount`,
+   so it cannot read the message.
+5. Before each model call of the run, the `processRequest` functions of the input processors can
+   change the messages of that one request.
+6. The model answers, calls tools, and answers again, as many rounds as it needs.
+7. When the run finishes with text, the SDK runs `outputProcessors` in order on that final text. The
+   result of `wait()` carries what they return, or a `tripwire` if one of them aborts. They run once
+   per run, however many times you call `wait()`.
 
-No LLM required:
+## What processors do not see
 
-- **`UnicodeNormalizer.create({ … })`** — Unicode NFC + optional control-char strip / whitespace collapse.
-- **`TokenLimiter.create({ limit, strategy? })`** — cap input or output size (`truncate` or `block`).
-
-## LLM-classifier guardrails
-
-Moderation, PII, and prompt-injection classifiers are **not** shipped in core — they churn and belong
-to specialist libraries. Build them on this same seam (a processor that calls a classifier) — the SDK
-ships the paved path and a recommendation rather than a bundled, stale classifier.
+- **The stream.** `run.stream()` yields the model's text as it was generated. Only `wait()` returns
+  the processed reply. See [Streaming](/loopzero/guardrails/blocked-runs#streaming).
+- **A tool call before it runs.** `processInput` and `processOutput` get text only. `processRequest`
+  sees `tool_use` and `tool_result` parts in the messages of the next model call, after the tool
+  ran. To allow or deny a call, use [permissions](/loopzero/permissions).
+- **The history after a turn with tool calls.** Today, when a turn made tool calls, the next turn's
+  history holds the reply as the model wrote it, so a reply an output processor redacted reaches the
+  model again on the next send. See
+  [The conversation and the transcript](/loopzero/guardrails/advanced#the-conversation-and-the-transcript).
+- **Subagents.** A subagent's task and its reply skip the parent's processors. Only the parent's final
+  reply goes through its `outputProcessors`.
+- **A steered message.** Today a message sent with `queueMode: "steer"` while a turn is running joins
+  that turn without passing through `inputProcessors`.
+- **The transcript file.** Today the transcript on disk keeps each user message as it was sent,
+  blocked ones included, and each reply as the model wrote it. An agent reopened with
+  `Agent.resume` sends that text to the model. See
+  [The conversation and the transcript](/loopzero/guardrails/advanced#the-conversation-and-the-transcript).
+- **Cloud agents.** `Agent.create` rejects processors on a cloud agent, because functions cannot be
+  sent to the platform. Guardrails are a local-runtime feature.
 
 ## Next
 
-- [Block a message](/loopzero/guardrails/block-a-message) — a runnable tripwire example.
-- [Advanced](/loopzero/guardrails/advanced) — the full contexts, violations, deterministic processors, and streaming.
+- [Guard an agent](/loopzero/guardrails/guard-an-agent): normalize, block and redact in one runnable
+  example.
+- [Write a processor](/loopzero/guardrails/write-a-processor): the `Processor` contract, rewriting,
+  `abort`, `warn` and `onViolation`.
+- [Handle a blocked run](/loopzero/guardrails/blocked-runs): what a tripwire looks like to your code,
+  in `wait()`, in run events and in the stream.
+- [Built-in processors](/loopzero/guardrails/built-in-processors): `UnicodeNormalizer` and
+  `TokenLimiter`, every option and limit.
+- [Shape the request](/loopzero/guardrails/shape-the-request): change what each model call sends with
+  `processRequest`.
+- [Classifiers and redaction](/loopzero/guardrails/classifiers): call a moderation model or a PII
+  library from a processor.
+- [Advanced](/loopzero/guardrails/advanced): the full types, order against hooks and memory, the
+  transcript, and every error.
 
 ## Reference
 
-- [`Processor`](/loopzero/reference/Processor) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation) · [`TokenLimiter`](/loopzero/reference/TokenLimiter)
+- [`Processor`](/loopzero/reference/Processor) · [`InputProcessorContext`](/loopzero/reference/InputProcessorContext) · [`OutputProcessorContext`](/loopzero/reference/OutputProcessorContext) · [`ProcessorViolation`](/loopzero/reference/ProcessorViolation) · [`ProcessorTripwire`](/loopzero/reference/ProcessorTripwire) · [`TokenLimiter`](/loopzero/reference/TokenLimiter) · [`UnicodeNormalizer`](/loopzero/reference/UnicodeNormalizer)
