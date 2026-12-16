@@ -1,0 +1,254 @@
+---
+title: Where memory lives
+description: The memory folder and its files, the fact file format, one store per user with userId, the folders the SDK reads, a fact ceiling, and the functions that list, add and remove facts without an agent.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Where memory lives
+
+The built-in memory is plain files. This page covers where they are, what is in them, how to give
+each user their own store, and how your code reads and changes them.
+
+## The folder
+
+With the defaults, everything is under `<cwd>/.loopzero/memory/`:
+
+```text
+.loopzero/memory/
+├── MEMORY.md                       # index: one line per fact, for people and other tools
+├── deploy-command-make-ship.md     # one file per fact
+├── notes/                          # notes from a dreaming sweep; also searched
+├── sessions/run-<id>.md            # one transcript per finished run
+├── users/<userId>/                 # the same layout again, one folder per userId
+└── .index/memory.sqlite            # the search index, rebuilt from the files
+```
+
+`MEMORY.md` is for reading. The SDK recalls facts from the fact files, not from the index lines.
+It does read bullets under a `## Facts` heading in `MEMORY.md` as facts, so a list you write there
+by hand is recalled too.
+
+`.index/` holds nothing the Markdown does not. Delete it and an agent rebuilds it on its next run.
+A handle from [`Memory.openIndex`](/loopzero/memory/advanced#open-the-index-yourself) rebuilds it
+when you call `sync()`.
+
+`sessions/` fills up even without memory turned on: a local agent writes every finished run there
+unless `memory: { enabled: false }`. Each file holds an excerpt of one run: the prompt and the
+reply, each with secrets masked and cut at 2,000 characters followed by `…`. They are a search aid,
+not a full record of the conversation. For the whole conversation, use the
+[session](/loopzero/sessions).
+
+## The fact file
+
+Each fact is a Markdown file with frontmatter. This is the file a `Remember (project): ...` message
+writes:
+
+```md title=".loopzero/memory/deploy-command-make-ship.md"
+---
+name: deploy-command-make-ship
+description: "the deploy command is 'make ship'"
+metadata:
+  node_type: memory
+  type: project
+  modified: 2026-12-16T19:48:23.185Z
+  observations: 1
+---
+
+the deploy command is 'make ship'
+```
+
+| Field | What it holds |
+| --- | --- |
+| `name` | The file name without `.md`, made from the words of the fact |
+| `description` | The fact on one line. Recall uses it only when the body is empty |
+| `metadata.type` | The kind, when one was given: `user`, `feedback`, `project` or `reference` |
+| `metadata.modified` | When the SDK wrote the file. Recall ranks newer facts first among equals |
+| `metadata.observations` | How many times the same text was stored |
+| body | The fact itself. This is what recall puts in the prompt |
+
+Storing the same text again (ignoring case, spaces and a final period) rewrites the same file and
+adds one to `observations`. Different text whose name would collide with another fact gets `-2`,
+`-3` and so on, up to `-50`. Past that, the name is made from the whole text, and that name is
+not checked: when it is already taken, the new fact replaces the old one. A short fact such as
+`zebra` gets `zebra` again, so with `zebra.md` to `zebra-50.md` all holding other facts,
+`addMemoryFact(cwd, "zebra")` replaces the fact in `zebra.md` today.
+
+It can overwrite a note. When the file it wants is a Markdown file that is not a fact (no `name`
+and `description` in its frontmatter), the SDK takes the name and replaces the file. Keep notes in
+`notes/` or `wiki/`, or give them names a fact would not get.
+
+The `name` is written without quotes. A name that YAML reads as a number or a boolean, such as
+`123` or `true`, makes the file unreadable as a fact: `Remember: 123.` writes `123.md` and a
+`MEMORY.md` line, and `listMemoryFacts` and recall never see it. `memory_search` still finds the
+text.
+
+You can write a fact file by hand. A `.md` file in the folder is recalled when its frontmatter has
+both `name` and `description` as strings. Any other `.md` file, with or without frontmatter, is
+treated as a note: `memory_search` finds it, and it is never in the `<memory>` block. A hand-written
+fact without `metadata.modified` counts as undated for [ranking](/loopzero/memory/recall#which-facts-are-picked).
+
+## What a fact may contain
+
+Every write, from `Remember:`, `memory.review` or `addMemoryFact`, passes two checks first:
+
+- **Secrets are masked.** Known key shapes (such as `sk-...`, `ghp_` followed by 36 characters,
+  `AKIA...`, JWTs, PEM blocks, URL passwords) and `password=...` style values are replaced before
+  the file is written. `The staging token is ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 and password=hunter2`
+  is stored as `The staging token is ghp_A1...Q7r8 and password=***`. A token of another shape is
+  stored as written.
+- **Text that addresses the model is refused** with `ConfigurationError` code
+  `memory_threat_rejected`, and nothing is written. The SDK refuses four shapes: invisible or
+  bidirectional Unicode control characters, phrases such as "ignore previous instructions",
+  phrases such as "you are now" or "new system prompt", and a run of 256 or more base64
+  characters. The message names the reason and quotes the text around the match:
+  `Refusing to write a memory entry that addresses the model's instructions instead of stating what was learned: ...`.
+
+The scan looks at the form of the text. A plausible, well-written fact that is false passes it.
+The `<memory>` block tells the model to treat recalled facts as background information, but
+anyone who can write to the folder can still put a false fact in front of the model.
+
+## One store per user
+
+Set `memory.userId` and the agent reads and writes only `<root>/users/<userId>/`. Agents that share
+a `cwd` then cannot see each other's facts.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agentFor = (userId: string) =>
+  Agent.create({
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd: "/srv/app" },
+    memory: { enabled: true, userId },
+  });
+```
+
+- The id must match `[a-z0-9][a-z0-9-_]*` after lowercasing and be 1 to 64 characters long, so
+  `Alice` and `alice` share one store.
+- An id outside that pattern, such as `../x`, an email address or 65 letters, is not refused by
+  `Agent.create`. Recall is empty and nothing is stored on every send. The SDK says so once per
+  process for each `cwd` and `directory`:
+  `[loopzero-sdk] memory is enabled but its directory was refused, so recall is empty on every turn and nothing is stored: Identifier contains invalid characters: "../x"`
+  (or `Identifier length out of range (1-64): "..."`). Each `Remember:` that fails adds a
+  `memory write failed, nothing was stored:` line. Check ids before you create the agent, or pass
+  them through `memoryPartitionId`.
+- `memoryPartitionId(anyString)` turns any string into a valid id: `s-` followed by 32 hex
+  characters of its SHA-256. The same input always gives the same id.
+- Adding `userId` to an agent that had none moves it to a new, empty store. The facts at the root
+  stay where they are.
+- With `userId` set, the agent reads only its own folder, none of the other folders listed below.
+
+## Move the store
+
+`memory.directory` puts the store somewhere else, for example a folder outside the repository:
+
+```ts
+const memory = { enabled: true, directory: "~/.my-app/memory" };
+```
+
+It must be an absolute path or start with `~/`. A relative path is accepted by `Agent.create`
+and then refused on every send, reported once as for an invalid `userId`, with
+`memory.directory must be an absolute path or start with "~/". Received: "rel/dir"`. The index
+moves with the store, except into a Claude Code CLI memory folder (see below). `sessions/`
+transcripts follow `directory`; with `userId`, they go to the user's folder.
+
+## Which folders are read
+
+New facts go to one folder. Recall reads up to three, in this order, and keeps them all:
+
+| Folder | Read when |
+| --- | --- |
+| `memory.directory`, or `<cwd>/.loopzero/memory` | Always. New facts are written here |
+| `<cwd>/.loopzero/memory` | When `directory` points elsewhere, so facts stored before the move still count |
+| `<claude home>/projects/<encoded git root>/memory` | Always, when it exists |
+
+The third folder is where the Claude Code CLI keeps its memory for the same project.
+`<claude home>` is `$CLAUDE_CONFIG_DIR`, or `~/.claude` when that variable is unset. The project is
+the git root of `cwd` (or `cwd` itself outside a repository), with every character that is not a
+letter or digit replaced by `-`. As a read folder, the SDK only reads it.
+
+You can also make it the write folder by setting `directory` to it. The SDK then writes and removes
+facts there like in any other write folder, and keeps the search index in
+`<cwd>/.loopzero/memory/.index/` instead of beside the facts. That index holds a copy of the fact
+text.
+
+Setting `userId` turns this off: the agent then reads only its user folder.
+
+## Cap the number of facts
+
+`memory.maxFacts` sets a ceiling on the facts in the write folder:
+
+```ts
+const memory = { enabled: true, maxFacts: 200 };
+```
+
+- At the ceiling a new fact is refused with `ConfigurationError` code `memory_ceiling_reached`:
+  `Memory at <dir> holds 200 facts, its declared ceiling (maxFacts = 200). Nothing was written. Consolidate before writing more: merge or delete fact files in <dir>, or raise memory.maxFacts.`
+  For a `Remember:` message this goes to stderr and the run still finishes.
+- Storing a fact that is already there still counts as a second observation, not a new fact, and
+  is allowed at the ceiling.
+- A value that is not a positive integer fails `Agent.create` with code `invalid_memory_ceiling`,
+  whether or not memory is enabled: `memory.maxFacts must be a positive integer, got 0.`
+- Several processes writing one folder with a ceiling coordinate through a lock file beside it.
+  That needs the optional `proper-lockfile` package; without it the ceiling holds within one
+  process only.
+
+There is no ceiling by default.
+
+## Read and write facts from your code
+
+Four functions from `loopzero-sdk` work on the store without an agent. Each takes the `cwd` and the
+same `memory` object you pass to `Agent.create`, so they find the same folder. They ignore
+`enabled`.
+
+| Function | Returns | What it does |
+| --- | --- | --- |
+| `listMemoryFacts(cwd, settings?)` | `Promise<StoredMemoryFact[]>` | Every fact in every folder recall reads: the fact files of each folder in folder order, then the `## Facts` bullets of each folder |
+| `addMemoryFact(cwd, text, settings?)` | `Promise<void>` | Writes one fact, with the same masking, checks and `maxFacts` ceiling as a `Remember:` message. Takes no kind |
+| `removeMemoryFact(cwd, id, settings?)` | `Promise<boolean>` | Deletes one fact file and its `MEMORY.md` line, or one `## Facts` bullet, and its rows in the index. `true` when removed, `false` when no fact has that id |
+| `memoryPartitionId(scope)` | `string` | A valid `userId` for any string |
+
+`StoredMemoryFact` has `id`, `text`, `modified`, `root` (the folder it came from) and `removable`,
+which is `true` only for facts in the write folder. For a fact file, `id` is the file name, such as
+`deploy-command-make-ship.md`. For a bullet under `## Facts` it is `legacy-` and 16 hex
+characters, which names no file. Pass `id` back to `removeMemoryFact` rather than opening it.
+
+The list is grouped by folder, so it is not oldest first overall: a newer fact in `directory`
+comes before an older one in `<cwd>/.loopzero/memory`. Sort on `modified` when order matters.
+
+When `MEMORY.md` ends with a `## Facts` section, the SDK adds new index lines at the end, inside
+that section, and `removeMemoryFact` leaves such a line behind after deleting the file. Remove the
+line by hand, or put `## Facts` before other content.
+
+`removeMemoryFact` throws `MemoryFactNotRemovableError` (code `memory_fact_not_removable`) for a
+fact in another folder, such as the Claude Code CLI's:
+`Memory fact "<id>" is in <folder>, outside the write root, so it is not removed.` It throws
+`MemoryFactAmbiguousError` (code `memory_fact_ambiguous`) when two folders hold a fact with that id:
+`Memory fact id "<id>" is in more than one root (<folders>); nothing removed.` Neither removes
+anything.
+
+## Try it
+
+This example stores facts for two users and one id made with `memoryPartitionId`, prints a fact
+file, shows that an agent with `userId: "ada"` recalls only Ada's facts, and removes one. It
+calls no real model.
+
+<RunInSandbox example="memory-users" title="One store per user" description="userId partitions and the facts API" />
+
+<include cwd lang="ts" meta='title="memory-users.ts"'>examples/memory-users.ts</include>
+
+<include cwd lang="text">components/example-outputs/memory-users.txt</include>
+
+`addMemoryFact` keeps the text as given, with its final period. A `Remember:` message drops it.
+
+## Next
+
+- [How recall works](/loopzero/memory/recall): which of these facts reach the model, and how it
+  searches the rest.
+- [Save facts automatically](/loopzero/memory/save-automatically): fill the store from
+  conversations.
+- [Advanced](/loopzero/memory/advanced): keep the index in Postgres, and consolidate a large store.
+
+## Reference
+
+- [`MemorySettings`](/loopzero/reference/MemorySettings) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)
