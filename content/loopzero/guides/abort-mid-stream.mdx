@@ -11,7 +11,8 @@ Demonstrates `AbortSignal` end-to-end propagation: caller's signal stops upstrea
 
 ```bash
 pnpm add loopzero-sdk
-# Fixture mode (validates wiring):
+npm pkg set type=module
+# Fixture mode (no LLM call):
 npx tsx run.ts
 
 # Real LLM (actual token-billing stop visible in OpenRouter dashboard):
@@ -20,13 +21,13 @@ OPENROUTER_API_KEY=sk-or-... npx tsx run.ts
 
 ## What it shows
 
-1. **Pre-aborted signal:** `controller.abort()` before send; signal flows to `fetch({ signal })` at LLM client level.
-2. **Mid-stream abort (real LLM only):** start a long generation, abort after 200ms; `AgentRunError({ code: "aborted", retriable: false })` thrown, partial assistant message NOT persisted.
-3. **`agent.dispose()` lifecycle abort:** the agent owns a `#lifecycleAbortController` that fires on dispose, canceling in-flight sends. Dispose is idempotent (D5).
+1. **Pre-aborted signal:** `controller.abort()` before send; the run stops before any request reaches the provider.
+2. **Mid-stream abort (real LLM only):** the example aborts when the first token arrives, which cancels the provider request. Nothing is thrown: `run.wait()` resolves with `status: "error"` and `result: "[aborted]"`, and the partial assistant message is not persisted. Today `result.error` is not set, so there is no `"aborted"` code to read.
+3. **`agent.dispose()` lifecycle abort:** the agent owns a lifecycle abort controller that fires on dispose, canceling in-flight sends. Dispose is idempotent.
 
 ## Edge runtimes
 
-The SDK ships `anySignal` ponyfill so `AbortSignal.any` semantics work on Vercel Edge subsets that lack the native method..
+The SDK combines your signal with the agent's lifecycle signal through an internal helper that falls back to a ponyfill on runtimes that lack the native `AbortSignal.any`.
 
 ## Code
 
@@ -38,7 +39,6 @@ Save this as `run.ts`:
  *
  * Demonstrates:
  * - Pass AbortSignal to agent.send via SendOptions.signal
- * - Compose user signal with timeout via anySignal-equivalent
  * - Agent.dispose() also aborts in-flight sends (lifecycle controller)
  *
  * To run with a real LLM (recommended to see actual token-billing stop):
@@ -48,7 +48,7 @@ Save this as `run.ts`:
 import { Agent, AgentRunError } from "loopzero-sdk";
 
 const apiKey = process.env.OPENROUTER_API_KEY ?? "loopzero_test_abort_example";
-const realLlm = apiKey.startsWith("sk-or-");
+const realLlm = !apiKey.startsWith("loopzero_test_");
 
 console.log(`\n== AbortSignal end-to-end example ==`);
 console.log(realLlm ? "Mode: real OpenRouter" : "Mode: fixture (no LLM call)");
@@ -74,9 +74,9 @@ const agent1 = await Agent.create({
 
 try {
   await agent1.send("Reply with: this never runs", { signal: ctrl1.signal });
-  // Fixture mode short-circuits before checking signal in production path,
-  // so this is reachable. With real LLM, the loop catches abort early.
-  console.log(`[1] Send completed (fixture mode short-circuit)`);
+  // send() does not throw on an aborted signal, in fixture mode or with a real LLM,
+  // so this is reachable. With a real LLM, the run resolves with status "error".
+  console.log(`[1] Send completed without throwing`);
 } catch (err) {
   if (err instanceof AgentRunError && err.code === "aborted") {
     console.log(`[1] ✓ Pre-aborted send threw AgentRunError(code="aborted")`);
@@ -95,14 +95,13 @@ if (realLlm) {
     local: { cwd: process.cwd() },
     ...(providers !== undefined ? { providers } : {}),
   });
-  // Abort BEFORE the send fires so we get a deterministic aborted result
-  // (the SDK contract: ctrl2.signal.aborted === true at the moment streamLlmTurn
-  // runs → fetch throws AbortError → run.wait returns status=error with code=aborted).
-  console.log(`[2] Aborting BEFORE send to deterministically exercise the path…`);
-  ctrl2.abort("user clicked stop");
+  // Abort when the first token arrives, so the provider stream is already open
+  // and the abort cancels it (run.wait returns status=error with result "[aborted]").
+  console.log(`[2] Aborting on the first streamed token…`);
   try {
     const run = await agent2.send("Write a long essay about jazz", {
       signal: ctrl2.signal,
+      onDelta: () => ctrl2.abort("user clicked stop"),
     });
     // Consume the stream defensively.
     for await (const _ of run.stream()) {
@@ -111,13 +110,12 @@ if (realLlm) {
     const result = await run.wait();
     if (result.status === "error" && result.error?.code === "aborted") {
       console.log(`[2] ✓ Run aborted with explicit AgentRunError code="aborted"`);
-    } else if (result.status === "error") {
-      // The loop's collector detected signal.aborted and surfaced via
-      // status=error + [aborted] marker in events. Provider request was
-      // cancelled at fetch level — no more token billing.
+    } else if (result.status === "error" && ctrl2.signal.aborted) {
+      // The loop saw signal.aborted and resolved with status=error and
+      // result "[aborted]". The provider request was cancelled, so billing stops.
       console.log(`[2] ✓ Run terminated via abort path (status=error)`);
     } else {
-      console.log(`[2] Run ended with status=${result.status}`);
+      console.log(`[2] Run ended with status=${result.status} ${result.error?.code ?? ""}`);
     }
   } catch (err) {
     if (err instanceof AgentRunError && err.code === "aborted") {

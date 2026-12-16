@@ -1,13 +1,13 @@
 ---
 title: ACP server
-description: Expose your loopzero-sdk agent as an Agent Client Protocol (ACP) server so Zed, Cursor, and Claude Desktop can drive it.
+description: Expose your loopzero-sdk agent as an Agent Client Protocol (ACP) server so ACP hosts such as Zed can drive it.
 ---
 
 # ACP server
 
-`loopzero-acp` exposes any `loopzero-sdk` `SDKAgent` over stdio JSON-RPC using the official [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk). Hosts like [Zed](https://zed.dev), Cursor, and Claude Desktop can then drive your agent as if it were a built-in coding agent — no glue code required.
+`loopzero-acp` exposes a `loopzero-sdk` `SDKAgent` over stdio JSON-RPC using the official [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk). ACP hosts such as [Zed](https://zed.dev) can then drive your agent as if it were a built-in coding agent, with no glue code required.
 
-The package is a server only. It has no ACP client.
+The package also ships an ACP client, `connectAcpAgent`, from `loopzero-acp/client`.
 
 ## Quick start
 
@@ -26,6 +26,7 @@ export default async (sessionId: string) => {
     model: { id: "openai/gpt-4o-mini" },
     local: { cwd: process.cwd() },
     name: `acp-${sessionId}`,
+    agentId: sessionId,
   });
 };
 ```
@@ -53,21 +54,14 @@ await serveAcp({
 | ACP method               | SDK mapping                                         |
 | ------------------------ | --------------------------------------------------- |
 | `initialize`             | Capability advertisement                            |
-| `new_session`            | `Agent.create({ local: { cwd } })`                  |
-| `load_session`           | `Agent.resume(sessionId)`                           |
-| `cancel`                 | `AbortController.abort()` on the session            |
-| `prompt`                 | `agent.send(text, { signal }).stream()`             |
-| `tool_call_permission_*` | `pre_tool_call` veto hook                           |
-| `unstable_forkSession`   | Not supported |
+| `session/new`            | your `agent` factory, called with a new `sessionId` |
+| `session/load`           | `Agent.resume(sessionId)`                           |
+| `session/cancel`         | `AbortController.abort()` on the session            |
+| `session/prompt`         | `(await agent.send(text, { signal })).stream()`     |
+| `session/request_permission` | `pre_tool_call` veto hook                           |
+| `session/fork`           | Not supported |
 
-ACP `sessionId` is 1:1 with our SDK `agentId`. Override the mapping by writing a factory:
-
-```ts
-serveAcp({
-  agent: (sessionId) =>
-    Agent.resume(customMapSessionToAgentId(sessionId), { local: { cwd } }),
-});
-```
+`session/load` resumes the SDK agent whose `agentId` equals the ACP `sessionId`, so a factory must set `agentId: sessionId` for its sessions to be loadable. Today a loaded session does not keep the `apiKey` passed to `Agent.create`, so with the quick start setup (only `OPENROUTER_API_KEY` set, no `LOOPZERO_API_KEY` and no stored OAuth login), its prompts get canned replies from the SDK's offline fixture runtime instead of the model.
 
 ## Streaming translation (D353)
 
@@ -77,11 +71,13 @@ The translator maps every `SDKMessage` variant to the right ACP `SessionUpdate`.
 | ----------------- | -------------------------------------------- |
 | `assistant`       | `agent_message_chunk` or `tool_call`         |
 | `tool_call`       | `tool_call_update`                           |
-| `thinking`        | `agent_thought_chunk` (or suppressed)        |
-| `system`/`user`   | skipped (no ACP equivalent)                  |
+| `thinking`        | `agent_thought_chunk`                        |
+| `system`/`user`   | skipped                                      |
 | `status`/`task`   | skipped (cloud / milestones)                 |
-| `request`         | routed via permission plugin                 |
+| `request`         | skipped                                      |
 | `object_delta`    | skipped                                      |
+
+Today a local agent's `assistant` messages carry no `tool_use` blocks, so hosts receive `tool_call_update` without a preceding `tool_call`.
 
 ## Tool permissions (D355)
 
@@ -90,6 +86,8 @@ Three modes:
 - `permissionDefault: "ask"` (default) — every tool call prompts the host UI.
 - `permissionDefault: "auto"` — pass-through; no UI.
 - `permissionDefault: "deny"` — reject every tool call (CI / headless).
+
+`ask` and `deny` need an agent with a plugin manager, such as a local agent. With a `CloudAgent`, `session/new` fails with `permission_enforcement_unavailable` unless `permissionDefault` is `"auto"`.
 
 `trustedTools` bypasses `ask` for known-safe names:
 
@@ -114,27 +112,30 @@ loopzero-acp [--entry <path>]
 
 ## Registry manifest
 
-`loopzero-acp` ships a marketplace manifest at `packages/acp/registry/agent.json`. Install in Zed:
+`loopzero-acp` ships a marketplace manifest at `registry/agent.json`. To use your agent in Zed, add a custom agent to Zed's `settings.json` that runs the same command, pointing `--entry` at your entry file:
 
-```bash
-mkdir -p ~/.config/zed/external_agents/getloopscale-sdk
-cp node_modules/loopzero-acp/registry/agent.json ~/.config/zed/external_agents/getloopscale-sdk/
-cp node_modules/loopzero-acp/registry/icon.svg ~/.config/zed/external_agents/getloopscale-sdk/
+```json
+{
+  "agent_servers": {
+    "LoopZero SDK": {
+      "type": "custom",
+      "command": "npx",
+      "args": ["loopzero-acp", "--entry", "/path/to/project/src/index.ts"]
+    }
+  }
+}
 ```
-
-Edit the copied `agent.json` to point `distribution.args.[--entry]` at your entry file. Restart Zed → "LoopZero SDK" appears in the External Agents palette.
 
 ## Caveats
 
-- **Cancel cascade:** cancelling a session cancels every fork derived from it (D324 + D352). Intentional.
 - **In-memory session store:** sessions live for the lifetime of the process.
-- **CloudAgent + fork:** CloudAgent does not implement `agent.fork()` (D122/D169).
+- **CloudAgent + fork:** CloudAgent does not support `agent.fork()` (D122/D169).
 - **Stdout reserved for JSON-RPC** (D359). Internal logs go to stderr. The `log` option accepts a custom sink.
 - **2 MiB prompt cap** (D360, EC-DoS). Configurable via `maxPromptBytes`.
-- **Serverless `load_session`:** session state lives in the native transcript on disk under `local.baseDir`. On a serverless restart with an ephemeral filesystem, that transcript is gone unless `baseDir` points at durable, shared storage — see [Session persistence](/loopzero/guides/conversation-storage) (EC-6).
+- **Serverless `load_session`:** `session/load` finds the agent in the workspace's `.loopzero/agents/registry.json` and reads its history from the default transcript location under `~/.loopzero`; a custom `local.sessionDir` is not kept. On a serverless restart with an ephemeral filesystem, loading fails or continues without the earlier history.
 
 ## See also
 
-- [Session persistence](/loopzero/guides/conversation-storage) — how the native transcript persists; relevant for serverless ACP deployments.
+- [Session persistence](/loopzero/guides/conversation-storage): how the native transcript persists.
 - [Tool hooks](/loopzero/concepts/hooks): what backs the permission flow.
 - [Cookbook: ACP server](/loopzero/guides/acp-server)
