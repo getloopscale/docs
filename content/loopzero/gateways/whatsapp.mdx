@@ -1,10 +1,10 @@
 ---
 title: "loopzero-gateway-whatsapp"
-description: WhatsApp adapter for LoopZero gateways with two backends — the official Meta WhatsApp Business Cloud API and an unofficial whatsapp-web.js subprocess bridge — behind one BasePlatformAdapter with 4096-char splitting.
+description: WhatsApp adapter for LoopZero gateways with three backends (the official Meta WhatsApp Business Cloud API, an unofficial whatsapp-web.js subprocess bridge, and Baileys) behind one BasePlatformAdapter with 4096-char splitting.
 ---
 
 `loopzero-gateway-whatsapp` is the WhatsApp platform adapter for `loopzero-gateway`. It
-ships **two backends** behind one `WhatsAppAdapter` (ADR D303): **cloud** — the official
+ships **three backends** behind one `WhatsAppAdapter` (ADR D303). This page covers two: **cloud**, the official
 [Meta WhatsApp Business Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api)
 (Bearer access token, signed inbound webhooks, verify-token handshake); and **web** — an
 unofficial [`whatsapp-web.js`](https://wwebjs.dev/) subprocess bridge for personal accounts
@@ -19,11 +19,11 @@ normalize into a portable `MessageEvent` and outbound replies auto-split at What
 # Cloud backend (official Meta API) — no extra peer:
 pnpm add loopzero-gateway-whatsapp loopzero-gateway loopzero-sdk
 
-# Web backend adds the whatsapp-web.js peer (optional — only for the bridge):
-pnpm add whatsapp-web.js
+# Web backend adds the whatsapp-web.js peer (optional, only for the bridge); the puppeteer build downloads Chrome:
+pnpm add whatsapp-web.js --allow-build=puppeteer
 ```
 
-`loopzero-gateway` and `loopzero-sdk` are peers, so there is exactly one copy in your app.
+`loopzero-gateway` is a peer, so there is exactly one copy in your app.
 `whatsapp-web.js` is an **optional** peer — install it only when you use the web bridge; the
 cloud backend never pulls it in.
 
@@ -49,20 +49,19 @@ const backend = new WhatsAppCloudBackend({
 })
 
 const adapter = new WhatsAppAdapter(backend, {
-  botPhoneId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // used for @mention gating in groups
+  botPhoneId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // cloud delivers every message as a DM, so no group gating applies
 })
 
 const runner = new GatewayRunner({
   adapters: [adapter],
   handler: async (event, ctx) => {
-    const agent = await Agent.resume(router.resolveAgentId(event), {
+    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
       apiKey: process.env.OPENROUTER_API_KEY!,
       model: { id: 'openai/gpt-4o-mini' },
     })
     const run = await agent.send(event.text)
     const result = await run.wait()
     await ctx.reply(result.result ?? 'no reply')
-    await agent.dispose()
   },
 })
 
@@ -71,13 +70,13 @@ await runner.start()
 
 Inbound is delivered by **your** HTTP route calling `backend.handleWebhookPayload(rawBody, sig)`.
 Wire two routes: a `GET /webhook` handshake with `verifyWebhookSubscription(query, verifyToken)`,
-and a `POST /webhook` that verifies the signature with `verifyWebhookSignature(rawBody, sig, appSecret)`
-before dispatching. Preserve the **raw request bytes**: the HMAC is computed over them.
+and a `POST /webhook` that passes the body and the `X-Hub-Signature-256` header to `handleWebhookPayload`,
+which verifies them with `verifyWebhookSignature` before dispatching. Preserve the **raw request bytes**: the HMAC is computed over them.
 
 ### Web backend (unofficial bridge)
 
-The web backend spawns the `whatsapp-web.js` bridge as a subprocess; `connect()` prints a QR
-code (to stderr) that you scan once from **WhatsApp → Linked devices**. The session persists,
+The web backend spawns the `whatsapp-web.js` bridge as a subprocess; `connect()` writes the QR
+payload as text to stderr; render it as a QR code and scan it once from **WhatsApp → Linked devices**. The session persists,
 so there is no webhook to host:
 
 ```ts title="server/whatsapp-web.ts"
@@ -85,7 +84,7 @@ import { WhatsAppAdapter, WhatsAppWebBackend } from 'loopzero-gateway-whatsapp'
 
 const backend = new WhatsAppWebBackend({ sessionId: 'my-bot' })
 const adapter = new WhatsAppAdapter(backend, {
-  botPhoneId: process.env.WHATSAPP_BOT_PHONE, // required for group @mention gating in web mode
+  botPhoneId: process.env.WHATSAPP_BOT_PHONE, // required for group mention gating in web mode
 })
 
 // same adapter.onInbound / adapter.sendMessage (or GatewayRunner) as above
@@ -97,21 +96,22 @@ await adapter.connect() // races a 120s timeout so an unattended QR pairing fail
 - **`WhatsAppAdapter`** — the `BasePlatformAdapter` façade (`connect` / `disconnect` /
   `sendMessage` / `onInbound` / `onStatusReceipt`). It is backend-agnostic: you pass it a
   pre-built `WhatsAppCloudBackend` or `WhatsAppWebBackend` plus `{ requireMention?, botPhoneId? }`.
-- **`WhatsAppCloudBackend`** — official Meta Cloud API backend. `connect`/`disconnect` are
-  no-ops (webhook push + HTTP send); inbound flows through `handleWebhookPayload(rawBody, sig)`.
+- **`WhatsAppCloudBackend`**: official Meta Cloud API backend. `connect` checks the access
+  token against the Graph API once, and sends fail until it succeeds (webhook push + HTTP send); inbound flows through `handleWebhookPayload(rawBody, sig)`.
   Ships the webhook helpers `verifyWebhookSubscription`, `verifyWebhookSignature`,
   `parseWebhookPayload`, `normalizeInboundMessages`, and `normalizeStatusReceipts`.
 - **`WhatsAppWebBackend`** — unofficial `whatsapp-web.js` subprocess bridge for personal
   accounts. QR pairing, `connectTimeoutMs` (default 120000) and `sendTimeoutMs` (default 30000)
-  guards, and a `sessionId` that locks the bridge per workspace.
-- **Group `@mention` gating** — `requireMention` (default `true`) drops group messages that
-  don't mention the bot; matching uses digit-only normalization via `digitsOnly(...)`. DMs
-  always pass. Misconfigured groups (no `botPhoneId`) are dropped silently.
+  guards, and a `sessionId` that keeps one bridge per id under `LOOPZERO_HOME` (default `~/.loopzero`): starting
+  another bridge with the same id stops the running one.
+- **Group `@mention` gating**: `requireMention` (default `true`) drops web group messages whose
+  text does not contain the bot's phone number (digits compared, so a typed number also passes). DMs
+  always pass, and cloud delivers every message as a DM. Misconfigured groups (no `botPhoneId`) are dropped, with a line on stderr.
 - **`event.whatsapp` fields** — `wamid` (message id: `wamid.xxx` on cloud, serialized id on
-  web), `phoneNumberId` (cloud only), `contactName`, `backend` (`"cloud" | "web"`), and `raw`
+  web), `phoneNumberId` (cloud only), `contactName`, `backend` (`"cloud" | "web" | "baileys"`), and `raw`
   (the backend-specific envelope) for platform-specific work.
 - **Status receipts** — `adapter.onStatusReceipt(...)` surfaces `sent` / `delivered` / `read` /
-  `failed` per `wamid`.
+  `failed` per `wamid` on cloud; the web backend reports only `sent`, `delivered` and `read`.
 - **`splitForWhatsApp(text)`** — splitting at the fixed 4096-char cap (breaks on `\n\n` → `\n`
   → space, surrogate-pair safe, empty parts filtered). Applied automatically by `sendMessage`.
 
