@@ -1,14 +1,8 @@
 import type { Metadata } from 'next';
 import { RootProvider } from 'fumadocs-ui/provider/next';
-import { Space_Grotesk } from 'next/font/google';
 import './global.css';
 
-// Space Grotesk is the display face, headings only. Body and code use the fonts that
-// `loopzero-ui/fonts.css` self-hosts (Hanken Grotesk and JetBrains Mono), imported in global.css.
-const spaceGrotesk = Space_Grotesk({
-  subsets: ['latin'],
-  variable: '--font-space-grotesk',
-});
+// Hanken Grotesk and JetBrains Mono come from `loopzero-ui/fonts.css`, imported in global.css.
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://docs.getloopscale.com'),
@@ -24,7 +18,7 @@ export default function Layout({ children }: LayoutProps<'/'>) {
   return (
     <html
       lang="en"
-      className={`dark ${spaceGrotesk.variable}`}
+      className="dark"
       suppressHydrationWarning
     >
       <body className="flex flex-col min-h-screen">

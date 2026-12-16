@@ -1,5 +1,6 @@
 import { defineConfig, defineDocs } from 'fumadocs-mdx/config';
 import { metaSchema, pageSchema } from 'fumadocs-core/source/schema';
+import { remarkInstallTabs } from './lib/remark-install-tabs';
 
 const docsOptions = {
   schema: pageSchema,
@@ -43,5 +44,10 @@ export const loopScaleGuardrails = defineDocs({
 });
 
 export default defineConfig({
-  mdxOptions: {},
+  mdxOptions: {
+    // Runs before the built-in plugins, so `remarkNpm` sees the converted blocks.
+    remarkPlugins: (plugins) => [remarkInstallTabs, ...plugins],
+    // One package manager choice for the whole site, remembered between pages.
+    remarkNpmOptions: { persist: { id: 'package-manager' } },
+  },
 });
