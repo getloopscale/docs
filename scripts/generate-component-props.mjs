@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Writes lib/component-props.json, the data of every <PropsTable name="..."/>, from the types of the
- * installed loopzero-ui. Attributes the component only passes on to the DOM are left out.
+ * installed loopzero-ui, with the corrections in lib/component-props-corrections.json applied. Attributes the
+ * component only passes on to the DOM are left out.
  *
  *   node scripts/generate-component-props.mjs [--check]
  */
@@ -59,6 +60,16 @@ names.forEach((name, i) => {
   }
   result[component.name] = { props: [...props.values()] };
 });
+// Props whose JSDoc or default contradicts the published code. Each entry names the loopzero-ui issue
+// that tracks the fix; drop the entry once a release corrects the prop. An entry for a prop that no
+// longer exists stops the script, so stale corrections cannot linger.
+const corrections = JSON.parse(fs.readFileSync(path.join(root, "lib/component-props-corrections.json"), "utf8"));
+for (const [key, { issue, ...fields }] of Object.entries(corrections)) {
+  const [component, prop] = key.split(".");
+  const entry = result[component]?.props.find((p) => p.name === prop);
+  if (!entry) throw new Error(`lib/component-props-corrections.json: ${key} matches no prop of the installed loopzero-ui (${issue})`);
+  Object.assign(entry, fields);
+}
 const text = `${JSON.stringify(result, null, 2)}\n`;
 if (process.argv.includes("--check")) {
   if (fs.readFileSync(out, "utf8") !== text) { console.log("lib/component-props.json differs from the installed loopzero-ui"); process.exitCode = 1; }
