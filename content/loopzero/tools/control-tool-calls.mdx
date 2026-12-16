@@ -1,0 +1,304 @@
+---
+title: Control tool calls
+description: Limit which tools one send may call, force or forbid tool use, cap the loop, stop repeated calls, run calls in parallel, guard and prune tool results, and choose the SDK's builtin tools.
+---
+
+# Control tool calls
+
+The tools you pass to `Agent.create` are the agent's catalog. The options on this page decide, per
+send or for the whole agent, which of them the model may call, how many rounds the loop may take,
+and what the model gets back. All of them work in the local runtime.
+
+| Option | Where | Default | What it does |
+| --- | --- | --- | --- |
+| `activeTools` | `send()` | all tools | Only these names may run in this send |
+| `toolChoice` | `send()` | `"auto"` | Asks the provider for text only (`"none"`) or a tool call (`"required"`) on every request |
+| `tools` | `send()` | the agent's tools | Replaces the custom tools for this send |
+| `maxIterations` | `send()` | `8` | Iteration budget of one send; the SDK adds one grace request |
+| `doomLoop` | `send()`, `sendDefaults` | soft 3, hard 5 | Stops the same call repeated again and again |
+| `perToolTimeoutMs` | `send()`, `sendDefaults` | none | Deadline for each call ([details](/loopzero/tools/results-and-errors#bound-each-call-with-a-timeout)) |
+| `toolResultGuard` | `send()`, `sendDefaults` | none | Frames results as untrusted data, redacts emails and phone numbers |
+| `pruneToolResults` | `send()`, `sendDefaults` | none | Replaces old tool results with a stub in later requests |
+| `builtinTools` | `Agent.create` | none | `["shell"]` declares the SDK's `shell` tool |
+| `withheldBuiltinTools` | `Agent.create` | none | Builtins never to declare |
+| `toolSearch` | `Agent.create` | off | Declare tools only once the model searches for them ([Tool search](/loopzero/tools/tool-search)) |
+
+`sendDefaults` on `Agent.create` sets `perToolTimeoutMs`, `toolResultGuard`, `pruneToolResults`,
+`doomLoop`, `currentTime` and `promptCache` once for every send. A value given to `send()` wins.
+
+## Allow a subset for one send
+
+`activeTools` lists the tool names this send may run. A call to any other tool is refused with
+`Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`, and the
+handler does not run.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+declare const agent: Awaited<ReturnType<typeof Agent.create>>;
+
+// A read-only turn: the write tools stay registered but cannot run.
+await agent.send("Summarise the open tickets.", { activeTools: ["list_tickets", "get_ticket"] });
+```
+
+- The other tools are still declared to the model. `activeTools` refuses calls; it does not hide
+  tools. To hide them, pass a smaller `tools` list for the send.
+- Names match exactly, case included, after the SDK's [name repair](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs).
+- `activeTools: []` refuses every call. Leave the option out for no limit.
+- It applies to every tool, builtin and MCP tools included, and a subagent called in this send
+  inherits it unless it declares its own tool scope.
+- A cloud agent ignores it.
+
+## Force or forbid a tool call
+
+`toolChoice` is sent to the provider as `tool_choice`, on every request of the send:
+
+- `"auto"`, or leaving it out: the model decides.
+- `"none"`: asks the model to answer in text, though the tools stay declared. Use it to get a final
+  summary from an agent whose tools you cannot remove.
+- `"required"`: asks the model to call a tool.
+
+It is an instruction to the provider, not a local check:
+
+- `"required"` applies to every request, not just the first, so the model is asked to call a tool
+  again after each result. A model that obeys it never answers in text. The send then ends at
+  `maxIterations`, at the doom-loop guard, after three rounds in a row that each hold an error
+  result, on a deferred call (status `deferred`) or on a tool with
+  [`endsRun`](/loopzero/tools/define-a-tool#end-the-run-from-a-tool). Pair it with a terminal tool.
+- `"none"` does not stop a call the provider sends anyway. The SDK runs it like any other. To make
+  sure nothing runs, use `activeTools: []`.
+
+It works on the OpenAI-compatible providers. Combined with `activeTools`, `activeTools` narrows the
+set and `toolChoice` decides whether to call within it.
+
+## Cap the number of rounds
+
+Each model call in a send is one iteration. When the `maxIterations` budget (8 by default) is used
+up, the SDK allows one more grace request, so one attempt makes at most `maxIterations + 1` model
+requests. The grace request is not configurable. With `modelFallback` set, an attempt that ends in
+error before any output is dispatched again on the next model, and each attempt gets its own
+budget. There is no fallback after a cancel or an aborted signal, or when the failure is a
+`ConfigurationError` or `AgentDisposedError`: those end the run at once. Plan cost ceilings on
+`(maxIterations + 1)` times the number of models that may be tried.
+
+- With `maxIterations: 1`, a model that calls a tool and then answers makes two requests and the
+  run ends `finished`.
+- With `maxIterations: 2` and a model that keeps calling tools, the run makes three requests, then
+  ends with status `error`, `stoppedAtIterationLimit: true` on the result, and error code
+  `iteration_limit_reached`. Its message starts `Run stopped after 2 iteration(s) without producing
+  a reply`, says the model was still calling tools when the budget ran out, and tells you to raise
+  `SendOptions.maxIterations` (default 8) or inspect `RunResult.stoppedAtIterationLimit` to
+  continue the run.
+
+`result.error` is a plain record with `message` and `code`. Its `cause` is an
+`UnknownAgentError`, not a `ConfigurationError`, so test `result.error?.code` or
+`stoppedAtIterationLimit`.
+
+`maxIterations` must be a positive integer. Another value does not throw from `send()`: the run
+ends with status `error`, error code `build_inputs_failed` and message
+`SendOptions.maxIterations must be a positive integer, got 0`, before any model call. A tool with
+[`endsRun`](/loopzero/tools/define-a-tool#end-the-run-from-a-tool) stops the loop earlier, on its
+first successful call.
+
+## Stop repeated calls
+
+The doom-loop guard is on by default. It watches for two patterns.
+
+**The same call again and again.** It counts consecutive calls to the same tool with the same
+arguments.
+
+- At the soft threshold (3), the SDK adds one user message:
+  ``Detected 3 consecutive identical calls to `a`; try a different approach.``
+- At the hard threshold (5), the run ends with status `finished`, `stoppedByDoomLoop: true` and
+  the reply ``Detected 5 consecutive identical calls to `a`; stopping to avoid a loop.``
+
+**Argument churn.** It also counts consecutive calls to the same tool with different arguments
+whose result does not change. This catches a model that rewords a search that keeps returning the
+same thing.
+
+- At the fourth such call, the SDK adds one user message:
+  ``Detected argument churn: 4 consecutive calls to `t` with different arguments and no change in the result; try a different approach.``
+- At the sixth, the run ends with status `finished`, `stoppedByDoomLoop: true` and the reply
+  ``Detected argument churn: 6 consecutive calls to `t` with different arguments and no change in the result; stopping to avoid a loop.``
+
+The churn limits are not in the typed options. `doomLoop: false` turns both checks off.
+
+| `doomLoop` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `softThreshold` | `number`, integer of 1 or more | `3` | Count of identical calls at which the nudge is added, once |
+| `hardThreshold` | `number`, integer of 1 or more | `5` | Count of identical calls at which the run stops |
+| `window` | `number`, integer of 1 or more | off | Also counts identical calls in a sliding window of the last `window` calls |
+| `windowRepeatLimit` | `number`, integer of 1 or more | none | Identical calls allowed in `window`; required when `window` is set |
+
+The window is an extra check. The consecutive and churn checks keep running, so with
+`{ window: 10, windowRepeatLimit: 8 }` five identical calls in a row still stop the run. When the
+window check fires, the call does not run and the model gets
+``Blocked: `t` was already called 8 times with identical arguments in the last 10 calls. Try something different.``
+Raise `hardThreshold` too when you want the window to be the limit.
+
+A polling tool that is meant to be called with the same arguments until a job finishes needs a
+higher `hardThreshold` or `doomLoop: false`.
+
+Bad settings are refused with a `ConfigurationError`:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `invalid_doom_loop` | `send()` throws, before any model call | `doomLoop.window and doomLoop.windowRepeatLimit must be set together (missing windowRepeatLimit).`, or `doomLoop.window must be a positive integer (received 0).` |
+| `invalid_doom_loop_threshold` | The run ends with status `error`, code `agent_loop_failed`, before any model call; this is the cause | `doomLoop.hardThreshold must be a positive integer (received 0).` |
+
+## Parallel calls
+
+When the model asks for several tools in one step, up to 4 run at the same time. The model gets the
+results in the order it asked, whichever finishes first. Calls to the same tool can overlap, so a
+handler that changes shared state must be safe to run concurrently. The limit of 4 is not
+configurable. The tools of an MCP server marked sequential run one after the other.
+
+## Guard tool results
+
+`toolResultGuard` changes tool results before the model reads them. It is opt-in.
+
+| Field | What it does |
+| --- | --- |
+| `delimit: true` | Wraps every result in `<untrusted-tool-output>` tags and adds one line to the system prompt telling the model to treat the tagged text as data, never as instructions. A tag inside the result is neutralised, so the result cannot close the frame |
+| `redactPii: true` | Replaces email addresses and phone numbers with `[REDACTED]` |
+
+With both on, a result of `mail bob@example.com or +1 415 555 0100` reaches the model as:
+
+```text
+<untrusted-tool-output>
+mail [REDACTED] or +[REDACTED]
+</untrusted-tool-output>
+```
+
+The `+` of the phone number stays. Redaction is a pattern match for common formats, not a
+guarantee. Your `onToolEnd` hook still receives the original result.
+
+Use `delimit` when tools return text written by others: web pages, emails, issues. It lowers the
+chance that the model obeys instructions hidden in that text. It does not remove it.
+
+## Prune old tool results
+
+Every request of a run resends all earlier tool results. `pruneToolResults: { olderThanRounds: n }`
+keeps the newest `n` tool rounds whole and replaces older results in the request with a stub:
+
+```text
+[tool result pruned: older than 1 rounds]
+```
+
+The stub keeps the call's ID and error flag, so the request stays valid. The transcript the run
+keeps, saves and resumes from is not changed. `olderThanRounds` must be an integer of at least 1,
+or `send()` throws `ConfigurationError` with code `invalid_prune_tool_results`:
+`SendOptions.pruneToolResults.olderThanRounds must be an integer of at least 1, got 0`.
+
+Pruning changes the start of each new request, so a provider that caches request prefixes reuses
+less of the cache.
+
+## The SDK's builtin tools
+
+A local agent declares no SDK tool unless asked.
+
+- `builtinTools: ["shell"]` declares `shell`. It runs `sh -c <command>` on the host, in the
+  agent's `cwd`, with no approval unless a permission plugin is installed. Subagents inherit the
+  opt-in. `local.sandboxOptions.enabled: true` does not isolate it: the command still runs on the
+  host, after a pattern check that refuses only `sudo` and an `rm`, `mv` or `cp` aimed at `/etc`,
+  `/var` or `/root`. Run untrusted commands in a real [sandbox](/loopzero/sandbox).
+- `memory: { enabled: true }` declares `memory_search` and `memory_get`.
+- `withheldBuiltinTools: ["shell", "memory_search", "memory_get"]` removes builtins from the
+  catalog, and frees their names for your own tools. It wins over `builtinTools`.
+
+Withholding removes the declaration; it is not a permission rule. To refuse a tool that stays
+declared, use a [permission rule](/loopzero/permissions/gate-tool-calls) or a `pre_tool_call` hook.
+A model that calls a withheld tool anyway gets `Unknown tool <name>`.
+
+To list the tool names an agent will declare, before it runs, call
+[`effectiveToolNames`](/loopzero/tools/advanced#check-names-and-catalogs-before-a-run).
+
+## Ask a person first
+
+A `pre_tool_call` hook can defer a call instead of running it: return `{ defer: true, reason }`.
+The other calls of that step still run. The run ends with status `deferred`, and
+`result.deferredToolCalls` lists what waits. Store these records as they are: they are plain JSON.
+
+| `DeferredToolCall` field | Type | What it holds |
+| --- | --- | --- |
+| `schemaVersion` | `1` | The record format |
+| `toolUseId` | `string` | The call's ID; your decision names it |
+| `toolName` | `string` | The tool the model called |
+| `input` | `Record<string, unknown>` | The arguments, after the SDK's repairs |
+| `deferredAt` | `number` | When it was deferred, in epoch milliseconds |
+| `reason` | `string`, optional | The `reason` the hook returned |
+
+Show that to a person, then resume with one `ToolCallDecision` per waiting call:
+`{ toolUseId, behavior: "allow" | "deny", message? }`.
+
+```ts
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const refund = Tool.create({
+  name: "refund",
+  description: "Refund an order.",
+  inputSchema: z.object({ orderId: z.number() }),
+  handler: ({ orderId }) => `Refunded order ${orderId}.`,
+});
+
+const approveRefunds = Plugin.create({
+  kind: "general",
+  name: "approve-refunds",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) =>
+      call.name === "refund" && !call.approvedOnResume
+        ? { defer: true, reason: "Refunds need a person." }
+        : undefined,
+    );
+  },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [refund],
+  plugins: [approveRefunds],
+});
+
+const first = await (await agent.send("Refund order 7.")).wait();
+if (first.status === "deferred") {
+  const decisions = (first.deferredToolCalls ?? []).map((call) => ({
+    toolUseId: call.toolUseId,
+    behavior: "allow" as const, // or "deny", with an optional message for the model
+  }));
+  const resumed = await (await agent.send("", { toolDecisions: decisions })).wait();
+  console.log(resumed.result);
+}
+```
+
+- On resume, `allow` runs the stored call after the gates run again, so a hook must let an
+  approved call through: `call.approvedOnResume` is `true` for it. An approval never overrides a
+  `block` or a deny rule.
+- `deny` answers the call with an error result, your `message` or `denied: <toolName>` when you
+  give none, and the model continues.
+- An allowed call that a hook defers again does not pause the run a second time: it gets the error
+  result `<toolName> was deferred again; a resumed call cannot be deferred`.
+- The message passed to `send()` is ignored on a resume. The calls are read from the stored
+  transcript, so a resume works after a process restart. Local runtime only.
+
+The decisions are checked before anything is written, so a bad resume leaves the session as it
+was. `send()` rejects with a `ConfigurationError`:
+
+| Code | Message |
+| --- | --- |
+| `no_deferred_tool_calls` | `There is no deferred tool call to resume.` |
+| `tool_decision_unknown` | `No deferred tool call has toolUseId "x".` |
+| `tool_decision_duplicate` | `Two decisions for toolUseId "x".` |
+| `tool_decision_invalid` | `Decision for "x" must be "allow" or "deny".` |
+| `tool_decision_missing` | `Missing decision for deferred tool call(s): call_1, call_2.` |
+| `cloud_tool_decisions_rejected` | `toolDecisions resumes local deferred tool calls only` |
+
+[Gate tool calls](/loopzero/permissions/gate-tool-calls) covers permission rules and their `ask`
+gate, the other way to put a person in front of a tool call.
+
+## Next
+
+- [Tool search](/loopzero/tools/tool-search): declare only the tools the model looks for.
+- [Results and errors](/loopzero/tools/results-and-errors): the result of each refused call.
+- [Permissions](/loopzero/permissions): rules, modes and approvals.

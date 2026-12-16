@@ -1,0 +1,273 @@
+---
+title: Define a tool
+description: Every field of Tool.create, the naming rules, how the Zod schema reaches the model, the arguments the SDK repairs, sanitize, return values, outputSchema, toModelOutput and endsRun.
+---
+
+# Define a tool
+
+`Tool.create(spec)` returns a `CustomTool`, the object `tools: [...]` takes. It converts your Zod
+schema to the JSON Schema the model reads, and wraps your handler so the input is parsed before
+the handler runs.
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const searchOrders = Tool.create({
+  name: "search_orders",
+  description: "Find orders by customer email. Returns at most 20, newest first.",
+  inputSchema: z.object({
+    email: z.string().describe("The customer's email address."),
+    status: z.enum(["open", "shipped", "refunded"]).optional(),
+  }),
+  async handler({ email, status }) {
+    return JSON.stringify(await db.orders.find({ email, status, limit: 20 }));
+  },
+});
+
+declare const db: { orders: { find(q: object): Promise<unknown[]> } };
+```
+
+## The fields of `Tool.create`
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | The name the model calls. See [naming rules](#naming-rules). |
+| `description` | `string` | required | What the tool does and when to use it. The model chooses tools from this text. Must not be empty. |
+| `inputSchema` | Zod schema, `z.object(...)` at the root | required | Converted to JSON Schema for the model, and used to parse the input before `handler` runs. |
+| `handler` | `(input, ctx?) => string \| Promise<string>` | required | Your code. `input` is typed from `inputSchema`. With `outputSchema`, it returns that type instead of a string. `ctx` is described in [the tool context](/loopzero/tools/results-and-errors#the-tool-context). |
+| `outputSchema` | Zod schema | none | The handler returns a structured value. The SDK validates it, then sends a string as is or an object as JSON. |
+| `toModelOutput` | `(output) => string \| ToolResultContentBlock[]` | none | Shapes what the model sees. Your hooks still get the full output. |
+| `sanitize` | `boolean \| SanitizeOptions` | none | Cleans the raw arguments before parsing. `true` trims strings. See [sanitize](#sanitize). |
+
+`Tool` cannot be instantiated: `new Tool()` does not compile. The returned `CustomTool` also has an
+optional [`endsRun`](#end-the-run-from-a-tool) field, which `Tool.create` does not take.
+
+### Write the description for the model
+
+The model sees the name, the description and the schema, and nothing else of your code. Say what
+the tool does, what it returns and when to prefer it over a similar tool. Put the meaning of each
+argument on the field with `.describe()`: it becomes the `description` of that property.
+
+## Naming rules
+
+`Agent.create` checks every tool when the agent is created, and `send()` checks the tools you pass
+to it. A bad tool throws `ConfigurationError` before any model call.
+
+| Rule | Code | Message |
+| --- | --- | --- |
+| Name not empty | `tool_missing_name` | `Custom tool requires a non-empty name` |
+| Name matches `^[a-zA-Z][a-zA-Z0-9_-]{0,63}$` (a letter first, at most 64 characters) | `tool_invalid_name` | `Custom tool name "1bad" must match /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/` |
+| Not `shell`, `memory_search`, `memory_get`, and not starting with `mcp_` | `tool_reserved_name` | `Custom tool name "shell" collides with a reserved SDK tool name` |
+| Names unique in the list | `duplicate_tool_name` | `Duplicate custom tool name "a"` |
+| Description not empty | `tool_missing_description` | `Custom tool "a" requires a non-empty description` |
+| `inputSchema` is an object | `tool_missing_schema` | `Custom tool "a" requires an inputSchema object` |
+| `inputSchema` has `type: "object"` | `tool_invalid_schema_type` | ``Custom tool "a" inputSchema must declare `type: "object"` `` |
+| `handler` is a function | `tool_missing_handler` | `Custom tool "a" requires a handler function` |
+
+The three builtin names are reserved even when the agent does not declare them. Listing one in
+`withheldBuiltinTools` frees it: `withheldBuiltinTools: ["shell"]` lets you declare your own tool
+named `shell`. To check a name from configuration before you build an agent, call
+[`checkToolName`](/loopzero/tools/advanced#check-names-and-catalogs-before-a-run).
+
+## The input schema
+
+The root must be `z.object(...)`. The SDK converts it with Zod 4's JSON Schema converter, so the
+model receives JSON Schema draft 2020-12 with `additionalProperties: false`. Three things in the
+conversion surprise people:
+
+- A field with `.default(x)` is listed in `required`, so the model is told to send it. Use
+  `.optional()` when the model may leave it out.
+- A transform becomes `{}` for that field: `z.string().transform(...)` gives the model no type
+  hint. A refinement keeps the type it refines: `z.string().refine((v) => v === "x")` reaches the
+  model as `{ type: "string" }`, without the rule. The parse still applies the full Zod rule in
+  both cases, so say the rule in `.describe()`.
+- `z.enum([...])` becomes `{ type: "string", enum: [...] }`, the most reliable way to restrict a
+  value.
+
+A failed parse does not run the handler. The model gets the Zod issues as an error result and can
+call again with fixed arguments; see [Results and errors](/loopzero/tools/results-and-errors).
+
+### Arguments the SDK repairs
+
+Before the parse, every call to any tool goes through three repairs. They are always on:
+
+1. **Name case.** `GET_WEATHER` is sent to `get_weather` when exactly one tool matches without
+   case. MCP names are never repaired.
+2. **Arguments as a string.** `"{\"city\":\"Tokyo\"}"` is parsed into an object.
+3. **Top-level types.** A string value is converted when the schema declares the property as
+   `number` (decimal notation only: `"5"`, `"-2.5"`, not `"1e5"`), `integer`, `boolean` (`"true"`
+   or `"false"`), `array` or `object` (a JSON string).
+
+Nested fields are not converted. `{ opts: { deep: "true" } }` against a nested `z.boolean()` still
+fails. `sanitize: { deep: true, coerce: true }` fixes it; `deep: true` alone only trims nested
+strings, since `coerce` is off by default.
+
+### `sanitize`
+
+`sanitize` runs `sanitizeToolInput` from `loopzero-sdk/sanitize` on the raw arguments, after the
+repairs and before the parse. It is for models that pad strings or send numbers as text inside
+nested objects.
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const readFile = Tool.create({
+  name: "read_project_file",
+  description: "Read a file of the project.",
+  inputSchema: z.object({ path: z.string(), limit: z.number().optional() }),
+  sanitize: { coerce: true }, // "\npackage.json\n" -> "package.json", "200" -> 200
+  handler: ({ path, limit }) => `${path}:${limit ?? "all"}`,
+});
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `trim` | `boolean` | `true` | Trim spaces and line breaks around string values. |
+| `coerce` | `boolean` | `false` | Convert strings to typed values: `"5"` to `5`, `"true"` to `true`, `"null"` to `null`, JSON text to objects. For a top-level field, only toward a type the field's Zod schema accepts, so a `z.string()` field keeps `"5"`. |
+| `repairJson` | `boolean` | `false` | Repair malformed JSON-looking strings (with `jsonrepair`), then parse them. |
+| `deep` | `boolean` | `false` | Also clean nested objects. Strings inside arrays are cleaned either way. |
+| `maxDepth` | `number` | `8` | How deep the cleaning goes. |
+
+`sanitize: true` means trim only. Inside `Tool.create` the `schema` option is always the tool's
+`inputSchema`. A value that is still wrong after cleaning fails the parse as before.
+
+## What the handler returns
+
+| Handler returns | The model receives |
+| --- | --- |
+| A string | The string, with leading and trailing white space removed |
+| A value, with `outputSchema` set | The value after validation: a string as is, anything else as `JSON.stringify(value)` |
+| An array of `{ type: "text" }` and `{ type: "image" }` blocks (from a hand-written `CustomTool`, or from `toModelOutput`) | The blocks. Text blocks are joined with line breaks on providers that take text only |
+
+Your `onToolEnd` hook gets the handler's value before trimming.
+
+Images in a tool result reach the model only on the Anthropic wire (Anthropic, Bedrock, Vertex).
+The OpenAI-compatible chat wire, the OpenAI Responses wire and native Ollama take tool results as
+text only. On those, a result with an image ends the run with status `error` and the
+`ConfigurationError` message that starts `provider "openai" does not support image content in tool results`
+and goes on to say that the result of tool call `call_1` carried an image and this wire carries tool
+results as text only.
+
+### `outputSchema`
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const getStock = Tool.create({
+  name: "get_stock",
+  description: "Units in stock for a SKU.",
+  inputSchema: z.object({ sku: z.string() }),
+  outputSchema: z.object({ sku: z.string(), units: z.number().int() }),
+  handler: ({ sku }) => ({ sku, units: 12 }), // typed by outputSchema
+});
+```
+
+The model receives `{"sku":"ABC","units":12}`. If the handler returns something the schema
+refuses, the model gets the Zod issues as an error result, as for bad input.
+
+### `toModelOutput`
+
+`toModelOutput` receives the validated output and returns what the model sees: a string or content
+blocks. Use it to keep a large result out of the context while your code keeps all of it.
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const queryRows = Tool.create({
+  name: "query_rows",
+  description: "Run the saved sales query.",
+  inputSchema: z.object({}),
+  outputSchema: z.object({ rows: z.array(z.record(z.string(), z.unknown())), total: z.number() }),
+  handler: async () => ({ rows: [{ region: "EU", sales: 1200 }], total: 1 }),
+  toModelOutput: (out) => `Found ${out.total} rows. First: ${JSON.stringify(out.rows[0])}`,
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [queryRows],
+  onToolEnd: (e) => console.log(e.result), // the full output, as JSON
+});
+```
+
+The handler runs once; both values come from that run. A tool with `toModelOutput` does not
+receive `ctx.messages`.
+
+## End the run from a tool
+
+A `CustomTool` with `endsRun: true` is terminal: the first call whose result is not marked as
+error ends the run as `finished`, its result becomes `RunResult.result`, and the model is not
+called again. Use it for a "submit the answer" tool. A call that fails is reported to the model as
+usual, so it can fix the input and call again. Other tools called in the same step still run first.
+
+Two cases behave differently from what the name suggests, because the check uses the name the
+model wrote and looks only at the error flag:
+
+- A refused call is not marked as error. When `activeTools`, the built-in floor, a plugin or a
+  file hook refuses the terminal tool, the refusal text, for example `Tool blocked by fork
+  whitelist: ...`, becomes `RunResult.result` and the run ends as `finished`.
+- A call whose name the SDK [repaired](#arguments-the-sdk-repairs), `SUBMIT_ANSWER` for
+  `submit_answer`, runs and succeeds but does not end the run: the model is called again.
+
+Check `RunResult.result` against what your terminal handler returns if either case matters.
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const submitAnswer = {
+  ...Tool.create({
+    name: "submit_answer",
+    description: "Submit the final answer. Call it once, when you are done.",
+    inputSchema: z.object({ answer: z.string() }),
+    handler: ({ answer }) => answer,
+  }),
+  endsRun: true,
+};
+```
+
+## A tool without Zod
+
+A `CustomTool` written by hand takes a JSON Schema object. The SDK applies the
+[repairs](#arguments-the-sdk-repairs) and nothing else: it does not validate the input against
+your schema, so the handler gets `Record<string, unknown>` and must check it.
+
+```ts
+import type { CustomTool } from "loopzero-sdk";
+
+const ping: CustomTool = {
+  name: "ping",
+  description: "Check that a host answers.",
+  inputSchema: {
+    type: "object",
+    properties: { host: { type: "string" } },
+    required: ["host"],
+  },
+  handler: (input) => {
+    if (typeof input.host !== "string") return "host must be a string";
+    return `${input.host} is up`;
+  },
+};
+```
+
+A hand-written handler may also return content blocks itself (with `Tool.create`, return them from
+`toModelOutput`), and its `ctx` type includes `messages` (see
+[the tool context](/loopzero/tools/results-and-errors#the-tool-context)).
+
+## Change the tools for one run
+
+`send(message, { tools })` replaces the agent's tools for that run, with no merge. `tools: []`
+sends no custom tools at all, and leaving it out uses the tools of `Agent.create`. The same
+checks apply. To narrow the list without rebuilding the tools, use
+[`activeTools`](/loopzero/tools/control-tool-calls#allow-a-subset-for-one-send).
+
+Handlers are not stored anywhere. An agent loaded again from a session needs its tools passed again.
+
+## Next
+
+- [Results and errors](/loopzero/tools/results-and-errors): what the model sees when a call fails.
+- [Control tool calls](/loopzero/tools/control-tool-calls): per-send limits and guards.
+- [Advanced](/loopzero/tools/advanced): `checkToolName`, `sanitizeToolInput` and the other building blocks.

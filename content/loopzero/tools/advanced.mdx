@@ -1,127 +1,280 @@
 ---
 title: Advanced
-description: Output schemas, model-facing output, argument sanitization, typed tool errors, cancellation, and per-send tool subsets.
+description: Check tool names and an agent's catalog before it runs, guard tools you call outside the loop, declare what a tool reaches, clean arguments yourself, build tools from other primitives, rename and add hints to existing tools, and every tool error code.
 ---
 
 # Advanced tools
 
-Beyond `name` / `description` / `inputSchema` / `handler`, `Tool.create` exposes several controls
-for production tools. Each is opt-in — omit it and behavior is unchanged.
+The agent loop is built from functions you can call yourself: to validate configuration in CI, to
+run your tools from somewhere other than an agent, or to build an approval layer. All of them come
+from `loopzero-sdk` unless the table says otherwise.
 
-## Validate the tool's output — `outputSchema`
-
-Pass an `outputSchema` and the handler returns the **structured** value inferred from it; the SDK
-validates the return before it reaches the model. A validation failure becomes a `tool_result`
-marked as an error (not a crash).
-
-```ts
-Tool.create({
-  name: "get_weather",
-  description: "Look up the weather.",
-  inputSchema: z.object({ city: z.string() }),
-  outputSchema: z.object({ tempC: z.number(), sky: z.string() }),
-  handler: ({ city }) => ({ tempC: 18, sky: "cloudy" }), // typed by outputSchema
-});
-```
-
-## Split model-facing vs app-facing output — `toModelOutput`
-
-The handler keeps returning the **full** result (your app uses it); `toModelOutput` shapes only what
-the *model* sees in the `tool_result`. Returns a string or content blocks (text + image), so you
-can hand the model a compact summary while keeping the rich object in your own scope.
-
-```ts
-Tool.create({
-  name: "query_rows",
-  description: "Query the rows.",
-  inputSchema: z.object({}),
-  outputSchema: z.object({ rows: z.array(z.unknown()), total: z.number() }),
-  handler: () => ({ rows: bigArray, total: 1234 }),
-  toModelOutput: (out) => `Found ${out.total} rows.`, // the model sees just this
-});
-```
-
-Observability (`onToolEnd`) sees the full handler output, not the compact model-facing result, so
-anything you leave out of `toModelOutput` still reaches your logs.
-
-An image in the result of your own tool reaches Anthropic models only. A provider that takes tool
-results as text only (the OpenAI-compatible chat completions API, the OpenAI Responses API and
-native Ollama) refuses it with a `ConfigurationError`, so return text there. Images from
-[MCP tools](/loopzero/mcp/advanced#image-results) are handled differently.
-
-## Clean shaky model args — `sanitize`
-
-Models emit imperfect JSON. `sanitize` cleans raw args **before** `inputSchema.parse` using
-`loopzero-sdk/sanitize`:
-
-- `sanitize: true` — trims whitespace (a leaked `"\npackage.json\n"` validates as `"package.json"`).
-- `sanitize: { coerce: true }` — additionally coerces toward the schema (a `z.number()` field accepts `"5"`).
-
-Sanitize is hygiene, not a validity bypass — a genuinely invalid arg still becomes a
-`tool_result(isError)`.
-
-## Fail cleanly — `ToolError`
-
-Throw a `ToolError` from a handler to send a clean message (or structured error content, e.g. an
-error screenshot) back to the model as `tool_result(isError: true)` — the run continues, the model
-can react.
-
-```ts
-import { ToolError } from "loopzero-sdk";
-
-handler: async ({ city }) => {
-  const res = await fetch(url);
-  if (!res.ok) throw new ToolError(`weather lookup failed for ${city} (${res.status})`);
-  return await res.text();
-}
-```
-
-## Cancellation — the `ToolContext`
-
-The handler's optional 2nd argument carries `{ signal, context }`. A cooperative
-handler checks `signal` to stop early when the run is cancelled; single-argument handlers are
-unaffected.
-
-```ts
-handler: async ({ url }, ctx) => {
-  const res = await fetch(url, { signal: ctx?.signal });
-  return await res.text();
-}
-```
-
-`context` carries the per-run user context (shared config like `projectRoot`) passed once on
-`send()`, read by every tool.
-
-## Bound and scope tool calls at send time
-
-- **`activeTools`** — restrict a single `send()` to a subset of the agent's tools by name (a
-  runtime allowlist, without rebuilding the agent).
-- **`perToolTimeoutMs`** — bound each individual tool call; a hung tool yields a typed timeout
-  result (`exitCode 124`) instead of wedging the run, while other tools continue.
-
-```ts
-await agent.send("…", { activeTools: ["get_weather"], perToolTimeoutMs: 5000 });
-```
-
-## Tools from other primitives — the "X as tools" trio
-
-A tool doesn't have to be a hand-written `Tool.create`. Three factories turn other primitives into
-tools the model can call:
-
-| Factory | Turns … into a tool |
+| Function | What it does |
 | --- | --- |
-| `SubAgent.create(spec)` | Another agent — the model delegates a sub-task. See [Subagents](/loopzero/subagents). |
-| `workflowAsTool(workflow, { name, description, inputSchema })` | A committed [`Workflow`](/loopzero/workflows) — the model invokes a whole pipeline (from `loopzero-sdk/workflow`). |
-| `SkillReadTool.create(skills)` | A lazy skill-body reader — the model loads a skill's instructions on demand. See [Skills](/loopzero/skills). |
+| `checkToolName(name, { withheldBuiltins? })` | The naming rules of `Agent.create`, without throwing |
+| `BUILTIN_TOOL_NAMES`, `isBuiltinToolName(name)` | The reserved builtin names: `shell`, `memory_search`, `memory_get` |
+| `effectiveToolNames(options)` | The tool names an agent built from `options` will declare |
+| `guardTools(tools, plugins, ctx)` | Wraps tools so their `pre_tool_call` hooks run before the handler |
+| `runPreToolCall(plugins, ctx)` | Runs the `pre_tool_call` chain for one call |
+| `withBlastRadius(tool, action)`, `describeAction(tool)`, `evaluateBlastRadius(input)` | Declare and check what a tool reaches |
+| `sanitizeToolInput(input, options)` from `loopzero-sdk/sanitize` | The cleaning behind the `sanitize` option |
+| `permissionFloorReason(toolName, args, { cwd? })` | The [built-in floor](/loopzero/tools/results-and-errors#the-built-in-floor)'s refusal text, or `undefined` |
+| `withName`, `withDescription`, `renderToolList`, `withToolResultGuidance`, `withDefaultGuidance`, `withShellExitGuidance` from `loopzero-sdk-tools` | [Rename, reword and add recovery hints](#rename-and-reword-existing-tools) to existing tools |
 
-None are added by default, so you add them to `tools` explicitly and bring-your-own-tools stays intact.
+## Check names and catalogs before a run
 
-## Related
+`checkToolName` returns `{ ok: true }` or `{ ok: false, code, message }` with the same codes and
+messages `Agent.create` throws (`tool_missing_name`, `tool_invalid_name`, `tool_reserved_name`). Use
+it when tool names come from configuration, to refuse a bad one before you build an agent.
+Duplicates are not checked, since they need the whole list.
 
-- **Built-in tools** — `loopzero-sdk-tools` ships file-system, git, shell, and search tools for coding agents.
-- **MCP** — connect external [MCP](/loopzero/mcp) tool servers.
-- **Sanitize** — `loopzero-sdk/sanitize` (`sanitizeToolInput`) is the primitive behind the `sanitize` option, usable standalone.
+```ts
+import { checkToolName } from "loopzero-sdk";
+
+checkToolName("get-weather"); // { ok: true }
+checkToolName("shell"); // { ok: false, code: "tool_reserved_name", message: "Custom tool name \"shell\" collides with a reserved SDK tool name" }
+checkToolName("shell", { withheldBuiltins: ["shell"] }); // { ok: true }
+```
+
+`effectiveToolNames(options)` takes the options you would pass to `Agent.create` and returns the
+tool names the agent will declare, with no key, no network and no agent:
+
+```ts
+import { effectiveToolNames, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const lookup = Tool.create({ name: "lookup", description: "Look up a record.", inputSchema: z.object({}), handler: () => "" });
+
+const { names, unresolved } = effectiveToolNames({
+  tools: [lookup],
+  builtinTools: ["shell"],
+  withheldBuiltinTools: ["shell"],
+});
+// names: ["lookup"], unresolved: []
+```
+
+`names` lists `shell` and the memory tools left after withholding, then your custom tools.
+`unresolved` names the sources that are configured but cannot be listed without running the agent:
+`"mcp"`, `"plugins"` and `"reasoning"` (the `think` tool).
+
+An empty `unresolved` does not make `names` the whole catalog. The helper does not see these, and
+does not report them in `unresolved` either:
+
+- `decisions`, which adds `decision_evaluate`: with `decisions: {}` the helper returns
+  `{ names: [], unresolved: [] }`.
+- `toolSearch`, which holds tools back: with one custom tool and `mode: "always"`, the helper
+  returns that tool, while the first request declares only `tool_search`.
+- `skills.search` (`skill_search`, `skill_read`) and declarative subagents, which become tools at
+  run time.
+
+For a read-only role test, check those options as well, or assert on the tools of a real request
+with the scripted model server from `loopzero-sdk/testing`.
+
+Passing a created tool instead of options, for example `effectiveToolNames(SubAgent.create(...))`,
+throws `ConfigurationError` code `effective_tools_expected_options`: `effectiveToolNames received a
+created tool ("lookup"), not AgentOptions.`, followed by a hint to pass the spec you built the tool
+from.
+
+## Guard tools you call outside the loop
+
+`pre_tool_call` hooks run for every call the agent loop makes. When your own code calls a tool
+handler, from a script, an MCP endpoint you serve or a queue, nothing runs them. `guardTools` puts
+them back:
+
+```ts
+import { guardTools, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const deleteRow = Tool.create({
+  name: "delete_row",
+  description: "Delete a row.",
+  inputSchema: z.object({ id: z.number() }),
+  handler: ({ id }) => `deleted ${id}`,
+});
+
+const readOnly = Plugin.create({
+  kind: "general",
+  name: "read-only",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) =>
+      call.name.startsWith("delete_") ? { block: true, message: "Read-only session." } : undefined,
+    );
+  },
+});
+
+const [guarded] = guardTools([deleteRow], [readOnly], { agentId: "nightly-job" });
+await guarded!.handler({ id: 1 }); // rejects with ToolCallBlockedError
+```
+
+- A block rejects with `ToolCallBlockedError`, message `Plugin blocked this tool call: Read-only
+  session.`, with `toolName` and `pluginMessage` fields. The handler does not run.
+- A defer also rejects with `ToolCallBlockedError`, whose message carries the defer's `reason`:
+  there is no run to pause outside the loop. [Code mode](/loopzero/tools/code-mode) differs: it
+  ignores a defer and runs the call.
+- A hook that throws makes the call reject with that error; it is not turned into a block.
+- Name, description and schema are unchanged. The plugins are registered on the first call.
+- `ctx` takes `agentId`, an optional `runId` function and an optional `permissionMode`. To pass a
+  conversation, call `runPreToolCall(plugins, { name, args, agentId, runId, ... })` yourself. It
+  resolves to the first block; when no hook blocks, to the first defer, such as
+  `{ defer: true, reason: "wait" }`; and to `undefined` when every hook allowed the call. Check
+  both `block` and `defer` in your own gate.
+
+## Declare what a tool reaches
+
+`withBlastRadius(tool, { scope, reversible })` records, on the tool object itself, what the tool
+touches and whether its effect can be undone. `describeAction(tool)` reads it back, or returns
+`undefined` for a tool nobody declared. `evaluateBlastRadius` decides one action against the
+scopes an operator granted:
+
+```ts
+import { evaluateBlastRadius, describeAction, Tool, withBlastRadius } from "loopzero-sdk";
+import { z } from "zod";
+
+const dropTable = withBlastRadius(
+  Tool.create({
+    name: "drop_table",
+    description: "Drop a table.",
+    inputSchema: z.object({ table: z.string() }),
+    handler: ({ table }) => `dropped ${table}`,
+  }),
+  { scope: "orders-db", reversible: false },
+);
+
+const action = describeAction(dropTable);
+if (action !== undefined) {
+  console.log(evaluateBlastRadius({ action, granted: ["orders-db"] }));
+  // { outcome: "require-approval", reason: "irreversible", scope: "orders-db" }
+}
+```
+
+| Case | `outcome` | `reason` |
+| --- | --- | --- |
+| `scope` is empty | `refuse` | `scope-undeclared` |
+| `scope` not in `granted` | `refuse` | `scope-not-granted` |
+| Irreversible, scope not in `irreversibleAllowed` | `require-approval` | `irreversible` |
+| Anything else | `allow` | `within-granted-scope` |
+
+Scopes match by exact string. The agent loop does not read these declarations: call
+`evaluateBlastRadius` from your own gate, for example a `pre_tool_call` hook that defers calls
+needing approval ([see how](/loopzero/tools/control-tool-calls#ask-a-person-first)).
+
+## Clean arguments yourself
+
+`sanitizeToolInput(input, options)` from `loopzero-sdk/sanitize` is the function behind the
+[`sanitize` option](/loopzero/tools/define-a-tool#sanitize). It returns a cleaned copy and what it
+changed:
+
+```ts
+import { sanitizeToolInput } from "loopzero-sdk/sanitize";
+
+const { value, changed, notes } = sanitizeToolInput(
+  { n: " 5 ", s: " x ", j: "{a:1}" },
+  { coerce: true, repairJson: true },
+);
+// value: { n: 5, s: "x", j: { a: 1 } }
+// notes: ['trimmed "n"', 'coerced "n"', 'trimmed "s"', 'coerced "j"']
+```
+
+Use it for a hand-written `CustomTool`, which gets no validation from the SDK, or for arguments
+that reach your code another way.
+
+## Tools built from other primitives
+
+These factories return a `CustomTool` you add to `tools`. Two kinds are also added for you, so
+do not add them again:
+
+- With `skills.search` active, the run gets `skill_search` and `skill_read`, unless your `tools`
+  already has a tool of that name.
+- Declarative subagents, from the `agents` option or `.loopzero/agents/*.md`, become delegation
+  tools of the local runtime. See [Subagents](/loopzero/subagents).
+
+| Factory | Import | The tool |
+| --- | --- | --- |
+| `SubAgent.create(spec)` | `loopzero-sdk/a2a` | Delegates a task to another agent. See [Subagents](/loopzero/subagents) |
+| `workflowAsTool(workflow, { name, description, inputSchema, reportSuspended? })` | `loopzero-sdk/workflow` | Runs a [workflow](/loopzero/workflows) and returns its output. A run that does not complete throws `WorkflowToolError`; with `reportSuspended: true` a suspended run returns its run ID instead |
+| `workflowResumeTool(workflow, { name, description, reportSuspended? })` | `loopzero-sdk/workflow` | Resumes a suspended run by its ID |
+| `SkillReadTool.create(skills)`, `SkillSearchTool.create(skills)` | `loopzero-sdk` | Read and search [skills](/loopzero/skills/advanced) |
+| `ReasoningTools.create()` | `loopzero-sdk-tools` | `think` and `analyze` |
+| `createCodeMode(config).tool` | `loopzero-agents/code-mode` | Runs a script that calls other tools. See [Code mode](/loopzero/tools/code-mode) |
+
+## Rename and reword existing tools
+
+`loopzero-sdk-tools` exports small helpers that work on any `CustomTool`, including the ones its
+factories return:
+
+| Helper | What it returns |
+| --- | --- |
+| `withName(tool, name)` | A copy with a new name |
+| `withDescription(tool, text)` | A copy with a new description |
+| `renderToolList(tools, { mode? })` | Text listing the tools for a system prompt. `"full"` (default) is an XML-like `<tools>` block with names and descriptions, `"summary"` one line per tool with the first sentence, `"names"` the names only |
+| `withToolResultGuidance(tool, map)` | A copy whose `{"ok":false,"error":"<code>"}` results gain a `guidance` field with `map[code]`. Other results pass unchanged |
+| `withDefaultGuidance(tool)` | The same with `DEFAULT_TOOL_GUIDANCE`, hints for `not_found`, `path_traversal`, `forbidden_path`, `no_match`, `timeout`, `invalid_url`, `ssrf_blocked`, `catastrophic_command`, `binary_file` and `too_large` |
+| `withShellExitGuidance(tool)` | For `shell_exec` only: adds a `guidance` field when the command exited with a code other than 0. Other tools are returned as they are |
+
+```ts
+import { createReadFileTool, createTodolistTool, withDefaultGuidance, withName } from "loopzero-sdk-tools";
+
+const projectRoot = process.cwd();
+const tools = [
+  withName(createTodolistTool(), "tasks"),
+  withDefaultGuidance(createReadFileTool({ projectRoot })),
+];
+// A missing file now answers:
+// {"ok":false,"error":"not_found","path":"x","guidance":"The path does not exist. Use `list_dir` or `glob_files` to find the correct path, then retry."}
+```
+
+Each copy keeps only `name`, `description`, `inputSchema` and `handler`. Extra members are dropped:
+`getItems` of the todo list, `endsRun`, `withSecrets`, a [`withBlastRadius`](#declare-what-a-tool-reaches)
+declaration. Keep the original object when you need them, and apply `endsRun` or `withBlastRadius`
+after the helper.
+
+The three guidance helpers call the wrapped handler without its `ctx` today. The tool loses
+`signal`, `context` and `threadId`, so a per-session tool such as `todolist` falls back to its one
+shared list, and cancellation does not reach the handler. `withName` and `withDescription` keep
+`ctx`.
+
+## Errors
+
+Thrown by `Agent.create` or `send()`, before any model call, unless the table says otherwise.
+Every error in this table is a `ConfigurationError` from `loopzero-sdk/errors`, except
+`iteration_limit_reached`, which is only a code on the run's error record.
+
+| Code | Thrown by | Cause |
+| --- | --- | --- |
+| `tool_missing_name`, `tool_invalid_name`, `tool_reserved_name` | `Agent.create`, `send({ tools })` | A tool name breaks the [naming rules](/loopzero/tools/define-a-tool#naming-rules) |
+| `duplicate_tool_name` | `Agent.create`, `send({ tools })` | Two tools with one name |
+| `tool_missing_description`, `tool_missing_schema`, `tool_invalid_schema_type`, `tool_missing_handler` | `Agent.create`, `send({ tools })` | A tool without a description, without an object schema, or without a handler |
+| `cloud_custom_tools_rejected` | `Agent.create`, `send()` on a cloud agent | Custom tools on a cloud agent |
+| `tool_search_invalid` | `Agent.create` | A malformed `toolSearch` ([messages](/loopzero/tools/tool-search#errors)) |
+| `cloud_on_demand_catalog_rejected` | `Agent.create` | `toolSearch` on a cloud agent |
+| `tool_search_name_taken` | the run, as its error's cause | A custom tool named `tool_search` while search is on |
+| `invalid_prune_tool_results` | `send()` | `pruneToolResults.olderThanRounds` below 1 or not an integer |
+| `invalid_max_iterations` | the run, as its error's cause (code `build_inputs_failed`) | `maxIterations` not a positive integer |
+| `iteration_limit_reached` | the run's error record, not a thrown error; its `cause` is an `UnknownAgentError` | The model was still calling tools after `maxIterations` and the grace request |
+| `invalid_doom_loop` | `send()` | `doomLoop.window` or `windowRepeatLimit` missing its pair, or not a positive integer ([messages](/loopzero/tools/control-tool-calls#stop-repeated-calls)) |
+| `invalid_doom_loop_threshold` | the run, as its error's cause (code `agent_loop_failed`) | `softThreshold` or `hardThreshold` not a positive integer |
+| `no_deferred_tool_calls` | `send({ toolDecisions })` | Nothing waits for a decision |
+| `tool_decision_unknown`, `tool_decision_duplicate`, `tool_decision_invalid`, `tool_decision_missing` | `send({ toolDecisions })` | A decision names no waiting call, names one twice, has a `behavior` other than `allow` or `deny`, or a waiting call has no decision ([messages](/loopzero/tools/control-tool-calls#ask-a-person-first)) |
+| `cloud_tool_decisions_rejected` | `send({ toolDecisions })` on a cloud agent | Resuming deferred calls on a cloud agent |
+| `effective_tools_expected_options` | `effectiveToolNames` | A created tool was passed instead of agent options |
+| `tool_search_query_invalid` | inside `tool_search`, as an error result | An empty `query` |
+
+Two run failures have no code of their own in this table: three tool-error rounds in a row (status
+`error`, no error record) and a `pre_tool_call` hook that throws (code `agent_loop_failed`, the
+thrown message). See [Results and errors](/loopzero/tools/results-and-errors).
+
+An image in a tool result on a text-only provider ends the run with a `ConfigurationError` without a
+code; see [what the handler returns](/loopzero/tools/define-a-tool#what-the-handler-returns).
+Failures inside a tool call are not thrown: they become tool results, listed in
+[Results and errors](/loopzero/tools/results-and-errors#what-the-model-receives).
 
 ## Reference
 
-- [`Tool`](/loopzero/reference/Tool) · [`DefineToolSpec`](/loopzero/reference/DefineToolSpec) · [`ToolError`](/loopzero/reference/ToolError) · [`CustomTool`](/loopzero/reference/CustomTool)
+- [`Tool`](/loopzero/reference/Tool) · [`DefineToolSpec`](/loopzero/reference/DefineToolSpec) · [`CustomTool`](/loopzero/reference/CustomTool) · [`ToolError`](/loopzero/reference/ToolError) · [`ToolResultContentBlock`](/loopzero/reference/ToolResultContentBlock) · [`SendOptions`](/loopzero/reference/SendOptions) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`SanitizeOptions`](/loopzero/reference/SanitizeOptions) · [`sanitizeToolInput`](/loopzero/reference/sanitizeToolInput) · [`ToolResultGuardOptions`](/loopzero/reference/ToolResultGuardOptions) · [`workflowAsTool`](/loopzero/reference/workflowAsTool)
+
+## Next
+
+- [Results and errors](/loopzero/tools/results-and-errors): failures inside a call.
+- [Hooks](/loopzero/hooks): `pre_tool_call` and `transform_tool_result` in depth.
+- [Permissions](/loopzero/permissions): rules for which tools may run.
