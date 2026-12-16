@@ -1,64 +1,140 @@
 ---
 title: Overview
-description: Give an agent reusable capabilities — inline code-defined skills or ones discovered from disk — with name+description in the prompt and bodies fetched on demand.
+description: What a skill is, how its name, description and body reach the model, where skills come from, and when to reach for a skill instead of a tool or a subagent.
 ---
 
 # Skills
 
-A **skill** is a named, described capability an agent can draw on. Its `name` + `description` go into
-the model's `<skills>` system-prompt block so the model knows it exists; the full `instructions`
-(body) are fetched on demand, keeping the prompt lean.
+A skill is a folder of instructions an agent can follow: how to cut a release in this repository,
+how to turn a table into a PDF report, how your team writes a migration. Each skill has a `name`, a
+`description` and a body of instructions, and may carry reference documents beside the body.
 
-```ts
-import { Agent, Skill } from "loopzero-sdk";
+The model does not get every body up front. It gets a short catalog, one line per skill, and loads a
+body only when it needs it. An agent can carry dozens of skills without its system prompt growing by
+dozens of documents.
 
-const ship = Skill.create({
-  name: "ship",
-  description: "How to deploy this project to production.",
-  instructions: "Run the tests, then `npm run ship`. Never deploy on a red build.",
-});
-
-const agent = await Agent.create({ apiKey, model, skills: { inline: [ship] } });
+```md title=".loopzero/skills/release/SKILL.md"
+---
+name: release
+description: Cut a release of this project, from the changelog to the tag.
+---
+1. Run `pnpm test`. Stop if it fails.
+2. Move the Unreleased entries in CHANGELOG.md under the new version.
+3. Commit, tag `v<version>` and push the tag.
 ```
 
-## Skills vs Subagents
+```ts title="agent.ts"
+import { Agent } from "loopzero-sdk";
 
-Easy to confuse — the shapes look alike (`name` / `description` / `instructions`), but they do
-opposite things:
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd(), settingSources: ["project"] },
+});
 
-| | **Skill** | **[Subagent](/loopzero/subagents)** |
+console.log(await agent.skills?.list()); // [{ name: "release", description: "…", source: "…/SKILL.md" }]
+```
+
+`settingSources: ["project"]` is what turns on discovery from `.loopzero/skills/`. Without `"project"`
+or `"all"` in it the agent reads no skill folder of the project. [Where skills load from](/loopzero/skills/load-skills)
+covers every folder the SDK reads and the order it reads them in.
+
+## How a skill reaches the model
+
+There are three layers, and each one costs tokens only when it is used.
+
+| Layer | What the model gets | When |
 | --- | --- | --- |
-| What it is | An instruction pack injected into **this** agent's prompt | A separate specialist **agent** exposed as a delegation tool |
-| Runs its own LLM turn? | **No**. No extra call; shares this agent's context | **Yes**. The child runs in isolation and returns a result (costs at least one more call) |
-| Mental model | "the agent **knows how** to do X" | "there **is an agent** that does X" |
+| Catalog | A `<skills>` block in the system prompt with each skill's `name: description` | Every run, unless `autoInject: false` |
+| Body | The instructions under the frontmatter | When the model calls `skill_read`. `agent.skills.get(name)` returns it to your code, not to the model |
+| References | The files in the skill's `references/` folder (or `references` of an inline skill) | Returned by `skill_read` together with the body |
 
-They are **not nested** — a subagent does not take `skills`; its own `prompt` already plays the
-skill's role. A supervisor can carry skills (its knowledge) *and* delegate to subagents (their
-knowledge) at the same time.
+The catalog for the skill above looks like this in the system prompt:
 
-## Two sources
+```text
+<skills>
+  - release: Cut a release of this project, from the changelog to the tag.
+</skills>
+```
 
-- **Inline** — `Skill.create(spec)` defines a skill in code (no files). Pass them via
-  `skills: { inline: [...] }`.
-- **From disk**: with `local: { settingSources: ["project"] }`, the SDK discovers `.loopzero/skills/<name>/SKILL.md`
-  skills automatically.
+Names and descriptions are escaped before they enter the block, so a `SKILL.md` cannot close the
+block or inject markup into the prompt.
 
-## Inspect what's loaded — `agent.skills`
+<Callout type="warn" title="The model cannot read a body unless you give it a way">
+  By default the SDK adds the catalog and no tool. The model knows a skill exists but has no way to
+  load its instructions. Give it one of two things: [`SkillReadTool.create(skills)`](/loopzero/skills/advanced#give-the-model-skill_read-yourself)
+  in `tools`, or [`skills.search`](/loopzero/skills/skill-search), which adds both `skill_search`
+  and `skill_read` to the run once search is active (more than 20 skills, or `mode: "always"`).
+</Callout>
 
-- **`agent.skills.list()`** → the enabled skills as `{ name, description }` (lean — no bodies).
-- **`agent.skills.get(name)`** → the full detail including `instructions`, plus `references` for an inline skill that bundles them (skills from disk return none).
+## Skills, tools and subagents
 
-## Let the model read skills — `SkillReadTool`
+The three look alike from far away, because each has a name and a description the model reads. They
+do different jobs.
 
-By default the SDK injects only name + description. `SkillReadTool.create(skills)` returns a tool that
-lets the **model** pull a skill's full body on demand — opt-in, for when you want the model to decide
-which instructions to load.
+| | Skill | [Tool](/loopzero/tools) | [Subagent](/loopzero/subagents) |
+| --- | --- | --- | --- |
+| What it is | Instructions the agent reads and follows in its own context | A function your code runs when the model calls it | A separate agent the parent delegates a task to |
+| Runs code? | No. A skill is text | Yes, your handler | Yes, a whole agent run |
+| Extra model calls | None to list it; one tool call to read a body | One more round trip to return the results | At least one full run of the child |
+| Good for | Procedures, house rules, checklists, domain knowledge | Side effects and data the model cannot produce itself | Work that needs its own context window, tools or model |
+
+A skill often points at a tool: the `release` skill above tells the model in which order to use the
+shell tool. A subagent does not take `skills`; its own prompt plays that role. A parent agent can
+carry skills and delegate to subagents at the same time.
+
+## Where skills come from
+
+- **Folders on disk.** Each skill is a folder with a `SKILL.md`. The SDK reads `.loopzero/skills/`
+  of the project, the `skills/` folder of each plugin bundle, a user folder you name and folders your
+  application ships. See [Write a skill](/loopzero/skills/write-a-skill) for the file format and
+  [Where skills load from](/loopzero/skills/load-skills) for the folders.
+- **Code.** `Skill.create({ name, description, instructions })` builds a skill with no file, passed
+  as `skills: { inline: [...] }`. An inline skill replaces a skill from disk with the same name. See
+  [Give an agent a skill](/loopzero/skills/give-an-agent-a-skill).
+- **A registry.** `loopzero-skills-registry` publishes skill folders as versioned packages and
+  installs them into a skills folder. See [Share skills through a registry](/loopzero/skills/share-skills).
+
+## What happens on each run
+
+1. If `skills` is a function, the SDK calls it with the run's context and uses the settings it
+   returns ([per-run skills](/loopzero/skills/advanced#choose-skills-per-run)).
+2. The SDK uses the skill folders as it read them when the agent was created or last ran
+   `agent.reload()`, or reads them again when `skills` is a function. The first folder that declares a name wins, inline
+   skills replace both, and `enabled` drops every name it does not list.
+3. It removes from the catalog the skills marked `disable-model-invocation: true` and the ones whose
+   `requires-bins` are not on `PATH`. Your code can still read those with `agent.skills.get(name)`.
+4. It writes the `<skills>` block. With `skills.search` active, the block lists only
+   `alwaysListed` skills plus a count, and the run gets `skill_search` and `skill_read`.
+
+To see the result of step 2 without running the agent, call `explainSkills` from
+`loopzero-sdk/skills`. It walks the same folders and reports what loaded, what was shadowed and what
+was invalid. Its `loaded` list still includes the skills step 3 removes.
+
+## Read skills from your code
+
+`agent.skills` is defined on a local agent when `settingSources` includes `"project"` or `skills` is set:
+
+- `agent.skills.list()` returns `{ name, description, source }` for every enabled skill, with no
+  body. `source` is the path of the `SKILL.md`, or `inline://<name>` for an inline skill.
+- `agent.skills.get(name)` returns `{ name, description, instructions, references? }`, or
+  `undefined` when no enabled skill has that name. `references` is filled only for inline skills.
+
+Both follow the `skills` object given to `Agent.create()`. When `skills` is a function, they do not
+reflect the skills it picks for a run.
 
 ## Next
 
-- [Give an agent a skill](/loopzero/skills/give-an-agent-a-skill) — a runnable inline-skill example.
-- [Advanced](/loopzero/skills/advanced) — discovery, enable lists, references, and the read tool.
+- [Give an agent a skill](/loopzero/skills/give-an-agent-a-skill): an inline skill, end to end.
+- [Write a skill](/loopzero/skills/write-a-skill): the `SKILL.md` format, every frontmatter field and
+  the errors.
+- [Where skills load from](/loopzero/skills/load-skills): folders, precedence, `enabled` and
+  `explainSkills`.
+- [Skill search](/loopzero/skills/skill-search): keep a large catalog out of the prompt.
+- [Share skills through a registry](/loopzero/skills/share-skills): publish, search and install
+  versioned skills.
+- [Advanced](/loopzero/skills/advanced): per-run skills, your own skill tools and the building
+  blocks in `loopzero-sdk/skills`.
 
 ## Reference
 
-- [`Skill`](/loopzero/reference/Skill) · [`CreateSkillSpec`](/loopzero/reference/CreateSkillSpec) · [`SkillReadTool`](/loopzero/reference/SkillReadTool) · [`SDKAgentSkills`](/loopzero/reference/SDKAgentSkills)
+- [`Skill`](/loopzero/reference/Skill) · [`CreateSkillSpec`](/loopzero/reference/CreateSkillSpec) · [`InlineSkill`](/loopzero/reference/InlineSkill) · [`SkillsSettings`](/loopzero/reference/SkillsSettings) · [`SkillReadTool`](/loopzero/reference/SkillReadTool) · [`SDKAgentSkills`](/loopzero/reference/SDKAgentSkills) · [`discoverSkills`](/loopzero/reference/discoverSkills) · [`buildSkillsBlock`](/loopzero/reference/buildSkillsBlock)
