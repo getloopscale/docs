@@ -1,123 +1,247 @@
 ---
 title: Advanced
-description: "The Workflow surface: every control-flow primitive, step type, retry, suspend/resume, shared state, whole-workflow schemas, streaming, and reuse."
+description: Describe a workflow's shape, clone it, nest blocks by hand, run it one step at a time on your own engine, trace and log it, track runs as tasks, and every workflow error with its code.
 ---
 
 # Advanced workflows
 
-The main parts of the [`WorkflowBuilder`](/loopzero/reference/Workflow), verified against the SDK.
-The [Run a workflow](/loopzero/workflows/run-a-workflow) how-to is the starting point; this page is
-the index.
+This page covers what goes beyond the common building blocks. Those have their own pages:
+[retry policies and compensation](/loopzero/workflows/steps#retry-a-step),
+[suspend and resume](/loopzero/workflows/suspend-and-resume),
+[a workflow as an agent tool](/loopzero/workflows/workflows-as-tools) and
+[durable runs](/loopzero/workflows/persistence).
 
-## Control-flow primitives
+## Describe a workflow
 
-Chain these on the builder; `.commit()` freezes it into a runnable `Workflow`.
-
-| Primitive | Purpose |
-| --- | --- |
-| `.then(step)` | Run a step sequentially. |
-| `.parallel([[a], [b]], { concurrency, errorPolicy })` | Fan out concurrent branches, each an array of steps (`errorPolicy: "fail-fast" \| "collect"`). |
-| `.branch([[pred, [...steps]], …], { fallback })` | First-match-wins routing on the upstream output. |
-| `.foreach(srcStepId, step, { concurrency })` | Map a step over an upstream array (default concurrency 4). |
-| `.dowhile(step, cond, { maxIterations })` | Loop while `cond` is true (default cap 100). |
-| `.sleep(durationMs, id?)` | Pause (abortable). |
-| `.suspend({ id?, payloadSchema?, decision? })` | A declarative pause step, resumed via `Workflow.resume`. |
-| `.commit()` | Freeze the builder into a `Workflow`. |
-
-## Step types
-
-```ts
-import { fn, agentStep, workflowStep } from "loopzero-sdk/workflow";
-
-// fn — a pure, typed function step. Optional Zod schemas + retry.
-fn("id", (input, ctx) => {/* … */}, { inputSchema, outputSchema, retry });
-
-// agentStep — render a prompt from the input and call an agent.
-agentStep("id", agent, (input) => `prompt: ${String(input)}`, { retry, origin: { kind: "human" } });
-
-// workflowStep — run a committed child Workflow as a single step (opaque: its own executor + id-space).
-workflowStep(childWorkflow, { id });
-```
-
-Each step receives the **previous step's output** as its input — state flows explicitly down the
-chain. The `agentStep` renderer's input is `unknown` (workflow state is untyped between steps) —
-coerce it (`String(input)`) or cast.
-
-## Retry a failing step
-
-Attach a `retry` policy to an `fn` or `agentStep` step; the workflow re-runs it with exponential backoff.
-
-```ts
-let attempts = 0;
-fn("flaky", () => { if (++attempts < 3) throw new Error("transient"); return "ok"; },
-   { retry: { maxAttempts: 3, initialBackoffMs: 50, backoffCoefficient: 2 } });
-// → after two failures, the run completes with "ok"
-```
-
-```ts
-retry: {
-  maxAttempts: 3,            // 1..20 — REQUIRED when retry is set
-  initialBackoffMs: 1000,    // default 1000
-  backoffCoefficient: 2.0,   // default 2.0 (exponential)
-  maximumBackoffMs: 30_000,  // default 30s
-  nonRetryableErrors: ["ConfigurationError", "AbortError"], // skip the loop for these
-}
-```
-
-Backoff sleeps are **abortable**; `nonRetryableErrors` skip the loop (when it is not set: `AbortError`, `ConfigurationError` and `WorkflowSnapshotNotFoundError`); exhausting
-`maxAttempts` fails the step (`run.status === "failed"`).
-
-## Suspend and resume
-
-Pause mid-run for a human decision, then continue later. With a `json` `persistence` backend, or a `store` backend whose store is durable, the
-snapshot is durable, so resume can happen in a different process, driven by a webhook or UI. The default backend is in memory.
+`workflow.describe()` returns the shape of a committed workflow: its `name`, its `description` when
+it has one, and each step's `id` and `kind`. Blocks list the steps they hold under `steps`. Functions,
+predicates, agents and prompts are left out, so the result is plain JSON you can send to a UI or an
+admin endpoint.
 
 ```ts
 import { Workflow, fn } from "loopzero-sdk/workflow";
 
-const wf = Workflow.create({ name: "approval" })
-  .then(fn("draft", () => "draft text"))
-  .then(fn("gate", async (input, ctx) => { await ctx.suspend({ awaiting: "approval", draft: input }); return "unreached"; }))
-  .then(fn("publish", (payload) => `published: ${JSON.stringify(payload)}`))
+const wf = Workflow.create({ name: "shape", description: "demo" })
+  .then(fn("load", () => [1, 2]))
+  .parallel([[fn("p1", () => 1)], [fn("p2", () => 2)]], { id: "fan" })
+  .foreach("load", fn("each", (x) => x))
   .commit();
 
-const first = await wf.run(undefined);          // status: "suspended", first.id is the handle
-const done = await Workflow.resume({ runId: first.id, workflow: wf, payload: { approved: true } });
-// done.status: "completed" → published: {"approved":true}
+console.log(JSON.stringify(wf.describe()));
+// {"name":"shape","description":"demo","steps":[{"id":"load","kind":"fn"},
+//  {"id":"fan","kind":"parallel","steps":[{"id":"p1","kind":"fn"},{"id":"p2","kind":"fn"}]},
+//  {"id":"foreach_2","kind":"foreach","steps":[{"id":"each","kind":"fn"}]}]}
 ```
 
-- `ctx.suspend(payload)` (inside a `fn`) or the declarative `.suspend()` step both pause the run.
-- `Workflow.resume({ runId, workflow, payload })` continues from the **next** step; `payload` is that
-  step's input. The suspending step never returns normally — put post-approval logic in the next step.
-- A `.suspend({ decision: "approved" })` step instead takes `payload: { approved: boolean }`: on approval the next step gets the input held before the pause, and on refusal the remaining steps are skipped.
+The branches of a `parallel` are flattened into one `steps` list, and a `branch` lists each
+predicate's steps followed by the fallback. The SDK keeps no registry of workflows; keep your own
+list and map `describe()` over it.
 
-## Shared state — `stateSchema`
+## Clone a workflow
 
-`Workflow.create({ name, stateSchema, initialState })` seeds a shared state; every step's context gains
-`state` (read) and `setState(next)` (write for later steps), validated against `stateSchema`. Inside a `.parallel()` branch, `ctx.state` keeps the value the shared state had when that branch started, so a branch that starts later can see an earlier branch's write. State
-is captured in the snapshot and restored across suspend/resume.
+`cloneWorkflow(workflow, { id })` returns a new committed workflow with the same steps, whose `name`
+is `id`. The clone has its own run lock and its own name in snapshots, so `listRuns()`, `resume()`
+and `recover()` treat it as a different workflow: a run suspended by the original cannot be resumed
+on the clone (`WorkflowResumeWorkflowMismatchError`).
 
-## Whole-workflow validation — `inputSchema` / `outputSchema`
+```ts
+import { cloneWorkflow } from "loopzero-sdk/workflow";
 
-`Workflow.create({ name, inputSchema, outputSchema })` validates the input **before step 1** (`run.error.name` is
-`WorkflowInputError`, fail-fast, so no step runs) and the final output on the `completed` path (`run.error.name` is
-`WorkflowOutputError`). `run.error` is a plain `{ name, message }` object, so check `name`, not `instanceof`. Neither throws from `run()`; both surface as `status: "failed"`.
+const euInvoices = cloneWorkflow(invoices, { id: "invoices-eu" });
+```
 
-## Streaming — `.stream()`
+`id` becomes the clone's `name`. Unlike `Workflow.create()`, `cloneWorkflow` does not check it, so
+keep it within the name rules yourself (1 to 128 characters).
 
-`workflow.stream(input)` returns a `WorkflowStream`: it emits step-level `WorkflowEvent`s
-(`step_started` / `step_completed` / `step_failed` / `step_compensated` / `step_compensation_failed` / `workflow_suspended` / `workflow_completed`) in
-execution order, plus a `result` promise resolving to the same terminal `WorkflowRun` that `run()`
-returns. Distinct from the token-level agent stream.
+## Nest blocks inside blocks
 
-## Reuse
+The builder methods add blocks at the top level only. To put a block inside a `parallel` branch, a
+`branch` or a `dowhile`, either wrap it in a child workflow with
+[`workflowStep`](/loopzero/workflows/steps#workflowstep), or write the step object. Every step type is
+exported:
 
-| Factory | What it does |
-| --- | --- |
-| `workflowAsTool(workflow, { name, description, inputSchema })` | Expose a whole workflow as a [tool](/loopzero/tools) an agent can call. |
-| `workflowStep(child, { id })` | Nest a committed workflow as a step (opaque; own id-space). Nested `suspend` is not supported — use a top-level suspend. |
-| `cloneWorkflow(wf, { id })` | Copy a committed workflow under a new id. |
+```ts
+import { Workflow, fn, type ForeachStep } from "loopzero-sdk/workflow";
+
+const perLine: ForeachStep = {
+  kind: "foreach",
+  id: "per-line",
+  iterableFrom: "lines",
+  step: fn("check-line", (line: string) => line.trim().length > 0),
+  concurrency: 4,
+};
+
+const lint = Workflow.create({ name: "lint" })
+  .then(fn("lines", (text: string) => text.split("\n")))
+  .branch([[(lines) => (lines as string[]).length > 0, [perLine]]], { id: "if-any" })
+  .commit();
+```
+
+`.commit()` still checks that every ID in the tree is unique. Prefer `workflowStep` when the inner
+part has more than one step: the child is easier to test on its own, and its IDs cannot clash with
+the parent's.
+
+## Run on your own engine
+
+`startWorkflowCursor` and `advanceWorkflow` run a committed workflow one top-level step per call,
+for an engine that stores the run itself, such as a job queue with retries and timers. The SDK
+writes nothing: you store the cursor between calls, and the workflow's own `persistence` is not used.
+The cursor is a plain object that holds the run's input, step outputs, state and compensation values
+as they are, with no JSON check. It is JSON only when they are: a step that returns a `BigInt` runs,
+and then `JSON.stringify(cursor)` throws `Do not know how to serialize a BigInt`.
+
+```ts
+import { Workflow, advanceWorkflow, fn, startWorkflowCursor, type WorkflowCursor } from "loopzero-sdk/workflow";
+
+const wf = Workflow.create({ name: "cur" })
+  .then(fn("a", (x: number) => x + 1))
+  .sleep(500, "nap")
+  .suspend({ id: "wait" })
+  .then(fn("b", (x) => `b:${String(x)}`))
+  .commit();
+
+let cursor: WorkflowCursor = startWorkflowCursor(wf, { runId: "job-42", input: 1 });
+let slept = false;
+for (;;) {
+  const step = await advanceWorkflow(wf, cursor, { slept, payload: "go" });
+  if (step.status === "ended") {
+    console.log(step.run.status, step.run.output); // completed b:go
+    break;
+  }
+  cursor = step.cursor; // store it in your engine here
+  slept = cursor.sleepMs !== undefined;
+  if (slept) await new Promise((resolve) => setTimeout(resolve, cursor.sleepMs)); // or schedule a timer job
+}
+```
+
+Store the whole `WorkflowCursor` and pass it back unchanged:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `snapshot` | `WorkflowSnapshot` | Where the run stands: `currentStepId`, `accumulatedInput`, `stepResults`, `state`, `status`. See [What the snapshot holds](/loopzero/workflows/suspend-and-resume#what-the-snapshot-holds). |
+| `startedAt` | `number` | When the run started, in milliseconds since the epoch; becomes `run.startedAt`. |
+| `sleepMs` | `number`, optional | Set when the next step is a sleep of this long. |
+| `compensable` | `{ stepId, input, output }[]` | The completed steps that declare `compensate`, with the arguments it will get. |
+| `approval` | `{ stepId, approved }`, optional | The decision the last resume applied. |
+
+`advanceWorkflow(workflow, cursor, options?)` returns one of:
+
+| `status` | Fields | What to do |
+| --- | --- | --- |
+| `"running"` | `cursor` | Store the cursor and call again. When `cursor.sleepMs` is set, the next step is a sleep: wait that long, then call with `slept: true`. |
+| `"suspended"` | `cursor`, `run` | Store the cursor. Call again with `payload` when the answer arrives. |
+| `"ended"` | `run` | The run completed, failed or was cancelled. |
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `payload` | `unknown` | The resume payload. Ignored unless the run is suspended. |
+| `slept` | `boolean` | You already waited `sleepMs`, so the sleep step completes at once. |
+| `signal` | `AbortSignal` | Aborts the step. |
+
+- A call that throws changed nothing you hold: call again with the same cursor and the step runs
+  again.
+- A failing step ends the run after its `retry` policy, and calls `compensate` of every completed
+  step that has one, including steps completed before a suspend. The cursor keeps what each
+  `compensate` needs in `cursor.compensable`.
+- A cursor of another workflow throws `WorkflowResumeWorkflowMismatchError`. A payload the suspended
+  step refuses, by its decision or its `payloadSchema`, throws `WorkflowResumePayloadError`.
+- `startWorkflowCursor` validates nothing; the first `advanceWorkflow` checks `inputSchema`.
+
+An adapter that runs workflows on such an engine can hand the caller a `WorkflowOnEngine<TInput, TOutput>`,
+a type exported from `loopzero-sdk/workflow`. The SDK itself ships no adapter; the type is the contract one should meet:
+
+| Method | Signature | What it must do |
+| --- | --- | --- |
+| `run` | `(input, options?: WorkflowRunOptions) => Promise<WorkflowRun>` | As `workflow.run()`, answering when the run suspends or ends. Throw `WorkflowAlreadyRunningError` for a run ID in progress. |
+| `resume` | `({ runId, payload?, signal? }) => Promise<WorkflowRun>` | As `Workflow.resume()`. A payload the step refuses throws `WorkflowResumePayloadError` and leaves the run suspended; a run that is not suspended throws `WorkflowSnapshotNotFoundError`. |
+
+## Logs and traces
+
+- `ctx.log.debug/info/warn` and the warning of a `branch` predicate that throws go to the SDK's
+  diagnostics channel. Nothing is printed until you install a sink:
+
+  ```ts
+  import { setDiagnosticsSink } from "loopzero-sdk";
+
+  setDiagnosticsSink((message) => process.stderr.write(message));
+  // [workflow wfr-1a2b3c4d] info: first step {"x":1}
+  ```
+
+- When `@opentelemetry/api` is installed, the SDK opens a span `workflow.run` per run, with the
+  attributes `workflow.name` and `workflow.run_id`, and a span `workflow.step.<stepId>` per step,
+  nested steps included, with `step.id`, `step.kind`, `step.status` and `step.attempts`. See
+  [Observability](/loopzero/observability).
+
+## Track runs as tasks
+
+`workflow.run(input, { task: true })` records the run in the [task registry](/loopzero/tasks) as a
+task of kind `workflow` with the ID `wf-<runId>`, once the run has ended. Its `meta` holds
+`workflowName`, `runId` and `status`, plus your own `meta` when you pass `{ task: { id?, meta? } }`.
+A task ID must match `^[a-z0-9][a-z0-9_-]*$`: lowercase letters, digits, `_` and `-`, starting with a
+letter or digit. Your `task.id` is used as it is, and `wf-<runId>` otherwise, so the run ID is
+checked only when you pass no `task.id`. With `task: true`, a `runId` with an uppercase letter, such
+as `A-1001`, makes `run()` reject with `InvalidTaskIdError` after the steps ran; pass a valid
+`task.id` to keep such a run ID. A `task.id` such as `_valid` rejects the same way.
+`workflow.stream()` records no task.
+
+## Run on a schedule
+
+A [`Cron`](/loopzero/schedules) job takes a committed workflow as its target and calls
+`workflow.run(inputData)` on every fire. Such a job always runs in the local scheduler, because a
+workflow instance cannot be sent to the cloud.
+
+## Errors
+
+Errors marked **thrown** reject the call. The others end a run with `status: "failed"`, and you see
+them as `run.error.name` and `run.error.message` (or as the step's `error` in `stepResults`).
+`<x>` marks a value filled in at run time.
+
+| Error | Code | Where | When, and the message |
+| --- | --- | --- | --- |
+| `ConfigurationError` | `invalid_identifier` | thrown by `fn`, `agentStep`, builder methods | A step ID that is empty or over 64 characters: `Identifier length out of range (1-64): "<id>"`. One with a NUL byte: `Identifier contains <nul-byte>: "<id>"`. One with another control character (codes `0x01` to `0x1f`, and `0x7f`): `Identifier contains <control-char-0x<hex>>: "<id>"`, with the code in lowercase hex and no leading zero, such as `<control-char-0xa>` for a newline. Any other ID outside `^[a-z0-9][a-z0-9_-]*$`, compared without case (so `ABC` is accepted and kept as `ABC`, `_x` is refused): `Identifier contains invalid characters: "<id>"` |
+| `ConfigurationError` | `invalid_workflow_step` | thrown by `.sleep()` | `sleep durationMs must be finite non-negative: <ms>` |
+| `ConfigurationError` | `workflow_already_committed` | thrown by builder methods | `Workflow already committed; create a fresh Workflow.create(...) call.` |
+| `ConfigurationError` | none | thrown by `Workflow.create()` | `persistence.store is required when backend = "store": pass a WorkflowSnapshotStore`, `persistence.keepHistory requires persistence.durability: "step"`, `persistence.leaseMs must be a positive integer (got <n>)` |
+| `ConfigurationError` | `workflow_recover_unsupported` | thrown by `recover()` | `Workflow "<name>" cannot recover runs: it needs persistence.durability "step" and a store with leases (backend "memory", or "store" with one that has them)` |
+| `ConfigurationError` | `invalid_concurrency` | `run.error` | A fractional `concurrency` above `1` and below the count on `parallel` or `foreach`: `async-semaphore: permits must be a positive integer, got <n>` |
+| `ZodError` | none | thrown by `Workflow.create()`, `fn`, `agentStep` | A bad `name`, `description` or `persistence`; a bad retry policy. The message lists the Zod issues |
+| `WorkflowDuplicateStepIdError` | `workflow_duplicate_step_id` | thrown by `.commit()` | `Duplicate step id "<id>" in workflow.` |
+| `WorkflowAlreadyRunningError` | `workflow_already_running` | thrown by `run()`, `stream().result`, `resume()` | The `runId` is already running, or another worker holds its lease: `Workflow "<name>" run "<runId>" already in-flight.` |
+| `InvalidTaskIdError` | `invalid_task_id` | thrown by `run()` with `task`, after the steps ran | `invalid task id: <id>`, where `<id>` is your `task.id` or `wf-<runId>` |
+| `WorkflowSnapshotNotFoundError` | `workflow_snapshot_not_found` | thrown by `resume()`, `rerunFrom()`, `WorkflowSet.resume()` | No snapshot or history for the run ID: `No snapshot found for runId "<runId>". Configure persistence to enable resume.` |
+| `WorkflowResumeStepNotFoundError` | `workflow_resume_step_not_found` | thrown by `resume()`, `rerunFrom()` | `Cannot resume: step "<id>" not found in workflow "<name>". The Workflow definition diverged from the snapshot.` |
+| `WorkflowResumeWorkflowMismatchError` | `workflow_resume_workflow_mismatch` | thrown by `resume()`, `rerunFrom()`, `advanceWorkflow()` | `Cannot resume run "<runId>" with workflow "<name>": the run was suspended by workflow "<other>".` |
+| `WorkflowResumePayloadError` | `workflow_resume_payload_invalid` | thrown by `resume()`, `advanceWorkflow()` | An approval step without `{ approved: boolean }`: `Cannot resume run "<runId>" at step "<id>": the step takes a decision, so the payload must be { approved: boolean }`. From `advanceWorkflow()` also for a payload the step's `payloadSchema` refuses: `Cannot resume run "<runId>" at step "<id>": <schema error message>` |
+| `ZodError` | none | thrown by `resume()` | The payload does not match the step's `payloadSchema`. The message lists the Zod issues |
+| `ConfigurationError` | none | thrown by `WorkflowSet.of()` | `WorkflowSet.of: two workflows share the name "<name>".` |
+| `Error` | none | thrown by `resume()` | `workflow` is not an instance from `.commit()`: `expected a workflow from Workflow.create().commit()` |
+| `WorkflowDefinitionError` | `workflow_definition_invalid` | thrown by `parseWorkflowDefinition`, `fromDefinition`, `loadWorkflowDir` | `Invalid workflow definition in <file> at "<field>": <detail>`, without ` in <file>` or ` at "<field>"` when there is none |
+| `ConfigurationError` | `workflow_definition_rules_invalid` | thrown with definitions | `WorkflowDefinitionRules.<rule> must be a positive integer` |
+| `WorkflowToolError` | `workflow_tool_failed` | thrown by a workflow tool, returned to the model | `workflowAsTool("<tool>"): workflow <status>`, then `: <message>` when the run has an error |
+| `TypeError`, or the error of a `toJSON` | none | thrown by a workflow tool | A completed run whose output `JSON.stringify` throws on: `Do not know how to serialize a BigInt` for a `BigInt`, or what a `toJSON` method throws. A function output throws nothing; the handler returns `undefined` |
+| `WorkflowInputError` | `workflow_input_invalid` | `run.error` | `Workflow "<name>" input failed schema validation: <issues>` |
+| `WorkflowOutputError` | `workflow_output_invalid` | `run.error` | `Workflow "<name>" output failed schema validation: <issues>` |
+| `WorkflowStateError` | `workflow_state_invalid` | `run.error` | `Workflow "<name>" state failed schema validation: <issues>` |
+| `WorkflowParallelError` | none | `run.error` | A branch of a `"fail-fast"` parallel step failed: `<n> branch(es) failed in parallel step "<id>".` |
+| `AggregateError` | none | `run.error` | Items of a `foreach` failed: `foreach "<id>" had <n> failure(s)` |
+| `WorkflowMaxIterationsExceededError` | `workflow_max_iterations_exceeded` | `run.error` | `Step "<id>" exceeded max iterations (<n>).` |
+| `WorkflowNestedError` | `workflow_nested_failed` | `run.error` | `Nested workflow "<child>" (step "<id>") ended with status "<status>"`, then ` — nested suspend/resume is not supported in v1 (use a top-level suspend)` when the child suspended, then `: <name>: <message>` of the child's error when it has one |
+| `WorkflowCompensateNotImplementedError` | `workflow_compensate_not_implemented` | `run.error` from `branch` and `dowhile`; inside `AggregateError` or `WorkflowParallelError` elsewhere | `Step "<id>" defines compensate, but compensation works only on top-level steps, not inside parallel, branch, foreach or dowhile. Move the step to the top level or implement rollback manually.` |
+| `WorkflowNotSerializableError` | `workflow_not_serializable` | `run.error` | With the `memory` and `json` backends: `Workflow snapshot at step "<id>" failed to serialize as JSON: <reason>. Persisted snapshots support only JSON-serializable values (no BigInt, no circular refs, no class instances with cycles).` |
+| `WorkflowLeaseLostError` | `workflow_lease_lost` | `run.error` | `This worker no longer holds workflow run "<runId>"; another one may be continuing it.` |
+| `UnsupportedRunOperationError` | `unsupported_run_operation` | `run.error` | `Workflow agent steps not supported on CloudAgent yet (D244). agent="<agentId>", step="<id>"` |
+| `AbortError` | none | `run.error` | The run's signal aborted: `status: "cancelled"`, or `"failed"` during a sleep, an `fn` retry wait or I/O. The message is the abort reason. Aborted I/O in an `fn` reports what that API rejects with instead: `fetch` gives the reason, a string as `Error`; `node:timers/promises` gives `AbortError`, `The operation was aborted` |
+
+The workflow error classes are exported from `loopzero-sdk/workflow`. All but `WorkflowParallelError`
+extend `LoopZeroAgentError`; `WorkflowParallelError` extends `AggregateError`, and its branch errors
+are in `errors` when you hold the instance. In `run.error` you only get its name and message.
+
+## Next
+
+- [Persistence and recovery](/loopzero/workflows/persistence): durable runs with a store.
+- [Results and streaming](/loopzero/workflows/results-and-streaming): statuses, events and cancellation.
+- [Errors](/loopzero/errors): the SDK's error classes and how to catch them.
 
 ## Reference
 
-- [`Workflow`](/loopzero/reference/Workflow) · [`WorkflowRun`](/loopzero/reference/WorkflowRun) · [`WorkflowEvent`](/loopzero/reference/WorkflowEvent) · [`WorkflowResumeOptions`](/loopzero/reference/WorkflowResumeOptions) · [`RetryPolicy`](/loopzero/reference/RetryPolicy)
+- [`Workflow`](/loopzero/reference/Workflow) · [`cloneWorkflow`](/loopzero/reference/cloneWorkflow) · [`WorkflowBuilder`](/loopzero/reference/WorkflowBuilder) · [`WorkflowSnapshot`](/loopzero/reference/WorkflowSnapshot) · [`WorkflowParallelError`](/loopzero/reference/WorkflowParallelError) · [`WorkflowToolError`](/loopzero/reference/WorkflowToolError)

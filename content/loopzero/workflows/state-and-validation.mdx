@@ -1,0 +1,138 @@
+---
+title: State and validation
+description: Share a value across steps that are not neighbours with initialState and setState, and check the workflow's input, output and state with Zod schemas.
+---
+
+# State and validation
+
+Steps pass data down the chain: each one receives the previous step's output. Two options on
+`Workflow.create()` cover what that chain does not:
+
+- **Shared state** holds values that several steps need, without threading them through every
+  output in between.
+- **Schemas** check the data entering the workflow, leaving it, and written to the state.
+
+## Workflow options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string`, 1 to 128 characters | required | A label for errors, snapshots, `listRuns()` and resume checks. It is not unique: two committed workflows with one name run independently. |
+| `description` | `string`, 1 to 500 characters | none | Returned by `describe()`. |
+| `inputSchema` | `ZodType` | none | Checks the input of `run()` before the first step. |
+| `outputSchema` | `ZodType` | none | Checks the final output of a completed run. |
+| `stateSchema` | `ZodType` | none | Checks `initialState` and every `setState()` call. |
+| `initialState` | `unknown` | `undefined` | The shared state before the first step. |
+| `persistence` | `WorkflowPersistenceOptions` | memory | Where snapshots go. See [Persistence and recovery](/loopzero/workflows/persistence). |
+
+`Workflow.create()` checks `name`, `description` and `persistence` at once and throws a `ZodError` for
+a bad value, such as an empty `name` or `backend: "json"` without `dir`.
+
+## Shared state
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+import { z } from "zod";
+
+const Audit = z.object({ actor: z.string(), changes: z.array(z.string()) });
+
+const migrate = Workflow.create({
+  name: "migrate-account",
+  stateSchema: Audit,
+  initialState: { actor: "system", changes: [] },
+})
+  .then(fn("rename", (account: { id: string; name: string }, ctx) => {
+    const audit = ctx.state as z.infer<typeof Audit>;
+    ctx.setState({ ...audit, changes: [...audit.changes, "renamed"] });
+    return { ...account, name: account.name.toUpperCase() };
+  }))
+  .then(fn("move-plan", (account: { id: string; name: string }) => ({ ...account, plan: "pro" })))
+  .then(fn("report", (account, ctx) => ({ account, audit: ctx.state })))
+  .commit();
+
+const run = await migrate.run({ id: "acc_1", name: "acme" });
+// run.output.audit: { actor: "system", changes: ["renamed"] }
+```
+
+- `ctx.state` returns the current state; `ctx.setState(next)` replaces it for every later step. There
+  is no merge: pass the whole new value.
+- `ctx.state` is typed `unknown`. Cast it, or parse it with your schema.
+- Without `initialState`, `ctx.state` is `undefined` until the first `setState()`.
+- Each run starts from `initialState`, the same object every time, not a copy. A handler that
+  changes `ctx.state` in place (`ctx.state.count++`) changes `initialState` for every later run. Treat
+  the state as read-only and pass a new value to `setState`, as above.
+- The state is saved in the snapshot when a run suspends or checkpoints, and restored on
+  `Workflow.resume`, `recover()` and `rerunFrom()`. With the `memory` and `json` backends it must
+survive `JSON.stringify` then; a [store of your own](/loopzero/workflows/persistence#write-your-own-store)
+gets it unchecked. A saved
+  state of `null` or `undefined` is restored as `initialState` today, so use another value, such as
+  `{}`, to mean "cleared".
+- In a `parallel` branch, `ctx.state` is the state as it was when the branch started. A
+  `setState()` in a branch is seen by branches that start later and by the steps after the block.
+- In a `foreach`, every item reads the state as it was when the block started, even with
+  `concurrency: 1`. Items cannot build on each other's `setState`: three items that each set
+  `state + 1` from `0` leave `1`. Return a value from each item and combine them in the next step.
+- An `agentStep` has no context and cannot read the state. Put an `fn` step before it that builds
+  the prompt input from the state.
+
+### When the state is invalid
+
+| Where | Result |
+| --- | --- |
+| `initialState` does not match `stateSchema` | The run fails before the first step: `status: "failed"`, `error.name === "WorkflowStateError"`, empty `stepResults`. |
+| `setState(next)` does not match | `setState` throws `WorkflowStateError` inside the step, so the step fails, and the state keeps its previous value. |
+
+The message lists the Zod issues, for example
+`Workflow "st2" state failed schema validation: count: Invalid input: expected number, received string`.
+
+## Input and output schemas
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+import { z } from "zod";
+
+const quote = Workflow.create({
+  name: "quote",
+  inputSchema: z.object({ sku: z.string(), qty: z.number().int().positive() }),
+  outputSchema: z.object({ sku: z.string(), total: z.number() }),
+})
+  .then(fn("price", (input: { sku: string; qty: number }) => ({ sku: input.sku, total: input.qty * 9.5 })))
+  .commit();
+
+const bad = await quote.run({ sku: "A1", qty: 0 });
+// bad.status: "failed"
+// bad.error: { name: "WorkflowInputError", message: 'Workflow "quote" input failed schema validation: qty: ...' }
+```
+
+| Schema | Checked | On mismatch |
+| --- | --- | --- |
+| `inputSchema` | The input of `run()`, `stream()`, and `rerunFrom()` from the first step, before any step runs | `status: "failed"`, `WorkflowInputError` (code `workflow_input_invalid`), no step runs |
+| `outputSchema` | The output after the last step of a completed run | `status: "failed"`, `WorkflowOutputError` (code `workflow_output_invalid`), `output` absent |
+
+- Neither throws from `run()`. Read `run.status` and `run.error.name`.
+- A resumed run does not check `inputSchema` again once a step has completed: its next step gets a
+  payload or a stored value, not the workflow input. The exception is a `durability: "step"` run
+  whose first step never completed: it resumes from the start, so its `payload`, or the stored input
+  when there is none, is checked, and a mismatch ends the run `failed` with `WorkflowInputError`.
+  A resumed run does check `outputSchema` when it completes.
+- A suspended, failed or cancelled run skips `outputSchema`.
+- A run that fails `outputSchema` is not [compensated](/loopzero/workflows/steps#compensation), and
+  `workflow.stream()` ends without a closing event. Read the stream's `result` for the status.
+- The schemas check and nothing more: the first step receives the input as you passed it, and
+  `run.output` is the last step's value, so a `.transform()` or `.default()` has no effect.
+- All three schemas must be synchronous. A schema with an async refinement fails the check, and the message ends with
+  `schema uses async refinements, which whole-workflow validation does not support (use a synchronous Zod schema)`.
+
+Steps take their own `inputSchema` and `outputSchema` too, see
+[`fn`](/loopzero/workflows/steps#fn). Those fail the step with a `ZodError`, which goes through
+compensation like any step failure.
+
+## Next
+
+- [Results and streaming](/loopzero/workflows/results-and-streaming): read `status`, `error` and the
+  step results.
+- [Suspend and resume](/loopzero/workflows/suspend-and-resume): how the state survives a pause.
+- [Steps](/loopzero/workflows/steps): step-level schemas and the step context.
+
+## Reference
+
+- [`WorkflowOptions`](/loopzero/reference/WorkflowOptions) · [`StepContext`](/loopzero/reference/StepContext) · [`WorkflowInputError`](/loopzero/reference/WorkflowInputError) · [`WorkflowOutputError`](/loopzero/reference/WorkflowOutputError) · [`WorkflowStateError`](/loopzero/reference/WorkflowStateError)

@@ -1,0 +1,262 @@
+---
+title: Persistence and recovery
+description: Choose where snapshots live, checkpoint every step so a failed or crashed run continues where it stopped, recover runs whose worker died, and fork new runs from a run's history.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Persistence and recovery
+
+A workflow writes a snapshot of a run when it suspends. With `durability: "step"` it also writes a
+checkpoint after every top-level step. `persistence` on `Workflow.create()` decides where those go
+and how much is kept.
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const wf = Workflow.create({
+  name: "invoice",
+  persistence: { backend: "json", dir: ".loopzero/workflows", durability: "step", keepHistory: true },
+})
+  .then(fn("render", (id: string) => `invoice ${id}`))
+  .commit();
+```
+
+## Backends
+
+| `backend` | Where | Survives a restart | Leases | Use it for |
+| --- | --- | --- | --- | --- |
+| `"memory"` (default) | One map for the whole process, shared by every workflow | No | Yes | Tests, and pauses resolved in the same process |
+| `"json"` | One file per run in `dir`, written atomically | Yes | No | One process on one machine |
+| `"store"` | Your `WorkflowSnapshotStore`, such as a database table | Yes | When the store has them | Several processes or machines |
+
+A suspend that waits for a person or an outside system needs `"json"` or `"store"`. With `"memory"`
+the snapshot is gone when the process exits, and resume throws `WorkflowSnapshotNotFoundError`.
+
+The `json` backend writes `<dir>/<runId>.json` and creates `dir` when missing. With `keepHistory` it
+also writes `<dir>/<folder>/<index>-<stepId>.json`, one file per checkpoint. `<folder>` is the run ID
+in lowercase, so `A-1001` keeps its history in `a-1001/`, and two IDs that differ only in case share
+one folder. That holds when the ID starts with a letter or digit, continues with letters, digits, `_`
+and `-`, and has at most 128 characters. Any other ID, such as `_order`, gets `h-` plus 16 hex
+characters of its SHA-256 instead. Nothing is cleaned up for
+you apart from the snapshot of a run that completes or is resumed.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `backend` | `"memory" \| "json" \| "store"` | `"memory"` | Where snapshots go. |
+| `dir` | `string` | none | Required for `"json"`; ignored otherwise. |
+| `store` | `WorkflowSnapshotStore` | none | Required for `"store"`. |
+| `durability` | `"suspend" \| "step"` | `"suspend"` | `"suspend"` writes a snapshot only when a run suspends. `"step"` also checkpoints the run before its first step and after each top-level step. |
+| `leaseMs` | positive integer | `30000` | With `"step"` and a store with leases: how long a worker holds a run without renewing it. |
+| `keepHistory` | `boolean` | `false` | With `"step"`: keep every checkpoint for `history()` and `rerunFrom()`, not only the latest. |
+
+`Workflow.create()` refuses a bad combination at once:
+
+| Mistake | Error |
+| --- | --- |
+| `backend: "json"` without `dir` | `ZodError`, `persistence.dir is required when backend = "json"` |
+| `backend: "store"` without `store` | `ConfigurationError`, `persistence.store is required when backend = "store": pass a WorkflowSnapshotStore` |
+| `keepHistory: true` without `durability: "step"` | `ConfigurationError`, `persistence.keepHistory requires persistence.durability: "step"` |
+| `leaseMs` that is not a positive integer | `ConfigurationError`, `persistence.leaseMs must be a positive integer (got 0)` |
+
+## Continue a failed run
+
+With `durability: "step"`, a run that fails or is cancelled keeps its last checkpoint.
+`Workflow.resume({ runId, workflow })` continues it from the step after that checkpoint, so the
+steps that completed do not run again:
+
+<RunInSandbox example="workflows-durable" title="Continue a failed run" description="durability: 'step' + Workflow.resume + history + rerunFrom" />
+
+<include cwd lang="ts" meta='title="durable.ts"'>examples/workflows-durable.ts</include>
+
+The example calls no model, so its output is always:
+
+<include cwd lang="text">components/example-outputs/workflows-durable.txt</include>
+
+- `listRuns()` reports a checkpointed run as `status: "running"` with `currentStepId` set to the last
+  completed step (`""` before the first one). That entry may be a run still running in another
+  process, a failed or cancelled run, or a run whose process died.
+- The checkpoint is deleted when the run completes.
+- With the `memory` and `json` backends, the run's input, every step output and the state must
+  survive `JSON.stringify`, because they are written at every step. An input such as a `BigInt`
+  fails the run before its first step with `WorkflowNotSerializableError`. A
+  [store of your own](#write-your-own-store) gets the values unchecked.
+- Each top-level step costs a `save` to the backend, plus an `appendHistory` with `keepHistory`. On a
+  store over the network that is one or two calls per step, and `PostgresWorkflowSnapshotStore` runs
+  a `SELECT` and an `INSERT` for each `appendHistory`.
+- Compensation does not remove checkpoints. Resuming a run whose earlier steps were
+  [compensated](/loopzero/workflows/steps#compensation) continues with outputs that were undone, so
+  start a new run instead.
+
+## Recover runs whose worker died
+
+A worker that crashes in the middle of a run leaves a `"running"` checkpoint and no one to continue
+it. `workflow.recover()` finds those runs and continues each one from its last checkpoint:
+
+```ts
+import { Workflow, fn, type WorkflowSnapshotStore } from "loopzero-sdk/workflow";
+
+declare const store: WorkflowSnapshotStore; // a store with `leases`, shared by every worker
+
+const sync = Workflow.create({ name: "sync", persistence: { backend: "store", store, durability: "step" } })
+  .then(fn("pull", (since: string) => [since]))
+  .then(fn("push", (rows: string[]) => rows.length))
+  .commit();
+
+// At boot, then on a timer: a lease ends only leaseMs after its worker stopped renewing it.
+async function recoverAbandoned() {
+  for (const result of await sync.recover()) {
+    if ("run" in result) console.log(result.runId, result.run.status);
+    else console.error(result.runId, result.error.message);
+  }
+}
+await recoverAbandoned();
+setInterval(() => void recoverAbandoned(), 60_000);
+```
+
+How it works:
+
+1. Under `durability: "step"` with a store that has `leases`, the worker that runs a run claims a
+   lease on it, renews it every `leaseMs / 3`, and releases it when the run ends.
+2. `recover()` lists the `"running"` checkpoints of the workflow and asks the store which of them have
+   a lease that ended without being released. Those workers died.
+3. It continues each such run, one after another, and returns `{ runId, run }` for each, or
+   `{ runId, error }` for one this workflow cannot continue, such as a renamed step. A run another
+   worker claims first is skipped, so every worker may call `recover()` at the same time.
+
+Rules to plan for:
+
+- The step that was running when the worker died runs again. Give its side effects an idempotency
+  key, such as `` `${ctx.runId}:charge` ``.
+- A failed or cancelled run released its lease, so `recover()` leaves it alone. Continue it with
+  `Workflow.resume()`.
+- `recover()` throws `ConfigurationError` with code `workflow_recover_unsupported` without
+  `durability: "step"` or when the store has no leases. The `json` backend has none. The `memory`
+  backend has leases but lives in one process, so it cannot see another process die.
+- A worker that cannot renew its lease in time, or whose run was taken over, stops: its run ends
+  `status: "failed"` with `WorkflowLeaseLostError` (code `workflow_lease_lost`), writes nothing more
+  and compensates nothing, since another worker may be continuing it.
+- `recover({ signal })` aborts the run being continued and starts no other.
+
+## History and reruns
+
+With `keepHistory: true`, every checkpoint is kept, and kept after the run completes:
+
+```ts
+const checkpoints = await wf.history(runId);
+// [{ runId, stepId: "render", output: "invoice 42", at: 1765843200000 }, ...]
+```
+
+The list is empty for an unknown run. Each entry is a `WorkflowCheckpoint`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `runId` | `string` | The run. |
+| `stepId` | `string` | The top-level step that completed. |
+| `output` | `unknown` | That step's output. |
+| `state` | `unknown`, optional | The shared state after it, when there is one. |
+| `at` | `number` | When it was written, in milliseconds since the epoch. |
+
+The store keeps two more fields, which `history()` leaves out: `workflowName` on every entry, and
+`runInput` on the first entry of a run only. `rerunFrom()` reads them from the store.
+
+`rerunFrom({ runId, stepId, input?, signal? })` starts a new run from a top-level step of a recorded
+run. That step and every step after it run again, under a new run ID; the recorded run is not
+changed. The new run starts from:
+
+- the `input` you pass, when you pass one;
+- otherwise the stored output and state of the step before `stepId`;
+- for the first step, the `runInput` of the first history entry. That is the input of the call
+  that wrote the run's first checkpoint, `run()` or the `Workflow.resume()` after the last pause
+  before it. A pause and a resume write no entry, so when no step completes before a run pauses,
+  the first entry comes from the last resume. It holds the value that resume passed on: its
+  `payload` when it has one, otherwise the value held before the pause, which is still the run's
+  input when nothing ran before it. An approval always passes on the value held before it. So a
+  first `fn` step that calls `ctx.suspend()` and is resumed with a payload replays with that
+  payload; resumed without one, it replays with the original input.
+
+Two places cannot be forked from today:
+
+- A `foreach` whose `fromStepId` names a step before the fork point. The fork runs only the steps from
+  `stepId` on, so the block finds no source and fails with
+  `foreach.iterableFrom "<id>" not found in top-level steps.`
+- The step right after a `.suspend()` step. A pause writes no history entry and neither does its
+  resume, so there is no checkpoint before that step, and `rerunFrom()` throws
+  `WorkflowSnapshotNotFoundError` even when you pass `input`. Fork from an earlier step instead.
+
+The returned run has `rerunOf: { runId, stepId }`. Use it to retry a run after fixing a bug, or to
+try another value from the middle of a run without paying again for the steps before it.
+
+| Error | When |
+| --- | --- |
+| `WorkflowSnapshotNotFoundError` | The run has no history, or no checkpoint of the step before `stepId` |
+| `WorkflowResumeStepNotFoundError` | `stepId` is not a top-level step of this workflow. Steps inside `parallel`, `branch` or `foreach` cannot be replayed from |
+| `WorkflowResumeWorkflowMismatchError` | The history belongs to a workflow with another `name` |
+
+## Write your own store
+
+`backend: "store"` takes any object that implements `WorkflowSnapshotStore`. It must give back what it
+was given; a round trip through `JSON.stringify` and `JSON.parse` is enough. The SDK hands values to a
+custom store as they are, without checking them: a `BigInt` step output reaches `save` as a `BigInt`.
+Serialize in the store and throw when that fails, or the pause looks successful and the run is lost.
+
+Keep every field of the snapshot, the two that tell a pause from a checkpoint included: a pause has
+`_schemaVersion: 2` and no `status`, a checkpoint has `_schemaVersion: 3` and `status: "running"`.
+See [What the snapshot holds](/loopzero/workflows/suspend-and-resume#what-the-snapshot-holds). Keep
+every field of a history entry too. `appendHistory` receives `runInput` on every entry, not only the
+first; the built-in stores keep it on the first entry of a run only, and `rerunFrom()` reads it from
+there.
+
+| Method | What it must do |
+| --- | --- |
+| `save(snapshot)` | Write the run's snapshot, replacing an earlier one with the same `runId`. |
+| `load(runId)` | Return the snapshot, or `undefined`. |
+| `delete(runId)` | Remove the snapshot. Deleting a missing one is not an error. |
+| `list(workflowName?)` | Return `{ runId, workflowName, suspendedAt, status, currentStepId }` for every stored run, of one workflow when a name is given. `status` is the snapshot's `status`, or `"suspended"` when it has none. |
+| `appendHistory(entry)` | Append a checkpoint to the run's history. Later changes to `entry` must not change what was stored. |
+| `history(runId)` | Return the run's checkpoints, oldest first; empty when none. |
+| `leases` | Optional. What makes `recover()` and cross-process locking work. |
+
+`leases` is a `WorkflowRunLeases`. Every call must be atomic, and lease ends should be measured on one
+clock, the database's when there is one:
+
+| Method | What it must do |
+| --- | --- |
+| `claim(runId, token, leaseMs)` | Give the run to `token` for `leaseMs` and return `true`, or return `false` while another token's lease has not ended. |
+| `renew(runId, token, leaseMs)` | Extend `token`'s lease by `leaseMs` from now; `false` when `token` no longer holds it. |
+| `release(runId, token)` | Give the run up; nothing when `token` does not hold it. |
+| `save(snapshot, token)` / `delete(runId, token)` | The same as the store's, only while `token` holds the run; `false` otherwise. |
+| `expired(runIds)` | Which of `runIds` have a lease that ended without being released. |
+
+### PostgreSQL
+
+`loopzero-storage-postgres` ships `PostgresWorkflowSnapshotStore`, a store with leases on the
+database clock:
+
+```ts
+import { PostgresWorkflowSnapshotStore } from "loopzero-storage-postgres";
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const store = new PostgresWorkflowSnapshotStore({ connectionString: process.env.DATABASE_URL! });
+
+const wf = Workflow.create({ name: "payout", persistence: { backend: "store", store, durability: "step" } })
+  .then(fn("send", (amount: number) => `sent ${amount}`))
+  .commit();
+```
+
+Give it `connectionString` or a `pool` you own, and optionally `schemaName` (default `"loopzero"`,
+created when missing). It creates its tables on first use. A database call that fails rejects with
+`PostgresStorageError`. This store was checked in its type definitions and code only, not against a live
+database.
+
+## Next
+
+- [Suspend and resume](/loopzero/workflows/suspend-and-resume): pauses, payloads and approvals.
+- [Advanced](/loopzero/workflows/advanced): run a workflow one step at a time on your own engine.
+- [Results and streaming](/loopzero/workflows/results-and-streaming): statuses and cancellation.
+
+## Reference
+
+- [`WorkflowPersistenceOptions`](/loopzero/reference/WorkflowPersistenceOptions) · [`WorkflowSnapshot`](/loopzero/reference/WorkflowSnapshot) · [`WorkflowResumeOptions`](/loopzero/reference/WorkflowResumeOptions) · [`WorkflowSnapshotNotFoundError`](/loopzero/reference/WorkflowSnapshotNotFoundError) · [`WorkflowResumeStepNotFoundError`](/loopzero/reference/WorkflowResumeStepNotFoundError)
