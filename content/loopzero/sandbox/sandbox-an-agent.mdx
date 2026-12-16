@@ -1,0 +1,196 @@
+---
+title: Give an agent a sandboxed shell
+description: Run every shell command of an agent through a sandbox backend with createShellTool, end to end, with a scripted model and no API key.
+---
+
+# Give an agent a sandboxed shell
+
+`createShellTool` from `loopzero-sdk-tools` builds a `shell_exec` tool. Pass it a backend as
+`sandbox` and every command the model sends runs through `sandbox.execute`. This example uses a
+`LocalSandbox` in a new temporary folder and a scripted model, so it runs offline, prints the same
+output every time and leaves your project's files alone.
+
+```bash
+npm install loopzero-sdk loopzero-sdk-tools zod
+```
+
+<include cwd lang="ts" meta='title="sandbox-agent-shell.ts"'>examples/sandbox-agent-shell.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/sandbox-agent-shell.txt</include>
+
+## What it shows
+
+- **The tool result is JSON.** A command that ran returns `{ ok: true, stdout, stderr, exit_code }`,
+  whether it succeeded or not. `ok` says that the command ran, and `exit_code` says whether it worked.
+- **A timeout is `{ ok: false, error: "timeout", timeout_ms }`.** The model sets `timeout_ms` per call.
+  Without it the tool uses `defaultTimeoutMs` (30 seconds), and both are capped at 300000 ms.
+- **`exit_code` comes from the backend.** `LocalSandbox` and `DockerSandbox` report `1` for every
+  failure, so `ls missing-folder` shows `1` and not `ls`'s own `2`. The model sees the reason in
+  `stderr`.
+- **`projectRoot` is not used once `sandbox` is set.** The command runs in the backend's `workDir`.
+
+## Swap the backend
+
+Only the line that builds `sandbox` changes. Keep passing the example's `workDir`, the new empty
+folder, so the `writeFile` that follows still lands there and never in your project. On Linux
+with bubblewrap:
+
+```ts
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
+import { createShellTool } from "loopzero-sdk-tools";
+
+declare const workDir: string; // the mkdtemp folder from the example
+
+const sandbox = createSandboxBackend({ mode: "workspace-write", workDir });
+const shell = createShellTool({ projectRoot: workDir, sandbox });
+```
+
+With Docker:
+
+```ts
+import { DockerSandbox } from "loopzero-sdk/sandbox";
+import { createShellTool } from "loopzero-sdk-tools";
+
+declare const workDir: string; // the mkdtemp folder from the example
+
+// workDir is mounted at /workspace, so package.json is written to <workDir>/package.json.
+const sandbox = new DockerSandbox({ image: "node:22-alpine", workDir });
+const shell = createShellTool({ projectRoot: workDir, sandbox });
+```
+
+Point `workDir` at your project only when you mean the agent to change it.
+`createSandboxBackend` falls back to an unconfined `LocalSandbox` when bubblewrap is missing.
+Without `workDir`, a confined `LinuxSandbox` runs commands in `process.cwd()` while `glob` and the
+fallback use `/tmp`, so always pass it.
+[Confine commands on Linux](/loopzero/sandbox/confine-commands#know-whether-you-are-confined) shows
+how to detect that.
+
+## `createShellTool` options
+
+From `loopzero-sdk-tools` 0.5.0.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `projectRoot` | `string` | required | The working directory when no `sandbox` is given. Ignored when one is |
+| `sandbox` | `SandboxBackend` or `(ctx) => SandboxBackend \| Promise<SandboxBackend>` | none | Runs each command through this backend. A function is called on every tool call, with the tool context (`signal`, `context`, `messages`, `threadId`) |
+| `defaultTimeoutMs` | `number` | `30000` | Timeout when the model does not pass `timeout_ms`. Capped at 300000 |
+| `allowCatastrophic` | `boolean` | `false` | `true` removes the check that refuses destructive commands before they run |
+| `name` | `string` | `"shell_exec"` | The tool name the model sees |
+| `description` | `string` | built in | The tool description the model sees |
+
+### Input and results
+
+The model sends this input. The SDK checks it against the tool's schema first: a call with an empty
+`command` or a `timeout_ms` such as `0` or `1.5` never reaches the backend, and the model gets the
+schema's issues, such as `Too small: expected string to have >=1 characters`, as the tool result.
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `command` | `string` | Required, at least one character |
+| `timeout_ms` | `number` | Optional, a positive integer. Values above 300000 are lowered to 300000 |
+
+The tool returns a JSON string in one of these shapes:
+
+| Result | When |
+| --- | --- |
+| `{ ok: true, stdout, stderr, exit_code }` | The command ran, whatever its exit code |
+| `{ ok: false, error: "timeout", timeout_ms }` | The timeout ended the command |
+| `{ ok: false, error: "catastrophic_command", reason }` | The destructive-command check refused it. It never reached the backend |
+| `{ ok: false, error: "exec_failed", message }` | Only without `sandbox`: `/bin/sh` could not start, for example `spawn /bin/sh ENOENT` when `projectRoot` does not exist |
+
+The destructive-command check is a pattern match on the command line. The SDK also refuses some
+commands on its own before any tool runs: `rm -rf /` comes back to the model as
+`refused by the critical-path floor: ...`.
+
+With `sandbox`, an error the backend throws, such as `SandboxNotAvailableError`, is not turned into
+JSON. It fails the tool call, and the model sees the error message.
+
+Without `sandbox`, the tool runs the command on the host with `/bin/sh -c` in `projectRoot`, cuts
+stdout and stderr at 5 MB each with no marker, and passes the host environment through unchanged.
+With `DEMO_API_KEY=dummy` in the host environment, `echo $DEMO_API_KEY` prints `dummy` there and an
+empty line through a `LocalSandbox`.
+
+## Let the model recover a remote sandbox
+
+A remote sandbox can stop while the agent works. `createRestartSandboxTool({ sandbox })` from
+`loopzero-sdk-tools` gives the model a `restart_sandbox` tool that takes no input. Backends from
+`E2BSandbox.connect` and `HostedSandbox.connect` have both `restart` and `reset`, and the tool uses
+them in this order:
+
+1. With `restart`, it calls it. Success returns `replaced: false`: the same sandbox, with its files.
+2. When `restart` throws `SandboxNotAvailableError` and there is a `reset`, it calls `reset` and
+   returns `replaced: true`, so the model knows its files are gone. The tool checks the error's
+   `code`, not its class: any `Error` whose `code` is `"sandbox_not_available"` counts. Any other
+   error from `restart`, or this one without a `reset`, fails the tool call.
+3. With only `reset`, it calls `reset` directly and returns `replaced: true`.
+4. With neither, it returns `{ ok: false, error: "restart_unsupported" }`.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `sandbox` | `Pick<SandboxBackend, "restart" \| "reset">` | required | The backend object. Both members are optional. A per-request function is not accepted here |
+| `name` | `string` | `"restart_sandbox"` | The tool name the model sees |
+| `description` | `string` | built in | The tool description the model sees |
+
+A successful result is `{ ok: true, outcome, sandboxId, replaced }`, where `outcome` is
+`"connected"` after a restart or `"created"` after a reset, and `sandboxId` is the id now in use.
+
+```ts
+import { E2BSandbox, type E2BSandboxClass } from "loopzero-sdk/sandbox";
+import { createRestartSandboxTool, createShellTool } from "loopzero-sdk-tools";
+
+declare const Sandbox: E2BSandboxClass; // in your app: import { Sandbox } from "e2b";
+
+const sandbox = await E2BSandbox.connect({ e2b: Sandbox, apiKey: process.env.E2B_API_KEY! });
+const tools = [
+  createShellTool({ projectRoot: "/home/user", sandbox }),
+  createRestartSandboxTool({ sandbox }),
+];
+```
+
+The E2B path is checked against the code and has not been run against a live E2B account.
+
+### Local agents only
+
+These tools run in your process, so the agent must too. A local agent can drive any backend,
+including a remote E2B or `HostedSandbox` one. An agent created with the `cloud` option rejects
+inline tools: `Agent.create` throws `ConfigurationError` with code `cloud_custom_tools_rejected` and
+the message
+`Custom inline tools are local-only in SDK v1.0 — cloud agents cannot serialize handler functions`.
+
+## The built-in `shell` tool is not sandboxed
+
+`builtinTools: ["shell"]` on `Agent.create` adds the SDK's own `shell` tool. It runs on the host in
+`local.cwd`, with secret-like environment variables dropped and a 30 second timeout.
+`local.sandboxOptions: { enabled: true }` only adds a pattern check. A command that matches
+`/sudo\s/` or `/(^|\s)(rm|mv|cp)\s+[^|;]*\s+\/(etc|var|root)\b/` comes back as
+`Sandbox refused command: <command>` with exit code 126. The second pattern needs at least two
+runs of whitespace between `rm` and the path: `rm -f /etc/hosts` and `rm  /etc/hosts` (two spaces)
+are refused, `rm /etc/hosts` runs. `sudo` followed by a tab is refused too. Every other command
+runs, including `cat /etc/passwd`. For
+isolation, leave `builtinTools` unset and give the agent `createShellTool` with a backend:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
+import { createShellTool } from "loopzero-sdk-tools";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [
+    createShellTool({
+      projectRoot: process.cwd(),
+      sandbox: createSandboxBackend({ mode: "workspace-write", workDir: process.cwd() }),
+    }),
+  ],
+});
+```
+
+## Next
+
+- [Run commands](/loopzero/sandbox/run-commands): what `execute` returns and where it surprises.
+- [Confine commands on Linux](/loopzero/sandbox/confine-commands): modes, network and hidden paths.
+- [Docker and cloud sandboxes](/loopzero/sandbox/containers-and-cloud): `DockerSandbox`, `E2BSandbox`
+  and `HostedSandbox`.
+- [Built-in tools](/loopzero/tools/built-in-tools): the other tools of `loopzero-sdk-tools`.

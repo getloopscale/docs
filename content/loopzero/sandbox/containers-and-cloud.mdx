@@ -1,0 +1,273 @@
+---
+title: Docker and cloud sandboxes
+description: DockerSandbox for a throwaway container per command, E2BSandbox for E2B cloud sandboxes, HostedSandbox for any provider, and reconnecting to, restarting and replacing a remote sandbox.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Docker and cloud sandboxes
+
+These backends run commands away from your process: in a container or on a provider's machines.
+They work on any host that can reach Docker or the provider, including macOS and Windows.
+
+## `DockerSandbox`
+
+Each `execute` starts a new container, runs the command and removes the container, unless
+`keepLast` keeps it. Only the workspace folder is shared between commands.
+
+```ts
+import { DockerSandbox } from "loopzero-sdk/sandbox";
+
+const sandbox = new DockerSandbox({ image: "node:22-alpine", workDir: process.cwd() });
+
+await sandbox.writeFile("hello.js", "console.log(1 + 1)");
+const result = await sandbox.execute("node hello.js"); // runs in /workspace inside the container
+```
+
+Every container is started with these flags:
+
+| Flag | Effect |
+| --- | --- |
+| `--rm` | Docker removes the container when it exits. Left out with `keepLast`, which keeps the latest one |
+| `--read-only` and `--tmpfs /tmp` | The image cannot be written. `/tmp` is a fresh in-memory folder for each command |
+| `-v <workDir>:/workspace` and `-w /workspace` | The workspace is the only shared, writable folder, and the working directory |
+| `--network none` | No network, unless `network: true` (then `bridge`) |
+| `--cap-drop ALL` and `--security-opt no-new-privileges` | No Linux capabilities, no way to gain them |
+| `--pids-limit 512` | At most 512 processes |
+| `--user <uid>:<gid>` | Your host user, so files in the workspace stay yours. Only when you pass `user`, or when Node has `process.getuid` and `process.getgid`, which it lacks on Windows. Without it the container runs as the image's user |
+| `-e HOME=/tmp` | The only environment variable passed. Host variables never reach the container |
+
+### Options
+
+`DockerSandboxConfig` adds these fields to [`SandboxConfig`](/loopzero/sandbox/run-commands#configure-a-backend):
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `image` | `string` | `"alpine:3"` | The image to run. It must contain `sh` |
+| `workDir` | `string` | a new folder under the OS temp folder | The host folder mounted at `/workspace`. The temp folder is not removed for you |
+| `network` | `boolean` | `false` | `true` allows outbound network |
+| `readOnlyWorkspace` | `boolean` | `false` | Mounts the workspace read-only. `uploadFile` then fails |
+| `user` | `string` | your `uid:gid`, none on Windows | The user the container runs as |
+| `labels` | `Record<string, string>` | none | Labels added to every container. Keys are lowercase: `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`. Values must not contain a line break |
+| `keepLast` | `{ key: string }` | none | Keeps the latest exited container of this key, for inspection, and removes earlier ones |
+| `dockerBin` | `string` | `"docker"` | The Docker command |
+| `runner` | `DockerRunner` | runs `dockerBin` | Replaces the Docker process, for tests |
+
+### Paths, timeouts and failures
+
+- Paths are paths inside the container. `writeFile("a.txt")` writes `/workspace/a.txt`, and
+  `uploadFile` refuses any path outside `/workspace` with `SandboxSecurityError`:
+  `uploadFile path escapes the workspace: <path>`.
+- `exitCode` is `0`, `1` for any failure, or `124` on timeout. On timeout the container is removed
+  with `docker rm -f`.
+- A missing `docker` command makes `execute` and `uploadFile` throw `SandboxNotAvailableError`:
+  `docker could not be started: spawn docker ENOENT`. A Docker daemon that is not running comes back
+  as `exitCode: 1` with Docker's message on `stderr`.
+- `docker run` pulls a missing image inside the command's timeout. Pull the image before the first
+  command, or the first command may time out.
+- `uploadFile` throws `Error` with `uploadFile failed: <stderr>`, or `uploadFile failed: docker error`
+  when Docker printed nothing, when the write in the container fails.
+- An invalid label or `keepLast` throws `ConfigurationError` with code `invalid_docker_label` from the
+  constructor:
+
+| Cause | Message |
+| --- | --- |
+| A key such as `App` | `Invalid Docker label key "App": must match /^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/` |
+| A value with a line break | `Invalid Docker label value for key "app": must be a string without newlines` |
+| An empty `keepLast.key`, or one with a line break | `keepLast.key must be a non-empty string without newlines` |
+| The label `loopzero.sandbox.keep` together with `keepLast` | `Label "loopzero.sandbox.keep" is reserved for keepLast` |
+
+Without `keepLast`, the label `loopzero.sandbox.keep` is accepted and then dropped: it never
+reaches `docker run`.
+
+### Interactive terminals
+
+`openTerminal(command, { cols, rows, cwd? })` runs a command under a pseudo-terminal, for programs
+that need one, such as a REPL or an editor. It is optional on `SandboxBackend`, so check for it:
+
+```ts
+import { DockerSandbox } from "loopzero-sdk/sandbox";
+
+const sandbox = new DockerSandbox({ image: "node:22-alpine", workDir: process.cwd() });
+if (!sandbox.openTerminal) throw new Error("This backend has no terminal");
+
+const terminal = await sandbox.openTerminal("sh", { cols: 80, rows: 24 });
+const unsubscribe = terminal.onData((bytes) => process.stdout.write(bytes));
+await terminal.write("ls\n");
+await terminal.resize(120, 40);
+await terminal.write("exit\n");
+const { exitCode } = await terminal.wait();
+unsubscribe();
+```
+
+| Member | What it does |
+| --- | --- |
+| `write(data)` | Sends keystrokes, as a `string` or a `Uint8Array` |
+| `resize(cols, rows)` | Changes the size the program sees |
+| `onData(listener)` | Receives output as `Uint8Array`. stdout and stderr are merged. Output that arrived before the first listener is held and given to it. Returns a function that unsubscribes |
+| `wait()` | Resolves with `{ exitCode }` when the command ends |
+| `kill()` | Ends the command. `wait()` then resolves |
+
+On `DockerSandbox`, `openTerminal` starts its own container with the same flags as `execute`,
+always with `--rm` and never kept by `keepLast`, and removes it when the terminal ends. `cwd`
+defaults to `/workspace`. The terminal itself talks to the Docker Engine API, not to the `docker`
+command, so `dockerBin` and `runner` only create and remove the container. The API address comes from
+`DOCKER_HOST`:
+
+| `DOCKER_HOST` | Endpoint |
+| --- | --- |
+| Unset | `/var/run/docker.sock` |
+| `unix://<path>` | That socket |
+| `tcp://<host>:<port>` or `http://<host>:<port>` | That address, port `2375` when none is given |
+| Anything else, such as `ssh://...` | Throws `Error`: `unsupported DOCKER_HOST for a terminal: <value>`. TLS is not supported |
+
+So `docker` commands can work while `openTerminal` fails, for example with an `ssh://` Docker
+context. A container that cannot start throws `SandboxNotAvailableError` with
+`docker could not be started: <reason>`. When the container is already gone, `wait()` reports
+`137`.
+
+### Clean up kept containers
+
+`keepLast` and a crashed process can leave containers behind. Find them by label:
+
+```ts
+import { listSandboxContainers, removeSandboxContainers } from "loopzero-sdk/sandbox";
+
+const left = await listSandboxContainers({ app: "my-agent" });
+const { removed, skippedRunning } = await removeSandboxContainers({ app: "my-agent" });
+```
+
+A container matches when it carries every label you pass, with the same value. At least one label
+is required, because an empty set would match every container on the host: `{}` throws
+`ConfigurationError` with code `invalid_docker_label` and
+`At least one label is required to select sandbox containers`.
+
+| Function | Options | Returns |
+| --- | --- | --- |
+| `listSandboxContainers(labels, options?)` | `runner` | `SandboxContainer[]`, running or not |
+| `removeSandboxContainers(labels, options?)` | `runner`, `includeRunning` (default `false`) | `{ removed, skippedRunning }`, both `SandboxContainer[]` |
+
+Each `SandboxContainer` has `id`, `name`, `state` (such as `"running"` or `"exited"`), `image` and
+`labels`, as `docker ps -a` reports them. Running containers are skipped and returned in
+`skippedRunning` unless you pass `includeRunning: true`. A `docker` command that fails or runs past
+30 seconds throws `SandboxDockerError` (code `sandbox_docker_error`) with `subcommand`, `exitCode`
+and `stderr`.
+
+The Docker paths on this page were checked against the code and the `docker run` arguments it builds,
+with a fake runner. They were not run against a Docker daemon for these docs.
+
+## `E2BSandbox`
+
+`E2BSandbox` runs commands in an [E2B](https://e2b.dev) cloud sandbox. Install the `e2b` package and
+pass its `Sandbox` class; `loopzero-sdk` does not depend on it.
+
+```ts
+import { E2BSandbox, type E2BSandboxClass } from "loopzero-sdk/sandbox";
+
+declare const Sandbox: E2BSandboxClass; // in your app: import { Sandbox } from "e2b";
+
+const sandbox = await E2BSandbox.connect({
+  e2b: Sandbox,
+  apiKey: process.env.E2B_API_KEY!,
+  template: "base",
+});
+console.log(sandbox.sandboxId); // keep it to come back to the same sandbox later
+
+const result = await sandbox.execute("python3 -c 'print(2 + 2)'");
+```
+
+`E2BSandbox.connect` options, besides the [`SandboxConfig`](/loopzero/sandbox/run-commands#configure-a-backend) fields:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `e2b` | `E2BSandboxClass` | required | The `Sandbox` class of the `e2b` package |
+| `apiKey` | `string` | required | Your E2B API key |
+| `sandboxId` | `string` | none | Reattach to this sandbox instead of creating one |
+| `reattach` | `"best-effort" \| "required"` | `"best-effort"` | When `sandboxId` is gone: create a new sandbox, or throw `SandboxReattachError` |
+| `template` | `string` | E2B's default | The template new sandboxes start from |
+| `envs` | `Record<string, string>` | none | Environment variables for every command |
+| `networkPolicy` | `SandboxNetworkPolicy` | none | The egress policy you created the sandbox with, echoed as `networkPolicy` |
+
+What to expect:
+
+- `workDir` defaults to `/home/user`.
+- `exitCode` is the command's own code. An E2B timeout becomes `exitCode: 124` with `timedOut: true`.
+- A sandbox that stopped or cannot be reached makes `execute` throw `SandboxNotAvailableError`:
+  `e2b sandbox is not available: <reason>`.
+- Other errors from the `e2b` package, such as a failed request, are thrown as they are.
+- Every command gets `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt`, unless `envs` sets
+  `NODE_EXTRA_CA_CERTS` itself: your value wins.
+- `dispose()` asks E2B to kill the sandbox and ignores any error from that call, so a resolved
+  `dispose()` does not prove the sandbox stopped. To come back to it later, keep `sandboxId` and do
+  not call `dispose()`.
+- `openTerminal` is defined when the `e2b` handle has a `pty`. It types `exec sh -c '<command>'`
+  into E2B's login shell, so that line shows up in the output first. The SDK passes `timeoutMs: 0`
+  to E2B's `pty.create` and sets no timer of its own: end it with `kill()` or by ending the command.
+
+You can also wrap a sandbox you created yourself: `new E2BSandbox({ sandbox })`. That backend has no
+`start`, `restart` or `reset`.
+
+E2B needs an account. This section was checked against the code and has not been run against E2B.
+
+## `HostedSandbox`: any provider
+
+`HostedSandbox` holds what every remote provider has in common: creating a sandbox, reattaching to it
+by id, restarting it and replacing it. You write a driver of a few calls over the provider's SDK. This
+example uses `createFakeSandboxHost` from `loopzero-sdk/testing` as the provider, so it runs offline:
+
+<RunInSandbox example="sandbox-hosted-driver" title="A HostedSandbox driver" description="create, reattach, restart and reset a sandbox" />
+
+<include cwd lang="ts" meta='title="sandbox-hosted-driver.ts"'>examples/sandbox-hosted-driver.ts</include>
+
+<include cwd lang="text">components/example-outputs/sandbox-hosted-driver.txt</include>
+
+### The driver
+
+`HostedSandboxDriver<Instance>`, where `Instance` is the provider's own sandbox object:
+
+| Member | What it must do |
+| --- | --- |
+| `provider` | A name for error messages |
+| `create()` | Create a sandbox and return it |
+| `find(sandboxId)` | Return the running sandbox with that id, or throw an error that `isGone` recognises |
+| `idOf(instance)` | Return the sandbox's id |
+| `run(instance, command, { cwd, env, timeoutMs })` | Run the command and return `{ stdout, stderr, exitCode, timedOut? }`, whatever the exit code |
+| `write(instance, path, content)` | Write bytes at an absolute path, creating folders |
+| `destroy(instance)` | End the sandbox |
+| `isGone(error)` | `true` when an error means the sandbox no longer exists |
+
+`isGone` is what turns a provider error into the right outcome, so make it match every "not found"
+error the provider throws, including those from `destroy`.
+
+When `run` does not set `timedOut`, `HostedSandbox` counts an exit code above 128 at or after the
+timeout as a timeout, and reports `124`.
+
+### Options and lifecycle
+
+`HostedSandbox.connect(driver, options)` takes `sandboxId`, `reattach`, `envs` and `networkPolicy`,
+as `E2BSandbox.connect` does, plus the `SandboxConfig` fields. `workDir` defaults to `/tmp`, and a
+relative `uploadFile` path resolves against it.
+
+| Member | What it does |
+| --- | --- |
+| `start()` | How the backend got its sandbox: `{ outcome: "created" \| "connected", sandboxId }` |
+| `restart()` | Finds the same sandbox again, with its files. Throws `SandboxNotAvailableError` when it is gone |
+| `reset()` | Destroys the sandbox, if it still exists, and creates an empty one. Returns `outcome: "created"` |
+| `sandboxId` | The id of the sandbox in use. It changes after `reset()` |
+| `instance` | The provider's object, for calls this interface does not cover |
+| `dispose()` | Destroys the sandbox |
+
+A sandbox that disappears while you use it makes `execute` and `uploadFile` throw
+`SandboxNotAvailableError`: `<provider> sandbox is not available: <id> is gone`. Other provider errors
+are thrown as they are. Give an agent [`restart_sandbox`](/loopzero/sandbox/sandbox-an-agent#let-the-model-recover-a-remote-sandbox)
+so the model can recover on its own.
+
+To check a driver against the same rules the SDK's backends follow, run the
+[conformance cases](/loopzero/sandbox/advanced#test-a-hosted-backend).
+
+## Next
+
+- [Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent): pass any of these backends to
+  `createShellTool`.
+- [Run commands](/loopzero/sandbox/run-commands): the result and the file helpers they share.
+- [Advanced](/loopzero/sandbox/advanced): write a backend from scratch and test it.

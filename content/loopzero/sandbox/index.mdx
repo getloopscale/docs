@@ -1,53 +1,101 @@
 ---
 title: Overview
-description: Run agent-generated commands and code through a pluggable execution backend — local for dev, Docker/E2B for untrusted code, with a secret-scrubbed environment.
+description: What a sandbox backend is, which backend to pick, how an agent's shell commands reach one, and what each backend does and does not isolate.
 ---
 
 # Sandbox
 
-`loopzero-sdk/sandbox` runs commands through a swappable backend. `LocalSandbox` shells out to the
-host; the same `SandboxBackend` interface backs Docker / E2B for untrusted code.
+A sandbox backend runs a shell command somewhere and gives you back its output. Somewhere can be
+your own machine, a confined process on Linux, a throwaway Docker container or a sandbox on a
+provider's machines. Your code, and an agent's tools, call the same method on every one of them:
 
 ```ts
 import { LocalSandbox } from "loopzero-sdk/sandbox";
 
-const sandbox = new LocalSandbox({ workDir: process.cwd() }); // workDir defaults to /tmp
+const sandbox = new LocalSandbox({ workDir: process.cwd() });
 const result = await sandbox.execute("npm test");
-// { stdout, stderr, exitCode, timedOut }
+// { stdout: "...", stderr: "...", exitCode: 0, timedOut: false }
 ```
 
-## The backend
+Everything on these pages comes from `loopzero-sdk/sandbox`, except the agent tools, which come
+from `loopzero-sdk-tools`.
 
-`SandboxBackend` has just two abstract methods — **`execute(command, { timeoutMs? })`** and
-`uploadFile`. It derives `writeFile` from `uploadFile`, and `readFile`, `glob`, `grep`, and `listDir`
-from `execute` by running `cat`, `find`, `grep` and `ls`. Implement the two over a POSIX shell and you have a new backend that
-composes like `LocalSandbox`; a backend whose `execute` is not a POSIX shell must also override those helpers.
+Use a sandbox when an agent has to run commands you did not write: tests, builds, package managers,
+code the model generated. When the agent only needs to read and write files, the
+[filesystem](/loopzero/filesystem) tools are a better fit: they check every path, and a shell
+does not.
 
-<Callout type="warn">
-`LocalSandbox` is **not** an isolation boundary — it runs on the same user and host. Its safety
-affordance is a secret-scrubbed child environment, not containment. For untrusted or model-generated
-code, use a Docker / E2B backend (same interface).
-</Callout>
+## Pick a backend
 
-## Secret-scrubbed by default
+Every backend extends the abstract class `SandboxBackend`, so you can swap one for another without
+touching the code that calls it.
 
-The child process environment defaults to **`inherit-scrubbed`**: secret-like vars (such as `*KEY*`,
-`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*_AUTH*`) are dropped before the command runs, so a stray
-`echo $OPENAI_API_KEY` can't leak your key. Opt into `"all"` or the minimal `"core"` allowlist
-explicitly.
+| Backend | Where the command runs | What it isolates | Needs |
+| --- | --- | --- | --- |
+| `LocalSandbox` | On the host, with `/bin/sh -c` | Nothing. Secret-like environment variables are dropped | A POSIX host |
+| `createSandboxBackend({ mode })` | On the host, under bubblewrap (`LinuxSandbox`) | A read-only filesystem except the workspace and `/tmp`, no network by default, a cleared environment | Linux with `bwrap` and user namespaces. Without them it returns a `LocalSandbox` and warns once |
+| `DockerSandbox` | In a new container per command | A read-only root, the workspace as the only writable mount, no network by default, no capabilities | A Docker daemon |
+| `E2BSandbox` | In an E2B cloud sandbox | Whatever the E2B sandbox isolates | The `e2b` package and an E2B API key |
+| `HostedSandbox` | In any provider's sandbox, through a driver you write | Whatever the provider isolates | A driver of seven functions |
 
-## Provision a repo — `provisionRepo`
+`LocalSandbox` is what `provisionRepo` uses when you pass no backend, and it is not an isolation
+boundary. A command it runs can read every file your user can read, reach the network and leave
+processes behind. Use it for commands you trust. For model-generated commands, use one of the
+others. `createShellTool` without a `sandbox` uses no backend at all: it runs `/bin/sh -c` on the
+host and passes the host environment through unchanged, secrets included.
+[Confine commands on Linux](/loopzero/sandbox/confine-commands) and
+[Docker and cloud sandboxes](/loopzero/sandbox/containers-and-cloud) cover them.
 
-For code-eval workflows, `provisionRepo({ repoUrl, ref, instanceId })` clones a repository into
-`<workDir>/<instanceId>` and checks out the ref, returning `{ repoDir }`. Pass that `repoDir` to
-[`Scorers.verifyGate`](/loopzero/evals/advanced) together with its required `failToPass`, `passToPass`
-and `command` options.
+## How an agent's commands reach a backend
+
+An agent does not take a backend directly. A tool takes it, and the agent calls the tool. There
+are two shell tools, and only one of them uses a backend:
+
+| | `createShellTool({ projectRoot, sandbox })` | `builtinTools: ["shell"]` |
+| --- | --- | --- |
+| Package | `loopzero-sdk-tools` | `loopzero-sdk` |
+| Tool name | `shell_exec` | `shell` |
+| Runs the command | Through `sandbox.execute`, so in any backend | On the host, with `sh -c` |
+| Isolation | The backend's | None |
+| What `local.sandboxOptions.enabled: true` does | Nothing | Refuses a command that matches `/sudo\s/`, or `rm`, `mv` or `cp` with two runs of whitespace before a path under `/etc`, `/var` or `/root`: `rm -f /etc/x` and `rm  /etc/x` (two spaces) are refused, `rm /etc/x` runs. Every other command runs on the host |
+
+To isolate an agent's commands, use `createShellTool` with a backend.
+[Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent) walks through it.
+
+## What happens when a command runs
+
+1. Your code or a tool calls `execute(command, { timeoutMs })`.
+2. The backend runs the command in its working directory (`workDir`). `LocalSandbox`,
+   `LinuxSandbox` and `DockerSandbox` start `sh -c <command>` on the host, inside bubblewrap or in a
+   container. `E2BSandbox` and `HostedSandbox` hand the command line to the provider as it is, and
+   the provider decides which shell runs it.
+3. The backend builds the command's environment. `LocalSandbox` and `LinuxSandbox` pass the host
+   environment through a policy, `DockerSandbox` passes only `HOME=/tmp`, and the remote backends pass
+   the `envs` you gave them.
+4. When the command exits, or the timeout ends it, `execute` resolves with
+   `{ stdout, stderr, exitCode, timedOut }`. A command that fails does not make `execute` throw. A
+   backend that cannot run throws `SandboxNotAvailableError`. The remote backends also pass on, as
+   they are, provider errors they do not recognise, and `LocalSandbox` rejects with Node's own
+   `TypeError` or `RangeError` for a command containing a NUL byte or a negative `timeoutMs`.
+5. You, or the tool, read the result. `exitCode` is `0` for success and `124` for a timeout. Other
+   failures are `1` on the local and Docker backends and the code the provider reports on the
+   remote ones.
 
 ## Next
 
-- [Run a command](/loopzero/sandbox/run-a-command) — a runnable `execute` example (deterministic).
-- [Advanced](/loopzero/sandbox/advanced) — the env policy, file helpers, repo provisioning, and custom backends.
+- [Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent): `createShellTool` with a
+  backend, end to end, offline.
+- [Run commands](/loopzero/sandbox/run-commands): `execute`, the result, timeouts, output limits,
+  streaming, the environment policy and the file helpers.
+- [Confine commands on Linux](/loopzero/sandbox/confine-commands): `createSandboxBackend`, the three
+  modes, network allowlists and hidden paths.
+- [Docker and cloud sandboxes](/loopzero/sandbox/containers-and-cloud): `DockerSandbox`,
+  `E2BSandbox`, `HostedSandbox` and reconnecting to a sandbox.
+- [Provision a repository](/loopzero/sandbox/provision-a-repo): clone a repository at a ref for a
+  code evaluation.
+- [Advanced](/loopzero/sandbox/advanced): write your own backend, pick one per request, the
+  building blocks and every error.
 
 ## Reference
 
-- [`LocalSandbox`](/loopzero/reference/LocalSandbox) · [`SandboxBackend`](/loopzero/reference/SandboxBackend) · [`ExecuteResult`](/loopzero/reference/ExecuteResult) · [`provisionRepo`](/loopzero/reference/provisionRepo)
+- [`LocalSandbox`](/loopzero/reference/LocalSandbox) · [`SandboxBackend`](/loopzero/reference/SandboxBackend) · [`SandboxConfig`](/loopzero/reference/SandboxConfig) · [`ExecuteResult`](/loopzero/reference/ExecuteResult)
