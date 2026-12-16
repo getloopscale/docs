@@ -3,7 +3,7 @@ title: Tasks
 description: Observable async work — Task.submit / list / get / cancel / subscribe.
 ---
 
-The `Task` namespace gives every piece of asynchronous work in the SDK a stable id, a 5-state lifecycle, an event stream, and a way to cancel it. You do not write your own job queue. It is the second gap closed against Hermes Agent's kanban registry, the first being [`ACP`](/loopzero/concepts/acp-server).
+The `Task` namespace gives every piece of asynchronous work in the SDK a stable id, a 5-state lifecycle, an event stream, and a way to cancel it. You do not write your own job queue.
 
 ADRs: **D361-D374**. Edge cases absorbed: **EC-1..EC-16**.
 
@@ -13,10 +13,10 @@ ADRs: **D361-D374**. Edge cases absorbed: **EC-1..EC-16**.
 queued ─▶ running ─▶ finished
                   ├─▶ error
                   └─▶ cancelled
-queued ──────────────▶ cancelled  (direct, no run)
+queued ──────────────▶ cancelled
 ```
 
-Closed enum (D362). Transitions are acyclic — once a task is `finished` it stays `finished` until evicted.
+Closed enum (D362). Once a task is `finished` it stays `finished` until evicted. A task cancelled while queued still runs today; see [Cancelling](#cancelling).
 
 ## Submitting work
 
@@ -38,7 +38,7 @@ console.log(handle.id); // queued task id
 - **`work`** — `(ctx) => Promise<T> | T`. `ctx.signal` is the AbortSignal honored on cancel; `ctx.emit(payload)` produces a `progress` event observable via `subscribe`.
 - **`options`** — `{ id?: string; meta?: Record<string, unknown>; signal?: AbortSignal }`.
 
-Returns a `TaskHandle` in `state: "queued"` immediately. Transitions happen in the background.
+Resolves to a `TaskHandle` in `state: "queued"`, once a concurrency slot is free (`maxConcurrent`, default 8). Transitions happen in the background.
 
 ## Querying
 
@@ -51,25 +51,25 @@ const running = await Task.list({ state: "running" });
 const cronFires = await Task.list({ kind: "cron", limit: 50 });
 ```
 
-`Task.list(filter?)` returns up to `filter.limit ?? 100` handles. `JsonFileTaskStore` hard-caps loaded entries at 256 — page deeper by walking `submittedBefore`.
+`Task.list(filter?)` returns up to `filter.limit ?? 100` handles. `JsonFileTaskStore` returns the newest first; page deeper by passing the oldest `submittedAt` of a page as `submittedBefore`. Today that skips the tasks that share that exact millisecond, because `submittedBefore` excludes them.
 
 ## Subscribing to progress
 
 ```ts
-for await (const event of Task.subscribe(handle.id)) {
+events: for await (const event of Task.subscribe(handle.id)) {
   switch (event.type) {
     case "submitted":  console.log("queued", event.taskId);  break;
     case "started":    console.log("running");               break;
     case "progress":   console.log("progress", event.payload); break;
-    case "finished":   console.log("done", event.result);    return;
-    case "errored":    console.error("err", event.error);    return;
-    case "cancelled":  console.log("cancelled");             return;
+    case "finished":   console.log("done", event.result);    break events;
+    case "errored":    console.error("err", event.error);    break events;
+    case "cancelled":  console.log("cancelled");             break events;
   }
 }
 ```
 
-- **Late attach** is safe: the ring buffer (cap 64, D372) replays buffered events before tailing live. If the buffer was full at attach, the first replayed event carries a `truncated: true` flag.
-- **Cleanup is automatic**: terminal events close the iterator; `break` inside the `for await` cleans up the subscriber (EC-10).
+- **Late attach** is safe in the process that submitted the task: the ring buffer (cap 64, D372) replays buffered events before tailing live. When older events were dropped, the replay starts at the oldest kept event; today no event carries the `truncated: true` flag.
+- **Cleanup**: `break` inside the `for await` cleans up the subscriber (EC-10). A replayed terminal event closes the iterator, but today a terminal event that arrives live does not, so leave the loop on it as above.
 
 ## Cancelling
 
@@ -80,7 +80,7 @@ const { cancelled, alreadyTerminal } = await Task.cancel("abc-123");
 `Task.cancel` is **idempotent** (D365):
 - Unknown id → `{ cancelled: false, alreadyTerminal: false }`. No throw.
 - Terminal task → `{ cancelled: false, alreadyTerminal: true }`.
-- Queued task → state transitions to `cancelled` immediately. AbortController not invoked.
+- Queued task → state transitions to `cancelled` immediately. AbortController not invoked. Today the work still runs once a slot frees, and the task ends `finished` or `error`.
 - Running task → `ctx.signal` is aborted; the work function unwinds naturally.
 
 ## Persistence
@@ -91,14 +91,14 @@ import { Task } from "loopzero-sdk";
 Task.configure({
   store: { backend: "json", dir: "/var/lib/myapp/tasks" },
   maxConcurrent: 16,
-  retentionMs: 24 * 60 * 60 * 1000, // 7 days
+  retentionMs: 7 * 24 * 60 * 60 * 1000, // 7 days
 });
 ```
 
 - **`memory`** (default) — transient, lost on process exit. Retention 1 hour.
-- **`json`** (opt-in) — one file per task. Survives restart. Retention 7 days. **Single-process** (EC-15) — concurrent writers from multiple Node processes may corrupt the store. v0.2 will add a SQLite backend behind the same interface.
+- **`json`** (opt-in): one file per task. Handles survive restart, but events do not: in a new process `Task.subscribe` throws `TaskNotFoundError` for an earlier task. Retention also defaults to 1 hour; set `retentionMs` to keep tasks longer. **Single-process** (EC-15): concurrent writers from multiple Node processes may corrupt the store.
 
-> Configure once, before the first `submit`. Subsequent `configure()` calls are no-ops with a one-line stderr warning (EC-13).
+> Configure once, before the first `submit`. Calls after the first `submit` are ignored, and today they print no warning (EC-13). A call before it replaces the whole configuration, including what an earlier call set.
 
 ## ID grammar
 
@@ -115,7 +115,7 @@ loopzero-sdk tasks inspect <id>
 loopzero-sdk tasks cancel <id>
 ```
 
-The CLI reads the `JsonFileTaskStore` at `$LOOPZERO_HOME/tasks/` (fallback: `<cwd>/.loopzero/tasks/`). Cross-process cancel sets `cancelRequested: true` on the handle — the owning process honors it at the next checkpoint (EC-7, best-effort).
+The CLI reads the `JsonFileTaskStore` at `$LOOPZERO_HOME/tasks/` (fallback: `<cwd>/.loopzero/tasks/`). Cross-process cancel of a running task sets `cancelRequested: true` on the handle, and the owning process honors it at the next checkpoint (EC-7, best-effort).
 
 ## Wrapping existing work
 
@@ -131,7 +131,7 @@ const handle = await Task.submit("run", async (ctx) => {
 });
 ```
 
-Fan-out batch with parent / children:
+Fan-out batch with parent / children. The parent finishes once its children are queued; it does not wait for their results or errors:
 
 ```ts
 const parent = await Task.submit("batch", async (ctx) => {
@@ -140,14 +140,14 @@ const parent = await Task.submit("batch", async (ctx) => {
       Task.submit("run", async (childCtx) => {
         childCtx.emit({ input });
         return await processOne(input, childCtx.signal);
-      }, { meta: { parentId: ctx.signal ? "auto" : undefined } }),
+      }, { meta: { parentId: "batch-1" } }),
     ),
   );
-});
+}, { id: "batch-1" });
 ```
 
 To track a single call, pass `task: true` to `agent.send`, `Agent.batch` or `workflow.run`. The
-SDK creates the task and closes it when the call ends:
+SDK creates the task and ends it with a summary of the call: `{ status, result }` for `agent.send`, `{ total, succeeded, failed }` for `Agent.batch` and `{ status, runId, output }` for `workflow.run`. Today `workflow.run` submits its task only after the workflow has finished and can return while that task is still `queued`, so that task cannot be watched or cancelled while the workflow runs:
 
 ```ts
 const run = await agent.send("Summarize the report", { task: true });
@@ -164,7 +164,7 @@ When OTel is absent, spans are no-ops (D34 safe-noop). No extra peer deps requir
 
 ## Cloud rejection
 
-`Task` is local-only in v1. CloudAgent surfaces wrapping with `{ task: true }` throw `UnsupportedTaskOperationError` (D370). Cloud support waits for LoopScaleCloud GA.
+`Task` is local-only. CloudAgent surfaces wrapping with `{ task: true }` throw `UnsupportedTaskOperationError` (D370).
 
 ## See also
 
