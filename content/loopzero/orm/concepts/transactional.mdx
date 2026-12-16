@@ -10,21 +10,36 @@ Drizzle transaction. Nested repository calls join the active transaction transpa
 through `AsyncLocalStorage` — you don't thread a `tx` handle around.
 
 ```ts
-import { Injectable } from "loopzero-di";
-import { InjectRepository, Repository, Transactional } from "loopzero-orm";
+import { Inject, Injectable, PostConstruct } from "loopzero-di";
+import {
+  InjectRepository,
+  ORM_DATA_SOURCE_TOKEN,
+  Repository,
+  Transactional,
+  bindDataSourceToInstance,
+  type DataSource,
+} from "loopzero-orm";
 
 @Injectable()
 class BillingService {
   constructor(
-    @InjectRepository(accounts) private readonly accounts: Repository<typeof accounts>,
-    @InjectRepository(ledger) private readonly ledger: Repository<typeof ledger>,
+    @Inject(ORM_DATA_SOURCE_TOKEN) private readonly ds: DataSource,
+    @InjectRepository(accounts) private readonly accountRepo: Repository<typeof accounts>,
+    @InjectRepository(ledger) private readonly ledgerRepo: Repository<typeof ledger>,
   ) {}
+
+  @PostConstruct
+  bindTransactions() {
+    bindDataSourceToInstance(this, this.ds);
+  }
 
   @Transactional()
   async transfer(from: string, to: string, amount: number) {
-    await this.accounts.update(from, { balance: /* ... */ });
-    await this.accounts.update(to, { balance: /* ... */ });
-    await this.ledger.insert({ id: crypto.randomUUID(), from, to, amount });
+    const src = await this.accountRepo.findById(from);
+    const dst = await this.accountRepo.findById(to);
+    await this.accountRepo.update(from, { balance: src!.balance - amount });
+    await this.accountRepo.update(to, { balance: dst!.balance + amount });
+    await this.ledgerRepo.insert({ id: crypto.randomUUID(), from, to, amount });
     // all three commit together, or roll back together on throw
   }
 }
@@ -39,28 +54,29 @@ falls back to the default `db`. That's why nested repository calls join automati
 
 <Callout type="info">
   Isolation level is accepted as an option
-  (`@Transactional({ isolationLevel: "serializable" })`) and passed through to Drizzle where
-  the driver supports it.
+  (`@Transactional({ isolationLevel: "serializable" })`) and passed to Drizzle on `pg` and
+  `mysql`. On `sqlite` it throws `OrmConfigurationError`.
 </Callout>
 
-## Requires a DI-managed instance
+## Requires a bound DataSource
 
-`@Transactional` reads a `DataSource` bound to the instance, and under DI the `OrmModule`
-wiring arranges that binding automatically — a class resolved through the container is
-ready to use `@Transactional`. This is the intended path.
+`@Transactional` reads a `DataSource` bound to the instance. Neither `OrmModule` nor the
+container binds it for you: inject `ORM_DATA_SOURCE_TOKEN` and call
+`bindDataSourceToInstance(this, ds)` in a `@PostConstruct` hook, as in the example above.
 
 <Callout type="warn">
   Calling a `@Transactional` method with **no** bound `DataSource` throws
-  `OrmConfigurationError`. So does a `DataSource` whose `db` doesn't expose `.transaction()`
-  — make sure you passed a real Drizzle db instance.
+  `OrmConfigurationError`. So does a `DataSource` whose `db` doesn't expose `.transaction()`,
+  so make sure you passed a real Drizzle db instance. A synchronous SQLite driver such as
+  better-sqlite3 throws it too; use an asynchronous driver such as libSQL.
 </Callout>
 
 ## Non-DI transactions
 
 The non-DI `Repository` (via [`createRepository`](/loopzero/orm/concepts/repository#createrepository-non-di))
-covers plain CRUD, but `@Transactional` is designed for DI-managed classes. Outside DI, use
-Drizzle's transaction API directly and run repository work against the transaction handle
-with `repo.query()`:
+covers plain CRUD. Outside DI, call `bindDataSourceToInstance(instance, dataSource)` right
+after construction, or use Drizzle's transaction API directly and build a repository on the
+transaction handle with `createRepository(tx, table)`:
 
 ```ts
 await db.transaction(async (tx) => {
@@ -69,3 +85,5 @@ await db.transaction(async (tx) => {
   await txRepo.update("b", { balance: 110 });
 });
 ```
+
+This async callback needs an asynchronous driver such as libSQL. With better-sqlite3, `db.transaction` throws `Transaction function cannot return a promise`, but the callback keeps running and its writes are saved with no transaction.
