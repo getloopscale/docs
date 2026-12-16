@@ -1,8 +1,7 @@
 import Link from 'next/link';
-import { ArrowRight, Layers, Cpu, Cloud, Terminal, BookOpen } from 'lucide-react';
+import { ArrowRight, BookOpen, Cloud, Layers, Terminal } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { products } from '@/lib/shared';
-import { GlowOrb } from '@/components/decorations';
 
 const tierLabel: Record<string, string> = {
   apex: 'Managed runtime',
@@ -15,122 +14,74 @@ const productIcon: Record<string, LucideIcon> = {
   paas: Cloud,
 };
 
-const GLASS_SHADOW =
-  '0 1px 0 0 rgba(255,255,255,0.05) inset, 0 20px 40px -20px rgba(0,0,0,0.6), 0 40px 80px -40px color-mix(in oklch, var(--primary) 20%, transparent)';
-
-/** Ambient never-flat backdrop — violet glow + faint grid, masked toward the top. */
-function Ambient() {
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none absolute inset-0 -z-10"
-      style={{
-        backgroundImage: [
-          'radial-gradient(48% 40% at 50% 0%, color-mix(in oklch, var(--primary) 12%, transparent), transparent 72%)',
-          'linear-gradient(to right, color-mix(in oklch, var(--foreground) 4%, transparent) 1px, transparent 1px)',
-          'linear-gradient(to bottom, color-mix(in oklch, var(--foreground) 4%, transparent) 1px, transparent 1px)',
-        ].join(', '),
-        backgroundSize: '100% 100%, 48px 48px, 48px 48px',
-        maskImage: 'radial-gradient(120% 90% at 50% 0%, #000 55%, transparent 100%)',
-        WebkitMaskImage: 'radial-gradient(120% 90% at 50% 0%, #000 55%, transparent 100%)',
-      }}
-    />
-  );
-}
-
+/** The docs home: what LoopScale is, how to start, and one card per product. Flat, left aligned. */
 export default function HomePage() {
   return (
-    <main className="relative flex flex-1 flex-col items-center overflow-hidden px-6 pb-24 pt-20 md:pt-28">
-      <Ambient />
-      <GlowOrb className="left-[-15%] top-[-8%] h-[520px] w-[520px]" />
-      <GlowOrb className="right-[-12%] top-[30%] h-[420px] w-[420px] opacity-60" />
-
-      {/* HERO */}
-      <section className="relative flex max-w-3xl flex-col items-center text-center">
-        <div className="reveal text-fd-muted-foreground border-fd-border bg-fd-card/60 mb-8 inline-flex items-center gap-2 rounded-full border px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.2em] backdrop-blur">
-          <span className="text-fd-primary text-base leading-none">●</span>
+    <main className="mx-auto flex w-full max-w-[1040px] flex-1 flex-col px-6 pb-24 pt-16 md:pt-24">
+      <section className="flex max-w-3xl flex-col items-start">
+        <p className="ls-label text-fd-muted-foreground mb-6 inline-flex items-center gap-2">
+          <span className="bg-fd-primary inline-block size-1.5 rounded-full" aria-hidden />
           LoopScale Docs
-        </div>
+        </p>
 
-        <h1
-          className="reveal text-balance text-fd-foreground text-4xl font-semibold tracking-tight sm:text-5xl md:text-6xl"
-          style={{ animationDelay: '0.05s' }}
-        >
-          Build, ship, and scale{' '}
-          <span className="text-fd-primary">AI agents</span>.
+        <h1 className="text-fd-foreground text-4xl font-semibold leading-[1.08] tracking-[-0.025em] text-balance sm:text-5xl md:text-[3.4rem]">
+          Build, ship, and scale <span className="text-fd-primary">AI agents</span>.
         </h1>
 
-        <p
-          className="reveal text-balance text-fd-muted-foreground mt-7 max-w-2xl text-lg"
-          style={{ animationDelay: '0.1s' }}
-        >
+        <p className="text-fd-muted-foreground mt-6 max-w-2xl text-lg leading-relaxed text-balance">
           The full-stack TypeScript framework for AI agents. RAG, memory, and observability{' '}
           <span className="text-fd-foreground font-medium">built in</span>. Your code, your repo, no
           lock-in. The managed runtime, LoopScaleCloud, is not open yet: accounts open in waves from January 5,
           2027.
         </p>
 
-        <div className="reveal mt-9 flex flex-col items-center gap-3 sm:flex-row" style={{ animationDelay: '0.15s' }}>
+        <div className="mt-8 flex flex-col gap-3 sm:flex-row">
           <Link
             href="/loopzero"
-            className="bg-fd-primary text-fd-primary-foreground inline-flex items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-medium transition-transform duration-200 hover:-translate-y-0.5"
-            style={{ boxShadow: '0 0 32px color-mix(in oklch, var(--primary) 30%, transparent)' }}
+            className="bg-fd-foreground text-fd-background inline-flex items-center justify-center gap-2 rounded-[7px] px-4 py-2.5 text-sm font-semibold transition-opacity duration-150 hover:opacity-90"
           >
-            Get started <ArrowRight size={15} />
+            Get started <ArrowRight size={15} aria-hidden />
           </Link>
           <Link
             href="/loopzero/ui"
-            className="border-fd-border bg-fd-card/60 text-fd-foreground hover:border-fd-primary/50 inline-flex items-center justify-center gap-2 rounded-lg border px-5 py-2.5 text-sm font-medium backdrop-blur transition-colors"
+            className="border-fd-border text-fd-foreground hover:border-fd-primary inline-flex items-center justify-center gap-2 rounded-[7px] border px-4 py-2.5 text-sm font-semibold transition-colors duration-150"
           >
-            <BookOpen size={15} /> Browse components
+            <BookOpen size={15} aria-hidden /> Browse components
           </Link>
         </div>
 
-        {/* install snippet */}
-        <div
-          className="reveal border-fd-border bg-fd-card/70 mt-8 inline-flex items-center gap-3 rounded-lg border px-4 py-2.5 font-mono text-sm backdrop-blur"
-          style={{ animationDelay: '0.2s', boxShadow: GLASS_SHADOW }}
-        >
-          <Terminal size={15} className="text-fd-primary shrink-0" />
+        <div className="border-fd-border bg-fd-card mt-8 inline-flex items-center gap-3 rounded-[10px] border px-4 py-3 font-mono text-[13px]">
+          <Terminal size={15} className="text-fd-muted-foreground shrink-0" aria-hidden />
           <code className="text-fd-foreground">
             <span className="text-fd-primary">$</span> npx create-loopzero my-app
           </code>
         </div>
       </section>
 
-      {/* PRODUCT GRID */}
-      <section className="relative mt-20 w-full max-w-5xl">
-        <div className="reveal text-fd-muted-foreground/70 mb-5 text-center font-mono text-[11px] uppercase tracking-[0.2em]">
-          Explore the docs
+      <section className="mt-20">
+        <div className="border-fd-border mb-6 flex items-center gap-3 border-t pt-4">
+          <h2 className="ls-label text-fd-muted-foreground">Explore the docs</h2>
         </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {products.map((product, i) => {
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {products.map((product) => {
             const Icon = productIcon[product.slug] ?? Layers;
             return (
               <Link
                 key={product.slug}
                 href={`/${product.slug}`}
-                className="reveal group border-fd-border bg-fd-card/70 hover:border-fd-primary/50 relative flex flex-col rounded-[var(--radius)] border p-5 backdrop-blur transition-all duration-200 ease-out hover:-translate-y-0.5"
-                style={{ animationDelay: `${0.1 + i * 0.06}s`, boxShadow: GLASS_SHADOW }}
+                className="group border-fd-border bg-fd-card hover:border-fd-primary flex flex-col rounded-[10px] border p-5 transition-colors duration-150"
               >
-                <span
-                  className="border-fd-border text-fd-primary mb-3 inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors group-hover:border-fd-primary group-hover:bg-fd-primary group-hover:text-fd-primary-foreground"
-                  style={{ background: 'color-mix(in oklch, var(--primary) 8%, transparent)' }}
-                >
-                  <Icon size={17} />
-                </span>
-                <div className="flex items-center gap-2">
-                  <h2 className="text-fd-foreground group-hover:text-fd-primary text-base font-semibold transition-colors">
-                    {product.name}
-                  </h2>
+                <div className="flex items-center gap-2.5">
+                  <span className="border-fd-border text-fd-muted-foreground group-hover:text-fd-primary inline-flex size-8 items-center justify-center rounded-[7px] border transition-colors duration-150">
+                    <Icon size={16} aria-hidden />
+                  </span>
+                  <h3 className="text-fd-foreground text-base font-semibold tracking-[-0.01em]">{product.name}</h3>
                 </div>
-                <span className="text-fd-muted-foreground/70 mt-1 font-mono text-[10px] uppercase tracking-[0.14em]">
-                  {tierLabel[product.tier]}
-                </span>
+                <span className="ls-label text-fd-muted-foreground mt-4">{tierLabel[product.tier]}</span>
                 <p className="text-fd-muted-foreground mt-2 flex-1 text-sm leading-relaxed">{product.tagline}</p>
-                <span className="text-fd-primary mt-4 inline-flex items-center gap-1 text-xs font-medium">
+                <span className="text-fd-foreground mt-4 inline-flex items-center gap-1 text-[13px] font-medium">
                   Read the docs
-                  <ArrowRight size={12} className="transition-transform group-hover:translate-x-0.5" />
+                  <ArrowRight size={13} className="text-fd-primary" aria-hidden />
                 </span>
               </Link>
             );
