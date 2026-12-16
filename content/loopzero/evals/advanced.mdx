@@ -1,93 +1,192 @@
 ---
 title: Advanced
-description: The eval run and its aggregate, datasets from JSONL, row concurrency and cancellation, resumable persistence, custom scorers, LLM-judge, and the code-verify gate.
+description: Grade code changes with verifyGate and captureArtifact, build scorers per row, see eval diagnostics and the OpenTelemetry span, the limits of the eval runner, and every error and reason code in one table.
 ---
 
 # Advanced evals
 
-Verified against `loopzero-sdk/eval` (`eval.ts`, `scorers.ts`, `types/eval.ts`).
+## Grade a code change
 
-## Running — `eval.run`
+For a coding agent, the answer is not the reply text. It is the change the agent made to a
+repository, and the test is whether the project's tests pass afterwards. Two pieces in
+`loopzero-sdk/eval` do this:
+
+- `Scorers.verifyGate(options)` runs a test command in a repository and scores 1 when it exits 0.
+- `captureArtifact(sandbox, repoDir)` records the working tree's `git diff`.
+
+### `verifyGate`
 
 ```ts
-const run = await evaluation.run({
-  signal,                                  // cancels pending rows; in-flight rows finish
-  persist: { path: "./eval-rows.jsonl", key: (row) => row.input, resume: true }, // durable, resumable per-row persistence
-  classify: (row) => row.output.length > 100 ? "verbose" : "concise", // taxonomy tag per row
+import { Scorers } from "loopzero-sdk/eval";
+import { LocalSandbox } from "loopzero-sdk/sandbox";
+
+const gate = Scorers.verifyGate({
+  repoDir: "/tmp/widget-1",
+  failToPass: ["tests/test_parser.py::test_empty_input"],
+  passToPass: ["tests/test_parser.py::test_basic"],
+  command: (tests) => `python -m pytest ${tests.map((t) => `'${t.replaceAll("'", "'\\''")}'`).join(" ")}`,
+  sandbox: new LocalSandbox(),
 });
 ```
 
-`run()` returns an `EvalRun`:
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `repoDir` | `string` | required | The repository to test. The command runs as `cd <repoDir> && <command>`; `repoDir` is shell-escaped for you. |
+| `failToPass` | `readonly string[]` | required | Tests the change must make pass. |
+| `passToPass` | `readonly string[]` | required | Tests that must keep passing. |
+| `command` | `(tests: readonly string[]) => string` | required | Builds the shell command from `[...failToPass, ...passToPass]`. |
+| `sandbox` | `SandboxBackend` | `new LocalSandbox()` | Where the command runs. |
+
+- The score is 1 when the command exits 0, else 0 with `exit=<code> <first 200 characters of stderr>`.
+  A command that is empty after trimming scores 0 with `verify_gate_empty_command`.
+- It does not read the output, `expected`, or a captured diff. It tests whatever is in `repoDir`
+  when the scorer runs, which is after the row's agent run ended.
+- It runs the tests once, with both lists together. It does not check that `failToPass` failed
+  before the change; run the gate on the untouched repository yourself for that.
+- `command` owns the quoting. The SDK runs its string in a shell, so a test id from a dataset can
+  inject commands unless you quote it, as above. There is no default command.
+- `LocalSandbox` reports exit codes as 0, 1 or 124 (timed out), so the reason shows `exit=1` for any
+  failure. `LocalSandbox` runs on your machine with your rights; it is not an isolation boundary.
+  See [Sandbox](/loopzero/sandbox) for Docker and E2B backends, and `provisionRepo` to clone a
+  repository per task.
+
+### A gate per row
+
+The options of `verifyGate` are fixed when you create it, and a dataset of coding tasks has a
+repository and tests per row. Build the gate inside your own scorer from the row's metadata:
 
 ```ts
-interface EvalRun {
-  id: string; name: string;
-  startedAt: number; endedAt: number; durationMs: number;
-  aggregate: EvalAggregate;               // rolled-up scores across the rows run this time (resumed rows are skipped)
-  rows: ReadonlyArray<EvalRowResult>;      // per-row output + scores + outcome
-  scoreFailures?: readonly EvalScoreFailure[]; // every time a scorer threw (scored as 0)
-  metadata?: Record<string, unknown>;
-}
-```
+import { Scorers, captureArtifact, type NamedScorer } from "loopzero-sdk/eval";
+import { LocalSandbox } from "loopzero-sdk/sandbox";
 
-Per-row errors are **isolated** — one row throwing doesn't abort the run; it lands in `rows` with its
-error. An exception thrown by `classify` is not caught: it rejects `run()`.
+const sandbox = new LocalSandbox();
+const quote = (t: string) => `'${t.replaceAll("'", "'\\''")}'`;
 
-## Datasets
+const testsPass: NamedScorer = {
+  name: "tests-pass",
+  version: "pytest-v1",
+  score: async (_output, _expected, context) => {
+    const task = context?.metadata as
+      | { repoDir: string; failToPass: string[]; passToPass: string[] }
+      | undefined;
+    if (task === undefined) return { score: 0, reason: "no task metadata" };
 
-A `Dataset` is a list of rows — `{ input, expected?, metadata? }` — or a loader. Load one from JSONL:
+    const { diff } = await captureArtifact(sandbox, task.repoDir);
+    if (diff === "") return { score: 0, reason: "the agent changed nothing" };
 
-```ts
-import { loadJsonl, type DatasetEntry } from "loopzero-sdk/eval";
-
-const dataset = loadJsonl<DatasetEntry>("./cases.jsonl"); // throws JsonlParseError on a bad line
-```
-
-## Concurrency
-
-`Eval.create({ concurrency })` bounds how many rows run at once — default **4** (matches
-`Agent.batch`). Tune it to your provider's rate limits.
-
-## Custom scorers
-
-A scorer is just a function: `(output, expected?, context?) => Score | Promise<Score>`. Wrap it with a name to
-show up in reports:
-
-```ts
-const startsWithHi: NamedScorer = {
-  name: "starts-with-hi",
-  score: (output) => ({ score: output.startsWith("Hi") ? 1 : 0 }),
+    return Scorers.verifyGate({
+      ...task,
+      sandbox,
+      command: (tests) => `python -m pytest ${tests.map(quote).join(" ")}`,
+    }).score("", undefined);
+  },
 };
-
-Eval.create({ name: "greeting", dataset, scorers: [startsWithHi], agent });
 ```
 
-## LLM-as-judge — `Scorers.llmJudge`
+Give each row its own `repoDir`, and give the agent that folder as its working directory through
+an agent function (see [Run options](/loopzero/evals/run-options#the-agent)), so rows running in
+parallel do not edit the same tree.
+
+### `captureArtifact`
+
+`captureArtifact(sandbox, repoDir)` runs `git -C <repoDir> diff` and resolves to `{ diff, applies }`:
+
+- `diff` is the working-tree diff of tracked files. New files that were never added do not appear.
+- `applies` is `true` when the diff reverse-applies cleanly to the tree (`git apply --check --reverse`),
+  which confirms the diff matches what is on disk.
+- A clean tree returns `{ diff: "", applies: false }`.
+- It writes the patch to `<repoDir>/.loopzero-artifact.patch` for the check and leaves it there, as
+  an untracked file. Delete it or ignore it in `.gitignore` if later steps look at untracked files.
+
+The runner never fills `EvalRowResult.artifact`. To keep the diff with the row, return it in a
+scorer's `reason`, or save it yourself.
+
+## Diagnostics
+
+The runner reports two things that do not fail a run: a hook that threw
+synchronously (`[eval] hook threw (ignored): <message>`; an `async` hook that rejects is not
+caught and becomes an unhandled rejection) and a `persist` line it could not write
+(`[eval] persist append failed (ignored): <message>`). They go to the SDK's diagnostics channel,
+which is silent until you give it a sink:
 
 ```ts
-Scorers.llmJudge({ criteria: "Is the answer helpful?", model: { id: "openai/gpt-4o-mini" }, apiKey: process.env.JUDGE_API_KEY! }); // an LLM grades the answer (uses the agent facade)
+import { setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => process.stderr.write(message));
 ```
 
-Use it when correctness is subjective (tone, helpfulness) and no string/regex rule captures it. Unlike
-the string scorers, this one **calls an LLM** — budget accordingly.
+## OpenTelemetry
 
-## Code-verify gate — `Scorers.verifyGate`
+When `@opentelemetry/api` is installed and a tracer provider is registered, each `run()` opens an
+`eval.run` span on the tracer `loopzero-sdk-eval`. It starts with `eval.name`, `eval.id`,
+`eval.rows.total` and `eval.concurrency`, and ends with `eval.aggregate.meanScore`,
+`eval.aggregate.errorRows`, `eval.aggregate.durationMsP95` and `eval.aggregate.tokensInTotal`. The
+span is started with `tracer.startSpan` and never made the active span, so the agent's own spans,
+and anything your hooks start, do not nest under `eval.run`: they stay under whatever span was
+active when you called `run()`. To group them, start your own span and make it active around
+`run()`. Without the package, nothing is emitted. See [Observability](/loopzero/observability). The span was read in the code,
+not checked against a collector here.
 
-Grades a code patch by actually running tests (SWE-bench style):
+## Limits
 
-```ts
-Scorers.verifyGate({
-  repoDir,                    // where to run the tests
-  failToPass: ["test_sample.py::test_x"], // tests that must pass after the patch (to check they fail before it, run the gate on the unpatched repo yourself)
-  passToPass: ["test_sample.py::test_y"], // tests that must stay passing
-  command: (tests) => "pytest " + tests.join(" "), // required: builds the shell command
-  sandbox,                    // Local / Docker / E2B (defaults to LocalSandbox)
-});
-```
+- **One run per name per process.** A second `run()` with the same `name` while the first is in
+  flight rejects with `EvalAlreadyRunningError`, even from a different `Eval` object. Processes do
+  not see each other's names.
+- **The dataset is held in memory.** A function dataset is read in full before the first row runs.
+- **Judge and embedding tokens are not counted** in `tokensInTotal` and `tokensOutTotal`.
+- **Agent options run as a batch** unless you set `persist`, `itemTimeoutMs`, `maxRetries` above 0
+  or a row has a non-empty `followUps`. In batch mode, `afterRow` fires after every row has finished, and a cancelled
+  run returns the rows it did not start as error rows. See [Run options](/loopzero/evals/run-options#hooks).
+- **A dataset function that throws locks the name** in 0.9.1: later runs with that name in the same
+  process reject with `EvalAlreadyRunningError`.
+- **`regex` with the `g` or `y` flag** gives different results for the same output from row to row.
 
-It scores 1 when the command exits 0; it does not read the diff from `captureArtifact`. See
-[Sandbox](/loopzero/sandbox) for the execution backends.
+## Errors
+
+Errors that make a call throw or reject:
+
+| Error | Code | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `ZodError` | none | `Eval.create` | An option outside its rules, such as `concurrency must be >= 1`. |
+| `EvalAlreadyRunningError` | `eval_already_running` | `run()`, `runExperiment` | `Eval "<name>" is already running in this process. Use a unique name per concurrent run (D213).` Has `evalName`. |
+| `EvalThresholdError` | `eval_threshold_failed` | `assertEval` | One or more thresholds missed. Has `evalName` and `failures`. |
+| `JsonlParseError` | `jsonl_parse_failed` | `loadJsonl` | `line <n>: invalid JSON` or `line <n>: not a JSON object`. Has `line`. |
+| `ConfigurationError` | `invalid_batch_item` | `run()` | `Agent.batch prompt at index <n> must be a non-empty string`: a row with an empty or missing `input`, in batch mode only. Outside it, `""` is sent to the model and a missing `input` fails that row locally. |
+| `ConfigurationError` | `invalid_filename_id` | `saveDataset`, `runExperiment` with `FileEvalStore` | `Filename id must be a non-empty string`: an empty dataset name or experiment id. |
+| `ConfigurationError` | none | `new PostgresEvalStore` | `PostgresEvalStore needs exactly one of connectionString and pool (got neither)` (or `both`), `connectionString must start with postgres:// or postgresql://`, or `invalid PostgreSQL schema name "<name>": …`. |
+| `ConfigurationError` | `dataset_empty` | `saveDataset` | `dataset "<name>" needs at least one entry` |
+| `ConfigurationError` | `dataset_not_found` | `runExperiment` | `no version of dataset "<name>" in the store; save it with saveDataset` |
+| `ConfigurationError` | `experiment_mismatch` | `runExperiment` | The id exists with another dataset, version, trial count or scorers. |
+| `RangeError` | none | `Scorers.maxToolCalls` | `max must be a non-negative integer (got <n>)` |
+| `TypeError` | none | `Scorers.rubric` | Empty items, a duplicate id or a weight that is not positive. |
+| `TypeError`, `RangeError` | none | `toMeetEvalThresholds`, `toScoreAtLeast` | Not an `EvalRun`, not a string, or a limit outside 0..1. |
+
+`EvalAlreadyRunningError`, `EvalThresholdError` and `JsonlParseError` extend `LoopZeroAgentError`
+and are not retryable. `ConfigurationError` is from `loopzero-sdk/errors`.
+
+Problems recorded in the result instead of thrown:
+
+| Where | Value | Cause |
+| --- | --- | --- |
+| `row.error` | the run's error message | The agent's run failed, for example a provider error. |
+| `row.error` | `item timed out after <ms>ms` | The row passed `itemTimeoutMs`. |
+| `row.error` | the abort reason's message | The run was cancelled before this row started, in batch mode. `This operation was aborted` for `abort()` with no reason. |
+| `row.error` | `Agent "<id>" already exists. …` | `agent` options with a fixed `agentId`. With `concurrency: 1`, every row after the first; with more, rows that start together can all succeed. |
+| `score.reason` | `scorer_threw: <message>` | A scorer threw; also in `run.scoreFailures`. |
+| `score.reason` | `score_above_one`, `score_below_zero`, `score_not_finite` | A scorer returned a score outside 0..1 with no reason. |
+| `score.reason` | `judge_run_failed: …`, `judge_threw: …`, `judge_parse_failed`, `judge_score_not_finite`, `judge_unparseable` | A judge scorer could not get a usable verdict. |
+| `score.reason` | `scorer_threw: openrouter adapter: model "<model>" is not in the dimension table. …` | `embeddingSimilarity` with a `model` outside its four (code `embedding_unknown_model` on the thrown error). |
+| `score.reason` | `scorer_threw: OPENROUTER_API_KEY missing` | `embeddingSimilarity` with no `apiKey` and no `OPENROUTER_API_KEY` (code `embedding_missing_api_key`). |
+
+The reasons each built-in scorer gives for a 0 are listed on [Built-in scorers](/loopzero/evals/scorers#reasons-for-a-0),
+[Grade tool use](/loopzero/evals/grade-tool-use) and [Model-graded scorers](/loopzero/evals/model-graded-scorers).
+
+## Next
+
+- [Sandbox](/loopzero/sandbox): the backends `verifyGate` and `captureArtifact` run on.
+- [Experiments](/loopzero/evals/experiments): scorer versions and stores.
+- [Overview](/loopzero/evals): back to how a run works.
 
 ## Reference
 
-- [`Eval`](/loopzero/reference/Eval) · [`Scorers`](/loopzero/reference/Scorers) · [`EvalRun`](/loopzero/reference/EvalRun) · [`EvalOptions`](/loopzero/reference/EvalOptions) · [`loadJsonl`](/loopzero/reference/loadJsonl)
+- [`Scorers`](/loopzero/reference/Scorers) · [`captureArtifact`](/loopzero/reference/captureArtifact) · [`EvalAlreadyRunningError`](/loopzero/reference/EvalAlreadyRunningError) · [`JsonlParseError`](/loopzero/reference/JsonlParseError) · [`EvalRowResult`](/loopzero/reference/EvalRowResult)

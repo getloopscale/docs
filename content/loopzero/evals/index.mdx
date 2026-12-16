@@ -1,51 +1,99 @@
 ---
 title: Overview
-description: Grade agent output against a dataset with built-in and custom scorers — exact match, substring, regex, JSON shape, LLM-as-judge, and a code-verify gate.
+description: What an eval is in LoopZero, how a run turns a dataset into scores, which entry point to use for a unit check, a one-off run, a CI gate or a tracked experiment, and where each part is documented.
 ---
 
 # Evals
 
-Run an agent over a dataset and **score** every answer. `Eval.create` pairs a dataset with an agent
-and a list of scorers; `run()` grades each row with per-row error isolation.
+An eval runs an agent over a list of inputs and grades every answer. You write the list (the
+dataset), pick how to grade (the scorers), and point it at the agent you want to measure. The result
+is a score per row and an aggregate you can track, compare and fail a build on.
+
+Use an eval when you change something that can make answers worse without breaking any code: a
+system prompt, a model, a tool description, a retrieval step. A unit test tells you the code runs.
+An eval tells you the answers are still right.
 
 ```ts
 import { Eval, Scorers } from "loopzero-sdk/eval";
 
-const evaluation = Eval.create({
+const run = await Eval.create({
   name: "capitals",
-  dataset: [{ input: "Capital of France?", expected: "Paris" }],
+  dataset: [
+    { input: "What is the capital of France?", expected: "Paris" },
+    { input: "What is the capital of Italy?", expected: "Rome" },
+  ],
   scorers: [Scorers.containsExpected()],
-  agent: { apiKey, model },   // a fresh agent per row (state isolation)
-});
+  agent: { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" } },
+}).run();
 
-const run = await evaluation.run();
+console.log(run.aggregate.meanScore); // 0 to 1
 ```
 
-## Built-in scorers — `Scorers`
+Everything lives in `loopzero-sdk/eval`, plus `loopzero-sdk/eval/vitest` for test-suite matchers.
+`Eval` and `Scorers` are not exported from `loopzero-sdk` itself; import them from
+`loopzero-sdk/eval`.
 
-Each returns a `NamedScorer` you drop into `scorers[]`; each is also directly callable —
-`scorer.score(output, expected)` → `{ score, reason? }` (a promise of one for `llmJudge` and `verifyGate`).
+## The parts
 
-| Scorer | Grades |
-| --- | --- |
-| `Scorers.exactMatch(opts?)` | Equality after trimming leading and trailing whitespace (case-sensitive by default). |
-| `Scorers.containsExpected(opts?)` | Substring match (case-insensitive by default). |
-| `Scorers.regex(pattern)` | Output matches a `RegExp`. |
-| `Scorers.jsonShape(schema, opts?)` | Output parses and matches a Zod schema. |
-| `Scorers.llmJudge(opts)` | An LLM grades the answer (uses the agent facade). |
-| `Scorers.verifyGate(opts)` | Runs a verification command in `repoDir` and passes if it exits 0. It ignores `output` and `expected`, so the patch must already be applied there. |
+| Part | What it is | Page |
+| --- | --- | --- |
+| Dataset | Rows of `{ input, expected?, followUps?, metadata? }`, as an array or a function that yields them | [Datasets](/loopzero/evals/datasets) |
+| Scorer | A function `(output, expected, context) => { score, reason? }` with a score from 0 to 1 | [Built-in scorers](/loopzero/evals/scorers), [Grade tool use](/loopzero/evals/grade-tool-use), [Model-graded scorers](/loopzero/evals/model-graded-scorers) |
+| Agent | Options for a fresh agent per row, one shared agent, or a function that builds one per row | [Run options](/loopzero/evals/run-options) |
+| Run | `Eval.create(options).run()`, which resolves to an `EvalRun` with every row and an aggregate | [Results](/loopzero/evals/results) |
+| Gate | `assertEval(run, thresholds)` or the vitest matchers, which fail when a score is too low | [Evals in CI](/loopzero/evals/ci) |
+| Experiment | A run on a saved, versioned dataset whose rows a store keeps as they finish | [Experiments](/loopzero/evals/experiments) |
 
-## The agent, three ways
+## Which entry point
 
-`Eval.create({ agent })` accepts an `SDKAgent` instance (shared, no isolation), an
-`EvalAgentOptions` object (a fresh agent per row, for state isolation), or a
-`(entry) => SDKAgent` function for dynamic selection.
+| You want to | Use | Calls the agent? |
+| --- | --- | --- |
+| Check one output you already have, in a unit test | `Scorers.x().score(output, expected)` or `expect(output).toScoreAtLeast(...)` | No |
+| Grade an agent on a dataset, once | `Eval.create({...}).run()` | Yes, once per row |
+| Fail CI when quality drops | `assertEval(run, thresholds)` or `expect(run).toMeetEvalThresholds(...)` | Through the run |
+| Keep every run, know which dataset and scorer versions it used, resume after a crash | `saveDataset` + `runExperiment` with a store | Yes, only the rows not stored yet |
+| Stop a bad answer from reaching a user in production | A [guardrail](/loopzero/guardrails), not an eval | Runs inside the live agent |
+
+An eval grades after the fact, on inputs you chose. It does not change what the agent answers.
+
+## How a run works
+
+1. `Eval.create(options)` checks the numbers and the name, and throws a `ZodError` on a bad one,
+   such as an empty `name` or `concurrency: 0`. It checks `agent`, `scorers` and the dataset only
+   loosely (see [Run options](/loopzero/evals/run-options)).
+2. `run()` claims the eval's `name` for this process. A second run under the same name, while the
+   first is in flight, rejects with `EvalAlreadyRunningError`.
+3. The dataset is read in full. A function dataset is called and its iterable drained.
+4. With `trials` above 1, each row is copied `trials` times.
+5. Rows run with at most `concurrency` at once (default 4). Each row sends `input`, then each of
+   its `followUps`, to the agent and waits for the final reply. A row that fails is recorded with
+   an `error` and the run goes on.
+6. Every scorer grades every row that finished, in the order you listed them. A scorer that throws
+   scores 0 for that row and is listed in `run.scoreFailures`.
+7. Trial copies are folded back into one row per dataset entry, and the aggregate is computed.
+8. `run()` resolves with the `EvalRun`. It resolves even when every row failed, so read
+   `aggregate.errorRows` or gate the run with `assertEval`.
+
+## Cost
+
+The agent under test makes at least one model call per row, times `trials`, plus retries. Scorers
+that call a model add their own calls on top, with their own key; the eval's token totals count
+only the agent's tokens. See [Model-graded scorers](/loopzero/evals/model-graded-scorers#cost) for
+the calls each judge makes.
 
 ## Next
 
-- [Score a prediction](/loopzero/evals/score-a-prediction) — a runnable scorers example (deterministic).
-- [Advanced](/loopzero/evals/advanced) — the run, concurrency, datasets from JSONL, and custom scorers.
+- [Run an eval](/loopzero/evals/run-an-eval): a complete eval you can paste and run, with no model key.
+- [Datasets](/loopzero/evals/datasets): rows, conversations, JSONL files and generated rows.
+- [Built-in scorers](/loopzero/evals/scorers): every deterministic scorer and how to write your own.
+- [Grade tool use](/loopzero/evals/grade-tool-use): score which tools the agent called and how.
+- [Model-graded scorers](/loopzero/evals/model-graded-scorers): a model as the judge.
+- [Run options](/loopzero/evals/run-options): concurrency, trials, timeouts, retries, hooks, resume.
+- [Results](/loopzero/evals/results): every field of `EvalRun`, its rows and its aggregate.
+- [Evals in CI](/loopzero/evals/ci): thresholds, vitest matchers and the score reporter.
+- [Experiments](/loopzero/evals/experiments): versioned datasets and stored, resumable runs.
+- [Advanced](/loopzero/evals/advanced): code patches, scorer versions, telemetry and every error.
 
 ## Reference
 
-- [`Eval`](/loopzero/reference/Eval) · [`Scorers`](/loopzero/reference/Scorers) · [`EvalOptions`](/loopzero/reference/EvalOptions) · [`Score`](/loopzero/reference/Score)
+- [`Eval`](/loopzero/reference/Eval) · [`EvalOptions`](/loopzero/reference/EvalOptions) · [`Scorers`](/loopzero/reference/Scorers) · [`EvalRun`](/loopzero/reference/EvalRun) · [`Score`](/loopzero/reference/Score)

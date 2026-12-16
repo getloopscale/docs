@@ -1,0 +1,258 @@
+---
+title: Experiments
+description: Save datasets as versions with saveDataset, run evals on them with runExperiment, keep every row in a store as it finishes, continue an interrupted experiment by id, and list past experiments.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Experiments
+
+`Eval.create().run()` gives you a result and forgets it. An experiment remembers: it runs on a
+saved version of a dataset, records which scorers it used and in which version, and writes every
+row to a store as it finishes. Run the same experiment id again and it continues where it stopped,
+in this process or another.
+
+Use experiments when you compare runs over time ("did the new prompt beat last week's?") or when a
+run is long enough that a crash would cost real money.
+
+| | `Eval.create().run()` | `runExperiment` |
+| --- | --- | --- |
+| Dataset | Whatever the array holds today | A saved, numbered version that never changes |
+| Rows kept | Only with `persist`, in a JSONL file | Always, in an `EvalStore` |
+| Continue after a crash | `persist` + `resume`; the result holds only the new rows | Same `id`; the result holds every row |
+| Knows which scorer version graded | No | Yes, and refuses to continue with changed scorers |
+| List past runs | No | `store.listExperiments()` |
+
+## Example
+
+<RunInSandbox example="evals-experiment" title="Experiments" description="saveDataset, an interrupted runExperiment, and continuing it by id" />
+
+<include cwd lang="ts" meta='title="evals-experiment.ts"'>examples/evals-experiment.ts</include>
+
+<include cwd lang="text">components/example-outputs/evals-experiment.txt</include>
+
+The first call stops after one row and returns `complete: false`. The second call, with the same
+`id`, runs only the two missing rows and returns all three. The store now has the dataset, the
+experiment and one file per row, in a new temporary folder. The example makes a new folder each
+time on purpose. With a fixed folder, a second run of the script would find the experiment
+finished, run nothing, and leave the three scripted replies unused, so `assertConsumed()` would
+throw. In your own project, keep one folder and use a new `id` for each new experiment.
+
+## `saveDataset`
+
+```ts
+import { FileEvalStore, saveDataset } from "loopzero-sdk/eval";
+
+const store = new FileEvalStore("./eval-store");
+const version = await saveDataset(store, "support", [
+  { input: "How do I reset my password?", expected: "reset link" },
+]);
+console.log(version.version); // 1, then 2 when the entries change
+```
+
+`saveDataset(store, name, entries)` saves the entries as the next version of the dataset and
+resolves to it: `{ dataset, version, entries, createdAt }`.
+
+- Saving entries whose `JSON.stringify` text equals the latest version's saves nothing and returns
+  that version, so you can call it on every run. The comparison is on the text, so key order
+  counts: `{ input: "x", expected: "a" }` and then `{ expected: "a", input: "x" }` made versions 1
+  and 2. Build the entries the same way each time.
+- Versions are numbered from 1 and never change once saved.
+- Entries are stored as JSON. Values JSON cannot hold, such as functions or `undefined`, are lost.
+- An empty list throws `ConfigurationError` with code `dataset_empty`.
+- When two processes save different entries at the same time, the one that loses the race reads
+  the store again and saves under the next number.
+
+## `runExperiment`
+
+`runExperiment(options)` takes every option of [`Eval.create`](/loopzero/evals/run-options) except
+`dataset`, plus these. It does not run the checks of `Eval.create`: a bad value throws no `ZodError`
+and leaves a broken experiment in the store instead. With `concurrency: 0` a one-row experiment
+ran nothing and resolved with `complete: false`; with `trials: 0` it ran the row once and still
+resolved `complete: false`. Keep the values inside the ranges on
+[Run options](/loopzero/evals/run-options).
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `store` | `EvalStore` | required | Where the dataset is read and the experiment and rows are written. |
+| `dataset` | `{ name: string; version?: number }` | required | A dataset saved with `saveDataset`. The latest version unless `version` is set. |
+| `id` | `string` | a new UUID | The experiment's id. Running an existing id continues it. |
+| `signal` | `AbortSignal` | none | As in `eval.run`. |
+| `classify` | `(row) => string` | none | As in `eval.run`. |
+
+It resolves to an `ExperimentRun`, which is an [`EvalRun`](/loopzero/evals/results) with three more
+fields:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `dataset` | `{ name, version }` | The dataset version it ran on. |
+| `scorers` | `{ name, version }[]` | Each scorer and its version. |
+| `complete` | `boolean` | `false` when rows are missing because the run was cancelled. Run the same id again to finish. |
+
+Its `rows` and `aggregate` cover every row in the store for this experiment, not only the rows this
+call ran. `startedAt` is when the experiment first started.
+
+### Continue by id
+
+With an `id` the store already has:
+
+- Rows stored without an `error` are kept and not run again.
+- Rows that are missing run.
+- Once every row is stored, the experiment is finished: the call returns what was stored and runs
+  nothing.
+- Hooks see only this call. `afterRun` gets the run before the stored rows are merged in, so on a
+  finished experiment it gets zero rows while the call resolves with all of them. Compute metrics
+  and gates from the value `runExperiment` resolves to.
+
+<Callout type="warn" title="Rows that failed stay failed once the experiment is complete">
+  "Every row stored" includes rows stored with an `error`. In `loopzero-sdk` 0.9.1, if the first
+  call reached every row and some failed, the experiment is marked finished with `complete: true`
+  and later calls with the same id do not retry the failed rows. Failed rows run again only when
+  the experiment was interrupted before every row was stored. Set `maxRetries` to retry failed rows
+  within the call, and check `aggregate.errorRows` before you treat an experiment as final.
+</Callout>
+
+An experiment can only continue with what it started with. A different dataset, an explicit
+`dataset.version` other than the stored one, another `trials`, or scorers that differ in number,
+name or version throw `ConfigurationError` with code `experiment_mismatch`:
+
+```text
+experiment "exp-1" cannot continue with these options: scorer "exact-match" changed since it started. Start a new one under another id.
+```
+
+A dataset name with no saved version throws `ConfigurationError` with code `dataset_not_found`:
+`no version of dataset "nope" in the store; save it with saveDataset`.
+
+Two experiments may share a `name`; they are told apart by `id`. In one process, a second
+`runExperiment` on an id that is still running rejects with `EvalAlreadyRunningError`. Two processes
+can work on the same id: a row both run is stored once.
+
+### Scorer versions
+
+Each scorer is recorded with a version: its `version` field when you set one, otherwise the first
+16 hex characters of a SHA-256 of its code and, for `Scorers.*`, of the options it was made with.
+API keys are left out of the hash. Changing `Scorers.exactMatch()` to
+`Scorers.exactMatch({ caseSensitive: false })` changes the version, and the experiment refuses to
+continue.
+
+Options that are class instances are hashed by their class name only. Two Zod schemas of the same
+class hash the same, so `Scorers.jsonShape(z.object({ a: z.number() }))` and
+`Scorers.jsonShape(z.object({ b: z.string() }))` both got version `d32d49e2fac14054`, and an
+experiment continued with the new schema and the old rows. Changing the class does change the
+version: a `z.string()` schema got `c6a6be853ba2cf5a`, and continuing with it fails with
+`experiment_mismatch`. Give such scorers an explicit version
+(`{ ...Scorers.jsonShape(schema), version: "order-schema-v2" }`).
+
+The hash cannot see what a scorer reads from outside its code, such as a prompt kept in a variable
+or a file. Set `version` yourself on such a scorer, and change it when that input changes:
+
+```ts
+import type { NamedScorer } from "loopzero-sdk/eval";
+
+declare const JUDGE_PROMPT: string;
+declare function gradeWith(prompt: string, output: string): Promise<{ score: number }>;
+
+const tone: NamedScorer = {
+  name: "tone",
+  version: "tone-prompt-v3",
+  score: (output) => gradeWith(JUDGE_PROMPT, output),
+};
+```
+
+## Stores
+
+| Store | From | Keeps data | Use it for |
+| --- | --- | --- | --- |
+| `InMemoryEvalStore` | `loopzero-sdk/eval` | In this process, until it exits | Tests, and runs nobody reads later |
+| `FileEvalStore(dir)` | `loopzero-sdk/eval` | JSON files under `dir` | One machine; several processes can share the folder |
+| `PostgresEvalStore({ connectionString } or { pool })` | `loopzero-storage-postgres` | PostgreSQL | Several machines, and backups with the rest of your data |
+
+`FileEvalStore` lays out its folder like this, where `<dataset>` and `<id>` are file names made
+from the dataset name and the experiment id:
+
+```text
+eval-store/
+├── datasets/<dataset>/<version>.json
+└── experiments/<id>/
+    ├── experiment.json
+    └── rows/<index>.json
+```
+
+A name of up to 128 letters, digits, `-` and `_` that starts with a letter or digit is used
+lowercased, so `Support` and
+`support` are the same dataset: saving one after the other made versions 1 and 2 of one dataset.
+Any other name, such as `support answers`, becomes `h-` and 16 hex characters of its SHA-256. An
+empty dataset name or experiment id throws `ConfigurationError` with code `invalid_filename_id`:
+`Filename id must be a non-empty string`.
+
+Files are written to a draft and then linked into place, so a reader never sees half a file, and
+two processes saving the same row keep the first one without an error.
+
+### `PostgresEvalStore`
+
+```ts
+import { PostgresEvalStore } from "loopzero-storage-postgres";
+
+const store = new PostgresEvalStore({
+  connectionString: process.env.DATABASE_URL!, // postgres:// or postgresql://
+  schemaName: "evals",
+});
+// ... saveDataset(store, ...), runExperiment({ store, ... })
+await store.dispose();
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `connectionString` | `string` | none | A `postgres://` or `postgresql://` URL. The store opens its own pool from it. |
+| `pool` | `PostgresPool`, such as a `pg.Pool` | none | A pool you own and may share with other stores. |
+| `schemaName` | `string` | `"loopzero"` | The schema its tables live in. 1 to 63 lowercase letters, digits or underscores, not starting with a digit or `pg_`. |
+
+- Give exactly one of `connectionString` and `pool`. The constructor throws `ConfigurationError`
+  otherwise: `PostgresEvalStore needs exactly one of connectionString and pool (got neither)` (or
+  `both`), `PostgresEvalStore connectionString must start with postgres:// or postgresql://`, or
+  `invalid PostgreSQL schema name "Evals": use 1 to 63 lowercase letters, …`.
+- `dispose()` ends the pool the store opened from `connectionString`. The store stays usable and
+  opens a new pool on its next call. A pool you passed in `pool` is never ended; close it yourself.
+
+The constructor checks were run here; queries were not, because they need a PostgreSQL server.
+
+### List experiments
+
+```ts
+import { FileEvalStore } from "loopzero-sdk/eval";
+
+const store = new FileEvalStore("./eval-store");
+const recent = await store.listExperiments({ dataset: "support", limit: 10 });
+for (const e of recent) {
+  console.log(e.id, e.name, `v${e.datasetVersion}`, e.aggregate?.meanScore ?? "unfinished");
+}
+```
+
+`listExperiments({ name?, dataset?, limit? })` returns the latest first, 100 at most by default.
+Each record has `id`, `name`, `dataset`, `datasetVersion`, `scorers`, `trials`, `metadata`,
+`startedAt`, and `endedAt` and `aggregate` once complete. `store.listRows(id)` returns the stored
+rows in index order. With `trials` above 1 these are the rows of each trial; `runExperiment`
+folds them for you.
+
+### Your own store
+
+`EvalStore` is an interface of eight methods: `createDatasetVersion`, `getDatasetVersion`,
+`createExperiment`, `getExperiment`, `listExperiments`, `finishExperiment`, `saveRow` and
+`listRows`. Implement it to keep experiments in another database. The rules the SDK relies on:
+
+- `createDatasetVersion` resolves to `false`, changing nothing, when that version exists.
+- `createExperiment` returns the stored experiment when the id exists.
+- `saveRow` keeps the first row without an `error` for an index; a row with an `error` may be replaced.
+- `listRows` returns rows in `index` order, and `listExperiments` the latest first.
+
+A `saveRow` that throws ends the run with that error.
+
+## Next
+
+- [Results](/loopzero/evals/results): the fields of each stored row.
+- [Evals in CI](/loopzero/evals/ci): gate an experiment with `assertEval`, which accepts its result.
+- [Advanced](/loopzero/evals/advanced): every error code in one table.
+
+## Reference
+
+- [`EvalRun`](/loopzero/reference/EvalRun) · [`EvalRowResult`](/loopzero/reference/EvalRowResult) · [`EvalAggregate`](/loopzero/reference/EvalAggregate)

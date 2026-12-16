@@ -1,0 +1,220 @@
+---
+title: Evals in CI
+description: Fail a build when an eval misses its thresholds, with assertEval in a script or the vitest matchers toMeetEvalThresholds and toScoreAtLeast, and print every score with EvalReporter.
+---
+
+# Evals in CI
+
+`run()` resolves even when every answer is wrong. To make a build fail, compare the run with the
+scores you accept. There are two ways: `assertEval` in any script, or matchers in a vitest suite.
+
+## `assertEval` in a script
+
+```ts title="evals/support.eval.ts"
+import { Eval, Scorers, assertEval } from "loopzero-sdk/eval";
+
+const run = await Eval.create({
+  name: "support",
+  dataset: [
+    { input: "How do I reset my password?", expected: "reset link" },
+    { input: "Can I get a refund after 30 days?", expected: "no" },
+  ],
+  scorers: [Scorers.containsExpected()],
+  agent: { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" } },
+}).run();
+
+assertEval(run, {
+  minMeanScore: 0.85,
+  minPassRatio: 0.9,
+  maxErrorRatio: 0.05,
+  perScorer: { "contains-expected": 0.85 },
+});
+```
+
+Run it with `npx tsx evals/support.eval.ts`. When a threshold is missed, `assertEval` throws, the
+script exits with a non-zero code and the job fails. When every threshold is met, it returns
+nothing.
+
+### Thresholds
+
+Each field is optional. Only the ones you set are checked.
+
+| Field | Fails when | Metric name in the error |
+| --- | --- | --- |
+| `minMeanScore` | `aggregate.meanScore` is below it | `meanScore` |
+| `minPassRatio` | `aggregate.passRatio` (rows with a mean of at least 0.5) is below it | `passRatio` |
+| `maxErrorRatio` | `errorRows / totalRows` is above it. A run with no rows has a ratio of 0 | `errorRatio` |
+| `perScorer` | `aggregate.perScorer[name].mean` is below the value given for that name, or no scorer has that name | `perScorer.<name>` |
+
+A name in `perScorer` that matches no scorer is a failure, so a renamed scorer cannot slip through
+unchecked. Use the names results show, such as `exact-match` or `did-call(lookup_order)`. One
+exception: the lookup reads `aggregate.perScorer[name]` as a plain object, so a name that is also a
+property every object inherits, such as `constructor` or `toString`, is never reported absent.
+`assertEval(run, { perScorer: { constructor: 1 } })` passed on a run with no scorer of that name.
+Do not name scorers after `Object` properties.
+
+Set `maxErrorRatio` in CI. Failed rows add nothing to `perScorer`, so a run whose rows mostly
+failed can still meet every `perScorer` floor (see [Results](/loopzero/evals/results#aggregate)).
+
+### `EvalThresholdError`
+
+`assertEval` checks every threshold before it throws, and the error lists all the misses:
+
+```text
+EvalThresholdError: Eval "support" failed 2 thresholds:
+  - meanScore: required 0.85, got 0.5
+  - perScorer.no-such-scorer: required 0.5, got n/a (scorer absent)
+```
+
+| Property | Type | What it holds |
+| --- | --- | --- |
+| `code` | `"eval_threshold_failed"` | Stable code. |
+| `evalName` | `string` | The run's `name`. |
+| `failures` | `{ metric, threshold, actual }[]` | One entry per miss, in the order of the table above. `actual` is `NaN` for a scorer that is absent. |
+
+It is a `LoopZeroAgentError` that is not retryable: the scores are fixed, and running the
+assertion again gives the same answer. Run the eval again if you want new scores.
+
+## Vitest
+
+`loopzero-sdk/eval/vitest` adds two matchers and a reporter to a vitest suite. It does not load
+vitest itself, so it adds nothing to a project without vitest. It is written for vitest's
+reporter API of version 3 and later, and the SDK is developed against vitest 4.
+
+The snippets below show the code inside a test. In a test file, import `expect` and `test` from
+`"vitest"`, or turn on vitest's `globals: true`.
+
+### Register the matchers
+
+```ts title="evals/setup.ts"
+import { evalMatchers } from "loopzero-sdk/eval/vitest";
+
+expect.extend(evalMatchers);
+```
+
+Importing `loopzero-sdk/eval/vitest` also adds the matchers to vitest's `expect` types.
+
+### Gate a run
+
+```ts title="evals/support.test.ts"
+import { Eval, Scorers } from "loopzero-sdk/eval";
+
+// The body of test("support answers", async () => { ... }, 120_000):
+const run = await Eval.create({
+  name: "support",
+  dataset: [{ input: "How do I reset my password?", expected: "reset link" }],
+  scorers: [Scorers.containsExpected()],
+  agent: { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" } },
+}).run();
+
+expect(run).toMeetEvalThresholds({ minMeanScore: 0.85, maxErrorRatio: 0 });
+```
+
+`toMeetEvalThresholds(thresholds)` applies the same checks as `assertEval`, and its failure message
+is the `EvalThresholdError` message. It throws a `TypeError` when it receives something other than
+an `EvalRun`. Evals are slow: give the test a timeout, as above.
+
+### Score one output
+
+`toScoreAtLeast(scorer, min, details?)` runs one scorer on a string and passes when the score is at
+least `min`. It is async, so `await` it:
+
+```ts title="evals/format.test.ts"
+import { Scorers } from "loopzero-sdk/eval";
+
+// Inside an async test:
+const output = "Delivery on 2026-12-24.";
+await expect(output).toScoreAtLeast(Scorers.regex(/\d{4}-\d{2}-\d{2}/), 1);
+
+// The tool-use scorers need the calls, which a single output does not carry:
+await expect("Order 42 has shipped.").toScoreAtLeast(Scorers.didCall("lookup_order"), 1, {
+  toolCalls: [{ name: "lookup_order", input: { id: 42 }, isError: false }],
+});
+```
+
+| `details` field | Type | Passed to the scorer as |
+| --- | --- | --- |
+| `expected` | `unknown` | `expected` |
+| `input` | `string` | `context.input`; `""` when absent |
+| `metadata` | `Record<string, unknown>` | `context.metadata` |
+| `toolCalls` | `ScoredToolCall[]` | `context.toolCalls`; `[]` when absent |
+| `conversation` | `{ role, text }[]` | `context.conversation` |
+
+The score is held to 0..1 as in a run. `min` must be from 0 to 1, or the matcher throws
+`RangeError: toScoreAtLeast takes a limit between 0 and 1, got 2`. A non-string output throws
+`TypeError: toScoreAtLeast expects the output to score, as a string`.
+
+The scorer must be a `NamedScorer`, an object with `name` and `score`. A bare scorer function, which
+`Eval.create` accepts, is refused by the type; called from JavaScript it fails with
+`TypeError: scorer.score is not a function`. Wrap it first:
+`{ name: "short", score: short }`. The failure message names the scorer, its score and the reason:
+`exact-match scored 0, below 1 (mismatch)`.
+
+Both matchers work with `.not`.
+
+### Print every score with `EvalReporter`
+
+A passing test prints nothing, so a score that drops from 0.98 to 0.86 goes unnoticed while it stays
+above the threshold. `EvalReporter` prints every score the matchers saw, after the run:
+
+```ts title="vitest.config.ts"
+import { EvalReporter } from "loopzero-sdk/eval/vitest";
+
+export default {
+  test: {
+    setupFiles: ["./evals/setup.ts"],
+    reporters: ["default", new EvalReporter({ outputFile: "./eval-out/scores.json" })],
+  },
+};
+```
+
+```text
+ Eval scores
+   low  support      0.60  contains-expected=0.60  meanScore < 0.85
+   ok   exact-match  1.00
+```
+
+- Each line is one matcher call: `ok` or `low`, the eval's name (or the scorer's, for
+  `toScoreAtLeast`), the score, the mean per scorer for a run, and what was missed.
+- For a run, every missed threshold is written as `<metric> < <threshold>`, also for
+  `maxErrorRatio`: a run with an error ratio of 1 against `maxErrorRatio: 0.2` shows
+  `errorRatio < 0.2`, which reads backwards. The error ratio was above the limit. The failure
+  message of the matcher itself is correct.
+- Add it next to `"default"`. It does not replace vitest's own output.
+- It prints nothing when no test used a matcher.
+- `outputFile` writes every score as a JSON array. Folders are created. Upload it as a CI artifact
+  to compare runs. Each entry is a `RecordedEval` (exported as a type) plus the test's full name:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `test` | `string` | The test's full name. |
+| `name` | `string` | The eval's `name`, or the scorer's for `toScoreAtLeast`. |
+| `score` | `number` | `aggregate.meanScore` for a run, the clamped score for one output. |
+| `pass` | `boolean` | Whether the test's assertion held. With `.not`, it is `true` when the threshold was missed. |
+| `detail` | `string`, optional | What was missed, when the threshold was not met: `meanScore < 0.85`, or `below 1 (<reason>)` for one output. Set even when `.not` made the test pass. |
+| `perScorer` | `Readonly<Record<string, number>>`, optional | The mean per scorer, for a run only. |
+
+- Missed-threshold details are passed through the SDK's secret redaction before they are printed or
+  written, because a judge's reason can quote the agent's output.
+
+The matchers and the reporter were checked here by calling them directly; a full vitest run was not
+part of this page's checks.
+
+## Keep CI cheap and stable
+
+- Run deterministic scorers on every commit; they make no model call. Keep model-graded scorers and
+  large datasets for a nightly job.
+- A model answers differently from run to run. Use `trials` and set thresholds a little below what
+  a good run scores, or a flaky test will teach people to ignore it.
+- Use a `name` per eval file. Two evals with the same name running at once in one process reject
+  with `EvalAlreadyRunningError`.
+
+## Next
+
+- [Results](/loopzero/evals/results): what each threshold reads.
+- [Experiments](/loopzero/evals/experiments): keep each CI run and compare them.
+- [Run options](/loopzero/evals/run-options#trials): trials, to smooth out flaky answers.
+
+## Reference
+
+- [`EvalRun`](/loopzero/reference/EvalRun) · [`EvalAggregate`](/loopzero/reference/EvalAggregate) · [`Scorers`](/loopzero/reference/Scorers)
