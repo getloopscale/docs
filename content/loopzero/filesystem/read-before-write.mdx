@@ -1,55 +1,170 @@
 ---
-title: Require read-before-write
-description: Refuse blind or stale overwrites — make the write tool require a prior read, and reject a write whose file changed since, with a typed StaleFileError.
+title: Read before write
+description: Make write_file refuse to overwrite a file the agent has not read, or one that changed since, with a ReadTracker; and guard your own writes with expectedMtime and StaleFileError.
 ---
 
-# Require read-before-write
+# Read before write
 
-A coding agent that overwrites a file it never read (or read a stale copy of) silently clobbers work. SE32 adds an opt-in safety: the write tool refuses to write unless the same file was read first, and refuses if the file changed on disk since that read.
+A model that overwrites a file it never read throws away whatever it did not know was there. A model
+that read the file an hour ago and writes it now throws away what someone changed since. Two pieces
+stop both:
 
-## Wire it up (tool layer)
+- **In the tools:** `read_file` records the modification time of each file it reads in a
+  `ReadTracker`, and `write_file` with `requireReadBeforeWrite: true` refuses to overwrite a file
+  whose time it has no record of, or whose time has changed.
+- **In the backend:** `writeFile(path, content, { expectedMtime })` fails with `StaleFileError` when
+  the file's modification time is no longer `expectedMtime`. `write_file` uses it when it writes
+  through a backend, and your own code can use it directly.
 
-Give the read and write tools a shared `ReadTracker` and turn on `requireReadBeforeWrite`:
+## Turn it on
+
+Give `read_file` and `write_file` the same `ReadTracker`, and set `requireReadBeforeWrite` on the
+write tool:
 
 ```ts
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LocalFilesystem } from "loopzero-sdk/filesystem";
 import { createReadFileTool, createWriteFileTool, ReadTracker } from "loopzero-sdk-tools";
 
-const tracker = new ReadTracker();
-const readTool  = createReadFileTool({ projectRoot, readTracker: tracker });
-const writeTool = createWriteFileTool({ projectRoot, readTracker: tracker, requireReadBeforeWrite: true });
+const projectRoot = await mkdtemp(join(tmpdir(), "rbw-"));
+await writeFile(join(projectRoot, "plan.md"), "v1");
+
+const filesystem = new LocalFilesystem({ basePath: projectRoot });
+const readTracker = new ReadTracker();
+const readTool = createReadFileTool({ projectRoot, filesystem, readTracker });
+const writeTool = createWriteFileTool({ projectRoot, filesystem, readTracker, requireReadBeforeWrite: true });
+
+console.log(await writeTool.handler({ path: "new.md", content: "hello" }));
+// {"ok":true,"path":"new.md","bytes":5}            a new file needs no read
+console.log(await writeTool.handler({ path: "plan.md", content: "v2" }));
+// {"ok":false,"error":"read_required","path":"plan.md"}
+console.log(await readTool.handler({ path: "plan.md" }));
+// {"ok":true,"content":"v1","size":2}
+console.log(await writeTool.handler({ path: "plan.md", content: "v2" }));
+// {"ok":true,"path":"plan.md","bytes":2}
+
+await new Promise((resolve) => setTimeout(resolve, 20));
+await writeFile(join(projectRoot, "plan.md"), "edited by someone else");
+console.log(await writeTool.handler({ path: "plan.md", content: "v3" }));
+// {"ok":false,"error":"stale_file","path":"plan.md"}
 ```
 
-Now the agent's writes behave like this:
+The same setup works without `filesystem`, on the local disk under `projectRoot`.
 
-| Situation | Result |
+| Option of `createWriteFileTool` | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `requireReadBeforeWrite` | `boolean` | `false` | Refuse to overwrite an existing file that the tracker has no record of, or whose modification time changed |
+| `readTracker` | `ReadTracker` | none | The tracker `read_file` fills. Required when `requireReadBeforeWrite` is `true` |
+
+`createReadFileTool` takes `readTracker` too. A `readTracker` without `requireReadBeforeWrite` does
+nothing on writes.
+
+`requireReadBeforeWrite: true` without a `readTracker` throws when the tool is built, so the guard
+cannot be switched on by halves:
+
+```text
+createWriteFileTool: requireReadBeforeWrite is true but no readTracker was provided — pass the same ReadTracker instance to createReadFileTool and createWriteFileTool.
+```
+
+## What `write_file` decides
+
+| The file | Result |
 | --- | --- |
-| File was read, unchanged since | write proceeds |
-| File was **never read** | `{ ok: false, error: "read_required" }` |
-| File **changed on disk** since it was read | `{ ok: false, error: "stale_file" }` |
-| Brand-new file (does not exist) | write proceeds (nothing to clobber) |
+| Does not exist | Written |
+| Exists, and the tracker has no record of it | `{"ok":false,"error":"read_required","path":"..."}` |
+| Exists, and its modification time differs from the recorded one | `{"ok":false,"error":"stale_file","path":"..."}` |
+| Exists, unchanged since `read_file` read it | Written |
 
-Default is **off** — omit `requireReadBeforeWrite` and writes behave exactly as before (back-compat). Turning it on without a `readTracker` fails fast at construction, so you can't half-configure it.
+After either refusal the model calls `read_file`, which records the current time, and writes again.
+`read_file` records the time even when it returns only part of the file with `offset` and `limit`.
 
-## The backend guard (`expectedMtime` / `StaleFileError`)
+## Things that trip agents up
 
-Underneath, `loopzero-sdk/filesystem` enforces the same optimistic-concurrency check at the actual write. Pass `expectedMtime` and the write throws a typed `StaleFileError` — carrying `expectedMtime` and `actualMtime` — if the file moved under you, instead of clobbering it:
+- **A write does not count as a read.** The tracker is updated by `read_file` only. After a
+  successful `write_file`, the file has a new modification time, so a second `write_file` to the same
+  file is refused with `stale_file` until the model reads it again. A file the agent has created is
+  refused with `read_required` on its second write.
+- **Paths are compared as strings.** The tracker is keyed by the path exactly as the model wrote it.
+  A read of `./plan.md` does not authorize a write of `plan.md`.
+- **`edit_file` and `apply_patch` do not take part.** They take no tracker and do not check one. An
+  `edit_file` call changes the file's time, so a later `write_file` to that file needs a new read.
+- **Scope one tracker to one conversation.** A tracker is a map from path to time held in memory.
+  Two agents sharing one tracker overwrite each other's records: a write usually fails with a
+  spurious `stale_file`, and is wrongly allowed when the two files' times are equal. Build the tools,
+  and a new `ReadTracker`, per agent or per session.
+
+```text
+class ReadTracker {
+  record(path: string, mtimeMs: number): void;    // called by read_file
+  expected(path: string): number | undefined;     // the time last recorded for path
+}
+```
+
+## The backend guard: `expectedMtime`
+
+`writeFile(path, content, { expectedMtime })` reads the file's current `mtimeMs` right before it
+writes. If it differs, the write fails with `StaleFileError` and the file is not touched:
 
 ```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LocalFilesystem, StaleFileError } from "loopzero-sdk/filesystem";
 
-const fs = new LocalFilesystem({ basePath: root });
-const before = await fs.stat("doc.txt");
+const fs = new LocalFilesystem({ basePath: await mkdtemp(join(tmpdir(), "stale-")) });
+await fs.writeFile("doc.md", "first");
+
+const seen = await fs.stat("doc.md");
+await new Promise((resolve) => setTimeout(resolve, 20));
+await fs.writeFile("doc.md", "changed by another writer");
+
 try {
-  await fs.writeFile("doc.txt", next, { expectedMtime: before.mtimeMs });
-} catch (err) {
-  if (err instanceof StaleFileError) {
-    // someone edited doc.txt since we read it — re-read and reconcile
+  await fs.writeFile("doc.md", "my edit", { expectedMtime: seen.mtimeMs });
+} catch (error) {
+  if (error instanceof StaleFileError) {
+    console.log(error.code);                                 // filesystem_stale
+    console.log(error.path);                                 // doc.md
+    console.log(error.actualMtime > error.expectedMtime);    // true
+    console.log(await fs.readFile("doc.md"));                // changed by another writer
+  } else {
+    throw error;
   }
 }
 ```
 
-When the write tool is given a `filesystem` backend, the tool-layer flag and the backend `expectedMtime` compose: the write tool forwards the checked mtime as `expectedMtime` so the backend re-checks it just before writing.
+The message reads
+`Stale write to "doc.md": expected mtime <n>, found <m> (file changed since last read — re-read before writing)`.
+
+When `write_file` runs on a backend with read-before-write on, it calls `stat`, makes the decision in
+the table above, then passes the time it saw as `expectedMtime`. A change that lands between its
+`stat` and the write is then caught by the backend too, and reported as `stale_file`.
+
+## Limits
+
+- **A file that does not exist is written.** `expectedMtime` on a missing file does not fail, so a
+  file deleted after your `stat` is created again.
+- **Not a lock.** The check and the write are two steps. Two `writeFile` calls on the same
+  `LocalFilesystem` instance run in order, but two instances or two processes can both pass the
+  check before either writes.
+- **Equality is exact.** `mtimeMs` is compared with `!==`, as the number the backend reported. Pass
+  the value from `stat` or `writeFile` unchanged. A value that differs from the backend's number,
+  even by a fraction of a millisecond, is stale.
+- **The clock is the storage's.** Two writes whose timestamps come out as the same `mtimeMs` look
+  unchanged. `SshFilesystem` rounds the host's time to the nearest millisecond, so two writes close
+  in time can collide or not depending on where the rounding falls. On a BusyBox host the time has
+  whole seconds, so writes in the same second collide.
+
+## Next
+
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): every error `write_file`
+  returns on a backend.
+- [Per-request filesystems](/loopzero/filesystem/per-request-filesystems): one tracker and one folder
+  per conversation.
+- [Built-in tools](/loopzero/tools/built-in-tools#read-before-write): the same guard on the local
+  tools.
 
 ## Reference
 
-- `ReadTracker` / `createWriteFileTool` (from `loopzero-sdk-tools`) · [`StaleFileError`](/loopzero/reference/StaleFileError) · [`LocalFilesystem`](/loopzero/reference/LocalFilesystem)
+- [`StaleFileError`](/loopzero/reference/StaleFileError) · [`LocalFilesystem`](/loopzero/reference/LocalFilesystem) · [`FileStat`](/loopzero/reference/FileStat)

@@ -1,0 +1,179 @@
+---
+title: LocalFilesystem
+description: The backend over a local folder. Its options, every method, which paths it accepts and refuses, read-only mode, and the error each failure raises.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# LocalFilesystem
+
+`LocalFilesystem` stores files in a folder on this machine, through `node:fs/promises`. Every path it
+receives is resolved inside `basePath`, and a path that would leave it is refused with
+`FilesystemSecurityError` before any file is opened.
+
+## Try it
+
+The example writes, reads and lists inside a temporary folder, then tries five things the backend
+refuses and prints the error class and code of each.
+
+<RunInSandbox example="filesystem-boundary" title="LocalFilesystem boundary" description="write, read, list and five refusals" />
+
+<include cwd lang="ts" meta='title="filesystem-boundary.ts"'>examples/filesystem-boundary.ts</include>
+
+<include cwd lang="text">components/example-outputs/filesystem-boundary.txt</include>
+
+## Options
+
+```text
+new LocalFilesystem(config?: { basePath?: string; readOnly?: boolean })
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `basePath` | `string` | `process.cwd()` | The boundary. Every path is resolved inside it. The folder does not have to exist: the first write creates it |
+| `readOnly` | `boolean` | `false` | When `true`, `writeFile`, `deleteFile` and `rename` throw `FilesystemReadOnlyError`. Reads work as usual |
+
+Pass an absolute `basePath`. A relative one is resolved against the current working directory on
+every call, so after `process.chdir()` the backend reads and writes under the new directory. Leaving
+`basePath` out makes the boundary `process.cwd()` at the moment the constructor runs, so a backend
+built after `process.chdir()` gets the new directory. An empty string is accepted
+by the constructor, and every method then throws a plain `Error`,
+`safePathJoin: base must be non-empty`.
+
+The `basePath` and `readOnly` getters return the values as given.
+
+## Methods
+
+| Method | Returns | Fails with |
+| --- | --- | --- |
+| `readFile(path)` | The file as a UTF-8 string | `FileNotFoundError`; `FilesystemError` for a folder |
+| `writeFile(path, content, opts?)` | A `FileStat` of the written file | `FilesystemReadOnlyError`, `StaleFileError`, `FilesystemError` |
+| `stat(path)` | A `FileStat` | `FileNotFoundError` |
+| `list(path)` | The names of the entries of a folder, not recursive | `FileNotFoundError`; `FilesystemError` for a file |
+| `exists(path)` | `true` when `stat` succeeds, `false` on `FileNotFoundError` | Any other error of `stat`, such as `FilesystemSecurityError` |
+| `deleteFile(path)` | Nothing | `FileNotFoundError`, `FilesystemReadOnlyError`; `FilesystemError` for a folder |
+| `rename(fromPath, toPath)` | Nothing | `FileNotFoundError` naming `fromPath`, `FilesystemReadOnlyError` |
+| `readFileBytes(path)` | The raw bytes as a `Uint8Array`, with no UTF-8 decoding | `FileNotFoundError` |
+
+Every method can also throw `FilesystemSecurityError` for a path outside the boundary. `FileStat`
+has four fields:
+
+```text
+interface FileStat {
+  readonly size: number;        // bytes on disk: "héllo" is 6
+  readonly mtimeMs: number;     // last modification, in milliseconds, with a fractional part
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+}
+```
+
+Some details you meet when you use them:
+
+- `writeFile` writes UTF-8, replaces the whole file and creates missing parent folders. Two
+  `writeFile` calls to the same path on the same instance run one after the other, in call order.
+  Calls on two instances, or from two processes, are not ordered.
+- `writeFile` with `{ expectedMtime }` fails with `StaleFileError` when the file's current `mtimeMs`
+  differs. A file that does not exist is written anyway. See
+  [Read before write](/loopzero/filesystem/read-before-write#the-backend-guard-expectedmtime).
+- `list` returns names only, in the order the operating system gives them. Sort the result if order
+  matters. It includes symbolic links, even ones that point outside the boundary, though reading
+  through them is refused.
+- `rename` creates the destination's parent folders and replaces a file already there. Both paths
+  are checked against the boundary.
+- `deleteFile`, `rename` and `readFileBytes` are the optional operations of the backend contract.
+  `LocalFilesystem` always has them; TypeScript types them as optional, so call them with `!` or
+  check with `supportsFilesystemOperation` ([Advanced](/loopzero/filesystem/advanced#optional-operations)).
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LocalFilesystem, supportsFilesystemOperation } from "loopzero-sdk/filesystem";
+
+const fs = new LocalFilesystem({ basePath: await mkdtemp(join(tmpdir(), "ops-")) });
+
+await fs.writeFile("drafts/post.md", "# Draft");
+console.log(await fs.stat("drafts"));          // { size: ..., mtimeMs: ..., isFile: false, isDirectory: true }
+console.log(await fs.exists("drafts/post.md")); // true
+
+if (supportsFilesystemOperation(fs, "rename")) {
+  await fs.rename("drafts/post.md", "published/post.md");
+}
+if (supportsFilesystemOperation(fs, "readFileBytes")) {
+  console.log(await fs.readFileBytes("published/post.md")); // Uint8Array(7) [ 35, 32, 68, ... ]
+}
+if (supportsFilesystemOperation(fs, "deleteFile")) {
+  await fs.deleteFile("published/post.md");
+}
+console.log(await fs.exists("published/post.md")); // false
+console.log(await fs.list("."));                    // [ 'drafts', 'published' ] in some order
+```
+
+`deleteFile` removes the file and leaves its folders in place.
+
+## Which paths it accepts
+
+Paths are relative to `basePath`. These are the rules, all checked before the file is touched:
+
+| Path | Result |
+| --- | --- |
+| `notes.md`, `a/b/c.md` | Inside `basePath` |
+| `.` or an empty string | `basePath` itself, for `list` and `stat` |
+| `a/../notes.md` | Accepted: it resolves inside the boundary |
+| `../notes.md`, `a/../../x` | `FilesystemSecurityError`: `Path escapes basePath: ../notes.md` |
+| An absolute path inside `basePath` | Accepted |
+| An absolute path outside it, such as `/etc/hostname` | `FilesystemSecurityError` |
+| A NUL byte or a control character (code 1 to 31, or 127), such as a newline | `FilesystemSecurityError` |
+| A symbolic link inside the folder that points inside it | Followed by `readFile`, `readFileBytes`, `writeFile`, `stat` and `list`. `deleteFile` and `rename` act on the link itself: renaming moves the link, deleting removes it and leaves the target |
+| A symbolic link that points outside, even one whose target does not exist | `FilesystemSecurityError`: `Path escapes basePath via symlink: ...` |
+
+A `LocalFilesystem` refuses sensitive names such as `.env` or `.git/` only if they leave the
+boundary. The blocklist of sensitive files belongs to the file tools, which check it before they call
+the backend ([Which paths the file tools refuse](/loopzero/tools/built-in-tools#which-paths-the-file-tools-refuse)).
+
+## Order of checks
+
+For a write the order is: the boundary, then `readOnly`, then `expectedMtime`, then the write. A path
+that leaves the boundary on a read-only backend reports `FilesystemSecurityError`, the more serious of
+the two.
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LocalFilesystem } from "loopzero-sdk/filesystem";
+
+const fs = new LocalFilesystem({ basePath: await mkdtemp(join(tmpdir(), "ro-")), readOnly: true });
+
+for (const path of ["report.md", "../report.md"]) {
+  try {
+    await fs.writeFile(path, "x");
+  } catch (error) {
+    const { name, message } = error as Error;
+    console.log(`${path}: ${name}: ${message}`);
+  }
+}
+// report.md: FilesystemReadOnlyError: Filesystem is read-only (basePath: /tmp/ro-...)
+// ../report.md: FilesystemSecurityError: Path escapes basePath: ../report.md
+```
+
+## Limits
+
+- **The symbolic link check and the file operation are two steps.** A local process that swaps a
+  link between them can redirect one operation. `LocalFilesystem` reads and writes with Node's
+  `readFile` and `writeFile`, which follow links, and does not open files with `O_NOFOLLOW`. It matters only when something else on the machine works
+  against the agent; for that, use a container or VM [sandbox](/loopzero/sandbox).
+- **No size limit.** `readFile` reads the whole file. The `read_file` tool refuses files over 5 MB
+  before it reads them, through `stat`.
+- **Text only, except `readFileBytes`.** `readFile` decodes UTF-8, so a binary file comes back
+  garbled. Use `readFileBytes` for images, PDFs and other binary content.
+
+## Next
+
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): give this backend to the file tools.
+- [Read before write](/loopzero/filesystem/read-before-write): `expectedMtime` and `StaleFileError`.
+- [Advanced](/loopzero/filesystem/advanced): write a backend of your own.
+
+## Reference
+
+- [`LocalFilesystem`](/loopzero/reference/LocalFilesystem) · [`FilesystemConfig`](/loopzero/reference/FilesystemConfig) · [`FileStat`](/loopzero/reference/FileStat) · [`FilesystemSecurityError`](/loopzero/reference/FilesystemSecurityError) · [`FilesystemReadOnlyError`](/loopzero/reference/FilesystemReadOnlyError) · [`FilesystemError`](/loopzero/reference/FilesystemError)
