@@ -1,0 +1,126 @@
+---
+title: Export trajectories
+description: Turn batch results and single runs into ShareGPT-format rows with toShareGptTrajectory, what each field holds, and what the converter keeps and drops today.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Export trajectories
+
+A trajectory is one conversation written as data: the prompt, what the agent said and what its tools
+returned. `toShareGptTrajectory` writes one in the ShareGPT format, a list of `{ from, value }`
+turns that most fine-tuning and evaluation tools read. Write one JSON object per line and you have a
+JSONL dataset.
+
+```ts
+import { appendFile } from "node:fs/promises";
+import { Agent, toShareGptTrajectory } from "loopzero-sdk";
+
+const results = await Agent.batch(["Summarize ticket 1", "Summarize ticket 2"], {
+  model: { id: "openai/gpt-4o-mini" },
+});
+
+for (const item of results) {
+  if (!item.ok || item.result.status !== "finished") continue; // keep finished runs only
+  const trajectory = toShareGptTrajectory(item, { model: "openai/gpt-4o-mini" });
+  if (trajectory !== null) await appendFile("trajectories.jsonl", `${JSON.stringify(trajectory)}\n`);
+}
+```
+
+The converter is a pure function. It reads a `BatchResult`, calls nothing and writes nothing.
+
+## Input
+
+```text
+toShareGptTrajectory(result: BatchResult, options?: { messages?: SDKMessage[]; model?: string })
+```
+
+| Argument | What it is |
+| --- | --- |
+| `result` | An item of what `Agent.batch` returns. For a single run, build one yourself: `{ ok: true, index: 0, prompt, result, durationMs }`, with `result` the `RunResult` of `run.wait()` |
+| `options.messages` | The run's messages from `run.stream()`. Without them, or with an empty array, the trajectory has the prompt and the final reply only |
+| `options.model` | Copied to `metadata.model`. The SDK does not fill it in for you |
+
+It returns `null` when `result.ok` is `false`.
+
+With a non-empty `messages` array, the turns come from the messages alone; the final reply in
+`result` is not added. If the array has no `assistant` message, the trajectory has no `gpt` turn. A
+run that failed with HTTP 400 after streaming three messages gave a trajectory of the `human` turn
+only. Pass the whole stream of a finished run, or check that the last turn is a `gpt` turn before you
+keep a row.
+
+## Output
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `conversations` | `ShareGptMessage[]` | The turns, in order. The first is always `{ from: "human", value: <prompt> }` |
+| `metadata` | object, optional in the type | Always set by `toShareGptTrajectory`. Declared optional, so a row you read back from a file may lack it |
+| `metadata.timestamp` | `string` | When the converter ran, as an ISO date, not when the run did |
+| `metadata.durationMs` | `number` | `durationMs` of the input |
+| `metadata.promptIndex` | `number` | `index` of the input |
+| `metadata.model` | `string`, optional | `options.model` |
+| `completed` | `boolean` | Always `true` |
+| `usage` | `{ inputTokens, outputTokens }`, optional | The run's total token counts, when it reported them |
+
+Each turn is a `ShareGptMessage`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `from` | `"human" \| "gpt" \| "tool" \| "system"` | Who spoke. The converter never writes `"system"` |
+| `value` | `string` | The text of the turn |
+| `tool_calls` | `Array<{ name: string; arguments: Record<string, unknown> }>`, optional | The tool calls of a `gpt` turn, when its message had `tool_use` blocks |
+
+| Message in `options.messages` | Turn written |
+| --- | --- |
+| `assistant` | `gpt`, its text blocks joined. Its `tool_use` blocks become `tool_calls: [{ name, arguments }]` |
+| `tool_call` with status `completed` or `error` | `tool`, with the result as text. An object result is written as JSON |
+| `tool_call` with status `running` | none |
+| `system`, `user`, `thinking`, `status`, `task`, `request`, `object_delta` | none |
+
+## Try it
+
+A batch of two prompts, one answered and one failing with HTTP 400, then one run with a tool call.
+The model is a local scripted server; no real model is called.
+
+<RunInSandbox example="observability-trajectory" title="Export trajectories" description="toShareGptTrajectory over a batch and over one run" />
+
+<include cwd lang="ts" meta='title="trajectory.ts"'>examples/observability-trajectory.ts</include>
+
+<include cwd lang="text">components/example-outputs/observability-trajectory.txt</include>
+
+## What to watch for
+
+- **A failed run is exported unless you filter it.** `Agent.batch` reports a run that ended in
+  `status: "error"` as `ok: true`, and the converter writes it with an empty `gpt` turn and
+  `completed: true`, as batch item 1 shows. `throwOnError: true` does not fix this: it turns an item
+  into `ok: false` only when the error has a `cause`, such as a provider error. A run stopped after
+  three failed calls to an unknown tool came back `ok: true` with `status: "error"` and no `cause`,
+  and the converter still wrote a row. Check `item.ok && item.result.status === "finished"` yourself.
+  Cancelled runs are `ok: true` too.
+- **The trace and the dataset can hold text your app never showed.** The messages of `run.stream()`
+  hold the model's reply before output processors run. With an output processor that aborted a reply
+  of `PRIVATE`, `run.wait()` returned `cancelled` with no reply, and the trajectory built from the
+  streamed messages still had a `gpt` turn of `PRIVATE`. The `status` filter above drops such a run;
+  for a processor that rewrites text, replace the last `gpt` turn with `result.result`.
+- **Tool calls lose their name and arguments today.** `run.stream()` reports a tool call as
+  `tool_call` messages, and its `assistant` messages carry no `tool_use` blocks. So the trajectory
+  keeps the tool's result as a `tool` turn, but no `gpt` turn has `tool_calls`, as the single run
+  above shows. If your dataset needs them, add them from the `name` and `args` of the `tool_call`
+  messages.
+- **The result is the tool's raw output object.** A tool that returns a string still appears as
+  `{"stdout":"…","stderr":"","exitCode":0}`.
+- **Reasoning is not exported.** `thinking` messages are skipped.
+- **`Agent.batch` gives no messages.** A batch item has the final `RunResult` only, so batch
+  trajectories are always `human` then `gpt`. To keep tool turns, run the prompts yourself with
+  `send()` and `run.stream()`.
+
+## Next
+
+- [Tasks](/loopzero/tasks): `Agent.batch`, its concurrency and its progress callbacks.
+- [Streaming](/loopzero/streaming): the `SDKMessage` types that `options.messages` holds.
+- [Score a prediction](/loopzero/evals/score-a-prediction): evaluate the runs instead of exporting
+  them.
+
+## Reference
+
+- [`toShareGptTrajectory`](/loopzero/reference/toShareGptTrajectory) · [`ShareGptTrajectory`](/loopzero/reference/ShareGptTrajectory) · [`ShareGptMessage`](/loopzero/reference/ShareGptMessage) · [`BatchResult`](/loopzero/reference/BatchResult)

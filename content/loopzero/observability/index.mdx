@@ -1,39 +1,109 @@
 ---
 title: Overview
-description: See inside a run — a typed runtime-event sink for progress signals, and OpenTelemetry tracing that auto-detects Langfuse, Sentry, and PostHog.
+description: What you can see of a LoopZero run, which signal answers which question, and how run events, OpenTelemetry traces and metrics, SDK diagnostics and trajectory export fit together.
 ---
 
 # Observability
 
-Two ways to see what an agent is doing:
+An agent run is a loop you do not drive: the model picks tools, a tool is refused, a provider
+answers 429, the conversation is compacted. Observability is how your code finds out what happened,
+while it happens or afterwards.
 
-- **Runtime events — `onRunEvent`.** A typed, out-of-band sink that receives `RunEvent`s as a run
-  progresses: `tool_progress`, `rate_limit`, `permission_denied`, `tripwire`, `task_*` (only to a sink
-  passed to `Task.submit`), `completion_check`, `compact_boundary`. Best for reacting to progress in your own UI or logs.
+`loopzero-sdk` gives you four signals for it. Each one answers a different question and goes to a
+different place:
 
-  ```ts
-  await agent.send(msg, { onRunEvent: (ev) => console.log(ev.type) });
-  ```
+| Signal | Answers | Where it goes | Set up with |
+| --- | --- | --- | --- |
+| Run events | What is the runtime doing right now, outside the conversation? A tool is about to run, a call was refused, an MCP server failed. | A function in your process | `onRunEvent` on `send()` |
+| Traces and metrics | How long did each model call and tool take, how many tokens, which run was slow? | Any OpenTelemetry backend | `telemetry: { enabled: true }` and a registered OpenTelemetry provider |
+| Diagnostics | What did the SDK warn about? A missing optional package, a degraded feature. | A function you install, or nowhere | `setDiagnosticsSink` |
+| Trajectories | What did the conversation look like, as a dataset row? | A JSON object you write out | `toShareGptTrajectory` |
 
-- **Tracing with `telemetry`.** OpenTelemetry spans over the run. Turn it on with the optional `@opentelemetry/api` installed and
-  the SDK **auto-detects** installed observability libs (for example Langfuse, Sentry, PostHog) and emits
-  spans to the registered OpenTelemetry tracer provider.
+They do not replace each other. A chat UI typically uses run events for status chips, a production
+service sends traces to its tracing backend, and both install a diagnostics sink so SDK warnings land
+in their own logs.
 
-  ```ts
-  const agent = await Agent.create({
-    apiKey, model,
-    telemetry: { enabled: true, serviceName: "my-app" },
-  });
-  ```
+```ts
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
-A throwing `onRunEvent` sink never breaks the run, but the sink is called synchronously, so a slow one slows
-the run. Telemetry defaults to **off**.
+setDiagnosticsSink((line) => console.error(line.trimEnd()));         // SDK warnings, process-wide
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  telemetry: { enabled: true, includeContent: false },                // spans and metrics
+});
+
+const run = await agent.send("Summarize the open issues.", {
+  onRunEvent: (event) => console.log("event:", event.type),           // runtime events of this run
+});
+await run.wait();
+```
+
+## Which one to use
+
+| You want to | Use |
+| --- | --- |
+| Show "running get_weather…" or "tool refused" in a UI | [Run events](/loopzero/observability/run-events) |
+| Render the reply as it streams, and the tool calls in the transcript | `run.stream()` and `onDelta`, see [Streaming](/loopzero/streaming) |
+| Run your own code before and after each tool call that passed the permission checks | `onToolStart` / `onToolEnd` / `onToolError`, see [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle). A refused call reaches none of them; watch `permission_denied` for it |
+| See latency and token use per call in a tracing backend, or alert on it | [Traces and metrics](/loopzero/observability/tracing) |
+| Stop SDK warnings from writing to a terminal UI, or keep them in your log | [Diagnostics](/loopzero/observability/diagnostics) |
+| Turn finished runs into training or evaluation data | [Export trajectories](/loopzero/observability/export-trajectories) |
+| Know what a run cost | `result.usage` and `computeCost`, see [Cost](/loopzero/cost) |
+
+Run events and the message stream look alike. The stream carries the conversation: user and
+assistant messages and tool calls with their results. Run events carry what the runtime did around
+it and never change it. A refused tool call appears in both: as a `tool_call` message the model sees,
+and as a `permission_denied` event that also tells you which layer refused it.
+
+## How a run reports itself
+
+For one `agent.send()` on a local agent with all four signals on:
+
+1. `Agent.create` records an `agent.create` span. It also looks for installed vendor libraries and
+   tries to wire each one it finds, unless `autoDetect: false` ([details](/loopzero/observability/advanced#vendor-auto-detection)).
+2. `send()` opens the `agent.send` span. It ends after the post-run work, which is later than
+   `run.wait()` resolves.
+3. Each model request is an `llm.call` span under `agent.send`. A request that finishes gets token
+   counts on its span and a `loopzero_llm_call_duration_ms` measurement. A failed one gets
+   `stopReason: "error"` and neither.
+   A provider 429 is retried inside the request; with a key pool it also emits a `rate_limit` event.
+4. Each tool call goes through the permission checks. A refusal emits `permission_denied`. A call
+   that passes emits `tool_progress` and is dispatched: `onToolStart` runs, the input is checked
+   against the tool's schema, and the handler runs only if it is valid. The `tool.call` span covers
+   all of it.
+5. After the reply, the post-run work saves the transcript and may compact it. This is where
+   `compaction_fallback` and `compact_boundary` are emitted, possibly after `run.wait()` has
+   resolved. `agent.dispose()` waits for it.
+6. Anything the SDK wants to warn about along the way goes to the diagnostics sink, or is dropped
+   when none is installed.
+7. Once the run is over, `toShareGptTrajectory` turns its result into one dataset row.
+
+A cloud agent runs on the platform, so steps 2 to 5 do not happen in your process: its runs call no
+`onRunEvent` and record no `agent.send`, `llm.call` or `tool.call` span. This was checked in the
+code and not tested against the platform.
+
+## Defaults
+
+- Telemetry is off. With `enabled: true` it still records nothing until an OpenTelemetry provider is
+  registered in the process, and it needs the optional peer `@opentelemetry/api`.
+- Prompts, replies and tool input are never put on spans unless you set `includeContent: true`.
+- With no diagnostics sink, `diag` messages are dropped and the few failure messages go to stderr.
+- No run event is delivered unless you pass `onRunEvent`.
 
 ## Next
 
-- [Subscribe to run events](/loopzero/observability/subscribe-to-run-events) — a runnable `onRunEvent` example.
-- [Advanced](/loopzero/observability/advanced): more `RunEvent`s, and the full `TelemetrySettings`.
+- [Subscribe to run events](/loopzero/observability/subscribe-to-run-events): a complete run that
+  shows a refused tool call, a tool in progress and a post-run event.
+- [Run events](/loopzero/observability/run-events): every event, its fields and when it fires.
+- [Traces and metrics](/loopzero/observability/tracing): `telemetry`, `registerTelemetry`, every span
+  and metric.
+- [Diagnostics](/loopzero/observability/diagnostics): route SDK warnings with `setDiagnosticsSink`.
+- [Export trajectories](/loopzero/observability/export-trajectories): ShareGPT rows from runs and
+  batches.
+- [Advanced](/loopzero/observability/advanced): vendor auto-detection, your own tracer provider,
+  fan-out, and the errors.
 
 ## Reference
 
-- [`RunEvent`](/loopzero/reference/RunEvent) · [`RunEventSink`](/loopzero/reference/RunEventSink) · [`TelemetrySettings`](/loopzero/reference/TelemetrySettings)
+- [`RunEvent`](/loopzero/reference/RunEvent) · [`RunEventSink`](/loopzero/reference/RunEventSink) · [`TelemetrySettings`](/loopzero/reference/TelemetrySettings) · [`toShareGptTrajectory`](/loopzero/reference/toShareGptTrajectory)

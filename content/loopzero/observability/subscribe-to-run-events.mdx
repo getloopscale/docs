@@ -1,32 +1,96 @@
 ---
 title: Subscribe to run events
-description: Pass onRunEvent to send() and receive typed RunEvents as the run progresses — deterministic tripwire, no LLM.
+description: Pass onRunEvent to send() and receive typed events while a run executes, a refused tool call, a tool about to run and a post-run event, with a complete example that calls no model.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Subscribe to run events
 
-`onRunEvent` is a typed sink that receives `RunEvent`s out-of-band while a run executes. Here an input
-processor aborts the message before the LLM, emitting a `tripwire` event — so this is deterministic,
-no LLM call.
+`onRunEvent` is an option of `agent.send()`. It takes a function, and the SDK calls it with a typed
+`RunEvent` each time the runtime does something you may want to show or record: a tool is about to
+run, a call was refused, the conversation will be compacted. The events sit beside the conversation
+and never change it.
 
-<RunInSandbox example="observability-events" title="Subscribe to run events" description="onRunEvent receives a tripwire RunEvent" />
+```ts
+import { Agent, type RunEvent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+
+const run = await agent.send("Check the weather in Lyon.", {
+  onRunEvent: (event: RunEvent) => {
+    if (event.type === "tool_progress") console.log(`running ${event.toolName}…`);
+    if (event.type === "permission_denied") console.log(`refused ${event.toolName}: ${event.message}`);
+  },
+});
+await run.wait();
+```
+
+The function is set per `send()`. There is no agent-wide `onRunEvent`; pass it on every send you
+want to observe.
+
+## A complete run
+
+The model in this example is a local scripted server from `loopzero-sdk/testing`, so the run is the
+same every time and needs no API key. In one turn the model calls two tools. `activeTools` allows
+only `get_time` for this send, so `delete_file` is refused. The sink also throws on one event to show
+that a broken sink does not break the run.
+
+<RunInSandbox example="observability-events" title="Subscribe to run events" description="permission_denied, tool_progress and a post-run event from one run" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/observability-events.ts</include>
 
 ## Output
 
-Deterministic — the guardrail aborts and emits a `tripwire` event:
-
 <include cwd lang="text">components/example-outputs/observability-events.txt</include>
 
 ## What it shows
 
-- **`send(msg, { onRunEvent })`** streams typed `RunEvent`s as the run progresses — here just the
-  `tripwire` from the aborted input.
-- **The sink is best-effort** — a throwing `onRunEvent` never breaks the run.
-- **The full set** — `tool_progress`, `rate_limit`, `permission_denied`, `tripwire`, `task_started` /
-  `task_updated` / `task_completed`, `completion_check`, `compact_boundary`, `compaction_fallback`,
-  `mcp_server_failed`, `mcp_server_ready`, `memory_degraded`. [Advanced](/loopzero/observability/advanced)
-  describes the first nine.
+- **A refusal is an event.** `delete_file` never ran. The model received a tool result saying it was
+  blocked, `run.stream()` has a `tool_call` message with status `error`, and the sink received
+  `permission_denied` with `source: "fork_whitelist"`, the layer that refused it. `activeTools`
+  goes through the same whitelist as a fork's `allowedTools`, hence the name. A refusal by a
+  permission plugin, a file hook or the protected-path floor has `source` `"plugin"`, `"file_hook"`
+  or `"floor"`. A refused call never reaches `onToolStart`, `onToolEnd` or `onToolError`, so
+  `permission_denied` is the only callback that sees it.
+- **`tool_progress` comes after the permission checks.** It fires for a call that no permission
+  layer refused, as the SDK dispatches it. It does not mean the handler ran: the input is checked
+  against the tool's schema after it. A call whose input is invalid, such as `42` for a `z.string()`
+  field, emits `tool_progress`, calls `onToolStart` and `onToolError`, and never reaches the handler.
+  No event marks the end of a call; read the `tool_call` message of `run.stream()` (status
+  `completed` or `error`) or [`onToolEnd` and `onToolError`](/loopzero/hooks/observe-the-tool-lifecycle).
+- **`toolCallId` joins events to the transcript.** It is the `call_id` of the `tool_call` message for
+  the same call. It is not the id the model gave the call (`call_1` here), which the model's own
+  request carries.
+- **The sink cannot break the run.** The sink threw on `tool_progress`, the SDK swallowed the error
+  and the run finished. A sink that returns a rejected promise is different: the SDK does not await
+  it, so the rejection is unhandled, and Node.js ends the process on an unhandled rejection unless
+  you handle it.
+- **Some events arrive after `wait()`.** `compaction_fallback` is emitted by the post-run work, which
+  runs after `run.wait()` resolves. It says the model `lmstudio/fake-model` has no known context
+  window, so compaction budgets against a floor of 121,600 tokens. `agent.dispose()` waits for the
+  post-run work, which is why the example reads the events after it.
+
+## Keep the sink fast
+
+The SDK calls the sink synchronously, in the middle of the run. While it runs, the run waits. Push
+the event somewhere and return:
+
+```ts
+import type { RunEvent } from "loopzero-sdk";
+
+const queue: RunEvent[] = [];
+const onRunEvent = (event: RunEvent) => {
+  queue.push(event); // a UI store, a channel, a log buffer
+};
+```
+
+Do not do I/O inside it with `await`: the promise is ignored, and its failure becomes an unhandled
+rejection.
+
+## Next
+
+- [Run events](/loopzero/observability/run-events): every event type, its fields and when it fires.
+- [Traces and metrics](/loopzero/observability/tracing): the same run as OpenTelemetry spans.
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): the permission rules that produce
+  `permission_denied` with `source: "plugin"`.

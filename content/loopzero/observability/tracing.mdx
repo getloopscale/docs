@@ -1,0 +1,366 @@
+---
+title: Traces and metrics
+description: Record OpenTelemetry spans and histograms for every run, model call and tool call, export them over OTLP with registerTelemetry, and know every span name, attribute, metric and limit.
+---
+
+# Traces and metrics
+
+With `telemetry: { enabled: true }`, an agent records an OpenTelemetry span for each run, model call
+and tool call, and histogram measurements of durations and token counts ([which calls they
+include](#metrics)). It records them through
+the global OpenTelemetry API. It does not export them: a tracer and meter provider registered in the
+process does that. `registerTelemetry` from `loopzero-sdk/telemetry-node` registers one that sends
+both over OTLP/HTTP.
+
+## Send traces to a collector
+
+Install the optional OpenTelemetry peers:
+
+```sh
+npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-base@2 @opentelemetry/sdk-metrics@2 \
+  @opentelemetry/resources@2 @opentelemetry/exporter-trace-otlp-http@0.223 @opentelemetry/exporter-metrics-otlp-http@0.223
+```
+
+These versions install together with `loopzero-sdk` without a peer conflict. Today
+`@opentelemetry/sdk-trace-base` 2.12 accepts `@opentelemetry/api` below 1.10, and the 0.303 exporters
+ask for 1.10 or later, so installing the latest exporters makes npm stop with `ERESOLVE`.
+
+Register the providers first, then create agents:
+
+```ts title="telemetry.ts"
+import { Agent } from "loopzero-sdk";
+import { registerTelemetry } from "loopzero-sdk/telemetry-node";
+
+const telemetry = await registerTelemetry({
+  endpoint: "http://localhost:4318",   // traces to /v1/traces, metrics to /v1/metrics
+  serviceName: "checkout-bot",         // the service.name resource attribute
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  telemetry: { enabled: true },
+});
+
+const run = await agent.send("Where is order 1042?");
+await run.wait();
+
+await agent.dispose();
+await telemetry.shutdown(); // flushes what is left, then stops the providers
+```
+
+Run against a local HTTP server standing in for the collector, this sent one
+`POST /v1/traces` and one `POST /v1/metrics`, both `application/json`. It was not tested against a
+hosted tracing backend.
+
+<Callout type="warn" title="Register before Agent.create">
+  `agent.create` is recorded only if a provider is already registered. Whether later spans of an
+  agent created before registration are kept depends on the `@opentelemetry/api` copy in use. With
+  `registerTelemetry` called after `Agent.create` in an ES module, `@opentelemetry/api` 1.9.1 (the
+  version above) exported `llm.call` and `agent.send`, and 1.10.0 exported only `llm.call`. Call
+  `registerTelemetry` first, at startup, and neither case arises.
+</Callout>
+
+## `telemetry` on `Agent.create`
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | `false` | Records spans and histograms. Required when `telemetry` is set |
+| `includeContent` | `boolean` | `false` | Adds the prompt, the reply, tool input and tool output to spans as events ([details](#content-on-spans)) |
+| `serviceName` | `string` | `"loopzero-sdk"` | The name of the tracer and meter the SDK records with, shown as the instrumentation scope. It is not the `service.name` resource attribute; `registerTelemetry` sets that |
+| `autoDetect` | `boolean` | `true` | Looks for installed vendor libraries and wires them ([details](/loopzero/observability/advanced#vendor-auto-detection)) |
+| `disable` | `string[]` | `[]` | Vendor names to skip during auto-detection |
+| `exporter` | `"console" \| "otlp" \| unknown` | none | Not read. Setting it exports nothing |
+
+With `enabled: true` but no `@opentelemetry/api` installed, telemetry does nothing and the SDK
+sends one line to the [diagnostics sink](/loopzero/observability/diagnostics). Without a sink you
+see nothing.
+
+## `registerTelemetry`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `endpoint` | `string` | required | The OTLP/HTTP base URL. Must be `http:` or `https:`. A trailing `/` is removed |
+| `serviceName` | `string` | required | The `service.name` resource attribute on every span, metric and log |
+| `exportTimeoutMs` | `number` | `5000` | Timeout of each export. Must be greater than `0` and not greater than `metricIntervalMs` |
+| `metricIntervalMs` | `number` | `60000` | How often metrics are exported. Must be greater than `0` and at least `exportTimeoutMs`, so a value below `5000` needs a smaller `exportTimeoutMs` too |
+| `prometheusPort` | `number` | none | Also serves Prometheus metrics on `http://127.0.0.1:<port>/metrics`, loopback only. `0` picks a free port. Needs `@opentelemetry/exporter-prometheus`. A port in use does not make `registerTelemetry` reject: `prometheusEndpoint` rejects instead |
+| `onExportError` | `(line: string) => void` | the diagnostics channel, as a failure | Receives export errors and warnings the OpenTelemetry SDK reports, one string each, with URL credentials masked and secrets redacted |
+| `logExporter` | `LogRecordExporter` | none | Also builds a logger provider, so `log()` on the handle emits records. Needs `@opentelemetry/sdk-logs` |
+| `spanExporter` | `SpanExporter` | OTLP/HTTP | Replaces the span exporter, for tests |
+| `metricExporter` | `PushMetricExporter` | OTLP/HTTP | Replaces the metric exporter, for tests |
+
+Spans go through a batch processor and metrics through a periodic reader, so exporting never holds
+up a run.
+
+It resolves to a handle:
+
+| Member | What it does |
+| --- | --- |
+| `prometheusEndpoint` | `Promise<string \| undefined>`: the metrics URL once the server listens, or `undefined` without `prometheusPort`. Rejects with the listen error, such as `EADDRINUSE`, when the port is taken |
+| `log(record)` | Emits a `TelemetryLogRecord` through `logExporter` ([fields](/loopzero/observability/diagnostics#opentelemetry-logs)). Does nothing without one. Never throws |
+| `flush()` | Exports pending spans, metrics and logs now |
+| `shutdown()` | Flushes, stops the providers and the Prometheus server, and unregisters the global providers. Never rejects |
+
+Which peers must be installed depends on the options:
+
+| Package | Needed |
+| --- | --- |
+| `@opentelemetry/api`, `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-metrics`, `@opentelemetry/resources` | Always |
+| `@opentelemetry/exporter-trace-otlp-http` | Unless you pass `spanExporter` |
+| `@opentelemetry/exporter-metrics-otlp-http` | Unless you pass `metricExporter` |
+| `@opentelemetry/exporter-prometheus` | With `prometheusPort` |
+| `@opentelemetry/sdk-logs` | With `logExporter` |
+
+It rejects with a `ConfigurationError` when the endpoint is not `http(s)`
+(`telemetry_endpoint_invalid`), when a peer is missing (`telemetry_peer_missing`), or when a tracer
+or meter provider is already registered in the process (`telemetry_provider_registered`). An
+invalid `metricIntervalMs` or `exportTimeoutMs` rejects with a plain `Error` from the
+OpenTelemetry metrics SDK, with no `code`: `metricIntervalMs: 1000` alone rejected with
+`exportIntervalMillis must be greater than or equal to exportTimeoutMillis`. The messages are in
+the [errors table](/loopzero/observability/advanced#errors). Call it once per process, and await
+`prometheusEndpoint` if you serve Prometheus, so a bind failure does not go unseen.
+
+## Spans
+
+| Span | Parent | Covers | Attributes |
+| --- | --- | --- | --- |
+| `agent.create` | none* | `Agent.create`, including validation | `runtime` (`local` or `cloud`), `pluginCount`, `agentId`, `workspaceCwd` |
+| `agent.send` | none* | One `send()`, until the transcript is saved | `agentId`, `runId`, `model`, `model.id`, `status`, `totalInputTokens`, `totalOutputTokens`, `totalCostUsd` when the price is known, `stoppedByDoomLoop` when the loop guard stopped the run |
+| `llm.call` | `agent.send` | One model request, retries of a 429 included | `model.id`, `provider` (the wire client, such as `openai`), `stopReason` (`error` when the request failed), `inputTokens`, `outputTokens` (only on a request that finished) |
+| `tool.call` | `agent.send` | One tool call, from the permission checks to the result | `tool.name`, `tool.origin` (`custom`, `mcp`, … or `unknown`), `callId`, `exitCode`; `tool.vetoed` and `tool.veto_source` when refused, `tool.deferred` when deferred, `tool.repairs` when the SDK repaired the call |
+| `memory.recall` | none* | The active-recall pass before a run ([when](#memory-recall)) | `queryMode`, `userId`, `namespace`, `scope`, `hits`, `status`, `durationMs` |
+
+\* With `registerTelemetry` these are root spans. With a context manager registered, they are children
+of the span active in your code ([details](/loopzero/observability/advanced#use-your-own-tracer-provider)).
+
+The three run spans also carry OpenTelemetry GenAI attributes, a different set on each:
+
+| Span | GenAI attributes |
+| --- | --- |
+| `agent.send` | `gen_ai.operation.name: "invoke_agent"`, `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` |
+| `llm.call` | `gen_ai.operation.name: "chat"`, `gen_ai.request.model`, `gen_ai.provider.name`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` |
+| `tool.call` | `gen_ai.operation.name: "execute_tool"`, `gen_ai.tool.name`, `gen_ai.tool.call.id` (the id the model gave the call). No model, provider or usage |
+
+A failed `llm.call` span has neither `inputTokens`/`outputTokens` nor the `gen_ai.usage.*` attributes,
+so a query that requires token attributes leaves out failed requests.
+
+`gen_ai.provider.name` is `aws.bedrock` for `bedrock`, `gcp.vertex_ai` for the Vertex providers and
+the provider id otherwise. To group tool calls by model, join `tool.call` to its parent `agent.send`.
+
+`callId` on `tool.call` is the same value as `toolCallId` in [run events](/loopzero/observability/run-events)
+and `call_id` in `run.stream()`, so the three join.
+
+A call refused by `activeTools` or a fork's `allowedTools` has no `tool.call` span: that check runs
+before the span starts. A call refused later has one, with `tool.vetoed: true`.
+
+A run that ends with status `error` has `status: "error"` on its `agent.send` span, and today the
+span's OpenTelemetry status stays unset. Filter on the `status` attribute to find failed runs.
+`agent.create` sets the error status when it throws.
+
+### Spans from other features
+
+These use their own tracers and need only a registered provider. `telemetry` on an agent does not
+turn them on or off:
+
+| Span | Attributes at start | Attributes at end |
+| --- | --- | --- |
+| `workflow.run` (tracer `loopzero-sdk/workflow`) | `workflow.name`, `workflow.run_id` | `workflow.status: "cancelled"`, only when the signal was already aborted at start |
+| `workflow.step.<stepId>` | `step.id`, `step.kind`, `step.attempt` | `step.status` (`completed`, `failed`, `skipped`, `suspended` or `cancelled`), `step.attempts` (see below) |
+| `task.submit`, `task.transition`, `task.cancel` (tracer `loopzero-sdk/task`) | `task.id`, `task.kind`, `task.state.from`, `task.state.to`, `task.cancel.via`, `task.cancel.reason` | none |
+| `eval.run` (tracer `loopzero-sdk-eval`) | `eval.name`, `eval.id`, `eval.rows.total`, `eval.concurrency` | `eval.aggregate.meanScore`, `eval.aggregate.errorRows`, `eval.aggregate.durationMsP95`, `eval.aggregate.tokensInTotal` |
+
+To find failed steps, filter `workflow.step.*` spans on `step.status = "failed"`. A failed workflow has
+no `workflow.status` attribute; read it from the steps. `step.attempts` does not count retries
+reliably: a `fn` step that ran out of retries reports `1`, and a `dowhile` step reports its iteration
+count even with no retries configured.
+
+These spans differ from the agent's in three ways:
+
+- The SDK does not make them active, so an agent run inside a workflow step is not nested under the
+  step's span.
+- Their attributes do not go through the secret redactor. A task id such as
+  `sk-ant-abcdefghijklmnopqrstuvwxyz0123` reached the tracer in full, where `Security.redact` gives
+  `sk-ant...0123`. Keep secrets out of task ids, cancel reasons, workflow names and step ids.
+- Workflow and task spans are started without a guard. A tracer whose `startSpan` throws made
+  `Task.submit` reject with the tracer's error. The workflow code starts its spans the same way; that
+  was read in the code, not run. `eval.run` is guarded.
+
+## Metrics
+
+Histograms are recorded on the meter named by `serviceName`:
+
+| Histogram | One measurement per | Attributes |
+| --- | --- | --- |
+| `loopzero_llm_call_duration_ms` | Model request that finished, in ms | `provider` |
+| `loopzero_llm_tokens` | Model request that finished with token counts: input plus output | `provider` |
+| `loopzero_llm_usage_missing` | Model request that finished without token counts (value `1`), instead of `loopzero_llm_tokens` | `provider` |
+| `loopzero_tool_call_duration_ms` | Tool call that passed the permission checks, in ms, including one that failed validation | `tool.name` |
+| `loopzero_memory_recall_duration_ms` | Active-recall pass, in ms | `status`, `userId`, `namespace`, `scope` |
+
+A model request that fails, such as one answered with HTTP 400, records no measurement at all: its
+`llm.call` span has `stopReason: "error"`, and neither the duration nor a token histogram gets a
+value. So these histograms count finished requests, not every request. Count failed requests from
+`llm.call` spans.
+
+All of them declare the unit `ms`, the token and count ones included.
+
+Two counters count context files cut to fit the budget. They are recorded on the meter
+`loopzero-sdk` whether telemetry is on or not:
+
+| Counter | Added per | Attribute |
+| --- | --- | --- |
+| `context_files_truncated` | Context file cut at its own size cap (value `1`) | `file`: the path of that file |
+| `context_files_total_truncated` | Load that dropped files to fit the total budget (value: how many) | `dropped`: the list of dropped paths |
+
+### Memory recall
+
+`memory.recall` and `loopzero_memory_recall_duration_ms` are recorded only when
+`memory.activeRecall.enabled` is `true` and the agent has a memory index. The index exists when
+`memory.enabled` is `true`, `memory.index.tools` is not `false`, and the index opened. With memory on
+but `activeRecall` off, a run records neither. Read `status` this way:
+
+| `status` | Meaning |
+| --- | --- |
+| `ok` | The search found facts; they were added to the system prompt |
+| `no-recall` | The query was empty or the search found nothing |
+| `skipped` | Part of the status type. The default local agent does not produce it (see below) |
+| `timeout` | The search took longer than `activeRecall.timeoutMs` (default `15000`) |
+| `error` | The search threw. The message goes to the diagnostics sink |
+
+The default local agent builds a new recall cache and circuit breaker each time memory is set up for
+a run, and passes no cancellation signal to the recall. So a repeated query is searched again, and
+timeouts in earlier sends do not add up to a `skipped` pass.
+
+With `prometheusPort`, the histograms are served in Prometheus text format, for example
+`loopzero_llm_call_duration_ms_count{provider="openai",otel_scope_name="loopzero-sdk",…} 2`.
+
+## Content on spans
+
+By default no message text reaches a span. `includeContent: true` adds span events:
+
+| Span | Event | Attribute |
+| --- | --- | --- |
+| `agent.send` | `prompt` | `content`: the user message |
+| `agent.send` | `response` | `content`: the final reply |
+| `tool.call` | `args` | `input`: the tool input as JSON |
+| `tool.call` | `result` | `stdout`: the first 1,000 characters of the tool's output |
+
+`llm.call` never carries content.
+
+The `response` event and the `status` attribute are stamped before output processors run. They hold
+what the model said, not what your code received. With an output processor that aborted a reply of
+`PRIVATE`, `run.wait()` returned `cancelled` with no reply, while `agent.send` had `status:
+"finished"` and a `response` event of `PRIVATE`. Text an output processor blocks or rewrites still
+reaches your tracing backend with `includeContent: true`. Keep it off when you rely on output
+processors to hide text.
+
+On the agent's spans (`agent.create`, `agent.send`, `llm.call`, `tool.call`, `memory.recall`), every
+string attribute, event attribute, status message and recorded exception goes through the SDK's
+secret redactor first, with or without content. A tool output of
+`12:00 in Paris sk-ant-abcdefghijklmnopqrstuvwxyz0123` reached the span as
+`12:00 in Paris sk-ant...0123`. The workflow, task and eval spans are
+[not redacted](#spans-from-other-features). Redaction catches known key formats, not personal data,
+so keep `includeContent` off where prompts may hold it.
+
+### Span events
+
+| Span | Event | Attribute | When |
+| --- | --- | --- | --- |
+| `agent.send` | `memory.sync.failed` | `message` | The memory provider's `sync()` threw after a finished run |
+| `agent.send` | `memory.dispose.failed` | `message` | The memory provider's `dispose()` threw at the end of the run |
+
+These two are recorded with or without `includeContent`, and they are the only report of those
+failures: no run event and no diagnostic is sent. The run's status is not changed.
+
+## See spans without a collector
+
+Any tracer provider registered with `@opentelemetry/api` receives the spans. This one prints each span
+when it ends, so you can check what a run records, in a test for example. It needs only
+`@opentelemetry/api`, and the model is a local scripted server:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { trace, type Attributes, type Context, type Span, type SpanOptions } from "@opentelemetry/api";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+// A tracer provider that prints each span when it ends. Register it before Agent.create.
+trace.setGlobalTracerProvider({
+  getTracer: () => ({
+    startSpan(name: string, options?: SpanOptions, context?: Context): Span {
+      const attributes: Attributes = { ...options?.attributes };
+      const parent = context === undefined ? undefined : trace.getSpanContext(context)?.spanId;
+      const spanContext = { traceId: randomBytes(16).toString("hex"), spanId: randomBytes(8).toString("hex"), traceFlags: 1 };
+      const span: Span = {
+        spanContext: () => spanContext,
+        setAttribute: (key, value) => ((attributes[key] = value), span),
+        setAttributes: (more) => (Object.assign(attributes, more), span),
+        addEvent: () => span,
+        addLink: () => span,
+        addLinks: () => span,
+        setStatus: () => span,
+        updateName: () => span,
+        isRecording: () => true,
+        recordException: () => {},
+        end: () => console.log(name, parent === undefined ? "(root)" : "(child)", JSON.stringify(attributes)),
+      };
+      return span;
+    },
+    startActiveSpan: () => {
+      throw new Error("not used by the SDK");
+    },
+  }),
+});
+
+const getTime = Tool.create({
+  name: "get_time",
+  description: "The current time in a city.",
+  inputSchema: z.object({ city: z.string() }),
+  handler: async ({ city }) => `12:00 in ${city}`,
+});
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "get_time", input: { city: "Paris" } }] }, { text: "It is noon." }],
+});
+const agent = await Agent.create({ apiKey: "test", model: model.model, tools: [getTime], telemetry: { enabled: true } });
+await (await agent.send("What time is it in Paris?")).wait();
+await agent.dispose();
+await model.close();
+```
+
+It printed, with the ids shortened here:
+
+```text
+agent.create (root) {"runtime":"local","pluginCount":0,"agentId":"agent-b8cc…","workspaceCwd":"/tmp/obs"}
+llm.call (child) {"model.id":"fake-model","provider":"openai","gen_ai.operation.name":"chat","gen_ai.request.model":"fake-model","gen_ai.provider.name":"lmstudio","stopReason":"tool_use","inputTokens":1,"outputTokens":1,"gen_ai.usage.input_tokens":1,"gen_ai.usage.output_tokens":1}
+tool.call (child) {"tool.name":"get_time","tool.origin":"custom","callId":"call-660b…","gen_ai.operation.name":"execute_tool","gen_ai.tool.name":"get_time","gen_ai.tool.call.id":"call_1","exitCode":0}
+llm.call (child) {"model.id":"fake-model","provider":"openai","gen_ai.operation.name":"chat","gen_ai.request.model":"fake-model","gen_ai.provider.name":"lmstudio","stopReason":"end_turn","inputTokens":1,"outputTokens":1,"gen_ai.usage.input_tokens":1,"gen_ai.usage.output_tokens":1}
+agent.send (root) {"agentId":"agent-b8cc…","model":"lmstudio/fake-model","runId":"run-7ad4…","model.id":"fake-model","gen_ai.operation.name":"invoke_agent","gen_ai.request.model":"fake-model","gen_ai.provider.name":"lmstudio","status":"finished","totalInputTokens":2,"totalOutputTokens":2,"gen_ai.usage.input_tokens":2,"gen_ai.usage.output_tokens":2}
+```
+
+The SDK passes the parent explicitly when it starts a child span, so nesting works without a context
+manager. It never calls `startActiveSpan` and never makes its spans active.
+
+## Limits
+
+- Local agents only. A cloud agent records `agent.create` and nothing for its runs. Checked in the
+  code, not on the platform.
+- `registerTelemetry` registers process-wide providers. A second call, or a call after your own
+  `trace.setGlobalTracerProvider`, rejects with `telemetry_provider_registered`. To combine the SDK's
+  spans with your own setup, skip `registerTelemetry` and register your provider before
+  `Agent.create`.
+- A telemetry error never fails an agent run: every call the agent's telemetry makes into
+  OpenTelemetry is wrapped, and the first failure is reported once to the diagnostics sink. Workflow
+  and task spans are not wrapped ([details](#spans-from-other-features)).
+
+## Next
+
+- [Diagnostics](/loopzero/observability/diagnostics): where `onExportError` lines and SDK warnings
+  go.
+- [Advanced](/loopzero/observability/advanced): vendor auto-detection, which vendors it wires, and
+  the errors.
+- [Cost](/loopzero/cost): the prices behind `totalCostUsd`.
+
+## Reference
+
+- [`TelemetrySettings`](/loopzero/reference/TelemetrySettings) · [`AgentOptions`](/loopzero/reference/AgentOptions)
