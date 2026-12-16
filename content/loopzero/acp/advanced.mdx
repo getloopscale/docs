@@ -1,56 +1,169 @@
 ---
 title: Advanced
-description: The full AcpServerOptions — permission mode and timeout, trusted tools, prompt-size cap, the initialize handshake, logging, and test seams.
+description: Every serveAcp option with its type and default, the initialize handshake, running and testing the server on your own streams, the log lines, what the package exports, and the errors table.
 ---
 
 # Advanced ACP
 
-Verified against `loopzero-acp` (`serveAcp`, `AcpServerOptions`).
-
 ## `AcpServerOptions`
 
-```ts
-await serveAcp({
-  agent,                          // required — SDKAgent | (sessionId) => SDKAgent
-  info: { name, version },        // advertised in the ACP `initialize` handshake
-  capabilities: { /* … */ },      // capability overrides for the handshake
-  permissionDefault: "ask",       // permission mode — default "ask"
-  permissionTimeoutMs: 60_000,     // veto a tool call if the editor doesn't answer in time
-  trustedTools: ["read_file"],     // tool names that bypass "ask"
-  maxPromptBytes: 2 * 1024 * 1024,  // cap on total prompt bytes (default 2 MiB)
-  log: (msg) => process.stderr.write(`${msg}\n`), // logger (default stderr, per D359)
-  stdin, stdout,                   // override the streams (test seam)
-});
-```
+`serveAcp(options)` reads nothing from the environment or from files. This object is its whole
+configuration.
 
-## Permission round-trips
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agent` | `AgentFactory \| AgentLike` | required | A function `(sessionId) => AgentLike \| Promise<AgentLike>` called once per session, or one agent for every session ([Sessions](/loopzero/acp/sessions)) |
+| `info` | `AcpAgentInfo` | none | Sent as `agentInfo` in the `initialize` answer. Without it, no `agentInfo` is sent |
+| `capabilities` | `AcpCapabilities` | see below | Overrides the capabilities in the `initialize` answer |
+| `permissionDefault` | `"ask" \| "auto" \| "deny"` | `"ask"` | How tool calls are checked ([Tool permissions](/loopzero/acp/permissions)) |
+| `permissionTimeoutMs` | `number` | `60000` | How long to wait for the editor's permission answer before blocking the call. Used in `"ask"` only |
+| `trustedTools` | `ReadonlyArray<string>` | `[]` | Tool names that skip the question, by exact name. Used in `"ask"` only |
+| `maxPromptBytes` | `number` | `2097152` (2 MiB) | Cap on one prompt's counted size ([how it counts](/loopzero/acp/prompts-and-updates#the-size-cap)) |
+| `log` | `(msg: string) => void` | writes `msg` and a newline to `process.stderr` | Receives the server's diagnostic lines, without a trailing newline |
+| `stdin` | `NodeJS.ReadableStream` | `process.stdin` | Where JSON-RPC requests are read |
+| `stdout` | `NodeJS.WritableStream` | `process.stdout` | Where replies and notifications are written |
 
-With `permissionDefault: "ask"`, every tool call sends a `requestPermission` to the editor and waits
-for the user's answer. If the editor doesn't reply within `permissionTimeoutMs` (default 60s), the
-call is **vetoed** (fail-safe). List tool names in `trustedTools` to run them without asking.
-If you pass a single agent instead of a factory, each session that has prompted it leaves its own permission check on it,
-so one tool call can send a request for every one of those sessions and is vetoed if any of them goes unanswered.
+### `AcpAgentInfo`
 
-## Per-session isolation
+| Field | Type | What it is |
+| --- | --- | --- |
+| `name` | `string` | Identifier, such as `"my-coding-agent"` |
+| `title` | `string`, optional | Label an editor may show instead of `name` |
+| `version` | `string` | Your agent's version, not the package's |
 
-Passing a **factory** (`(sessionId) => SDKAgent`) rather than a single agent gives each ACP session
-its own agent instance (D351), with its own in-process conversation and tool state. Persistent memory is not
-separated: agents created for the same workspace share one memory store, including the session records
-written to `.loopzero/memory/sessions/`, so one session's agent can retrieve what another session saved.
+### `AcpCapabilities`
 
-## Prompt-size cap
+| Field | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `loadSession` | `boolean` | `true` | Advertises `session/load`. The handler answers either way |
+| `prompt.image` | `boolean` | `true` | Tells the editor it may send images. They are counted, then dropped |
+| `prompt.embeddedContext` | `boolean` | `true` | Tells the editor it may embed file contents. Counted, then dropped |
+| `prompt.audio` | `boolean` | `false` | Tells the editor it may send audio. Accepted and counted even when `false` |
 
-`maxPromptBytes` (default 2 MiB) bounds the total prompt an editor may send. Exceeding it rejects the
-prompt with JSON-RPC error `-32602` and the `PromptTooLargeError` message (`prompt exceeds N bytes (got M)`)
-rather than forwarding an oversized request to the model.
+These are hints to the editor. None of them makes the server refuse a block.
 
 ## The handshake
 
-`info` (name + version) and `capabilities` are advertised in the ACP `initialize` exchange — how the
-editor discovers what your agent is and what it can do. Without `info`, no `agentInfo` is sent;
-omitted `capabilities` fall back to defaults.
+The `initialize` answer ignores what the editor asked for:
 
-## Read more
+```text
+{
+  protocolVersion: 1,                      // PROTOCOL_VERSION of the installed @agentclientprotocol/sdk
+  agentCapabilities: {
+    loadSession: true,
+    promptCapabilities: { image: true, audio: false, embeddedContext: true }
+  },
+  agentInfo: { name, title?, version },    // only when you pass info
+  authMethods: []
+}
+```
 
-- [ACP server concepts](/loopzero/concepts/acp-server)
-- [`loopzero-acp` on npm](https://www.npmjs.com/package/loopzero-acp)
+The `authenticate` method answers `{}` without checking anything. Do not read a successful
+authenticate as proof that the editor was authorised; the server has no access control of its own,
+which is fine for a process only the editor can start.
+
+## Run the server on your own streams
+
+`stdin` and `stdout` take any Node stream pair, which lets a test run a server and its editor in
+one process. Two `serveAcp` calls on different stream pairs keep separate
+sessions and settings; nothing is shared between them.
+
+`serveAcp` returns a promise that:
+
+- resolves when `stdin` emits `end` or `close` and every session's `dispose()` has settled;
+- rejects only at start, with `InvalidAgentError`, when `agent` is neither a function nor an
+  object with a string `agentId` and a `send` function. Because `serveAcp` is `async`, this arrives
+  as a rejected promise, so `await` it inside `try`;
+- never rejects for a request that fails later: those go back to the editor as JSON-RPC errors.
+
+It does not close `stdout` and does not call `process.exit`.
+
+```ts title="invalid-agent.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { InvalidAgentError, serveAcp } from "loopzero-acp";
+
+try {
+  // A plain object with no agentId and send: refused before any protocol runs.
+  await serveAcp({ agent: { name: "coder" } as never });
+} catch (error) {
+  if (!(error instanceof InvalidAgentError)) throw error;
+  console.log(`${error.name}: ${error.message}`);
+}
+```
+
+```text
+InvalidAgentError: serveAcp({ agent }) must receive an SDKAgent or a factory (sessionId) => SDKAgent | Promise<SDKAgent>
+```
+
+## The `log` lines
+
+Each line starts with `[acp]`:
+
+| Line | When |
+| --- | --- |
+| `[acp] WARN: serveAcp received a single SDKAgent instance; ...` | First session of a server given one agent instead of a factory |
+| `[acp] new_session factory threw: <message>` | The factory threw; the editor gets `-32603` |
+| `[acp] new_session refused: <message>` | Permissions cannot be enforced on the agent |
+| `[acp] load_session Agent.resume threw for <id>: <message>` | `session/load` failed; this line has the real cause |
+| `[acp] prompt extract rejected: <message>` | A prompt was over `maxPromptBytes` |
+| `[acp] agent.send threw: <message>` | Starting or running the turn failed |
+| `[acp] run ended unmapped: <message>` | The run ended in an error with no stop reason |
+| `[acp] translator threw mid-stream: <message>` | Reading the run's stream failed; the run is still awaited |
+| `[acp] sessionUpdate failed (<n>/10): <message>` | An update could not be sent |
+| `[acp] stdin closed; disposing <n> session(s)` | Shutdown started |
+| `[acp] dispose of <id> threw: <message>` | An agent's `dispose()` failed during shutdown |
+
+The ACP SDK that `serveAcp` runs on also prints `Error handling request` with the request and the
+error to stderr, through `console.error`, for every error answer. `log` does not receive those.
+
+## What the package exports
+
+| Import | Exports |
+| --- | --- |
+| `loopzero-acp` | `serveAcp`, `InvalidAgentError`, `PromptTooLargeError`, and the types `AcpServerOptions`, `AcpAgentInfo`, `AcpCapabilities`, `AgentFactory`, `AgentOrFactory`, `PermissionMode` |
+| `loopzero-acp/client` | `connectAcpAgent`, `AcpAgentSpawnError`, and the types `ConnectAcpAgentOptions`, `AcpAgentConnection` |
+
+`PromptTooLargeError` has `size` and `limit` fields and the message
+`prompt exceeds <limit> bytes (got <size>)`. `serveAcp` catches it and answers the editor, so your
+code never receives it; the class is exported so the message has a named origin.
+
+Both entry points have ES module and CommonJS builds. The CommonJS types import the ACP SDK's types
+with `resolution-mode: "import"`, which needs TypeScript 5.3 or later.
+
+## Errors
+
+JSON-RPC errors the server answers with:
+
+| Code | Request | Message | Cause |
+| --- | --- | --- | --- |
+| `-32602` | `session/new`, `session/load`, `session/fork` | `Invalid params`, with `data.cwd._errors` | `cwd` missing; the ACP SDK rejects the request before `loopzero-acp` sees it. Other malformed params answer the same way |
+| `-32602` | `session/new`, `session/load` | `cwd is required` | `cwd` is `""` |
+| `-32602` | `session/new`, `session/load`, `session/fork` | `cwd not found: <absolute path>` | The folder does not exist. On `session/fork`, only when the parent is open and `cwd` is not empty |
+| `-32602` | `session/load` | `session <id> already loaded` | The session is open in this process |
+| `-32602` | `session/prompt` | `empty prompt` | The text blocks joined with `"\n"` give `""`: no text block, or a single empty one ([details](/loopzero/acp/prompts-and-updates#what-reaches-the-agent)) |
+| `-32602` | `session/prompt` | `prompt exceeds <limit> bytes (got <total>)` | Over `maxPromptBytes` |
+| `-32602` | `session/fork` | starts with `session/fork is deferred to loopzero-acp v0.2` | The parent is open; fork is never supported. An empty `cwd` gets this answer too |
+| `-32001` | `session/prompt` | `unknown session: <id>` | The id is not open in this process, for example after a restart without `session/load` |
+| `-32001` | `session/fork` | `parent session not loaded: <id>` | The parent is not open in this process |
+| `-32001` | `session/load` | starts with `session not found: <id>` | `Agent.resume` failed; the cause is in `log` |
+| `-32603` | `session/new` | `agent factory threw: <message>` | Your factory threw |
+| `-32603` | `session/new`, `session/prompt` | starts with `permission enforcement unavailable on this runtime (no plugin manager)`; on `session/new`, `data: { code: "permission_enforcement_unavailable" }` | `"ask"` or `"deny"` with an agent that has no `pluginManager()` |
+| `-32603` | `session/prompt` | the error's message | `agent.send` threw, or `run.wait()` rejected while the run's `status` was not `"error"`. An `Error` named `AbortError` or with `aborted` in its message answers `{ stopReason: "cancelled" }` instead |
+| `-32603` | `session/prompt` | `run ended in status "<status>" with unmapped error code "<code>"...` | The run failed, or `run.wait()` rejected while `status` was `"error"`, and the code matches no stop reason. Only the code and message count, not the error's name. The code counts only when it is a string. A rejection that is not an `Error` has the message `String(value)`, for example `[object Object]`. When the code or message contains `aborted`, the answer is `{ stopReason: "cancelled" }` instead |
+| `-32601` | `session/close`, `session/resume`, `session/set_mode` and other methods with no handler | `"Method not found": <method>` | Not implemented |
+
+`-32002` (authentication required) is never sent.
+
+Errors your code receives:
+
+| Error | From | When |
+| --- | --- | --- |
+| `InvalidAgentError` | `serveAcp` (rejected promise) | `agent` is not a function or an agent object |
+| `AcpAgentSpawnError` | `connectAcpAgent`, the `prompt()` loop | The child could not start, failed the handshake, exited, or answered a prompt with an error ([details](/loopzero/acp/client#when-it-fails)) |
+
+## Next
+
+- [Sessions](/loopzero/acp/sessions): the factory, load and cancel.
+- [Prompts and updates](/loopzero/acp/prompts-and-updates): the stream translation and stop reasons.
+- [Drive an ACP agent from code](/loopzero/acp/client): `connectAcpAgent` and its errors.
+- [Overview](/loopzero/acp): when to use ACP.

@@ -1,52 +1,118 @@
 ---
 title: Overview
-description: A boundary-enforced, swappable storage backend for agent file tools — every path resolves within a root, escapes are rejected, and read-only is one flag.
+description: What a filesystem backend is, when to give the file tools one, how a tool call reaches storage through it, and where to go next.
 ---
 
 # Filesystem
 
-`loopzero-sdk/filesystem` gives agent file tools a **boundary-enforced** storage root. Every path is
-resolved within `basePath`; a path that leaves it (through `..` or an absolute path), a NUL byte, and
-symlink escape are rejected with a typed `FilesystemSecurityError`.
+`loopzero-sdk/filesystem` defines where an agent's file tools keep their files. A filesystem
+backend is an object with four async methods (`readFile`, `writeFile`, `stat` and `list`) and a
+root folder, `basePath`, that no path may leave. The file tools of `loopzero-sdk-tools`
+(`read_file`, `write_file`, `edit_file`, `list_dir` and the others) take one as their `filesystem`
+option and then read and write through it instead of the local disk.
+
+The SDK ships one backend, `LocalFilesystem`, over a folder on this machine. You can write your own
+for other storage, and `loopzero-agents` ships `SshFilesystem` for a folder on a remote host.
 
 ```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LocalFilesystem } from "loopzero-sdk/filesystem";
 
-const fs = new LocalFilesystem({ basePath: "./workspace", readOnly: false });
+const fs = new LocalFilesystem({ basePath: await mkdtemp(join(tmpdir(), "workspace-")) });
 
-await fs.writeFile("notes.txt", "ship it");
-await fs.readFile("notes.txt");   // "ship it"
-await fs.list(".");                // ["notes.txt"]
+await fs.writeFile("notes/today.md", "ship it");
+console.log(await fs.readFile("notes/today.md")); // ship it
+console.log(await fs.list("."));                  // [ 'notes' ]
+
+try {
+  await fs.readFile("../../etc/passwd");
+} catch (error) {
+  console.log((error as Error).name);             // FilesystemSecurityError
+}
 ```
 
-## The backend
+## When to use it
 
-`LocalFilesystem` implements the four abstract methods (`readFile`, `writeFile`, `stat`, `list`) plus a derived
-`exists()`. It extends the abstract **`FilesystemBackend`**, so you can swap in your own (S3, GCS,
-in-memory) by implementing the same four methods; the `basePath` and `readOnly` accessors derive on the
-base class.
+The file tools work without a backend: give them `projectRoot` and they use the local disk under it.
+Pass a backend when one of these is true:
 
-<Callout type="warn">
-This is a **path boundary**, not an OS isolation boundary (same user, same machine). It stops traversal
-and symlink escape; for untrusted code, still run it inside a container or VM sandbox — see
-[Sandbox](/loopzero/sandbox).
+- **The files are not on this machine**, or not where the process runs: a remote host, a container,
+  a store your service owns. Write a backend for it, and every file tool uses it.
+- **Each user or tenant gets their own folder.** Pass a function instead of a backend; the tool calls
+  it with the context you gave `agent.send()` and uses the backend it returns for that call.
+- **The agent may read but never write.** `readOnly: true` makes every write fail, whatever tool
+  tries it.
+- **You want your own code to use the same boundary** as the agent's tools, for example to seed a
+  workspace or read what the agent wrote.
+
+| You need | Use |
+| --- | --- |
+| File tools on a local project folder | The tools alone, with `projectRoot` ([Built-in tools](/loopzero/tools/built-in-tools)) |
+| File tools on other storage, per tenant roots, or read-only access | A filesystem backend (this section) |
+| To run commands, not only read and write files | A [sandbox](/loopzero/sandbox), which runs commands in its own environment |
+| Isolation from code you do not trust | A container or VM [sandbox](/loopzero/sandbox). A backend confines paths, not processes |
+
+<Callout type="warn" title="A path boundary, not a sandbox">
+  `LocalFilesystem` refuses paths that leave `basePath`, including through a symbolic link. It runs
+  as the same user in the same process, so it confines only the paths it is given. Code that the
+  agent runs some other way, for example through a shell tool, is not confined by it.
 </Callout>
 
-## Typed errors
+## How a tool call reaches storage
 
-| Error | When |
-| --- | --- |
-| `FilesystemSecurityError` | Path escapes the boundary (`..`, absolute, symlink escape). |
-| `FilesystemReadOnlyError` | A write on a `readOnly: true` backend. |
-| `FileNotFoundError` | Read/stat of a missing path. |
-| `StaleFileError` | A write whose `expectedMtime` no longer matches (stale-write guard). |
+Take `read_file` with a `filesystem` option, and the model calling it with `{ "path": "notes.md" }`:
+
+1. The tool checks the path against its blocklist of sensitive files (`.env`, `.git/`,
+   `node_modules/`, lock files and others). A match returns `{"ok":false,"error":"forbidden_path"}`
+   and storage is never reached. Some tools check more here: `list_dir` refuses an absolute path,
+   and `edit_file`, `glob_files` and `search_text` check the path against `projectRoot`.
+2. If `filesystem` is a function, the tool now calls it with the tool context (`signal`, `context`,
+   `threadId`, `messages`) and awaits the backend it returns. A backend object is used as is. The
+   order is not the same in every tool: `apply_patch` calls the function before it parses or checks
+   the patch, so a refused patch still calls it, and `list_dir` with `allowAbsolute: true` lists an
+   absolute folder on the local disk without calling it. Do not count or audit requests there.
+3. The tool calls the backend with the path as the model wrote it, relative to `basePath`.
+   `read_file` calls `stat` first, to refuse files over 5 MB, then `readFile`.
+4. The backend resolves the path inside `basePath`. A path that leaves it throws
+   `FilesystemSecurityError`; a missing file throws `FileNotFoundError`.
+5. The tool turns the typed error into a result the model can act on, such as
+   `{"ok":false,"error":"path_traversal"}` or `{"ok":false,"error":"not_found"}`. An error it does
+   not map is thrown, and the model receives its message as a failed tool call.
+
+With `readOnly: true` the backend throws `FilesystemReadOnlyError` on every write, after the boundary
+check. With [read-before-write](/loopzero/filesystem/read-before-write) on, `write_file` also compares
+the file's modification time with the one recorded when `read_file` last read it.
+
+## Errors
+
+Every backend method reports a failure as one of these classes, all exported from
+`loopzero-sdk/filesystem`. Each extends `LoopZeroAgentError` and has a fixed `code`.
+
+| Error | `code` | When |
+| --- | --- | --- |
+| `FilesystemSecurityError` | `filesystem_security` | The path leaves `basePath`, through `..`, an absolute path or a symbolic link, or holds a NUL or control character |
+| `FilesystemReadOnlyError` | `filesystem_readonly` | A write, delete or rename on a backend created with `readOnly: true` |
+| `FileNotFoundError` | `filesystem_not_found` | The path does not exist. `error.path` names it |
+| `StaleFileError` | `filesystem_stale` | A write with `expectedMtime` found another modification time |
+| `FilesystemError` | `filesystem_io` | Any other I/O failure, such as reading a folder or listing a file. The Node error is in `cause` |
+| `FilesystemUnsupportedOperationError` | `filesystem_unsupported_operation` | A tool needs `deleteFile`, `rename` or `readFileBytes` and the backend does not have it |
 
 ## Next
 
-- [Enforce a storage boundary](/loopzero/filesystem/enforce-a-storage-boundary) — a runnable example.
-- [Advanced](/loopzero/filesystem/advanced) — read-only, the stale-write guard, custom backends, and
-  per-request multi-tenant providers.
+- [Give an agent a filesystem](/loopzero/filesystem/give-an-agent-a-filesystem): the file tools on a
+  `LocalFilesystem`, end to end, with a scripted model.
+- [LocalFilesystem](/loopzero/filesystem/local-filesystem): every method, the boundary rules and
+  read-only mode.
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): which tools take a backend and
+  what changes for each.
+- [Read before write](/loopzero/filesystem/read-before-write): refuse blind and stale overwrites.
+- [Per-request filesystems](/loopzero/filesystem/per-request-filesystems): one folder per tenant or
+  user.
+- [Advanced](/loopzero/filesystem/advanced): write your own backend, optional operations,
+  `SshFilesystem` and the full error table.
 
 ## Reference
 
-- [`LocalFilesystem`](/loopzero/reference/LocalFilesystem) · [`FilesystemBackend`](/loopzero/reference/FilesystemBackend) · [`FilesystemConfig`](/loopzero/reference/FilesystemConfig) · [`FileStat`](/loopzero/reference/FileStat)
+- [`LocalFilesystem`](/loopzero/reference/LocalFilesystem) · [`FilesystemBackend`](/loopzero/reference/FilesystemBackend) · [`FilesystemConfig`](/loopzero/reference/FilesystemConfig) · [`FileStat`](/loopzero/reference/FileStat) · [`FilesystemProvider`](/loopzero/reference/FilesystemProvider)

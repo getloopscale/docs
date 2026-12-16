@@ -1,48 +1,291 @@
 ---
-title: Serve an ACP agent
-description: Write a serveAcp entry point with a per-session agent factory, then point an editor at it over stdio.
+title: Serve an agent to an editor
+description: Write an entry file that builds one agent per session, start it with the loopzero-acp command, register the command in an editor, and test the whole exchange without an editor or a model key.
 ---
 
-# Serve an ACP agent
+# Serve an agent to an editor
 
-An ACP server is a stdio process an editor spawns. Give `serveAcp` a **factory** so each editor
-session gets its own isolated agent, and it handles the ACP handshake, prompts, and tool-permission
-round-trips.
+Three steps: a file that builds your agent, a command that serves it, and an editor entry that runs
+the command. A fourth step tests the server without an editor.
 
-```ts title="acp-server.ts"
-import { serveAcp } from "loopzero-acp";
-import { Agent, type SDKAgent } from "loopzero-sdk";
+## 1. Write the entry file
 
-// A fresh agent per session — no shared state across editor tabs (D351).
-async function createAgentForSession(sessionId: string): Promise<SDKAgent> {
+The `loopzero-acp` command imports a file and serves its default export. Export a function that
+takes the session id and returns an agent. The server calls it once per editor session, so each
+session gets its own conversation.
+
+```ts title="agent.ts"
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+
+// The loopzero-acp command imports this file and calls the default export once per editor session.
+export default function createAgent(sessionId: string) {
   return Agent.create({
     apiKey: process.env.OPENROUTER_API_KEY,
     model: { id: "openai/gpt-4o-mini" },
-    systemPrompt: "You are a coding agent.",
-    builtinTools: ["shell"], // its one tool; off by default
-    local: { cwd: process.cwd(), settingSources: ["project"] }, // pick up project skills and hooks
+    agentId: sessionId, // lets the editor reopen this session with session/load
+    systemPrompt: "You are a careful coding agent. Explain each change you make.",
+    local: { cwd: process.cwd() },
   });
 }
 
+// Started directly (npx tsx agent.ts), the file builds one agent and sends it one prompt, so you
+// can check the factory before an editor uses it. The loopzero-acp command never runs this part.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const agent = await createAgent(`smoke-${randomUUID()}`);
+  const run = await agent.send("Say hello in five words.");
+  const result = await run.wait();
+  console.log(`${result.status}: ${result.result}`);
+  await agent.dispose();
+}
+```
+
+Run it once with `npx tsx agent.ts` to check the factory: it prints the run's status and the
+model's answer. With `LOOPZERO_API_KEY=loopzero_test_...` and no `OPENROUTER_API_KEY`, the SDK
+answers from its fixtures and the line is `finished: Done.`. When the `loopzero-acp` command
+imports the file, `process.argv[1]` is the command's own script, so the check does not run and
+nothing reaches stdout.
+
+- `agentId: sessionId` matters for one thing: `session/load` looks the agent up by the ACP session
+  id. Without it the editor cannot reopen a session (see [Sessions](/loopzero/acp/sessions#reopen-a-session-with-sessionload)).
+- An `agentId` is saved in `.loopzero/agents/registry.json` under the agent's working folder, and
+  `dispose()` does not remove it. `Agent.create` refuses an id that is already there with
+  `ConfigurationError` code `agent_id_already_exists`, so the check uses a new id on each run.
+  The server's session ids are random UUIDs, so they never collide.
+- `local.cwd` is the folder the agent works in. The factory does not receive the folder the editor
+  sends, so `process.cwd()` here is the folder the editor started the command in.
+- Never write to stdout from this file or from a tool: `console.log` puts a line into the
+  JSON-RPC stream the editor parses. Use `console.error`.
+
+## 2. Start the server
+
+```bash
+npx loopzero-acp --entry ./agent.ts
+```
+
+The command waits for JSON-RPC on stdin, so in a terminal nothing seems to happen. That is
+expected: the editor is the one that writes to it. Node 22.19 or later loads a `.ts` entry
+directly, as long as it uses only type annotations that can be removed (no `enum`, no
+`namespace`). [The loopzero-acp command](/loopzero/acp/cli) lists every flag.
+
+To see the protocol by hand, pipe two requests in and read the answers. The loop keeps stdin open
+until the `session/new` answer (id 2) has been written, so the session exists when stdin closes
+(see [Shutdown](#shutdown)). It gives up after 30 seconds, so a server that fails to start does
+not leave it waiting forever:
+
+```bash
+rm -f acp-out.jsonl
+{
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$PWD"'","mcpServers":[]}}'
+  for i in $(seq 300); do grep -q '"id":2' acp-out.jsonl 2>/dev/null && break; sleep 0.1; done
+} | npx loopzero-acp --entry ./agent.ts | tee acp-out.jsonl
+```
+
+```text
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true}},"authMethods":[]}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"16d35ad7-5ea7-48de-bd47-7dee242201c4"}}
+```
+
+When the input ends, stdin closes, the server disposes the session's agent and writes
+`[acp] stdin closed; disposing 1 session(s)` to stderr.
+
+### Shutdown
+
+On end of stdin the server takes the list of sessions it has stored at that moment, calls each
+agent's `dispose()` and resolves. A `session/new` whose factory has not finished yet is not in that
+list: its agent is never disposed, and its answer may be written after the
+`disposing 0 session(s)` line. A fixed `sleep` does not prevent it, because a slow factory can outlast it; wait for the answer as the loop above does. An editor keeps stdin
+open for the whole session, so this only bites scripts that close stdin right after their requests.
+
+## 3. Register the command in your editor
+
+An editor needs the command, its arguments and the environment variables your agent reads. Use an
+absolute path for `--entry`, because the editor decides the working folder.
+
+`loopzero-acp` ships a manifest for Zed's agent registry in `node_modules/loopzero-acp/registry/`,
+next to an icon and a README. The part that matters, from `agent.json`, without its description:
+
+```json title="registry/agent.json (excerpt)"
+{
+  "schema_version": 1,
+  "name": "loopzero-sdk",
+  "display_name": "LoopZero SDK",
+  "icon": "icon.svg",
+  "distribution": {
+    "type": "command",
+    "command": "npx",
+    "args": ["loopzero-acp", "--entry", "${ZED_PROJECT_ROOT}/src/index.ts"]
+  }
+}
+```
+
+The package's `registry/README.md` says to copy that folder to
+`~/.config/zed/external_agents/loopzero-sdk/`, point `--entry` at your file and restart Zed. To add
+the agent through Zed's own settings instead, give it the same command and arguments:
+
+```json title="Zed settings.json"
+{
+  "agent_servers": {
+    "My coding agent": {
+      "type": "custom",
+      "command": "npx",
+      "args": ["loopzero-acp", "--entry", "/absolute/path/to/agent.ts"],
+      "env": { "OPENROUTER_API_KEY": "sk-or-..." }
+    }
+  }
+}
+```
+
+The editor side of this setup was not tested against a live editor for this page. The server
+side, what the editor receives, is what the next step shows.
+
+## 4. Test it without an editor
+
+This program plays the editor. It starts itself again as a child process with `--serve`, where it
+runs `serveAcp` on its stdin and stdout, the way an editor starts your command. The parent connects
+with [`connectAcpAgent`](/loopzero/acp/client), sends one prompt and answers the permission request
+with "deny". A scripted model server stands in for the model, so it needs no key and prints the same
+lines every time. It needs the three packages from [Install](/loopzero/acp#install).
+
+```ts title="editor-session.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { fileURLToPath } from "node:url";
+import { serveAcp } from "loopzero-acp";
+import { connectAcpAgent } from "loopzero-acp/client";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+if (process.argv.includes("--serve")) {
+  // The server: this same file, started again as a child process, serving over its stdin and stdout.
+  const readFile = Tool.create({
+    name: "read_file",
+    description: "Read a file in the workspace.",
+    inputSchema: z.object({ path: z.string() }),
+    handler: ({ path }) => `contents of ${path}: buy milk`,
+  });
+  const writeFile = Tool.create({
+    name: "write_file",
+    description: "Write a file in the workspace.",
+    inputSchema: z.object({ path: z.string(), text: z.string() }),
+    handler: ({ path }) => `wrote ${path}`,
+  });
+  await serveAcp({
+    agent: (sessionId) =>
+      Agent.create({
+        apiKey: "test",
+        model: { id: "scripted", url: process.env.MODEL_URL },
+        agentId: sessionId,
+        tools: [readFile, writeFile],
+      }),
+    info: { name: "demo-coder", version: "1.0.0" },
+    permissionDefault: "ask",
+    trustedTools: ["read_file"],
+    log: () => {}, // keep the server's diagnostics out of this output
+  });
+} else {
+  // The editor: a local model that reads a file, tries to write one, then answers. No model key needed.
+  const model = await startScriptedModelServer({
+    steps: [
+      { toolCalls: [{ name: "read_file", input: { path: "notes.txt" } }] },
+      { toolCalls: [{ name: "write_file", input: { path: "notes.txt", text: "done" } }] },
+      { text: "I read notes.txt. The write was denied, so the file is unchanged." },
+    ],
+  });
+
+  const agent = await connectAcpAgent({
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "--serve"],
+    cwd: process.cwd(),
+    env: { PATH: process.env.PATH ?? "", MODEL_URL: model.url },
+    async onPermission(request) {
+      const options = request.options.map((option) => option.optionId).join(", ");
+      console.log(`permission asked: ${request.toolCall.title} (kind ${request.toolCall.kind}), options ${options} -> deny`);
+      return { outcome: { outcome: "selected", optionId: "deny" } };
+    },
+  });
+
+  for await (const { update } of agent.prompt("Read notes.txt and mark it done.")) {
+    if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+      console.log(`agent_message_chunk: ${update.content.text}`);
+    } else if (update.sessionUpdate === "tool_call_update") {
+      const first = update.content?.[0];
+      const output = first?.type === "content" && first.content.type === "text" ? ` ${first.content.text}` : "";
+      console.log(`tool_call_update: ${update.status}${output}`);
+    } else {
+      console.log(update.sessionUpdate);
+    }
+  }
+
+  // close() stops the child with SIGTERM (SIGKILL after 2 seconds) and waits for it to exit.
+  await agent.close();
+  await model.close();
+  console.log("server stopped");
+}
+```
+
+### Output
+
+```text
+tool_call_update: in_progress
+tool_call_update: completed {"stdout":"contents of notes.txt: buy milk","stderr":"","exitCode":0}
+permission asked: write_file (kind edit), options allow, deny -> deny
+tool_call_update: in_progress
+tool_call_update: failed {"stdout":"","stderr":"denied by user","exitCode":126}
+agent_message_chunk: I read notes.txt. The write was denied, so the file is unchanged.
+server stopped
+```
+
+### What it shows
+
+- `read_file` is in `trustedTools`, so it ran without a question. `write_file` was not, so the
+  editor got `session/request_permission` with the tool's name as `title`, `kind` `edit`, and two
+  options, `allow` and `deny`. The request does not carry the tool's arguments.
+- The denied call reached the editor as a `failed` `tool_call_update` with `denied by user` in
+  `stderr` and exit code `126`. The model's next request carries the tool result
+  `Plugin blocked this tool call: denied by user`, so a real model can explain the refusal.
+- Each tool call reaches the editor as `tool_call_update` messages only. No `tool_call` message
+  announces it first, and the permission request uses a different `toolCallId` from the updates.
+- `close()` stopped the child with a signal. It does not close the child's stdin first, so the
+  child's `serveAcp` does not reach its shutdown and does not call `dispose()`. A server that must
+  flush work on exit has to handle `SIGTERM` itself.
+
+## Serve from your own code
+
+The command covers the common case. Call `serveAcp` yourself when you want options the command has
+no flag for, such as `info`, `maxPromptBytes` or `log`:
+
+```ts title="server.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp, and a model key
+// Runs until you stop it.
+import { appendFileSync } from "node:fs";
+import { serveAcp } from "loopzero-acp";
+import { Agent } from "loopzero-sdk";
+
 await serveAcp({
-  agent: createAgentForSession,
-  info: { name: "my-coding-agent", version: "1.0.0" },
-  permissionDefault: "ask",       // tool calls prompt the editor for approval
+  agent: (sessionId) =>
+    Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+      agentId: sessionId,
+      local: { cwd: process.cwd() },
+    }),
+  info: { name: "my-coding-agent", title: "My coding agent", version: "1.0.0" },
+  permissionDefault: "ask",
+  trustedTools: ["read_file"],
+  log: (line) => appendFileSync("acp-server.log", `${new Date().toISOString()} ${line}\n`),
 });
 ```
 
-Run it (`node acp-server.js` / `tsx acp-server.ts`) and register the command in your editor's ACP
-agent settings — the editor spawns it and speaks ACP over its stdin/stdout.
+Point the editor at `node /absolute/path/to/server.ts` (Node 22.19 or later) or
+`npx tsx /absolute/path/to/server.ts`.
 
-## What it shows
+## Next
 
-- **A per-session factory** — `(sessionId) => Agent.create(...)` gives each editor session an isolated
-  agent, so concurrent sessions don't share conversation state.
-- **`serveAcp` blocks** — it owns the process's stdio and runs until the editor disconnects.
-- **Permissions flow to the editor** — with `permissionDefault: "ask"`, each tool call round-trips a
-  `requestPermission` the user approves in the editor; `trustedTools` skip the prompt.
-
-<Callout type="info">
-ACP is a long-running stdio server driven by an editor, not a print-and-exit script — so it runs from
-your own checkout (`loopzero-acp`), not the docs sandbox.
-</Callout>
+- [Sessions](/loopzero/acp/sessions): what a factory isolates and what it does not.
+- [Tool permissions](/loopzero/acp/permissions): every way a tool call is allowed or blocked.
+- [The loopzero-acp command](/loopzero/acp/cli): flags, entry file formats and exit codes.
+- [Advanced](/loopzero/acp/advanced): every `serveAcp` option.

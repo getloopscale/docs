@@ -1,0 +1,416 @@
+---
+title: Remote agents over HTTP
+description: Serve an agent at the A2A JSON-RPC message/send method, call it from another agent with createA2ATool, publish an agent card, and handle timeouts, limits and errors.
+---
+
+# Remote agents over HTTP
+
+`loopzero-agents/a2a` connects agents that run in different services and answer each other in one
+call. The caller's model sees the remote agent as a tool: it sends a message, the remote agent runs a
+turn, and the tool returns the text of the answer.
+
+| Function | Side | What it does |
+| --- | --- | --- |
+| `createA2AJsonRpcHandler(options)` | server | Serves the A2A JSON-RPC `message/send` method as a `(Request) => Promise<Response>` function. You supply the authorization check and the agent turn |
+| `createA2ATool(config)` | client | A tool that posts the model's message to a remote agent and returns the reply's text |
+| `buildAgentCard(...)`, `wellKnownCardPath(name)` | server | The agent card that describes an endpoint, and the path it is usually served at |
+
+Install the package next to the SDK:
+
+```bash
+npm install loopzero-agents loopzero-sdk
+```
+
+## The example
+
+The caller has one tool, `ask_translator`, that calls a translator agent through its JSON-RPC
+endpoint. A scripted model plays both agents' models, and `fetchImpl` hands the request straight to
+the endpoint, so the example needs no key and no port.
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/a2a-remote.ts</include>
+
+<include cwd lang="text">components/example-outputs/a2a-remote.txt</include>
+
+What happened, in order:
+
+1. The caller's model called `ask_translator` with `{ "message": "Translate 'good morning' into French." }`.
+2. The tool posted a JSON-RPC `message/send` request with that text as one text part and
+   `Authorization: Bearer translator-token`.
+3. The endpoint checked the header with `authorize`, read the text parts and called `respond`, which
+   ran one turn of the translator agent.
+4. The endpoint answered with a `message` result holding the reply as one text part.
+5. The tool returned `Bonjour.` as its result, and the caller's model used it in its answer.
+
+## Serve an agent: `createA2AJsonRpcHandler`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `authorize` | `(authorization: string \| undefined) => boolean` | required | Gets the raw `Authorization` header. `false` answers `401` before the body is read |
+| `respond` | `(text: string, signal: AbortSignal) => Promise<string>` | required | Runs one turn on the message text and resolves with the reply. `signal` aborts at the deadline or when the client disconnects |
+| `maxBodyBytes` | `number` | required | Largest body read, counted as it arrives. One byte more answers `413` |
+| `timeoutMs` | `number` | required | One deadline for reading the body and running `respond`, in milliseconds |
+| `maxInFlight` | `number` | no limit | Most requests in progress at once, counted from just after `authorize` through reading the body and running `respond`. One more answers `503` with `Retry-After`, before its body is read |
+| `retryAfterSeconds` | `number` | `5` | The `Retry-After` value of that `503` |
+
+`text` is every non-empty text part of `params.message.parts`, joined with a newline. Other part
+kinds are ignored. Your `respond` decides what a turn is: a fresh agent per call, one shared agent,
+or a conversation keyed on something in your own headers. One `Agent` shared by every request keeps
+one conversation: each caller's text and the replies so far go into the next caller's model request,
+and its sends run one at a time, so `maxInFlight` above 1 adds no parallel turns. Create an agent per
+request, as the server below does, when callers are independent.
+
+A slot counted by `maxInFlight` is taken before the body is read, so slow uploads hold slots while no
+turn runs. It is held until `respond` settles, even after the endpoint already answered a timeout. A
+turn that ignores its `signal` keeps its slot until it ends.
+
+### What the endpoint answers
+
+HTTP status first, in this order. None of these has a body.
+
+| Status | When |
+| --- | --- |
+| `405` | Not a `POST`. Has `Allow: POST` |
+| `401` | `authorize` returned `false`. Has `WWW-Authenticate: Bearer` |
+| `503` | `maxInFlight` requests already hold a slot, counting ones still uploading their body. Has `Retry-After` |
+| `413` | The body is larger than `maxBodyBytes` |
+| `408` | The deadline passed while the body was still arriving |
+| `400` | The body stream failed while being read |
+
+Every other answer is `200` with a JSON-RPC 2.0 body:
+
+| Result or error | When |
+| --- | --- |
+| `result: { kind: "message", role: "agent", messageId, parts: [{ kind: "text", text }] }` | `respond` resolved with `text` before the deadline |
+| `-32700 parse error` | The body is not JSON. `id` is `null` |
+| `-32600 invalid request` | Not a JSON-RPC 2.0 request, or `id` is missing or not a string or number. `id` is `null` |
+| `-32601 method not found: <method>` | Any method other than `message/send` |
+| `-32602 params.message holds no non-empty text part` | No text to answer |
+| `-32603 the agent turn ran out of time after <timeoutMs> ms` | The deadline passed and `respond` did not settle by the next macrotask after the abort |
+| `-32603 the agent turn failed` | `respond` threw. The error itself is not sent to the client |
+
+After the deadline aborts `signal`, the handler waits one more macrotask. A `respond` that resolves in
+that window, for example from its abort listener with fallback text, is answered as a normal `result`.
+A `respond` that throws in that window is answered as `ran out of time`.
+
+Only `message/send` is served. Streaming, task methods and push notifications are not.
+
+### Serve it with an agent card
+
+An agent card is a JSON document that tells other systems what an agent is and where to call it. The
+handler does not serve one: build it with `buildAgentCard` and answer it yourself, usually at
+`wellKnownCardPath(name)`.
+
+```ts title="translator-server.ts"
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { buildAgentCard, createA2AJsonRpcHandler, wellKnownCardPath } from "loopzero-agents/a2a";
+import { Agent } from "loopzero-sdk";
+
+const TOKEN = process.env.TRANSLATOR_TOKEN ?? "translator-token";
+
+const endpoint = createA2AJsonRpcHandler({
+  authorize: (header) => header === `Bearer ${TOKEN}`,
+  respond: async (text, signal) => {
+    // A fresh agent per request: callers never see each other's conversation.
+    const translator = await Agent.create({
+      model: { id: "openai/gpt-4o-mini" },
+      systemPrompt: "Translate the text you get into French. Answer with the translation only.",
+    });
+    try {
+      const run = await translator.send(text, { signal });
+      const result = await run.wait();
+      if (result.status !== "finished") throw new Error(`run ${result.status}`);
+      return result.result ?? "";
+    } finally {
+      await translator.dispose();
+    }
+  },
+  maxBodyBytes: 64 * 1024,
+  timeoutMs: 60_000,
+  maxInFlight: 4,
+});
+
+const card = (port: number) =>
+  buildAgentCard({
+    name: "translator",
+    route: "/a2a/translator",
+    baseUrl: `http://127.0.0.1:${port}`,
+    description: "Translates English text into French.",
+    skills: [{ id: "translate", name: "Translate", description: "English to French" }],
+    securitySchemes: { bearer: { type: "http", scheme: "bearer" } },
+    security: [{ bearer: [] }],
+  });
+
+const server = createServer(async (req, res) => {
+  if (req.method === "GET" && req.url === wellKnownCardPath("translator")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(card(port)));
+    return;
+  }
+  if (req.url !== "/a2a/translator") {
+    res.writeHead(404).end();
+    return;
+  }
+  const abort = new AbortController();
+  res.on("close", () => abort.abort()); // the client went away
+  const response = await endpoint(
+    new Request(`http://127.0.0.1${req.url}`, {
+      method: req.method,
+      headers: { authorization: req.headers.authorization ?? "" },
+      body: req.method === "POST" ? (Readable.toWeb(req) as ReadableStream<Uint8Array>) : undefined,
+      duplex: "half",
+      signal: abort.signal,
+    } as RequestInit),
+  );
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+
+// Port 8788, or a free port if something else already holds it.
+let port = Number(process.env.PORT ?? 8788);
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE" || port === 0) throw error;
+  console.log(`port ${port} is in use, picking a free one`);
+  port = 0;
+  server.listen(port, "127.0.0.1");
+});
+server.on("listening", () => {
+  port = (server.address() as { port: number }).port;
+  console.log(`translator on http://127.0.0.1:${port}/a2a/translator`);
+});
+server.listen(port, "127.0.0.1");
+```
+
+From another process, read the card and call the endpoint:
+
+```ts title="call-translator.ts"
+// Needs: the translator server above running on port 8788 (change the URLs if it printed another port)
+import { createA2ATool } from "loopzero-agents/a2a";
+
+const card = (await (await fetch("http://127.0.0.1:8788/.well-known/translator/agent-card.json")).json()) as {
+  name: string;
+  url: string;
+  description: string;
+};
+console.log("card:", card.name, card.url);
+
+const translate = createA2ATool({
+  url: card.url,
+  name: "ask_translator",
+  description: card.description,
+  protocol: "jsonrpc",
+  auth: { bearer: "translator-token" },
+  timeoutMs: 30_000,
+});
+
+// Call the tool's handler directly to check the connection; an agent would call it through its model.
+console.log("reply:", await translate.handler({ message: "Good morning" }, {}));
+```
+
+With the server's `LOOPZERO_API_KEY` set to a `loopzero_test_` key, this prints:
+
+```text
+card: translator http://127.0.0.1:8788/a2a/translator
+reply: Done.
+```
+
+## Call a remote agent: `createA2ATool`
+
+`createA2ATool` returns a `CustomTool` to put in an agent's `tools`. Its input is fixed:
+`{ "message": string }`, required.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `url` | `string` | required | The endpoint to `POST` to |
+| `name` | `string` | required | The tool name the model calls |
+| `description` | `string` | required | The tool description the model reads. Say what the remote agent is good at |
+| `protocol` | `"jsonrpc"` | not set | `"jsonrpc"` sends A2A JSON-RPC `message/send` and reads a JSON answer. Not set, the tool sends LoopZero's own `{ "message": ... }` body and reads the event stream a LoopZero agent route answers |
+| `auth` | `{ bearer?: string; apiKey?: { header: string; value: string } }` | none | `bearer` sends `Authorization: Bearer <token>`. `apiKey` sends `<header>: <value>` |
+| `headers` | `Record<string, string>` | none | Extra headers on every request. `auth` is applied after them and wins a clash |
+| `timeoutMs` | `number` | none | Gives up after this many milliseconds and aborts the request. Without it, only the run's own cancellation stops a call |
+| `fetchImpl` | `(url: string, init: RequestInit) => Promise<Response>` | global `fetch` | The function that sends the request |
+
+The tool forwards the run's `AbortSignal` to `fetchImpl`. With `timeoutMs` set, cancelling the run
+rejects the call at once with the abort reason (wrapped in an `Error` when it is not one). Without
+`timeoutMs`, the result depends on the protocol when your `fetchImpl` ignores the signal and returns
+an answer. The default stream protocol checks the signal after reading the stream and rejects with
+the abort reason. With `protocol: "jsonrpc"`, a usable answer is returned even though the run was
+cancelled. The global `fetch` honours the signal, so this only happens with a custom `fetchImpl`.
+
+### Reading the answer
+
+With `protocol: "jsonrpc"`:
+
+- A `message` result returns its text parts, one per line, or an empty string if it has none.
+- A `task` result returns the text of `status.message`, or else the text of its `artifacts`. A task
+  with neither is an error.
+- A JSON-RPC `error` that is an object becomes a tool error with its code and message. It wins over
+  `result`: an answer with both rejects, even when the `result` is usable.
+- The tool does not check `jsonrpc: "2.0"` or that the answer's `id` matches the request. Any JSON
+  object with a usable `result` and no object `error` is accepted, for example `{"result":{"kind":"message","parts":[{"kind":"text","text":"yes"}]}}`.
+
+Without `protocol`, the tool reads the event stream that LoopZero agent routes answer. It returns the
+text parts of the streamed assistant message, one per line. It rejects when the stream carries an
+error, ends before its finish frame, or holds no text and had frames it could not read. A complete
+stream with no text and no unreadable frames, for example only a finish frame, resolves with an empty
+string, so check for `""` yourself. It also rejects when the remote turn
+stops to wait for a tool approval, since the tool has no way to give one. This mode has not been
+tested against a live LoopZero server for this page.
+
+### When a call fails
+
+Inside an agent run, a failing tool does not fail the run. The model gets the error text as the tool
+result and decides what to do. When you call `tool.handler` yourself, it rejects. Every failure
+except cancellation has a message that starts with `A2A call to "<name>" failed:`, followed by the
+reason below.
+
+| Failure | Reason after the prefix |
+| --- | --- |
+| No answer within `timeoutMs` | `no answer within <ms> ms`. The class is `A2ATimeoutError`, code `A2A_TIMEOUT`, `isRetryable: true`, with `peer` and `timeoutMs` |
+| HTTP status not 2xx | `<status> <statusText>` |
+| Network failure | `<fetch message>`, with the `fetch` error as `cause` |
+| JSON-RPC error | `<code> <message>`, or `the remote answered an error` when it has neither |
+| `jsonrpc` body is not JSON | `the answer was not JSON` |
+| `jsonrpc` body is JSON but not an object | `the answer was not a JSON-RPC response` |
+| `jsonrpc` result is neither `kind: "message"` nor `kind: "task"` | `the result was neither a message nor a task` |
+| `jsonrpc` task with no text in `status.message` or `artifacts` | `the task answered no text` |
+| Stream ended without its finish frame | `the stream ended before its finish frame after <n> chunks`, plus ` (response content-type <type>)` when no chunk arrived |
+| Stream had no text and some unreadable frames | `no text after <n> unreadable frames` |
+| Remote turn stopped for a tool approval | `the remote awaits approval of "<tool>", which A2A cannot give` |
+
+`A2ATimeoutError` is exported from `loopzero-agents/a2a` and extends `LoopZeroAgentError`. All the
+other failures are plain `Error` objects with no `code`: match on the reason text to tell them apart.
+
+Cancellation is different. Without `timeoutMs`, the tool rejects with the run signal's abort reason
+as it is when `fetchImpl` rejects because of the signal. If your `fetchImpl` ignores the signal, the
+default stream protocol still rejects with the abort reason once the stream is read, while
+`protocol: "jsonrpc"` resolves with the answer's text. With `timeoutMs`, an abort reason that is an `Error` is passed through as it is, and any
+other reason is wrapped: `AbortSignal.abort("stop")` rejects with `new Error("stop")`, with no prefix.
+Check `signal.aborted` on your side rather than the identity of the error.
+
+```ts title="tool-failures.ts"
+import { A2ATimeoutError, createA2AJsonRpcHandler, createA2ATool } from "loopzero-agents/a2a";
+
+const failing = createA2AJsonRpcHandler({
+  authorize: () => true,
+  respond: async () => {
+    throw new Error("model quota exceeded");
+  },
+  maxBodyBytes: 4096,
+  timeoutMs: 1000,
+});
+
+const calls = [
+  createA2ATool({ url: "https://a.example.com/a2a", name: "failing", description: "x", protocol: "jsonrpc",
+    fetchImpl: (url, init) => failing(new Request(url, init)) }),
+  createA2ATool({ url: "https://b.example.com/a2a", name: "silent", description: "x", protocol: "jsonrpc",
+    timeoutMs: 50, fetchImpl: () => new Promise<Response>(() => {}) }),
+];
+
+for (const tool of calls) {
+  try {
+    await tool.handler({ message: "hello" }, {});
+  } catch (err) {
+    const kind = err instanceof A2ATimeoutError ? `timeout (retryable: ${err.isRetryable})` : "failure";
+    console.log(kind, "-", (err as Error).message);
+  }
+}
+```
+
+```text
+failure - A2A call to "failing" failed: -32603 the agent turn failed
+timeout (retryable: true) - A2A call to "silent" failed: no answer within 50 ms
+```
+
+## Agent cards: `buildAgentCard`
+
+`buildAgentCard` has two forms. The plain form takes one object:
+
+| Field | Type | Default | Becomes |
+| --- | --- | --- | --- |
+| `name` | `string` | required | `name` |
+| `route` | `string` | required | Appended to `baseUrl` to make `url` |
+| `baseUrl` | `string` | required | The origin of the deployment. One trailing slash is removed |
+| `description` | `string` | `LoopZero agent "<name>".` | `description` |
+| `stream` | `boolean` | `false` | `capabilities.streaming` |
+| `skills` | `{ id, name, description }[]` | `[]` | `skills` |
+| `securitySchemes` | `Record<string, { type: "http"; scheme: "bearer" } \| { type: "apiKey"; in: "header"; name: string }>` | none | `securitySchemes`, copied as given |
+| `security` | `Record<string, string[]>[]` | none | `security`, copied as given |
+
+The other form, `buildAgentCard(entry, { baseUrl, description?, securitySchemes?, security? })`,
+takes an agent manifest entry from `loopzero-agents` and lists each of its tools as a skill. Calling
+the function with neither options nor a `baseUrl` throws
+`TypeError: buildAgentCard: pass options with a manifest entry, or baseUrl in the plain form`.
+
+Every card has `version: "1.0"`, `defaultInputModes` and `defaultOutputModes` set to `["text"]`, and
+`pushNotifications` and `stateTransitionHistory` set to `false`.
+
+`wellKnownCardPath(name)` returns `/.well-known/<name>/agent-card.json`. `agentCardPath` is the same
+function.
+
+```ts title="card.ts"
+import { buildAgentCard, wellKnownCardPath } from "loopzero-agents/a2a";
+
+const card = buildAgentCard({
+  name: "translator",
+  route: "/a2a/translator",
+  baseUrl: "https://agents.example.com/",
+  skills: [{ id: "translate", name: "Translate", description: "English to French" }],
+});
+
+console.log(wellKnownCardPath("translator"));
+console.log(JSON.stringify(card, null, 2));
+```
+
+```text
+/.well-known/translator/agent-card.json
+{
+  "name": "translator",
+  "description": "LoopZero agent \"translator\".",
+  "url": "https://agents.example.com/a2a/translator",
+  "version": "1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": false
+  },
+  "defaultInputModes": [
+    "text"
+  ],
+  "defaultOutputModes": [
+    "text"
+  ],
+  "skills": [
+    {
+      "id": "translate",
+      "name": "Translate",
+      "description": "English to French"
+    }
+  ]
+}
+```
+
+`createA2ATool` does not read cards. Give it the endpoint URL, from a card or from your
+configuration.
+
+An app served by the `loopzero` framework answers `GET /.well-known/<name>/agent-card.json` for each
+of its agents, with `url` pointing at the agent's own route. That route speaks LoopZero's event
+stream, so call it with `createA2ATool` without `protocol`. This was checked in the framework's
+code, not against a running app.
+
+## Security
+
+- `authorize` is your only gate. Compare tokens in constant time when they are secrets, for example
+  with `timingSafeEqual` from `node:crypto`.
+- The endpoint does not tell the agent who called. If `respond` needs the caller, check the header
+  in your server before you call the handler and pass what you learn into `respond` yourself.
+- The reply text of a remote agent reaches your model as a tool result. Treat it as untrusted input,
+  as you would a web page.
+- `createA2ATool` sends `auth` to whatever `url` you give it. Do not build `url` from model output.
+
+## Next
+
+- [Advanced](/loopzero/a2a/advanced): retries, the errors table and how these pieces fit together.
+- [Tools](/loopzero/tools): how a model calls a tool and what happens when it fails.
+- [Subagents](/loopzero/subagents): delegate to an agent in the same process instead.

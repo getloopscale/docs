@@ -1,76 +1,351 @@
 ---
 title: Advanced
-description: Stdio and HTTP config, OAuth, per-request timeouts, the env-scrub policy, config-file discovery, and the typed MCP error codes.
+description: Resumed agents and MCP, diagnostics, the OAuth building blocks in loopzero-sdk/mcp-auth, server events with loopzero-sdk/mcp-events, and every MCP error code with its class and cause.
 ---
 
 # Advanced MCP
 
-Verified against `loopzero-sdk` (`types/mcp.ts`, `types/agent.ts`).
+## Resumed agents
 
-## `McpStdioServerConfig`
+`Agent.resume()` does not restore `mcpServers`, and today it drops them even when you pass them to
+it again. A resumed agent runs without MCP tools until you pass the servers to `send()`:
 
-```ts
-{
-  type: "stdio",              // optional; inferred from `command`
-  command: "npx",             // required
-  args: ["-y", "@scope/server"],
-  env: { TOKEN: "…" },        // extra vars, merged AFTER the scrub policy (always win)
-  cwd: "./workspace",         // local agents only; cloud rejects this field
-  requestTimeoutMs: 30_000,    // per-request timeout (default 30s)
-  envPolicy: "inherit-scrubbed", // "inherit-scrubbed" (default) | "all" | "core"
+```ts title="resume.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with one tool. It only lists it.
+  const reply = (id: unknown, result: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (method === "initialize") {
+      reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "notes", version: "1.0.0" } });
+    } else if (method === "tools/list") {
+      reply(id, { tools: [{ name: "search_notes", description: "Search the notes.", inputSchema: { type: "object" } }] });
+    } else if (id !== undefined) {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } })}\n`);
+    }
+  }
+} else {
+  process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-")); // keep this demo's sessions apart
+  const mcpServers = { notes: { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] } };
+  const model = await startScriptedModelServer({ steps: [{ text: "one" }, { text: "two" }, { text: "three" }] });
+  const toolsOf = (request: number) =>
+    ((model.requests[request]?.tools ?? []) as { function: { name: string } }[]).map((tool) => tool.function.name);
+
+  const agent = await Agent.create({ apiKey: "test", model: model.model, mcpServers });
+  await (await agent.send("first")).wait();
+  await agent.dispose();
+  console.log("created:", toolsOf(0));
+
+  const resumed = await Agent.resume(agent.agentId, { apiKey: "test", mcpServers });
+  await (await resumed.send("second")).wait();
+  console.log("resumed, servers passed to resume():", toolsOf(1));
+
+  await (await resumed.send("third", { mcpServers })).wait();
+  console.log("resumed, servers passed to send():", toolsOf(2));
+
+  await resumed.dispose();
+  await model.close();
 }
 ```
 
-The spawned server inherits a **secret-scrubbed** environment by default: host vars with secret-like names, such as
-`*KEY*` / `*SECRET*` / `*TOKEN*` / `*PASSWORD*` / `*_AUTH*`, are dropped. The filter checks names only, so a
-secret inside another variable's value (such as a URL with a password) still reaches the server; use
-`envPolicy: "core"` for an untrusted server. `env` above is applied after the policy and always wins; pass
-`envPolicy: "all"` to restore full inheritance.
-
-## `McpHttpServerConfig`
-
-```ts
-{
-  type: "http",                 // or "sse"
-  url: "https://mcp.example.com",
-  headers: { Authorization: `Bearer ${token}` },
-  // or, instead of an Authorization header, on a local agent only:
-  // auth: { CLIENT_ID: "…", oauth: { redirectMode: "localhost", onAuthorizationUrl: (url) => console.log(url) } },
-  requestTimeoutMs: 30_000,
-}
+```text
+created: [ 'mcp_notes_search_notes' ]
+resumed, servers passed to resume(): []
+resumed, servers passed to send(): [ 'mcp_notes_search_notes' ]
 ```
 
-- **`headers`** are passed through — `Authorization` works directly for a static token.
-- **`auth`** (`McpAuthConfig` → `McpOAuthConfig`) drives an OAuth flow for servers that require it, on a local agent only; a cloud agent rejects it with `ConfigurationError` `mcp_auth_unsupported`. Use it instead of an `Authorization` header, not with one.
-- `requestTimeoutMs` applies to each request: a server that does not answer in time rejects with `mcp_timeout`.
+Servers from `.loopzero/mcp.json` files are read on every send, so a resumed agent with
+`settingSources` keeps those.
 
-## Config-file discovery
+## Diagnostics
 
-With `local: { settingSources: ["project"] }`, the SDK loads a project **`.loopzero/mcp.json`** (in the
-working directory) and merges it with inline `mcpServers`. This keeps server definitions out of code
-and shareable across a team.
+The SDK writes no logs of its own unless you install a sink with `setDiagnosticsSink`. Several MCP
+facts reach you only there:
 
-## Image results
+```ts title="diagnostics.ts"
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-An MCP tool can answer with an image. Anthropic models receive the image as is. A provider that takes
-tool results as text only (the OpenAI-compatible chat completions API, the OpenAI Responses API and
-native Ollama) receives the text of the result, with each image replaced by a line such as
-`[image result (image/png) not forwarded to the model]`. The run continues either way.
+// Diagnostics are dropped unless you install a sink. Keep the MCP lines.
+setDiagnosticsSink((line) => {
+  if (line.toLowerCase().includes("mcp")) process.stdout.write(line);
+});
 
-## Typed errors
+const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  mcpServers: { tracker: { command: "a-command-that-does-not-exist" } },
+});
+await (await agent.send("hello")).wait();
 
-When you call a server yourself with `connectMcpServer` from `loopzero-sdk/mcp`, these failures reject with
-`NetworkError` and a machine `code`; a connection that cannot be made rejects with the fetch error (`TypeError`), or with an `SseError` for `type: "sse"`. Inside an
-agent run, a failed MCP tool call is not thrown: the model receives the error message as the tool result.
+await agent.dispose();
+await model.close();
+```
 
-| Code | Meaning |
+```text
+[loopzero-sdk] mcp listTools failed (server=tracker): MCP tracker reconnect exhausted
+```
+
+| Line starts with | When |
 | --- | --- |
-| `mcp_timeout` | No reply within `requestTimeoutMs`. |
-| `mcp_http_error` | An HTTP or SSE server answered with an error status, such as 401 or 500. |
-| `mcp_disconnected` | The stdio server exited mid-run, or reconnecting to it failed. |
-| `mcp_closed` | The client was closed while a request was pending. |
-| `mcp_crashed` | The stdio process could not be spawned. |
+| `[loopzero-sdk] mcp listTools failed (server=<name>):` | A server failed to start or to list its tools; the same fact as the `mcp_server_failed` run event |
+| `[loopzero-sdk] mcp server "<name>": tools.include names "<tool>", which the server does not list` | A `tools.include` entry matches nothing, once per client |
+| `[loopzero-sdk] MCP server <name> failed to close; its process may still be running:` | Closing a server at the end of a run failed. This one goes to stderr when no sink is installed |
+| `[loopzero-sdk] OAuth required for MCP server "<name>".` | The sign-in URL, when no `onAuthorizationUrl` is set |
+| `[loopzero-sdk] keytar not installed; MCP OAuth tokens will be stored in <file>` | The first token store without `keytar` |
+| `[loopzero-sdk] ConfigurationError mcp_elicitation_invalid:` | An elicitation answer did not match the form, so `cancel` was sent |
+| `[loopzero-sdk] MCP <name> skill <skill> skipped:` | `mcpSkills` left out a skill that failed its check |
+| `[loopzero-sdk] MCP <name> sent <method> with params that do not match the spec` | A notification arrived as kind `other` |
+| `[loopzero-sdk] MCP notification route (<method>) failed:` | A routed turn failed and the route has no `onError` |
 
-## Reference
+The run events `mcp_server_ready` and `mcp_server_failed` on `onRunEvent` are the structured way to
+watch servers in an app; see [Observability](/loopzero/observability).
 
-- [`McpServerConfig`](/loopzero/reference/McpServerConfig) · [`McpStdioServerConfig`](/loopzero/reference/McpStdioServerConfig) · [`McpHttpServerConfig`](/loopzero/reference/McpHttpServerConfig) · [`McpAuthConfig`](/loopzero/reference/McpAuthConfig) · [`McpOAuthConfig`](/loopzero/reference/McpOAuthConfig) · [`NetworkError`](/loopzero/reference/NetworkError)
+## OAuth building blocks
+
+`loopzero-sdk/mcp-auth` exports the pieces the SDK's sign-in is made of, for an app that runs the
+flow at a time of its choosing, for example in a settings screen before any agent starts.
+
+| Function | What it does |
+| --- | --- |
+| `runPkceFlow(serverName, clientId, scopes, oauth)` | Runs the sign-in and resolves to the tokens. It does not store them, and it does not discover endpoints: `oauth` must name `authorizationEndpoint` and `tokenEndpoint`, else `oauth_endpoints_missing` |
+| `refreshAccessToken(serverName, clientId, refreshToken, oauth)` | Trades a refresh token for new tokens and stores them. Keeps the old refresh token when the server sends none. Throws `ConfigurationError` code `oauth_refresh_failed` on an error status |
+| `getTokens(serverName)` | The stored tokens, or `undefined` |
+| `setTokens(serverName, tokens)` | Stores tokens where the SDK looks for them |
+| `lockedRefresh(serverName, refresh)` | Runs `refresh` unless one for the same server is already running, in which case it returns that one's result |
+
+`OAuthTokens` is `{ accessToken, refreshToken?, expiresAt, obtainedAt, scope? }`, times in
+milliseconds since the epoch. Tokens you store under a server's name are what the SDK sends to the
+server of that name, as long as they are valid:
+
+```ts title="tokens.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getTokens, lockedRefresh, setTokens } from "loopzero-sdk/mcp-auth";
+
+// The temporary LOOPZERO_HOME keeps the token file out of ~/.loopzero. With the optional keytar
+// package installed, tokens go to the OS keychain instead, so the demo uses a name of its own.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+const NAME = "tokens-demo-calendar";
+
+// Tokens your app obtained in its own sign-in flow. The SDK uses them for the server named NAME.
+const now = Date.now();
+await setTokens(NAME, { accessToken: "access-1", refreshToken: "refresh-1", obtainedAt: now, expiresAt: now + 3_600_000 });
+const stored = await getTokens(NAME);
+console.log("stored:", stored?.accessToken, "expires in", Math.round(((stored?.expiresAt ?? now) - now) / 60_000), "minutes");
+console.log("other server:", await getTokens("tokens-demo-tracker"));
+
+// Two callers refreshing at once share one refresh.
+let refreshes = 0;
+const refresh = async () => {
+  refreshes += 1;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  return { accessToken: "access-2", obtainedAt: Date.now(), expiresAt: Date.now() + 3_600_000 };
+};
+const [first, second] = await Promise.all([lockedRefresh(NAME, refresh), lockedRefresh(NAME, refresh)]);
+console.log("refreshes run:", refreshes, "both got:", first.accessToken, second.accessToken);
+```
+
+```text
+stored: access-1 expires in 60 minutes
+other server: undefined
+refreshes run: 1 both got: access-2 access-2
+```
+
+## Server events
+
+Some servers offer events through the MCP events extension (`io.modelcontextprotocol/events`):
+`issue.created`, `payment.failed`, each with a payload. `loopzero-sdk/mcp-events` follows them in two
+ways:
+
+- `subscriber.watch({ event, ... })` follows one event by push or by polling, from a position you
+  can store, so a restart continues where it stopped.
+- `subscriber.subscribe({ onEvent, ... })` takes webhook deliveries. The subscriber starts an HTTP
+  receiver, gives the server a fresh `whsec_` secret per subscription, answers the server's
+  verification challenge, and checks every delivery's signature and timestamp.
+
+```ts title="events.ts"
+// Needs: an MCP server at EVENTS_URL that implements the events extension and lists "issue.created"
+import { createFileMcpEventCursors, createMcpEventSubscriber } from "loopzero-sdk/mcp-events";
+
+const subscriber = createMcpEventSubscriber({
+  server: { url: process.env.EVENTS_URL ?? "https://mcp.example.com/mcp" },
+  name: "tracker",
+});
+
+const watch = await subscriber.watch({
+  event: "issue.created",
+  cursors: createFileMcpEventCursors("./event-positions.json"),
+  onEvent: async (event) => console.log(event.eventId, event.name, JSON.stringify(event.data)),
+  onGap: () => console.log("some events were skipped"),
+  onError: (error) => console.error(error.message),
+});
+console.log(`following ${watch.event} by ${watch.delivery}`);
+
+process.on("SIGINT", async () => {
+  await watch.close();
+  await subscriber.close();
+});
+```
+
+No LoopZero server implements this extension, so this section was checked in the code and its
+types, not against a live server.
+
+`createMcpEventSubscriber(options)`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `server` | `McpServerConfig` | required | The MCP server |
+| `name` | `string` | `"mcp-events"` | Used in errors and in the stored positions |
+| `callbackOrigin` | `string` | `http://127.0.0.1:<port>` | The public origin the server reaches the webhook receiver at. Servers that follow the extension accept only HTTPS callbacks on public addresses |
+| `host` | `string` | `"127.0.0.1"` | The interface the receiver binds to |
+| `port` | `number` | `0`, a free port | The receiver's port |
+| `fetch` | `typeof fetch` | global `fetch` | For the MCP requests |
+
+`watch(options)` resolves once the server accepted the subscription:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `event` | `string` | required | An event name the server lists |
+| `arguments` | `Record<string, unknown>` | `{}` | Checked by the server against the event's input schema |
+| `delivery` | `"push" \| "poll"` | push when offered, else poll | How events arrive. A server that offers neither: `mcp_event_delivery_unsupported` |
+| `cursors` | `McpEventCursorStore` | in memory | Where the position is kept. `createFileMcpEventCursors(path)` keeps it in one JSON file, for one process |
+| `maxAgeMs` | `number` | none | After a long stop, skip events older than this; `onGap` is called |
+| `minPollMs` | `number` | `1000` | The shortest wait between polls when the server suggests less (`nextPollMs`, else 30000 ms). When an answer says `hasMore: true`, the next poll follows at once, whatever `minPollMs` says |
+| `onEvent` | `(event) => void \| Promise<void>` | required | One event at a time, in order: `{ eventId, name, timestamp, data }`. The position moves on when it returns, so after a crash an event may come again; recognise it by `eventId`. An event it rejects three times goes to `onError` (`mcp_event_not_handled`) and is passed over |
+| `onGap` | `() => void` | none | The server could not continue from the stored position |
+| `onError` | `(error) => void` | none | A failure the watch recovers from, or its end (`mcp_event_subscription_ended`) |
+
+`subscribe(options)` takes webhook deliveries:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `events` | `string[]` | every listed event that offers webhook delivery | The events to subscribe to, one subscription each. Events the server offers only by push or poll are left out of the default; follow those with `watch()` |
+| `arguments` | `Record<string, unknown>` | `{}` | Sent with each subscription |
+| `onEvent` | `(delivery) => void \| Promise<void>` | required | Receives `{ subscriptionId, event }`, with the delivery's JSON body as `event` |
+| `onError` | `(error: Error) => void` | none | A renewal failed. It is retried until the grant runs out |
+
+It resolves to `{ subscriptions, unsubscribe() }`. Each entry of `subscriptions` is a grant
+`{ name, id, refreshBefore }`: the event name, the id the server derived for the subscription, and
+the time (a string, as the server sent it) before which the subscriber renews it, or `undefined`
+for no expiry. `subscriptionId` is the `id` of the first grant and is deprecated. Call `close()` on
+the subscriber when done.
+
+The receiver behaves differently from `watch()`, and the server's own retries are what you rely on:
+
+- A delivery is acknowledged with `200` before `onEvent` runs, so the event is never retried. A
+  rejected promise from `onEvent` is ignored with no error reported. A synchronous throw is not
+  caught today: it becomes an uncaught exception, which ends the process unless you handle
+  `uncaughtException`. Wrap the body of `onEvent` in `try`/`catch`, or make it `async`.
+- Deliveries are recognised by their `webhook-id`. Each `subscribe()` call remembers its last 1000
+  ids, and a repeat is acknowledged without calling that call's `onEvent` again. Two `subscribe()`
+  calls on one subscriber keep separate lists, so each of their handlers sees a given id once.
+- A body over 1 MiB gets `413`. A bad or missing signature gets `401`, a body that is not a JSON
+  object, or an event without `eventId`, `name` or the `x-mcp-subscription-id` header, gets `400`.
+  An event for a subscription the receiver does not know yet gets `503` while a subscribe is still
+  open, so the server tries again, and `404` otherwise.
+- With `callbackOrigin` unset, the server is told `http://127.0.0.1:<port>`, which a remote server
+  cannot reach. Set it to the public HTTPS origin that forwards to `host` and `port`.
+
+To check a delivery in a receiver of your own, use the signature helpers. Deliveries are signed with
+Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`):
+
+```ts title="verify.ts"
+import { createMcpEventSecret, signMcpEventWebhook, verifyMcpEventWebhook } from "loopzero-sdk/mcp-events";
+
+// The secret a subscriber hands the server; the server signs each delivery with it.
+const secret = createMcpEventSecret();
+const body = JSON.stringify({ eventId: "evt_1", name: "issue.created", timestamp: "2026-12-16T09:00:00Z", data: { id: 42 } });
+const id = "msg_1";
+const timestamp = Math.floor(Date.now() / 1000);
+const signature = signMcpEventWebhook(secret, id, timestamp, body);
+
+console.log("secret prefix:", secret.slice(0, 6));
+console.log("valid:", verifyMcpEventWebhook(secret, body, { id, timestamp: String(timestamp), signature }));
+console.log("body changed:", verifyMcpEventWebhook(secret, body.replace("42", "43"), { id, timestamp: String(timestamp), signature }));
+console.log("10 minutes late:", verifyMcpEventWebhook(secret, body, { id, timestamp: String(timestamp), signature }, { nowSeconds: timestamp + 600 }));
+```
+
+```text
+secret prefix: whsec_
+valid: true
+body changed: false
+10 minutes late: false
+```
+
+`verifyMcpEventWebhook(secret, body, { id, timestamp, signature }, options?)` returns `true` when
+one of the space-separated `v1,` values of `signature` matches, and the timestamp is close enough:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `toleranceSeconds` | `number` | `MCP_EVENT_TIMESTAMP_TOLERANCE_SECONDS` (300) | How far, in either direction, `timestamp` may be from `nowSeconds` |
+| `nowSeconds` | `number` | the current time | The clock to check against, in seconds since the epoch. Set it in tests | `signMcpEvent`, `verifyMcpEventSignature` and `MCP_EVENT_SIGNATURE_HEADER` are an older
+format that no server following the extension uses.
+
+## Errors
+
+Every error has a `code`. `NetworkError` and `ConfigurationError` come from `loopzero-sdk` (and
+`loopzero-sdk/errors`); check the class with `instanceof` and branch on `code`. Inside an agent run,
+the errors of a tool call do not throw: they become the tool result, and the failure to start a
+server becomes the `mcp_server_failed` event.
+
+In the messages, `<name>` is the server's configured name.
+
+| Code | Class | Message | Cause |
+| --- | --- | --- | --- |
+| `mcp_timeout` | `NetworkError` | `MCP <name> request timed out after <ms>ms` | No answer within `requestTimeoutMs` |
+| `mcp_http_error` | `NetworkError` | `MCP <name> returned <status>` | An HTTP or SSE server answered with an error status, such as 401 or 500 |
+| `mcp_http_error` | `NetworkError` | `MCP <method> failed: <server's message>, code <code>, reason <reason>` | An events request (`events/list`, `events/subscribe` and the others) answered with a JSON-RPC error. `, code <code>` appears when the error has a numeric code, `, reason <reason>` when its `data.reason` is a string. For example `MCP events/list failed: refused, code -32602, reason test` |
+| `mcp_http_error` | `NetworkError` | `MCP events/subscribe returned no subscription id for <event>` | `subscribe()`: the server's answer to `events/subscribe` had no `id` string |
+| `mcp_crashed` | `NetworkError` | `MCP <name> process could not be started: <cause>` | The stdio command could not be started |
+| `mcp_disconnected` | `NetworkError` | `MCP <name> reconnect exhausted`, or `MCP <name> disconnected` | A stdio server exited and two restarts failed, or the connection closed mid-request |
+| `mcp_closed` | `NetworkError` | `MCP <name> closed` | The client was closed while a request waited |
+| `mcp_buffer_overflow` | `NetworkError` | `MCP <name> exceeded stdout buffer limit` | A stdio server wrote a message over 8 MiB |
+| `mcp_rpc_error` | `NetworkError` | `MCP <name> returned an error: <server's message>` | The server answered a request with a JSON-RPC error |
+| `mcp_protocol_unsupported` | `NetworkError` | `MCP <name> does not speak a protocol version this client offered (<revisions>): <cause>` | The server speaks no revision the client offered |
+| `mcp_task_aborted` | `NetworkError` | `MCP <name> task <id> was abandoned: the run ended` | A tool call that a 2026-07-28 server answered with a task, and the run was cancelled or the client closed while it ran. The SDK cancels the task on the server |
+| `mcp_task_expired` | `NetworkError` | `MCP <name> task <id> did not end in its time to live of <ttlMs>ms` | The task outlived the `ttlMs` the server gave it, counted on the client's clock |
+| `mcp_task_input_unsupported` | `NetworkError` | `MCP <name> task <id> asks for <method>, which this client does not offer` | The task asked for input other than `elicitation/create`, or for elicitation on an agent without `onMcpElicitation` |
+| `mcp_notification_stream_unsupported` | `NetworkError` | `MCP <name> does not offer a server-to-client stream (GET <url> answered 405), so it cannot push notifications outside a request`, or `MCP <name> does not offer notifications: <server's message>` | The server has no notification stream ([Notifications](/loopzero/mcp/notifications#over-http)) |
+| `mcp_notification_stream_failed` | `NetworkError` | `MCP <name> notification stream could not be opened`, or `MCP <name> answered the notification stream GET with <status> <content-type>, expected 200 text/event-stream` (`(no content-type)` when there is none) | The notification stream could not be opened |
+| `mcp_notification_stream_lost` | `NetworkError` | `MCP <name> notification stream was lost` | An open notification stream ended and could not be reopened |
+| `mcp_not_init` | `ConfigurationError` | `MCP <name> is not initialized` | A request on a client whose connection never came up. In an agent run, the message of `mcp_server_failed` when an HTTP server's first connection failed |
+| `mcp_capability_missing` | `ConfigurationError` | `MCP server "<name>" does not advertise the <capability> capability` | A resources, prompts or logging call on a server that did not declare it |
+| `mcp_capability_missing` | `ConfigurationError` | `MCP server "<name>" does not advertise resources.subscribe, so it cannot notify resource updates` | A resource subscription on a server whose `resources` capability lacks `subscribe: true` |
+| `mcp_notifications_unavailable` | `ConfigurationError` | `mcpNotifications: this connection was not created by connectMcpServer, so it has no notification channel` | `mcpNotifications` on another object |
+| `mcp_skills_unavailable` | `ConfigurationError` | `mcpSkills: this connection was not created by connectMcpServer, so its skills cannot be read` | `mcpSkills` on another object |
+| `mcp_route_invalid` | `ConfigurationError` | ``routeMcpNotificationsToAgent: `agent` must have a send() method`` | `routeMcpNotificationsToAgent` without an agent that has `send` |
+| `mcp_config_invalid` | `ConfigurationError` | `Invalid <file>: <problem>` | An `mcp.json` that is not valid. Thrown by `send()` |
+| `mcp_config_unreadable` | `ConfigurationError` | `Cannot read <file>: <cause>` | An `mcp.json` that cannot be read. Thrown by `send()` |
+| `invalid_mcp_tool_filter` | `ConfigurationError` | `MCP server "<name>": tools must be an object`, or `MCP server "<name>": tools.<include or exclude> must be an array of non-empty strings` | A malformed `tools` filter: not an object (or an array), or a list that is not strings. Thrown by `Agent.create` |
+| `mcp_auth_unsupported` | `ConfigurationError` | see [Authenticate](/loopzero/mcp/authenticate#errors) | `auth` without `oauth`, or `auth.oauth` on a cloud agent. Thrown by `Agent.create` |
+| `cloud_stdio_cwd_rejected` | `ConfigurationError` | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` | A stdio `cwd` on a cloud agent |
+| `cloud_incompatible_mcp_stdio_local` | `ConfigurationError` | `MCP server "<name>" uses a local-FS command path (<command>). Cloud agents can't reach local binaries — use a bare command (npx, uvx, node, …) that the PaaS VM image provides, or switch to an HTTP MCP server.` | A stdio command that is a local path, on a cloud agent |
+| `subagent_mcp_unsupported_local` | `ConfigurationError` | `Subagent <file>: per-subagent "mcp" is not yet supported on the local delegation path; declare MCP servers in .loopzero/mcp.json (or the parent) instead` | A subagent file in `.loopzero/agents/` with an `mcp` field; declare the servers on the parent or in `mcp.json` |
+| `oauth_*` | `ConfigurationError` | see [Authenticate](/loopzero/mcp/authenticate#errors) | The sign-in failed |
+| `mcp_event_delivery_unsupported` | `ConfigurationError` | `MCP <name> lists no event <event>`, or `MCP <name> does not offer <modes> delivery of <event>` | An event the server does not list, or that offers neither push nor poll |
+| `mcp_event_cursors_invalid` | `ConfigurationError` | `MCP event cursors: <path> is not a cursor file` | The cursor file is not one |
+| `mcp_event_subscription_ended` | `NetworkError` | `MCP <name> ended the subscription to <event>: <cause>` | Reported to `onError` of a watch; the watch has ended |
+| `mcp_event_stream_silent` | `NetworkError` | `MCP <name> went silent on the stream of <event>` | Reported to `onError` of a watch |
+| `mcp_event_not_handled` | `NetworkError` | `MCP event <eventId> of <event> was not handled: <cause>` | Reported to `onError` of a watch, after `onEvent` failed three times |
+| `path_traversal` | `PathTraversalError` (a `ConfigurationError`) | `Path traversal attempt: <cwd> → <resolved path>` | A relative stdio `cwd` that leaves the working directory |
+
+A spawn failure inside an agent run reports `MCP <name> reconnect exhausted`, not `mcp_crashed`:
+the run's first connection fails, and the tool listing then tries two restarts.
+
+## Next
+
+- [Configure servers](/loopzero/mcp/configure-servers): the options these errors are about.
+- [Errors](/loopzero/errors): how LoopZero errors work across the SDK.
+- [Observability](/loopzero/observability): run events, including the MCP ones.

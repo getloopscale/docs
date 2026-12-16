@@ -1,0 +1,120 @@
+---
+title: Per-request filesystems
+description: Pass a function instead of a backend, and the file tools ask it for the backend of the tenant, user or session in the context given to agent.send(). With allowAbsolute on, list_dir on an absolute path reads the local disk without asking.
+---
+
+# Per-request filesystems
+
+The `filesystem` option of the file tools takes a backend or a function that returns one. The
+function is a `FilesystemProvider`:
+
+```text
+type FilesystemProvider<Ctx = unknown> =
+  | FilesystemBackend
+  | ((ctx: Ctx) => FilesystemBackend | Promise<FilesystemBackend>);
+```
+
+The tool calls the function with the tool context and uses the backend it returns for that call
+only. You build the tools once and each call lands in the tenant's folder. One call bypasses it:
+`list_dir` with `allowAbsolute: true` lists an absolute folder on the local disk without calling
+the function, so it is outside the tenant boundary. Keep `allowAbsolute` off when the function is
+your boundary. The rules below name the other calls that never reach the function.
+
+## One folder per tenant
+
+The example gives two tenants their own folder under one root. `agent.send()` carries the tenant in
+`context`; the function reads it and returns a `LocalFilesystem` on that tenant's folder.
+
+<include cwd lang="ts" meta='title="filesystem-tenants.ts"'>examples/filesystem-tenants.ts</include>
+
+<include cwd lang="text">components/example-outputs/filesystem-tenants.txt</include>
+
+`acme` wrote `plan.md` into `acme/`. `globex` listed its own folder, which does not exist yet, and got
+`not_found`: a `LocalFilesystem` creates its folder on the first write. Only `acme/` is on disk.
+
+## What the function receives
+
+The tool passes the context its handler received. These are its fields at run time:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `context` | `unknown` | The `context` passed to `agent.send(message, { context })`, as given. `undefined` when the send had none |
+| `threadId` | `string` | The conversation the run belongs to: the agent's ID, or the session key of `Agent.getOrCreate` |
+| `signal` | `AbortSignal` | Aborted when the run is cancelled |
+| `messages` | array | A read-only, text-only view of the current turn's messages |
+
+Called outside a run, for example `tool.handler(input)` in a test, the function receives `{}`.
+
+The `ToolContext` type exported by `loopzero-sdk` declares only `signal`, `context` and `threadId`.
+`messages` is there at run time but not in that type, so cast to `ToolContext & { messages?: readonly
+unknown[] }` if you need it.
+
+Declare the function as `FilesystemProvider` and narrow `ctx` inside it, as the example does. The
+`filesystem` option of most tools is typed `FilesystemProvider<unknown>`, so a function whose
+parameter is typed `(ctx: ToolContext) => ...` fails to compile for `read_file` and `list_dir`
+(`Type '(ctx: ToolContext) => LocalFilesystem' is not assignable to type 'FilesystemProvider | undefined'`).
+
+## Rules for the function
+
+- **It runs on most tool calls, and not always at the same point.** Nothing is cached: three tool
+  calls that each resolve a backend make three calls. Most tools run their own path checks first, so
+  `read_file` on `.env` never calls it. `apply_patch` calls it before it parses or checks the patch,
+  so a patch refused with `forbidden_path` still calls it. `list_dir` with `allowAbsolute: true` lists
+  an absolute folder on the local disk and never calls it, so that call skips your tenant check.
+  Leave `allowAbsolute` off when the function is your boundary. It is not a place to log every request.
+  A `LocalFilesystem` is cheap to build. If your backend opens a connection, keep a map of backends by
+  tenant and return the one you have.
+- **Validate what you join into a path.** The tenant name in the example goes into `basePath`. A
+  value such as `../other-tenant` would move the boundary, so the function accepts only
+  `[a-z0-9-]+`.
+- **A throw fails that tool call, not the run.** The model receives the error message, for example
+  `no valid tenant in the send context: undefined`, and the run goes on. Throw when the context is
+  missing; never fall back to a shared folder.
+- **It may be async.** Return a promise when choosing the backend needs a lookup.
+- **Tools that need an optional operation check the backend on each call.** A factory cannot inspect
+  a function's backend in advance, so `apply_patch`, `view_image`, `read_pdf` and
+  `extract_document` throw `FilesystemUnsupportedOperationError` on the call when the returned
+  backend lacks `deleteFile`, `rename` or `readFileBytes`.
+
+## Read-before-write with many tenants
+
+A `ReadTracker` is keyed by path only, and `write_file` compares the recorded modification time with
+the file's current one. If two tenants share one tracker, a read of `plan.md` by one changes what the
+other's write of `plan.md` is checked against. Usually the two files have different times, and the
+write is refused with a spurious `stale_file`. When the times happen to be equal, the write is
+allowed although that tenant never read its file. When you use
+[read-before-write](/loopzero/filesystem/read-before-write) with a per-request backend, build the
+tools and their tracker per agent or per session, not once for the process.
+
+## Resolve a provider in your own code
+
+`resolveFilesystem(provider, ctx)` is what the tools call. It returns a promise of the backend: the
+provider itself when it is a backend, or the result of calling it with `ctx`. Use it to reach the
+same folder from your own code, for example to seed a tenant's workspace before the agent runs:
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type FilesystemProvider, LocalFilesystem, resolveFilesystem } from "loopzero-sdk/filesystem";
+
+const root = await mkdtemp(join(tmpdir(), "tenants-"));
+const perTenant: FilesystemProvider<{ context: { tenant: string } }> = ({ context }) =>
+  new LocalFilesystem({ basePath: join(root, context.tenant) });
+
+const acme = await resolveFilesystem(perTenant, { context: { tenant: "acme" } });
+await acme.writeFile("README.md", "Welcome, acme.");
+console.log(acme.basePath.endsWith("/acme"), await acme.list(".")); // true [ 'README.md' ]
+```
+
+## Next
+
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): what each tool calls on the
+  backend.
+- [Advanced](/loopzero/filesystem/advanced): a backend over storage of your own.
+- [Results and errors](/loopzero/tools/results-and-errors#the-tool-context): the tool context in
+  your own tools.
+
+## Reference
+
+- [`FilesystemProvider`](/loopzero/reference/FilesystemProvider) · [`resolveFilesystem`](/loopzero/reference/resolveFilesystem)

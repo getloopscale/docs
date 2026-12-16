@@ -1,0 +1,211 @@
+---
+title: MessageBus and AgentMailbox
+description: Every method of MessageBus and AgentMailbox, the A2AMessage fields the bus stamps, what a handler's return value means, request timeouts, and the failure modes of send and request.
+---
+
+# MessageBus and AgentMailbox
+
+`MessageBus` is the router. It maps addresses (any string) to handlers and delivers messages to
+them. `AgentMailbox` is one address on a bus with the sender filled in for you. Both come from
+`loopzero-sdk/a2a`.
+
+## `MessageBus`
+
+```text
+new MessageBus(options?: { transport?: A2ATransport })
+```
+
+| Method | Returns | What it does |
+| --- | --- | --- |
+| `register(agentId, handler)` | `void` | Sets the handler for `agentId`. Replaces any handler already there, without an error |
+| `unregister(agentId)` | `void` | Removes the handler. Does nothing if there is none |
+| `send(from, to, { type, payload })` | `Promise<void>` | Delivers a message and does not wait for the handler. See [`send`](#send) |
+| `request(from, to, { type, payload }, opts?)` | `Promise<unknown>` | Delivers a message and resolves with the handler's return value. See [`request`](#request) |
+| `pump()` | `Promise<number>` | Polls the transport for every registered address and delivers what it finds. Returns `0` without a transport. See [Across processes](/loopzero/a2a/across-processes#pump) |
+| `has(agentId)` | `boolean` | Whether a handler is registered for `agentId` |
+| `listAgents()` | `string[]` | The registered addresses, in the order each was first registered |
+
+The `transport` option is what lets a bus reach addresses in other processes. Without it the bus
+is in-memory, lives in one process and persists nothing.
+
+## `AgentMailbox`
+
+```text
+new AgentMailbox(agentId: string, bus: MessageBus)
+```
+
+| Member | What it does |
+| --- | --- |
+| `agentId` | The address, read-only |
+| `onMessage(handler)` | Sets the handler for incoming messages. A second call replaces the first |
+| `send(to, { type, payload })` | `bus.send(agentId, to, ...)` |
+| `request(to, { type, payload }, opts?)` | `bus.request(agentId, to, ...)` |
+| `dispose()` | `bus.unregister(agentId)` and clears the handler |
+
+The constructor registers `agentId` on the bus at once. Until you call `onMessage`, messages to it
+are accepted and dropped: a `send` resolves and a `request` resolves with `undefined`.
+
+The mailbox never creates a bus. Two mailboxes on the same bus reach each other directly. Mailboxes
+on different buses reach each other through a shared transport: `send` on one bus stores the message,
+and `pump()` on the other delivers it (see [Across processes](/loopzero/a2a/across-processes)). Only
+`request` needs both on the same bus.
+
+## The message: `A2AMessage`
+
+A sender passes only `type` and `payload`. The handler receives this:
+
+| Field | Type | Set by | Value |
+| --- | --- | --- | --- |
+| `type` | `string` | sender | Free text that sender and receiver agree on. The bus has no registry and delivers any value |
+| `payload` | `unknown` (or `T`) | sender | Anything. In-process it is passed by reference, not copied. Through an HTTP mailbox it must survive `JSON.stringify` |
+| `from` | `string` | the bus | The `from` argument of `send`/`request`, or the mailbox's `agentId`. Not checked |
+| `to` | `string` | the bus | The address the message was sent to |
+| `timestamp` | `number` | the bus | `Date.now()` when the message was sent |
+| `origin` | `MessageOrigin \| undefined` | the bus | `{ kind: "peer", from }`, the same `from` in the shape `agent.send()` accepts |
+
+`origin` is optional in the type. The bus sets it on every message it sends, but a polled message
+keeps whatever the transport returns: `inMemoryTransport` and `httpMailboxTransport` pass a message
+without `origin` through as it is. A handler fed by a transport cannot assume `origin` is there.
+
+## The handler: `MessageHandler`
+
+```text
+type MessageHandler<T = unknown> = (message: A2AMessage<T>) => unknown | Promise<unknown>
+```
+
+| The handler | Under `request` | Under `send` |
+| --- | --- | --- |
+| Returns a value | The request resolves with it | Discarded |
+| Returns a promise | Awaited; the request resolves with its value | Not awaited |
+| Returns nothing | The request resolves with `undefined` | Nothing happens |
+| Throws synchronously | The request rejects with that error | `send` rejects with that error |
+| Returns a promise that rejects | The request rejects with that error | Reported on the diagnostics channel; `send` has already resolved |
+
+The type parameter `T` types `payload` and nothing else. Declaring `MessageHandler<Order>` does not
+validate anything at run time, so parse `payload` before you trust it.
+
+## `send`
+
+`send` looks up the handler for `to`, builds the message, calls the handler and resolves. It does
+not wait for a promise the handler returns.
+
+A handler whose promise rejects does not reach the caller. The bus writes one line to the SDK's
+diagnostics channel:
+
+```text
+[loopzero-sdk] a2a: handler for "worker" failed on a fire-and-forget send: <message>
+```
+
+The channel is silent until you install a sink with `setDiagnosticsSink` from `loopzero-sdk`:
+
+```ts title="watch-send-failures.ts"
+import { setDiagnosticsSink } from "loopzero-sdk";
+import { MessageBus } from "loopzero-sdk/a2a";
+
+setDiagnosticsSink((line) => process.stderr.write(line));
+
+const bus = new MessageBus();
+bus.register("worker", async () => {
+  throw new Error("disk full");
+});
+
+await bus.send("supervisor", "worker", { type: "job", payload: 1 });
+console.log("send resolved");
+await new Promise((resolve) => setTimeout(resolve, 10)); // let the handler's promise settle
+```
+
+This prints `send resolved` on stdout and the `handler for "worker" failed` line on stderr. Use
+`request` when the sender needs to know that the handler failed.
+
+A handler that throws before returning a promise (a plain function with `throw`) makes `send`
+reject with that error. An `async` handler never does: its errors always go to the diagnostics
+channel.
+
+## `request`
+
+`request` calls the handler and races its result against a timer.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `timeoutMs` | `number` | `30000` | How long to wait for the handler to settle. Past it, the request rejects with `A2ARequestTimeoutError` |
+
+The timer is cleared as soon as the handler settles, so a finished request does not keep the
+process alive. A timeout does not stop the handler. Whatever it was doing goes on, and its later
+result is ignored.
+
+`request` delivers only to a handler on the same bus. With a transport, a request to an address that
+has no local handler rejects with `A2ARemoteRequestUnsupportedError`. For a reply across processes,
+have the receiver `send` an answer back, carrying an id of yours in the payload.
+
+## Errors
+
+All three extend `LoopZeroAgentError` from `loopzero-sdk/errors` and are exported from
+`loopzero-sdk/a2a`. Branch on `code` or `instanceof`, not on the message.
+
+| Class | `code` | Message | `isRetryable` | Thrown by |
+| --- | --- | --- | --- | --- |
+| `A2APeerNotRegisteredError` | `a2a_peer_not_registered` | `Agent "<to>" not registered on MessageBus` | `false` | `send` and `request` when `to` has no handler and the bus has no transport |
+| `A2ARemoteRequestUnsupportedError` | `a2a_remote_request_unsupported` | `Agent "<to>" is not local: request is local-only, use send for remote peers` | `false` | `request` when `to` has no handler and the bus has a transport |
+| `A2ARequestTimeoutError` | `a2a_request_timeout` | `A2A request timeout: <to> did not respond within <timeoutMs>ms` | `true` | `request` past `timeoutMs` |
+
+Each one carries `to`. `A2ARequestTimeoutError` also carries `timeoutMs`. An error thrown by the
+handler reaches the requester unchanged. That can be one of these classes: a handler that makes its own
+`request` to a missing peer rejects with `A2APeerNotRegisteredError`, and the outer `request` gets that
+error. Compare `err.to` with the address you asked when you need to know which hop failed.
+
+```ts title="branch-on-errors.ts"
+import { A2APeerNotRegisteredError, A2ARequestTimeoutError, MessageBus } from "loopzero-sdk/a2a";
+
+const bus = new MessageBus();
+bus.register("pricing", async (msg) => {
+  if (msg.payload === "slow") await new Promise((resolve) => setTimeout(resolve, 500));
+  if (msg.payload === "bad") throw new Error("unknown SKU");
+  return 39.5;
+});
+
+for (const [to, payload] of [["pricing", "KT-100"], ["pricing", "slow"], ["pricing", "bad"], ["stock", "KT-100"]]) {
+  try {
+    const price = await bus.request("shop", to, { type: "price", payload }, { timeoutMs: 100 });
+    console.log(payload, "->", price);
+  } catch (err) {
+    if (err instanceof A2ARequestTimeoutError) console.log(payload, "-> timed out, retry later");
+    else if (err instanceof A2APeerNotRegisteredError && err.to === to) console.log(payload, `-> no agent at "${err.to}"`);
+    else console.log(payload, "-> handler failed:", (err as Error).message);
+  }
+}
+```
+
+```text
+KT-100 -> 39.5
+slow -> timed out, retry later
+bad -> handler failed: unknown SKU
+KT-100 -> no agent at "stock"
+```
+
+## Traps
+
+- **One handler per address.** `register` and a second `new AgentMailbox` with the same id replace
+  the earlier handler without an error. Call `bus.has(id)` first when that matters.
+- **The replaced mailbox can still remove the address.** `dispose()` unregisters the id whatever
+  handler is there now. If mailbox A was replaced by mailbox B on the same id, `A.dispose()`
+  unregisters B.
+- **`from` is not authenticated.** Any code that holds the bus can send as any address, including
+  one that is not registered. Use [`sealedTransport`](/loopzero/a2a/sealed-messages) when the sender's
+  identity must be proven.
+- **In-process payloads are shared objects.** The receiver gets the sender's object, not a copy. Clone
+  it before mutating it if the sender keeps using it.
+- **With a transport, a typo goes to the transport.** `send` to an address with no local handler
+  hands the message to the transport and returns what the transport does. `inMemoryTransport` stores it
+  and resolves, and no error tells you that no one will ever poll that address. Other transports can
+  reject: `sealedTransport` with `A2AUntrustedPeerError` for a name not in `trustedPeers`,
+  `httpMailboxTransport` with `A2AMailboxError` (for example `507` on a full queue). Handle rejections
+  from `send`.
+
+## Reference
+
+- [`MessageBus`](/loopzero/reference/MessageBus) · [`AgentMailbox`](/loopzero/reference/AgentMailbox) · [`A2AMessage`](/loopzero/reference/A2AMessage) · [`MessageHandler`](/loopzero/reference/MessageHandler) · [`RequestOptions`](/loopzero/reference/RequestOptions)
+
+## Next
+
+- [Across processes](/loopzero/a2a/across-processes): transports, `pump()` and the HTTP mailbox.
+- [Advanced](/loopzero/a2a/advanced): retries, your own transport and every error in the section.

@@ -1,0 +1,257 @@
+---
+title: Call a server from code
+description: Connect to one MCP server without an agent with connectMcpServer, call its tools, read its resources, render its prompts, and load the skills it publishes into an agent.
+---
+
+# Call a server from code
+
+An agent offers a server's tools to the model. Everything else a server has, its resources and
+prompts, the agent leaves alone: your code decides what to use. `connectMcpServer` from
+`loopzero-sdk/mcp` gives you a connected client for that, and for testing a server before you hand
+it to an agent.
+
+It takes the same configuration as one entry of `mcpServers`, with the same timeouts, restarts,
+environment policy and OAuth, and resolves once the server answered the handshake.
+
+```ts title="resources.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { NetworkError } from "loopzero-sdk";
+import { connectMcpServer } from "loopzero-sdk/mcp";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server with resources (in two pages) and one prompt, and no tools.
+  const docs: Record<string, string> = {
+    "docs://handbook/holidays": "Everyone gets 25 days of holiday a year.",
+    "docs://handbook/expenses": "Keep receipts for anything over 20 EUR.",
+  };
+  const answer = (method: string, params: any) => {
+    switch (method) {
+      case "initialize":
+        return { protocolVersion: "2025-06-18", capabilities: { resources: {}, prompts: {} }, serverInfo: { name: "handbook", version: "2.1.0" } };
+      case "resources/list": {
+        const uris = Object.keys(docs);
+        const page = params?.cursor === "2" ? 1 : 0; // one resource per page
+        const resource = { uri: uris[page], name: uris[page].split("/").pop(), mimeType: "text/plain" };
+        return page === 0 ? { resources: [resource], nextCursor: "2" } : { resources: [resource] };
+      }
+      case "resources/read":
+        return { contents: [{ uri: params.uri, mimeType: "text/plain", text: docs[params.uri] }] };
+      case "prompts/list":
+        return { prompts: [{ name: "summarize", description: "Summarize a page.", arguments: [{ name: "topic", required: true }] }] };
+      case "prompts/get":
+        return { description: "Summarize a page.", messages: [{ role: "user", content: { type: "text", text: `Summarize our policy on ${params.arguments.topic} in one line.` } }] };
+      default:
+        return undefined;
+    }
+  };
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result = answer(method, params);
+    const reply = result ? { result } : { error: { code: -32601, message: `Method not found: ${method}` } };
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...reply })}\n`);
+  }
+} else {
+  const handbook = await connectMcpServer("handbook", {
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
+  });
+  console.log(`server: ${handbook.serverInfo?.name} ${handbook.serverInfo?.version}, protocol ${handbook.protocolVersion}`);
+
+  // listResources follows nextCursor until the last page.
+  const resources = await handbook.listResources();
+  console.log("resources:", resources.map((resource) => resource.uri));
+  const [page] = await handbook.readResource("docs://handbook/holidays");
+  console.log("read:", page?.text);
+
+  const prompts = await handbook.listPrompts();
+  console.log("prompts:", prompts.map((prompt) => `${prompt.name}(${prompt.arguments?.map((a) => a.name).join(", ")})`));
+  const prompt = await handbook.getPrompt("summarize", { topic: "expenses" });
+  console.log("prompt message:", JSON.stringify(prompt.messages[0]));
+
+  // This server has no tools: it refuses tools/list.
+  try {
+    await handbook.listTools();
+  } catch (error) {
+    if (!(error instanceof NetworkError)) throw error;
+    console.log(`${error.code}: ${error.message}`);
+  }
+  await handbook.close();
+}
+```
+
+```text
+server: handbook 2.1.0, protocol 2025-06-18
+resources: [ 'docs://handbook/holidays', 'docs://handbook/expenses' ]
+read: Everyone gets 25 days of holiday a year.
+prompts: [ 'summarize(topic)' ]
+prompt message: {"role":"user","content":{"type":"text","text":"Summarize our policy on expenses in one line."}}
+mcp_rpc_error: MCP handbook returned an error: Method not found: tools/list
+```
+
+Close the connection when you are done. For a stdio server, `close()` stops its process.
+
+## `McpConnection`
+
+| Member | Returns | What it does |
+| --- | --- | --- |
+| `protocolVersion` | `string` | The revision agreed with the server |
+| `serverInfo` | `{ name, version, title? } \| undefined` | What the server called itself; `undefined` when it named nothing |
+| `listTools()` | `Promise<McpTool[]>` | `{ name, description, inputSchema }` of each tool, after the `tools` filter of the config. On a 2025 or 2024 server, only the first page; on `2026-07-28`, every page ([below](#paginated-tool-lists)) |
+| `callTool(name, args)` | `Promise<McpToolCallResult>` | `{ content, isError? }`. Uses the server's own tool name, not the `mcp_` one |
+| `listResources()` | `Promise<McpResource[]>` | `{ uri, name, description?, mimeType? }`, every page |
+| `readResource(uri)` | `Promise<McpResourceContents[]>` | `{ uri, mimeType?, text?, blob? }`; `blob` is base64 |
+| `listPrompts()` | `Promise<McpPrompt[]>` | `{ name, description?, arguments? }`, every page |
+| `getPrompt(name, args?)` | `Promise<{ description?, messages }>` | The rendered prompt. Each message is `{ role: "user" \| "assistant", content }`, with `content` as the server sent it |
+| `close()` | `Promise<void>` | Ends the connection, and stops a stdio server's process |
+
+Every method returns a promise; `protocolVersion` and `serverInfo` are plain properties.
+
+### Paginated tool lists
+
+On a server that agreed on `2025-06-18`, `2025-03-26` or `2024-11-05`, `listTools()` sends one
+`tools/list` request and returns its `tools`. It does not follow `nextCursor`, so a server that
+splits its tools into pages gives only the first page, and an agent offers the model only those
+tools too. On `2026-07-28`, `listTools()` calls the official client's `listTools()` without a
+cursor, which follows `nextCursor` and returns every page in one list, so a modern server's whole
+catalog arrives. Each page is a request with its own `requestTimeoutMs`. A server whose cursor changes on
+every page without end makes it throw after 64 pages. A server that answers a page with the same
+`nextCursor` and the same tools as the page before ends the walk without an error: the repeated
+page is dropped and the list holds only the pages before it, so a stuck server can return an
+incomplete catalog silently. `listResources()` and
+`listPrompts()` follow `nextCursor` on every revision.
+
+`listResources`, `readResource`, `listPrompts` and `getPrompt` first check that the server declared
+the `resources` or `prompts` capability. When it did not, they throw `ConfigurationError` code
+`mcp_capability_missing` without sending anything, for example
+`MCP server "handbook" does not advertise the resources capability`.
+
+### Tool results
+
+`callTool` returns what the server sent. Its `content` is a list of these parts:
+
+| `type` | Fields |
+| --- | --- |
+| `"text"` | `text` |
+| `"image"` | `data` (base64), `mimeType` |
+| `"audio"` | `data` (base64), `mimeType` |
+| `"resource_link"` | `uri`, `name?`, `description?`, `mimeType?` |
+| `"resource"` | `resource: { uri, mimeType?, text?, blob? }` |
+
+A server that refuses a call with a JSON-RPC error does not make `callTool` throw: it resolves to
+`{ content: [{ type: "text", text: <the error message> }], isError: true }`, the same answer a model
+would read. A tool the config's `tools` filter removed resolves to
+`Tool "<name>" is not available on MCP server "<server>"` with `isError: true`. A server on the
+2026-07-28 revision may add a `_meta` field to the result.
+
+### When it throws
+
+| Case | Error |
+| --- | --- |
+| The stdio command cannot be started | `NetworkError` code `mcp_crashed`, `MCP <name> process could not be started: spawn <command> ENOENT` |
+| An HTTP server cannot be reached | The `TypeError` of `fetch` (`fetch failed`) |
+| An HTTP server answers with an error status | `NetworkError` code `mcp_http_error`, `MCP <name> returned <status>` |
+| No answer within `requestTimeoutMs` | `NetworkError` code `mcp_timeout` |
+| The server answers a request with a JSON-RPC error (except `tools/call`) | `NetworkError` code `mcp_rpc_error` |
+| No shared protocol revision | `NetworkError` code `mcp_protocol_unsupported` |
+| `close()` was called while a request waited | `NetworkError` code `mcp_closed` |
+
+`connectMcpServer` declares no elicitation handler, so a server cannot ask the user for input
+through it ([elicitation](/loopzero/mcp/elicitation) works in agents). Its notifications are on
+[`mcpNotifications(connection)`](/loopzero/mcp/notifications).
+
+## Load a server's skills into an agent
+
+Some servers publish [skills](/loopzero/skills), instructions with reference files, through the MCP
+Skills extension (`io.modelcontextprotocol/skills`). `mcpSkills(connection)` reads them as inline
+skills, ready for `skills: { inline }`. The `SKILL.md` and every file the server lists under the
+skill's `references/` folder are downloaded and checked against the digest the server listed. Only
+text files directly under `references/` end up in the skill's `references`; nested and binary files
+are downloaded and checked, then dropped. A file that fails its check leaves the whole skill out.
+Files outside `references/` are not read.
+
+```ts title="mcp-skills.ts"
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Agent, Skill } from "loopzero-sdk";
+import { connectMcpServer, mcpSkills } from "loopzero-sdk/mcp";
+import { handleMcpToolsHttp } from "loopzero/server/agent";
+
+// A LoopZero MCP server that publishes one skill and no tools.
+const refunds = Skill.create({
+  name: "refunds",
+  description: "How to issue a refund.",
+  instructions: "1. Find the order.\n2. Check it is less than 30 days old.\n3. Refund it.",
+  references: { "policy.md": "Refunds within 30 days, no questions asked." },
+});
+const server = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const request = new Request(`http://localhost${req.url}`, {
+    method: req.method,
+    headers: req.headers as Record<string, string>,
+    body: req.method === "POST" ? body : undefined,
+  });
+  const response = await handleMcpToolsHttp([], "support", request, { skills: { inline: [refunds] } });
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+// Read the skills it publishes.
+const support = await connectMcpServer("support", { url });
+const published = await mcpSkills(support);
+await support.close();
+console.log("as read:", published.map((skill) => skill.name));
+
+// Today the name and description keep the quotes this server writes around them. Remove them.
+const unquote = (text: string) => text.replace(/^"(.*)"$/, "$1");
+const skills = published.map((skill) => ({ ...skill, name: unquote(skill.name), description: unquote(skill.description) }));
+
+// No model is called below; the test key keeps Agent.create from asking for a real one.
+const agent = await Agent.create({ apiKey: "loopzero_test_docs", model: { id: "openai/gpt-4o-mini" }, skills: { inline: skills } });
+console.log(await agent.skills?.list());
+console.log((await agent.skills?.get("refunds"))?.references);
+await agent.dispose();
+server.close();
+```
+
+```text
+as read: [ '"refunds"' ]
+[
+  {
+    name: 'refunds',
+    description: 'How to issue a refund.',
+    source: 'mcp://support/refunds/SKILL.md'
+  }
+]
+{ 'policy.md': 'Refunds within 30 days, no questions asked.' }
+```
+
+The server also writes a few lines starting with `responseMode: 'json'` to stderr; see
+[Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp#serve-tools-over-http).
+
+- `mcpSkills(connection, { names: ["refunds"] })` reads only the skills named.
+- A server without the extension, or a connection on a 2025 revision, gives `[]`.
+- A skill that fails the digest check or does not parse is left out, with a line on the
+  [diagnostics sink](/loopzero/mcp/advanced#diagnostics).
+- The skill's text reaches your agent's system prompt. Load skills only from a server you would
+  take instructions from.
+- `mcpSkills` and `mcpNotifications` need a connection made by `connectMcpServer`. Any other
+  object that implements `McpConnection` throws `ConfigurationError` code `mcp_skills_unavailable`
+  or `mcp_notifications_unavailable`.
+
+The quotes come from how the SDK parses a `SKILL.md`: a value written in double quotes keeps them.
+A LoopZero server writes the `SKILL.md` of an inline skill (`skills: { inline }`, as above) with the
+name and description in double quotes, so the workaround is needed for those. Skills it serves from
+folders (`skills: { dirs }`) keep the `SKILL.md` as written, and need it only if that file quotes
+its values.
+
+## Next
+
+- [Notifications](/loopzero/mcp/notifications): listen to a server and run the agent when
+  something changes.
+- [Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp): the server used above.
+- [Skills](/loopzero/skills): how an agent uses the skills you load.

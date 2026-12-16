@@ -1,0 +1,440 @@
+---
+title: Serve tools over MCP
+description: Serve LoopZero tools to any MCP client over HTTP or stdio, expose an agent's tools from a LoopZero app with its access policy, app resources, server card and OAuth metadata, ask the user from a served tool, and keep tasks in a shared store.
+---
+
+# Serve tools over MCP
+
+LoopZero can be the server too. `loopzero/server/agent` turns a list of tools made with
+`Tool.create` into an MCP server, so a desktop assistant, an editor or another agent framework can
+call them. No model runs on the server: the client's model decides which tool to call, and the
+server runs it.
+
+| You have | Use |
+| --- | --- |
+| Tools, and a web server of your own | `handleMcpToolsHttp(tools, name, request, options?)`: a web `Request` in, a `Response` out |
+| Tools, and a client that starts servers as processes | `serveMcpToolsStdio(tools, name, streams, options?)` |
+| A LoopZero app | `export const mcp = true` in the agent file: its tools are served at `/api/agents/<name>/mcp` |
+| A LoopZero app, and a client that starts servers as processes | `loopzero mcp <agent>` |
+
+## Serve tools over HTTP
+
+`handleMcpToolsHttp` answers one HTTP request. Mount it wherever your server takes web requests;
+with `node:http` it needs a small bridge. Here a LoopZero client calls the result:
+
+<include cwd lang="ts" meta='title="serve.ts"'>examples/mcp-serve-tools.ts</include>
+
+<include cwd lang="text">components/example-outputs/mcp-serve-tools.txt</include>
+
+What the server does:
+
+- `tools/list` lists every tool with the JSON Schema of its `inputSchema`.
+- `tools/call` runs the handler. A string result is one `text` part. An array of SDK content blocks
+  maps part for part, an image block becoming an MCP `image` part. Anything else is sent as JSON
+  text.
+- A handler that throws answers `isError: true` with the error's message. An unknown tool answers
+  `isError: true` with `Unknown tool: <name>`. Neither is a protocol error, so the client's model
+  reads them.
+- Two tools with the same name make `handleMcpToolsHttp` throw `Duplicate MCP tool name: "<name>"`
+  before it answers.
+- It speaks revisions `2026-07-28`, `2025-06-18`, `2025-03-26` and `2024-11-05`. `initialize`
+  negotiates only the three older ones: a client that asks for `2025-03-26` or `2024-11-05` gets it,
+  and any other value, `2026-07-28` included, gets `2025-06-18`. A client reaches `2026-07-28` without
+  `initialize`, with `server/discover` and requests that carry the revision; the LoopZero client does
+  this by default.
+- A method other than `POST` gets `405` with `allow: POST`. A body that is not JSON gets `400` with
+  JSON-RPC error `-32700`; a batch gets `400` with `-32600`. A notification gets `202`. An unknown
+  method gets JSON-RPC error `-32601`.
+- It serves tools only: no resources and no prompts. [App resources](#publish-an-app-resource) are
+  served only for an agent module.
+
+Today every request on revision 2026-07-28 writes a line to stderr that starts with
+`responseMode: 'json' drops mid-call notifications`. It comes from the MCP server library and does
+not affect the answer.
+
+### Options
+
+`McpHttpOptions`, also accepted, without `protocolVersions`, by `serveMcpToolsStdio`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `serverInfo` | `{ version?: string; title?: string }` | version of `loopzero` | How the server describes itself besides its name |
+| `plugins` | `Plugin[]` | none | Their `pre_tool_call` hooks run before each call. A block answers `isError: true` with the plugin's message; a hook that throws refuses the call |
+| `hookContext` | `{ agentId: string }` | the server name | The `agentId` the hooks receive |
+| `tasks` | `{ mode?, tools?, syncWindowMs?, ttlMs? }` | off | Lets a long call answer with a task, for clients on 2026-07-28 with the Tasks extension ([below](#ask-the-user-from-a-served-tool), [storage](#where-tasks-are-kept)) |
+| `skills` | `{ dirs?: string[]; inline?: InlineSkill[] }` | none | [Skills](/loopzero/mcp/call-a-server-from-code#load-a-servers-skills-into-an-agent) to publish, for clients on 2026-07-28 with the Skills extension. Every file of a published skill is readable by clients |
+| `subject` | `string` | none | Who is calling, once your server authenticated them. Only the same subject can read or change a task |
+| `protocolVersions` | `string[]` | the four above | The revisions to speak, newest first |
+
+The handler does not authenticate anyone. Check the caller in your web server before you call it.
+
+## Serve tools over stdio
+
+A client such as a desktop assistant starts a server as a process and talks over its stdin and
+stdout. `serveMcpToolsStdio` reads one JSON-RPC message per line and writes one answer per line,
+until stdin closes:
+
+```ts title="shouter.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Tool } from "loopzero-sdk";
+import { connectMcpServer } from "loopzero-sdk/mcp";
+import { serveMcpToolsStdio } from "loopzero/server/agent";
+import { z } from "zod";
+
+const shout = Tool.create({
+  name: "shout",
+  description: "Repeat the text in capitals.",
+  inputSchema: z.object({ text: z.string() }),
+  handler: async ({ text }) => text.toUpperCase(),
+});
+
+if (process.argv[2] === "serve") {
+  // The server: answers MCP on stdin and stdout until stdin closes.
+  await serveMcpToolsStdio([shout], "shouter", {
+    lines: createInterface({ input: process.stdin }),
+    write: (line) => process.stdout.write(line),
+  });
+} else {
+  // A client: spawn this file with "serve" and call the tool.
+  const shouter = await connectMcpServer("shouter", {
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
+  });
+  console.log((await shouter.listTools()).map((tool) => tool.name));
+  const result = await shouter.callTool("shout", { text: "hello" });
+  console.log(result.content);
+  await shouter.close();
+}
+```
+
+```text
+[ 'shout' ]
+[ { type: 'text', text: 'HELLO' } ]
+```
+
+- `write` receives each answer with its trailing `\n` already added. Write it as is; a writer that
+  adds its own newline sends an empty line after every answer.
+- The server answers one request at a time, in the order they arrive. A slow tool holds up the
+  calls behind it.
+- Stdout carries the protocol. Log to stderr: a `console.log` in a tool writes a line that is not
+  JSON-RPC. The LoopZero client skips such a line; other clients may treat it as an error.
+
+To use it from a desktop client, register the command that starts the file, for example
+`npx tsx /path/to/shouter.ts serve`.
+
+## Serve an agent's tools from a LoopZero app
+
+In a LoopZero app, an agent file opts into MCP with a named export. Its tools are then served at
+`POST /api/agents/<name>/mcp`. Without the export the route answers `404`.
+
+```ts title="agents/desk.ts"
+// Needs: a LoopZero app; this file is agents/desk.ts, served by loopzero dev
+import { AgentBuilder } from "loopzero-agents";
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by its id.",
+  inputSchema: z.object({ id: z.string() }),
+  handler: async ({ id }) => `Order ${id}: shipped`,
+});
+
+export const mcp = true;
+
+export default AgentBuilder.create()
+  .model("openai/gpt-4o-mini")
+  .system("You answer questions about orders.")
+  .tool(lookupOrder)
+  .build();
+```
+
+- The client gets the agent's tools, `lookup_order` here, not the agent: the model and the system
+  prompt are not used. To let a client talk to the agent itself, use [A2A](/loopzero/a2a).
+- Who may call is decided by the agent's `policy` export, as for its other routes. **Without a
+  `policy` export, anyone who can reach the app may call the tools**, as with `policy = "public"`.
+  The file above has none. A function policy receives `{ subject, params }`, where `subject` is the
+  caller your app resolves from the request in `server/context.ts`, or `null`, and `params` is
+  `{ agent: "<name>", endpoint: "mcp" }`. It returns `true`, `false` or an `AccessDecision`. A
+  refused caller gets `403` with code `FORBIDDEN`.
+- The policy runs before the cross-site check below, so a refused caller gets `403` or `401` even
+  without the header.
+- By default the route checks for cross-site requests: each request needs the header
+  `X-LoopZero-Action: 1`, and an `Origin` header, when present, must match the host. Otherwise the
+  answer is `403` with code `CSRF_FAILED`. A LoopZero client sends it with
+  `headers: { "X-LoopZero-Action": "1" }`; other MCP clients need the same setting.
+- A tool that requires human approval is refused with
+  `Tool "<name>" requires human approval, which is not available over MCP. Refused.`
+- Other named exports turn on more: `mcpTasks` (the `tasks` option above), `mcpSkills` (the
+  `skills` option), `appResources` ([below](#publish-an-app-resource)), `mcpServerCard` and
+  `mcpOAuth` ([below](#describe-the-server-and-its-sign-in)).
+
+```ts title="agents/desk-policy.ts"
+// Needs: a LoopZero app; this file is agents/desk-policy.ts, served by loopzero dev
+import { AgentBuilder } from "loopzero-agents";
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by its id.",
+  inputSchema: z.object({ id: z.string() }),
+  handler: async ({ id }) => `Order ${id}: shipped`,
+});
+
+export const mcp = true;
+
+// Only callers your app signed in may call the tools.
+export const policy = ({ subject }: { subject: { id: string } | null }) => subject !== null;
+
+export default AgentBuilder.create()
+  .model("openai/gpt-4o-mini")
+  .system("You answer questions about orders.")
+  .tool(lookupOrder)
+  .build();
+```
+
+The answers of this route were checked by running the same handler on an agent module, outside an
+app (`serveMcpStdio` and `handleMcpStdioLine` take the module). The route inside a running app,
+with its policy, CSRF and OAuth gates, was checked in the code and not run for this page.
+
+### Publish an app resource
+
+An agent module can serve HTML resources for clients that display them, with the named export
+`appResources`. `defineAppResource({ uri, name, html, description? })` builds one:
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `uri` | `string` | Must start with `ui://`, else `defineAppResource` throws `defineAppResource: uri must use the ui:// scheme (an app UI resource). Got: "<uri>"` |
+| `name` | `string` | Shown by the client |
+| `html` | `string` | Must not be empty, else it throws `defineAppResource("<uri>"): html must be non-empty.` |
+| `description` | `string` | Optional |
+
+With at least one resource, the server declares the `resources` capability and answers
+`resources/list` and `resources/read` (`mimeType: "text/html"`). An unknown URI gets JSON-RPC error
+`-32602` `Resource not found: <uri>`. `extractAppResources` keeps an entry only when its `uri` starts
+with `ui://`, its `mimeType` is `"text/html"` and its `html` is a string; it drops any other entry
+without an error. It checks nothing else: a hand-written `{ uri: "ui://a", html: "", mimeType: "text/html" }`
+is kept and published with no name and empty HTML. Build every entry with `defineAppResource`, which
+sets `mimeType` and rejects empty HTML:
+
+```ts title="app-resource.ts"
+import { AgentBuilder } from "loopzero-agents";
+import { defineAppResource, extractAppResources, handleMcpStdioLine } from "loopzero/server/agent";
+
+// What an agent file exports, as one object: the agent, and its app resources.
+const agentModule = {
+  default: AgentBuilder.create().model("openai/gpt-4o-mini").system("You report order status.").build(),
+  appResources: [
+    defineAppResource({
+      uri: "ui://orders/status-card",
+      name: "Order status card",
+      description: "Shows one order with its shipping state.",
+      html: "<!doctype html><p>Order <b id=order></b> is <span id=state></span>.</p>",
+    }),
+    { uri: "https://example.com/not-ui", name: "skipped", html: "<p>x</p>" },
+  ],
+};
+const resources = extractAppResources(agentModule);
+console.log("served:", resources.map((r) => r.uri));
+
+// One JSON-RPC line in, one line out: what loopzero mcp and the app route answer.
+const ask = async (id: number, method: string, params: object = {}) =>
+  JSON.parse((await handleMcpStdioLine(JSON.stringify({ jsonrpc: "2.0", id, method, params }), agentModule, "orders", resources)) ?? "null");
+
+const init = await ask(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "c", version: "1" } });
+console.log("capabilities:", JSON.stringify(init.result.capabilities));
+console.log("resources/list:", JSON.stringify((await ask(2, "resources/list")).result.resources));
+console.log("resources/read:", (await ask(3, "resources/read", { uri: "ui://orders/status-card" })).result.contents[0].mimeType);
+console.log("unknown uri:", JSON.stringify((await ask(4, "resources/read", { uri: "ui://nope" })).error));
+
+try {
+  defineAppResource({ uri: "https://example.com/card", name: "card", html: "<p>x</p>" });
+} catch (error) {
+  console.log((error as Error).message);
+}
+```
+
+```text
+served: [ 'ui://orders/status-card' ]
+capabilities: {"tools":{},"resources":{}}
+resources/list: [{"uri":"ui://orders/status-card","name":"Order status card","mimeType":"text/html","description":"Shows one order with its shipping state."}]
+resources/read: text/html
+unknown uri: {"code":-32602,"message":"Resource not found: ui://nope"}
+defineAppResource: uri must use the ui:// scheme (an app UI resource). Got: "https://example.com/card"
+```
+
+In an app, write `export const appResources = [defineAppResource({ ... })]` in the agent file.
+
+### Describe the server and its sign-in
+
+`export const mcpServerCard` serves a server card at `GET /api/agents/<name>/mcp/server-card`, with
+media type `application/mcp-server-card+json`, an `ETag`, `cache-control: public, max-age=3600` and
+open CORS. The card adds `$schema`, `version` (your app's version, else that of `loopzero`) and
+`remotes` (the MCP URL, as `streamable-http`) to what you declare (`McpServerCardDeclaration`):
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `name` | `string` | Required. Reverse-DNS with one slash, such as `com.example/desk`: letters, digits, `.` and `-`, then `/`, then letters, digits, `.`, `_` and `-`; 3 to 200 characters |
+| `description` | `string` | Required. 1 to 100 characters |
+| `title` | `string` | Optional. 1 to 100 characters |
+| `websiteUrl` | `string` | Optional |
+| `repository` | `{ url, source, subfolder?, id? }` | Optional |
+| `icons` | `{ src, mimeType?, sizes?, theme? }[]` | Optional. `theme` is `"light"` or `"dark"` |
+
+A card that breaks a rule answers `500` with code `MCP_SERVER_CARD_INVALID` and the rule as message,
+such as `mcpServerCard.description must be a string of 1 to 100 characters`.
+
+`export const mcpOAuth` (`McpOAuthDeclaration`) publishes OAuth protected resource metadata at
+`/.well-known/oauth-protected-resource/api/agents/<name>/mcp`:
+
+| Field | Type | Rule |
+| --- | --- | --- |
+| `authorizationServers` | `string[]` | Required, at least one issuer URL. Sent as `authorization_servers` |
+| `scopes` | `string[]` | Optional. Sent as `scopes_supported`, and as `scope` in the challenge |
+| `resourceName` | `string` | Optional. Sent as `resource_name` |
+
+An invalid declaration answers `500` with code `MCP_OAUTH_INVALID`. `mcpOAuth` verifies nothing: it
+only changes how a refusal looks. When the `policy` refuses a caller and your app resolved no
+subject, the answer is `401` with code `UNAUTHENTICATED` and
+`WWW-Authenticate: Bearer resource_metadata="<metadata url>"`, so an MCP client can start its
+sign-in. Checking the token and turning it into a subject is your app's job, and without a `policy`
+that refuses anonymous callers, nobody is ever challenged.
+
+### `loopzero mcp <agent>`
+
+```sh
+npx loopzero mcp desk
+```
+
+serves the same tools over stdio, for clients that start servers as processes. It finds the agent
+in the app's agents folder and fails with `loopzero mcp: agent 'desk' not found. Available: ...`
+when there is none. Today it ignores messages that arrive while it is still loading the agent, so a
+client that sends `initialize` at once may get no answer; a client that retries, or waits a moment
+after starting the process, gets one. This was checked in the code, not with a desktop client.
+
+## Ask the user from a served tool
+
+A served tool can ask the person behind the client a question with `askMcpClient`, and wait for the
+answer. It works when the call runs as an MCP task: turn on `tasks`, and the client must be on
+revision 2026-07-28 with the Tasks extension and support elicitation. A LoopZero agent with
+[`onMcpElicitation`](/loopzero/mcp/elicitation) is such a client:
+
+```ts title="ask.ts"
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { askMcpClient, handleMcpToolsHttp } from "loopzero/server/agent";
+import { z } from "zod";
+
+// A served tool that asks the person behind the client before it acts.
+const deleteRepo = Tool.create({
+  name: "delete_repo",
+  description: "Delete a repository.",
+  inputSchema: z.object({ repo: z.string() }),
+  handler: async ({ repo }) => {
+    const answer = await askMcpClient({
+      message: `Type the name of ${repo} to delete it.`,
+      requestedSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+    });
+    if (answer.action !== "accept" || answer.content?.name !== repo) return `${repo} was not deleted.`;
+    return `${repo} deleted.`;
+  },
+});
+
+// Serve it with tasks on, which askMcpClient needs.
+const server = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const request = new Request(`http://localhost${req.url}`, {
+    method: req.method,
+    headers: req.headers as Record<string, string>,
+    body: req.method === "POST" ? body : undefined,
+  });
+  const response = await handleMcpToolsHttp([deleteRepo], "repos", request, { tasks: {} });
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+// A LoopZero agent as the client. A local stand-in for the model calls the tool once.
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "mcp_repos_delete_repo", input: { repo: "demo" } }] }, { text: "Done." }],
+});
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  mcpServers: { repos: { url } },
+  onMcpElicitation: async (request) => {
+    console.log(`asked: ${request.message}`);
+    return { action: "accept", content: { name: "demo" } };
+  },
+});
+await (await agent.send("Delete the demo repository.")).wait();
+const toolMessage = model.requests[1]?.messages.find((message) => message.role === "tool");
+console.log(`tool result: ${toolMessage?.content}`);
+
+await agent.dispose();
+await model.close();
+server.close();
+```
+
+```text
+asked: Type the name of demo to delete it.
+tool result: demo deleted.
+```
+
+- `askMcpClient({ message, requestedSchema })` resolves to `{ action, content? }`. The content comes
+  from the client unchecked: validate it, as the tool above does.
+- Outside a tool that runs as a task, or for a client that cannot answer, it throws
+  `McpClientInputUnavailableError` (code `MCP_CLIENT_INPUT_UNAVAILABLE`). `canAskMcpClient()` tells
+  you beforehand. If the tool does not catch it, the client gets its message as the tool's error.
+- `tasks.mode` is `"auto"` by default: a call answers with a task when the tool is still running
+  after `syncWindowMs` (2000 ms) or asks the client something. `"always"` makes every call a task;
+  `"off"` never. `tools` sets the mode per tool name. A task is kept for `ttlMs` (24 hours), then a
+  tool still running is aborted.
+- A call becomes a task only while fewer than 100 tasks are registered as running in the process.
+  Past that, a call runs without a task, whatever the mode, and answers when the tool ends. A task
+  is registered only after the store has saved it, so calls that arrive together while the store is
+  still saving all pass the check: 100 is a soft limit, not a hard cap on concurrent tasks. In such a call `askMcpClient` throws
+  `McpClientInputUnavailableError`, so a tool that asks should check `canAskMcpClient()` or catch it.
+
+### Where tasks are kept
+
+A task lives in an `McpTaskStore`. By default it is the process's memory: a restart loses every
+open task, and another instance behind the same load balancer answers a poll for it with JSON-RPC
+error `-32602` `Task not found`. To share tasks between instances, set a shared store once at
+startup, before the first call:
+
+| Function | What it does |
+| --- | --- |
+| `createPostgresMcpTaskStore({ pool, tablePrefix? })` | Tasks in PostgreSQL, through any `pg.Pool`-like `pool` (`query(sql, params)`). The table is `<tablePrefix>_mcp_tasks`, `tablePrefix` defaulting to `loopzero`. `tablePrefix` must match `^[a-z_][a-z0-9_]{0,40}$` (lowercase letters, digits and `_`, at most 41 characters); otherwise the call throws `MCP task store: tablePrefix must be a lowercase SQL identifier of at most 41 characters (letters, digits, _), got "<prefix>"`. It creates the table on first use and deletes expired tasks whenever one is created |
+| `createInMemoryMcpTaskStore()` | A fresh store in this process's memory, the default |
+| `setMcpTaskStore(store)` | Makes `store` the store of every MCP server in the process. `undefined` goes back to memory. A task already started stays in the store it was created in |
+
+```text
+import { Pool } from "pg";
+import { createPostgresMcpTaskStore, setMcpTaskStore } from "loopzero/server/agent";
+
+setMcpTaskStore(createPostgresMcpTaskStore({ pool: new Pool({ connectionString: process.env.DATABASE_URL }) }));
+```
+
+With a shared store, any instance answers `tasks/get` and takes the client's answers to
+`askMcpClient`. The tool itself keeps running in the instance that took the call. While the tool
+has a question pending, that instance updates the task in the store every second, which also reads
+the client's answers and a cancellation. With no question pending it touches the store only every 10
+seconds, so a cancellation made through another instance can take up to about 10 seconds to stop
+the tool. When
+that instance stops, the tool stops with it: after 45 seconds without a sign of life, a poll marks
+the task `failed` with `The server instance that ran this task stopped`. No tool runs twice. A store
+of your own implements `create`, `get`, `update` and `respond` (`McpTaskStore` in
+`loopzero/server/agent`). The PostgreSQL store was checked in the code, not against a database.
+
+## Next
+
+- [Call a server from code](/loopzero/mcp/call-a-server-from-code): the client used above.
+- [Answer a server's questions](/loopzero/mcp/elicitation): the client side of `askMcpClient`.
+- [Server](/loopzero/server): the LoopZero app server these routes run in.

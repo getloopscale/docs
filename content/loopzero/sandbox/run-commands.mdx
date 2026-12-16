@@ -1,0 +1,204 @@
+---
+title: Run commands
+description: execute and its result, timeouts, the output limit, streaming output, the environment policy, and the file helpers every backend inherits, with the traps of each.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Run commands
+
+`execute(command)` runs one command line and resolves with what happened. `LocalSandbox`,
+`LinuxSandbox` and `DockerSandbox` run it with `sh -c`. `E2BSandbox` and `HostedSandbox` hand it to
+the provider unchanged, so shell syntax works only if the provider runs it in a shell. This page uses
+`LocalSandbox`, and the same calls work on every backend. The example runs offline.
+
+<RunInSandbox example="sandbox-exec" title="Run commands" description="execute, a failure, a timeout, the environment and the file helpers" />
+
+<include cwd lang="ts" meta='title="sandbox-exec.ts"'>examples/sandbox-exec.ts</include>
+
+<include cwd lang="text">components/example-outputs/sandbox-exec.txt</include>
+
+## Configure a backend
+
+Every backend takes these four fields, and all of them are optional.
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `workDir` | `string` | `"/tmp"` | The command's working directory, and the folder a relative `uploadFile` path resolves against. It is not a boundary on `LocalSandbox` |
+| `timeoutMs` | `number` | `30000` | Timeout of each command. `execute(command, { timeoutMs })` overrides it for one call |
+| `maxOutputBytes` | `number` | `5242880` (5 MiB) | The most output kept for stdout and for stderr |
+| `env` | `"inherit-scrubbed" \| "core" \| "all"` | `"inherit-scrubbed"` | Which host environment variables the command gets. Used only by `LocalSandbox` |
+
+Some backends change a default: `DockerSandbox` mounts a new temporary folder when `workDir` is
+unset, and `E2BSandbox` uses `/home/user`. A confined `LinuxSandbox` without `workDir` is split:
+commands and relative `uploadFile` paths use `process.cwd()`, which it makes writable under
+`workspace-write`, while `glob` without `cwd` searches `/tmp`. In `danger-full-access` it runs
+everything in `/tmp`.
+
+The default `workDir` of `LocalSandbox` is `/tmp`, not the current directory. Set it, or `ls` lists
+`/tmp`. With `createSandboxBackend`, set it too: without it, the same code works in `process.cwd()`
+on a host with bubblewrap and in `/tmp` on one without.
+
+## The result
+
+`execute` resolves with an `ExecuteResult` for every command that ran:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `stdout` | `string` | Standard output, cut at `maxOutputBytes` |
+| `stderr` | `string` | Standard error, cut at `maxOutputBytes` |
+| `exitCode` | `number` | `0` on success, `124` on timeout, otherwise see below |
+| `timedOut` | `boolean` | `true` when the timeout ended the command |
+
+`exitCode` is not always the command's exit code:
+
+| Backend | A command that exits with 3 | A command not found |
+| --- | --- | --- |
+| `LocalSandbox`, `LinuxSandbox`, `DockerSandbox` | `1` | `1` |
+| `E2BSandbox`, `HostedSandbox` | `3` | The code the provider reports |
+
+On the first three, branch on `exitCode !== 0` and read the reason in `stderr`. Do not test for a
+specific code.
+
+When `execute` rejects:
+
+| Backend | Rejects with |
+| --- | --- |
+| `LocalSandbox`, `LinuxSandbox` | Node's own error when the arguments are invalid: `TypeError` with code `ERR_INVALID_ARG_VALUE` for a command that contains a NUL byte, `RangeError` with code `ERR_OUT_OF_RANGE` for a negative `timeoutMs`. `Error: spawn <code>` for some processes that cannot start, for example `E2BIG` for a command line longer than the OS allows, such as 160000 characters, `ENOTDIR` for a `workDir` that is a file such as `/dev/null`, `ENAMETOOLONG` for a `workDir` path that is too long, `ELOOP` for a `workDir` that loops through symlinks. The list is not complete. Other start failures resolve instead: a `workDir` that does not exist or that you may not enter (`EACCES`) comes back as `exitCode: 1` with an empty `stderr`. Handle both a rejection and a non-zero `exitCode` |
+| `DockerSandbox` | `SandboxNotAvailableError` when the `docker` command cannot start |
+| `E2BSandbox`, `HostedSandbox` | `SandboxNotAvailableError` when the sandbox is gone or unreachable. Any other provider error is passed on as it is, for example a plain `Error("provider failed")` |
+
+On `LocalSandbox` and `LinuxSandbox`, a `workDir` that does not exist or that you may not enter makes
+every command come back with `exitCode: 1` and an empty `stderr`. Check the folder before you blame the
+command. Other `workDir` problems, such as a file or a symlink loop, reject instead, as the table shows.
+
+## Timeouts
+
+When the timeout fires, `execute` returns `exitCode: 124`, `timedOut: true` and the output printed so
+far. Read `timedOut` first: it is the only way to tell a killed command from a failed one.
+
+`LocalSandbox.execute` kills only the `sh` process. A program the command started keeps running
+after `execute` returns. In this command, `sh -c 'sleep 1; touch marker'; echo never` with
+`timeoutMs: 200`, the file `marker` still appears a second later. `executeStreaming` kills the
+command's whole process group, so it is the better choice for commands that start other programs,
+such as test runners and dev servers. A program that leaves the group, for example with `setsid`,
+still survives, and `executeStreaming` resolves only when the output pipes close: with
+`timeoutMs: 75`, `setsid sh -c 'sleep 0.3'` came back after about 315 ms, with `timedOut: true`.
+
+## The output limit
+
+Each stream is cut at `maxOutputBytes` and ends with the line `...(truncated)`. On `LocalSandbox`,
+output past the limit also kills the command, and the result is `exitCode: 1` with
+`timedOut: false`, the same as a command that failed. The `...(truncated)` marker is what tells
+the two apart:
+
+```ts
+import { LocalSandbox } from "loopzero-sdk/sandbox";
+
+const sandbox = new LocalSandbox({ workDir: process.cwd(), maxOutputBytes: 100_000 });
+const result = await sandbox.execute("cat big.log");
+const cut = result.stdout.endsWith("...(truncated)") || result.stderr.endsWith("...(truncated)");
+if (cut) console.warn("Output was cut, the command was stopped");
+```
+
+Do not parse cut output as a complete document.
+
+The limit is not an exact byte count on what you get back. The check counts bytes, but the cut
+counts JavaScript characters, so output that is not ASCII can come back longer: with
+`maxOutputBytes: 3`, `printf ééé` returned all three characters, six bytes, before the marker.
+
+## Stream output while it runs
+
+`executeStreaming` is optional on the base class. `LocalSandbox` and `LinuxSandbox` implement it, and
+the other backends leave it undefined, so check before you call it:
+
+```ts
+import { LocalSandbox, type SandboxBackend } from "loopzero-sdk/sandbox";
+
+const sandbox: SandboxBackend = new LocalSandbox({ workDir: process.cwd() });
+const controller = new AbortController();
+
+const result = sandbox.executeStreaming
+  ? await sandbox.executeStreaming("npm test", {
+      timeoutMs: 120_000,
+      onStdoutLine: (line) => console.log("[test]", line),
+      signal: controller.signal,
+    })
+  : await sandbox.execute("npm test", { timeoutMs: 120_000 });
+```
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `timeoutMs` | `number` | As for `execute` |
+| `onStdoutLine` | `(line: string) => void` | Called once per stdout line, in order, without the `\n` or `\r\n`. Empty lines are kept. A last line with no newline arrives when the command exits. stderr is not streamed. A chunk's lines are delivered before the limit is checked, so a line can be longer than `maxOutputBytes`: with a limit of 3, the callback still got `1234567890` |
+| `signal` | `AbortSignal` | Aborting kills the process group. The result has the output so far, `exitCode: 1` and `timedOut: false` |
+
+A signal that is already aborted runs nothing and returns `{ stdout: "", stderr: "aborted", exitCode: 130, timedOut: false }`.
+The resolved result has the full stdout and stderr, as `execute` would.
+
+## The environment policy
+
+On `LocalSandbox`, `env` decides which host environment variables reach the command:
+
+| Policy | What the command gets |
+| --- | --- |
+| `"inherit-scrubbed"` (default) | Every host variable except those whose name looks secret |
+| `"core"` | Only `PATH`, `HOME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, `TEMP`, `USER` and `LOGNAME` |
+| `"all"` | Every host variable, secrets included |
+
+Under `"inherit-scrubbed"` a name is dropped when it contains, in any case, `KEY`, `SECRET`, `TOKEN`,
+`PASSWORD`, `PASSWD`, `PASSPHRASE`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE` or
+`CONNECTION_STRING`, when it contains `_PWD` or `-PWD`, or when it is a database or broker connection
+variable such as `DATABASE_URL`, `REDIS_URL` or `MONGODB_URI`. `PUBLIC_BASE_URL` and `API_URL` are
+kept.
+
+This is a list of name patterns, so a secret in a variable with an ordinary name, such as
+`MY_SERVICE=user:pass@host`, still reaches the command. For commands you do not trust, use `"core"`.
+Neither policy stops a command from reading a `.env` file on disk.
+
+The other backends ignore `env`. `LinuxSandbox` clears the environment and passes `PATH`, `HOME`,
+`LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `USER`, `TMPDIR` and `SHELL`, as set on the host, plus a few
+variables of its own; [Confine commands on Linux](/loopzero/sandbox/confine-commands#what-a-confined-command-gets)
+lists them. `DockerSandbox` passes only `HOME=/tmp`. `E2BSandbox` and `HostedSandbox` pass the `envs` you give
+them.
+
+## File helpers
+
+Every backend has these methods. A backend implements only `execute` and `uploadFile`; the base class
+builds the rest from them.
+
+| Method | How it works | On failure |
+| --- | --- | --- |
+| `uploadFile(path, content)` | Implemented by each backend. `content` is a `string` or a `Buffer` | Rejects with the backend's error |
+| `uploadFiles([{ path, content }])` | Calls `uploadFile` for each file in order | Stops at the first failure. Earlier files stay written |
+| `writeFile(path, content)` | Calls `uploadFile` | As `uploadFile` |
+| `readFile(path)` | Runs `cat <path>` | Throws `Error` with message `readFile failed: <stderr>` |
+| `listDir(path)` | Runs `ls -1 <path>` and returns the names | Throws `ConfigurationError` with code `sandbox_derived_helper_failed` |
+| `glob(pattern, cwd?)` | Runs `find <cwd> -name <pattern> -type f`. `cwd` defaults to `workDir`. Returns each path as `find` prints it: it starts with `cwd`, so a relative `cwd` gives relative paths | As `listDir`. A folder that does not exist throws |
+| `grep(pattern, path?)` | Runs `grep -rn <pattern> <path>`. `path` defaults to `.`. Returns the lines `grep` prints: `file:line:text` for a folder, `line:text` for a single file | As `listDir`. A search with no match returns `[]` |
+
+Relative paths resolve against `workDir`. Every argument is quoted for `sh`, so a path with spaces
+or quotes is safe.
+
+On `LocalSandbox`, `grep` on a folder that does not exist returns `[]` instead of throwing, the same
+as a search with no match. Check that the folder exists first.
+
+`LocalSandbox.uploadFile` creates missing folders. It does not keep a path inside `workDir`: an
+absolute path, or one with `..`, writes wherever your process can. `LinuxSandbox` and `DockerSandbox`
+do keep writes inside their writable folders.
+
+On `DockerSandbox`, `glob` without `cwd` searches the host path of `workDir` inside the container,
+where it does not exist (the folder is mounted at `/workspace`). Pass `glob("*.ts", "/workspace")`.
+
+`glob` uses `find -name`, so `*.ts` matches file names in every subfolder, and a pattern with a
+`/`, such as `src/*.ts`, matches nothing.
+
+## Next
+
+- [Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent): hand a backend to an agent.
+- [Confine commands on Linux](/loopzero/sandbox/confine-commands): make `workDir` a real boundary.
+- [Advanced](/loopzero/sandbox/advanced#errors): every error the sandbox throws.
+
+## Reference
+
+- [`LocalSandbox`](/loopzero/reference/LocalSandbox) · [`SandboxConfig`](/loopzero/reference/SandboxConfig) · [`ExecuteResult`](/loopzero/reference/ExecuteResult) · [`SandboxBackend`](/loopzero/reference/SandboxBackend)

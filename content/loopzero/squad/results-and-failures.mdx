@@ -1,0 +1,126 @@
+---
+title: Results and failures
+description: The SquadRun and StepResult fields, what happens when an agent fails, returns nothing, times out or is cancelled, and what makes run() throw.
+---
+
+# Results and failures
+
+`squad.run(input, options?)` resolves with a `SquadRun` whether the agents succeed or not. Read
+`status` first; the failing agent's error is on its entry in `steps`.
+
+## `SquadRun`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `status` | `"completed" \| "failed" \| "cancelled" \| "suspended" \| "running"` | `"completed"` when every agent finished, `"failed"` when one failed, `"cancelled"` after an abort or a timeout. A squad has no step that suspends, and `run()` never returns `"running"`; both are in the type because it is shared with workflows. |
+| `result` | `unknown` | The last agent's reply as a string when `status` is `"completed"`. `undefined` otherwise, even if earlier agents produced output. |
+| `steps` | `ReadonlyArray<StepResult>` | One entry per agent the run reached, in order. Agents after a failure or a cancellation have no entry. |
+| `timedOut` | `boolean`, optional | `true` only when the run was cancelled because `timeoutMs` ran out. Absent otherwise. |
+
+There is no `error` field on the run. Find the step that did not complete:
+
+```text
+const failure = run.steps.find((step) => step.status !== "completed");
+```
+
+## `StepResult`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `stepId` | `string` | `agent-<index>`, the agent's position in `agents`, from 0 |
+| `kind` | `"agent"` for every squad step | The workflow step kind |
+| `status` | `"completed" \| "failed" \| "cancelled"` for a squad | `"skipped"` and `"suspended"` also exist in the type and do not occur in a squad |
+| `attempts` | `number` | `1` when the agent was called. `0` when the step failed before the call: an empty prompt or a cloud agent. A squad never retries |
+| `durationMs` | `number` | Time spent on this agent, in milliseconds |
+| `output` | `unknown`, optional | The agent's final reply text, on a completed step |
+| `error` | `{ name: string; message: string }`, optional | On a failed or cancelled step. The thrown error is flattened, so compare `error.name`, not `instanceof` |
+
+## What each failure looks like
+
+This example makes the second of three agents fail with HTTP 400, makes one agent wait on a server
+that never answers until `timeoutMs` runs out, and sends an object as input. It runs against local
+servers and calls no model.
+
+<include cwd lang="ts" meta='title="squad-failures.ts"'>examples/squad-failures.ts</include>
+
+<include cwd lang="text">components/example-outputs/squad-failures.txt</include>
+
+| Situation | `status` | The steps |
+| --- | --- | --- |
+| An agent's run ends in an error (provider error, tool failure the model could not recover from) | `"failed"` | That agent's step is `"failed"` with the error message. It is the last entry |
+| An agent replies with empty text | `"failed"` | The **next** agent's step fails with `attempts: 0` and `agentStep "agent-1": rendered prompt must be a non-empty string`. If the last agent replies empty, the run completes with `result: ""` |
+| `run("")` | `"failed"` | `agent-0` fails with `attempts: 0` and the same message |
+| `timeoutMs` runs out | `"cancelled"`, `timedOut: true` | The agent in flight is `"cancelled"` with `name: "AbortError"` and `message: "Error: Squad run timed out after <ms>ms"` |
+| Your `signal` aborts | `"cancelled"` | The agent in flight is `"cancelled"` with `name: "AbortError"` and the abort reason as text in `message` |
+| The signal was already aborted when `run()` was called | `"cancelled"` | `steps` is empty and no agent is called |
+| `timeoutMs` runs out or the signal aborts while a definition member is being created | `"cancelled"`, plus `timedOut: true` for a timeout | `steps` is empty: no agent was called, so no step failed. See [below](#timeouts-while-members-are-created) |
+
+A squad does not retry. The agent itself may retry a provider error before it reports one, as any
+agent does; the step still shows `attempts: 1`. To retry a whole agent turn, build the pipeline as a
+[workflow with `retry`](/loopzero/squad/advanced#retry-an-agent-and-stream-progress).
+
+## Stop a run: `timeoutMs` and `signal`
+
+The second argument of `run()` is optional:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `timeoutMs` | `number` | none | Cancels the run when the time runs out. The agent in flight is cancelled and the run resolves with `status: "cancelled"` and `timedOut: true` |
+| `signal` | `AbortSignal` | none | Aborting cancels the agent in flight. The run resolves with `status: "cancelled"`. `timedOut` stays absent, even when `timeoutMs` is also set and the signal fired first |
+
+Neither option has a default limit: without them a run waits as long as its agents take. The
+timeout covers the whole run, agent creation included, not each agent.
+
+```ts title="cancel.ts"
+import { createServer } from "node:http";
+import { Agent, Squad } from "loopzero-sdk";
+
+// A model server that accepts the request and never answers, so the agent waits.
+const silent = createServer(() => {});
+await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+const { port } = silent.address() as { port: number };
+
+const agent = await Agent.create({ apiKey: "test", model: { id: "lmstudio/slow", url: `http://127.0.0.1:${port}` } });
+const squad = Squad.create({ agents: [agent] });
+
+const controller = new AbortController();
+setTimeout(() => controller.abort(new Error("user pressed stop")), 200);
+const run = await squad.run("Hello?", { signal: controller.signal });
+
+console.log(run.status, run.timedOut);                     // cancelled undefined
+console.log(run.steps[0]?.status, run.steps[0]?.error);    // cancelled { name: 'AbortError', message: 'Error: user pressed stop' }
+
+await agent.dispose();
+silent.closeAllConnections();
+silent.close();
+```
+
+### Timeouts while members are created
+
+The squad creates [definition members](/loopzero/squad/members#agent-definitions) before the first
+agent runs, and the timeout already counts. If it runs out, or the signal aborts, during that
+phase, `run()` does not wait for the creation to finish. It resolves at once with
+`status: "cancelled"`, `result: undefined`, `steps: []` and, for a timeout, `timedOut: true`.
+
+Members created before the abort are disposed before `run()` resolves. The member still being
+created is disposed later, when its creation finishes, and `run()` does not wait for that; a failure
+there goes to `onDisposeError`. So for a short moment after `run()` resolves, one agent may still
+exist.
+
+## When `run()` throws
+
+`run()` rejects instead of resolving in two cases. Wrap it in `try` when you use them:
+
+- A member given as an [agent definition](/loopzero/squad/members#agent-definitions) cannot be
+  created. `Agent.create`'s error comes out of `run()`, for example `agent_id_already_exists`. The
+  agents created before it are disposed.
+- `name` is empty or longer than 128 characters. `Squad.create` accepts it; `run()` then rejects
+  with a `ZodError` from the workflow it builds.
+
+Everything else, including every error inside an agent's run, ends up in `status` and `steps`.
+
+## Next
+
+- [Members](/loopzero/squad/members): agent definitions, history between runs and disposal.
+- [Advanced](/loopzero/squad/advanced): retries, streaming and the full error table.
+- [Workflow results](/loopzero/workflows/results-and-streaming): the run record a squad is built on.

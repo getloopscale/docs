@@ -13,13 +13,23 @@ for a `delete_file` tool that may only delete files under `tmp/`.
 ## 1. Write the plugin
 
 A plugin is an object made with `Plugin.create`. Its `register(ctx)` runs once, when the agent is
-created, and attaches handlers with `ctx.on`:
+created, and attaches handlers with `ctx.on`. This program defines the tool, the plugin and the
+agent that uses both:
 
 ```ts
 import { posix } from "node:path";
-import { Plugin } from "loopzero-sdk";
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-export const protectData = Plugin.create({
+// The tool to protect. In a real app this would delete the file.
+const deleteFile = Tool.create({
+  name: "delete_file",
+  description: "Delete a file in the workspace.",
+  inputSchema: z.object({ path: z.string() }),
+  handler: ({ path }) => `deleted ${path}`,
+});
+
+const protectData = Plugin.create({
   kind: "general",
   name: "protect-data",
   version: "1.0.0",
@@ -34,6 +44,14 @@ export const protectData = Plugin.create({
     });
   },
 });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [deleteFile],
+  plugins: [protectData],
+});
+console.log("agent ready with plugin", protectData.name);
+await agent.dispose();
 ```
 
 - Return `undefined` to let the call run.
@@ -53,18 +71,8 @@ export const protectData = Plugin.create({
 
 ## 2. Attach it to the agent
 
-```ts
-import { Agent } from "loopzero-sdk";
-import { protectData } from "./protect-data";
-
-const agent = await Agent.create({
-  model: { id: "openai/gpt-4o-mini" },
-  tools: [deleteFile],
-  plugins: [protectData],
-});
-```
-
-`plugins` takes an array of plugins. They need no `settingSources`.
+The program above passes the plugin in `plugins`, an array of plugins. Plugins need no
+`settingSources`.
 
 ## 3. What the model sees
 
@@ -129,14 +137,56 @@ already an SDK error (a `ConfigurationError` with code `policy_failed` rejects a
 errors and return a block:
 
 ```ts
-ctx.on("pre_tool_call", async (call) => {
-  try {
-    return (await policy.allows(call.name, call.args)) ? undefined : { block: true, message: "Not allowed by policy." };
-  } catch {
-    return { block: true, message: "The policy service is unavailable, so this call was not run." };
-  }
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+// Stands in for a policy service that is down.
+const policy = {
+  async allows(_name: string, _args: Record<string, unknown>): Promise<boolean> {
+    throw new Error("connect ECONNREFUSED 127.0.0.1:8181");
+  },
+};
+
+const guard = Plugin.create({
+  kind: "general",
+  name: "policy-guard",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", async (call) => {
+      try {
+        return (await policy.allows(call.name, call.args)) ? undefined : { block: true, message: "Not allowed by policy." };
+      } catch {
+        return { block: true, message: "The policy service is unavailable, so this call was not run." };
+      }
+    });
+  },
 });
+
+const deleteFile = Tool.create({
+  name: "delete_file",
+  description: "Delete a file in the workspace.",
+  inputSchema: z.object({ path: z.string() }),
+  handler: ({ path }) => `deleted ${path}`,
+});
+
+// A local model that asks for one delete, then answers.
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "delete_file", input: { path: "tmp/a.txt" } }] }, { text: "I could not delete it." }],
+});
+const agent = await Agent.create({ apiKey: "test", model: model.model, tools: [deleteFile], plugins: [guard] });
+const result = await (await agent.send("Delete tmp/a.txt.")).wait();
+
+for (const message of model.requests[1]?.messages ?? []) {
+  if (message.role === "tool") console.log("model read:", String(message.content));
+}
+console.log("status:", result.status);
+await agent.dispose();
+await model.close();
 ```
+
+It prints `model read: Plugin blocked this tool call: The policy service is unavailable, so this call was not run.`
+and `status: finished`.
 
 The SDK sets no timeout on a hook. A slow handler holds the tool call until it returns.
 

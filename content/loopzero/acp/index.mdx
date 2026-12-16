@@ -1,37 +1,119 @@
 ---
 title: Overview
-description: Serve an agent over the Agent Client Protocol (ACP) so an editor like Zed can drive it — a stdio JSON-RPC server with per-session agent isolation.
+description: What the Agent Client Protocol is, what loopzero-acp ships (a server for editors, a CLI and a client), when to use it instead of an HTTP server, a gateway or MCP, and how one editor prompt travels through it.
 ---
 
-# ACP server
+# ACP
 
-**ACP** (Agent Client Protocol) is the protocol editors like Zed speak to drive an agent. `serveAcp`
-(from **`loopzero-acp`**) hosts your agent as an ACP server over stdio JSON-RPC — the editor becomes
-the front end for your `loopzero-sdk` agent.
+The Agent Client Protocol (ACP) is how a code editor drives a coding agent. The editor starts the
+agent as a child process and talks to it in JSON-RPC, one JSON object per line, over the child's
+stdin and stdout. The editor sends prompts; the agent streams its answer back and asks the editor
+before it runs a tool.
 
-```ts
+`loopzero-acp` puts a `loopzero-sdk` agent behind that protocol. An editor that speaks ACP, such as
+Zed, can then use your agent, with your tools, model and system prompt, as one of its agents.
+
+The package has three parts:
+
+| Part | Import | What it does |
+| --- | --- | --- |
+| `serveAcp` | `loopzero-acp` | Serves your agent over ACP on the process's stdin and stdout |
+| `loopzero-acp` command | `npx loopzero-acp --entry ./agent.ts` | Calls `serveAcp` with the agent a file exports, so you write no server code |
+| `connectAcpAgent` | `loopzero-acp/client` | The other direction: starts an ACP agent as a child process and prompts it from your code |
+
+## Install
+
+```bash
+npm i loopzero-acp loopzero-sdk @agentclientprotocol/sdk@^0.22.1
+```
+
+`@agentclientprotocol/sdk` is a peer dependency, version `^0.22.1`, and `loopzero-acp` does not bundle
+it. npm (checked with npm 10) installs it for you, and picks 0.22.1 even when you name it without
+a version. With a package manager that does not install peers, import `loopzero-acp` fails with
+`Cannot find package '@agentclientprotocol/sdk'`. The package needs Node.js 22.19 or later.
+
+## The smallest server
+
+```ts title="server.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install), and a model key
+// Runs until you stop it.
 import { serveAcp } from "loopzero-acp";
 import { Agent } from "loopzero-sdk";
 
 await serveAcp({
-  // a single agent, or a factory that returns a fresh agent per session (isolation)
-  agent: (sessionId) => Agent.create({ apiKey, model, systemPrompt: "You are a coding agent." }),
+  agent: (sessionId) =>
+    Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+      agentId: sessionId,
+      systemPrompt: "You are a careful coding agent.",
+    }),
 });
 ```
 
-- **`serveAcp({ agent, … })`** — runs the server; blocks on stdio, translating ACP requests into
-  `agent.send()` and streaming results back.
-- **`agent`** — a single `SDKAgent` (shared) or a `(sessionId) => SDKAgent` factory (a fresh,
-  isolated agent per editor session — the recommended pattern).
-- **Permissions** — every tool call can round-trip a `requestPermission` to the editor; the default
-  mode is `"ask"`.
+Started from a terminal, it waits for an editor's JSON-RPC on stdin and stops when stdin closes.
+An editor starts it for you with `npx tsx server.ts`. [Serve an agent to an editor](/loopzero/acp/serve-an-acp-agent)
+walks through the whole setup and a test you can run without an editor.
+
+## When to use ACP
+
+ACP fits when the person using the agent sits in an editor. Other surfaces fit other clients:
+
+| You want | Use | Why not ACP |
+| --- | --- | --- |
+| Your agent inside an editor that speaks ACP | `loopzero-acp` | |
+| A web app or a service calling your agent over HTTP | [Server](/loopzero/server) | ACP runs over a child process's stdio, one editor per process |
+| Your agent in Slack, Telegram, Discord or email | [Gateways](/loopzero/gateways) | Chat platforms do not speak ACP |
+| Your tools available to another agent | [MCP](/loopzero/mcp) | ACP serves a whole agent with its own model; MCP serves tools to someone else's model |
+| Two of your agents passing work to each other | [A2A](/loopzero/a2a) | ACP is editor to agent, not agent to agent |
+| Your code driving an external ACP agent | `loopzero-acp/client` | |
+
+## How an editor prompt travels
+
+1. The editor starts your command. `serveAcp` reads JSON-RPC from stdin and writes replies to
+   stdout. Anything else your code prints to stdout corrupts that stream, so log to stderr.
+2. `initialize`: the server answers with protocol version `1`, its capabilities, and your `info`
+   as `agentInfo` when you passed one.
+3. `session/new`: the editor sends a working folder, which must exist. The server makes a random
+   UUID as the session id and calls your factory with it, once per session.
+4. `session/prompt`: the server joins the text blocks of the prompt with a newline and calls
+   `agent.send(text, { signal })`. Images, audio and resources are counted against the size cap,
+   then dropped.
+5. While the run streams, assistant text goes to the editor as `agent_message_chunk`, reasoning as
+   `agent_thought_chunk`, and each tool call's progress and result as `tool_call_update`.
+6. Before a tool runs, a `pre_tool_call` hook decides. In `"auto"` mode there is no hook and every
+   call runs. In `"deny"` mode every call is blocked at once. In `"ask"` mode, the default, a
+   trusted tool runs and any other tool waits for the editor's answer to
+   `session/request_permission`. No answer, a refusal or a dropped connection blocks the call.
+7. When the run ends, the prompt gets a stop reason: `end_turn`, `cancelled`, `refusal`,
+   `max_tokens` or `max_turn_requests`. A run that failed some other way answers JSON-RPC error
+   `-32603`.
+8. `session/cancel` stops the current turn only. The session takes the next prompt.
+9. When the editor closes stdin, the server calls `dispose()` on the agent of every session it
+   has stored at that moment and `serveAcp` resolves. A `session/new` whose factory is still
+   running then is not disposed (see [Serve an agent](/loopzero/acp/serve-an-acp-agent#shutdown)).
+
+## What the server does not do
+
+- It does not use the editor's file system or terminal. Your agent's own tools read and write
+  the disk on the machine where the server runs.
+- It ignores the `mcpServers` the editor sends with `session/new`. Give the agent MCP servers in
+  `Agent.create` if it needs them.
+- `session/fork` is always refused, and `session/close`, `session/resume` and `session/set_mode`
+  answer `-32601` "Method not found".
+- `authenticate` answers `{}` without checking anything, and `authMethods` is always
+  empty.
 
 ## Next
 
-- [Serve an ACP agent](/loopzero/acp/serve-an-acp-agent) — the server entry point, and how an editor connects.
-- [Advanced](/loopzero/acp/advanced) — permission mode, trusted tools, prompt caps, and the handshake.
-
-## Read more
-
-- [ACP server concepts](/loopzero/concepts/acp-server)
-- [`loopzero-acp` on npm](https://www.npmjs.com/package/loopzero-acp)
+- [Serve an agent to an editor](/loopzero/acp/serve-an-acp-agent): the entry file, the command, the
+  editor setup and a test without an editor.
+- [Sessions](/loopzero/acp/sessions): the factory, what each session shares, load, cancel and list.
+- [Prompts and updates](/loopzero/acp/prompts-and-updates): what reaches the agent, what the editor
+  sees and the stop reasons.
+- [Tool permissions](/loopzero/acp/permissions): `ask`, `auto` and `deny`, trusted tools and the
+  timeout.
+- [The loopzero-acp command](/loopzero/acp/cli): flags, entry files and exit codes.
+- [Drive an ACP agent from code](/loopzero/acp/client): `connectAcpAgent`.
+- [Advanced](/loopzero/acp/advanced): every option, the handshake, testing in-process and the
+  errors table.
