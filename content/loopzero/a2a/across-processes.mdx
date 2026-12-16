@@ -1,0 +1,235 @@
+---
+title: Across processes
+description: Connect buses in different processes with a transport, deliver with pump(), and run the HTTP store-and-forward mailbox, with its options, status codes, limits and security model.
+---
+
+# Across processes
+
+A `MessageBus` built with a `transport` can reach addresses that live in another process. The
+transport is a pair of functions: `send` puts a message somewhere, `poll` takes the messages waiting
+for one address. LoopZero ships two transports and a server for one of them:
+
+| Piece | From | What it is |
+| --- | --- | --- |
+| `inMemoryTransport()` | `loopzero-sdk/a2a` | One queue per address in memory. Share it between buses in one process, for tests |
+| `createHttpMailboxHandler(options)` | `loopzero-sdk/a2a` | A store-and-forward mailbox server, as a `(Request) => Promise<Response>` function |
+| `httpMailboxTransport(options)` | `loopzero-sdk/a2a` | The transport that talks to that mailbox over HTTP |
+
+Delivery is store and forward. A message waits in the mailbox until the receiving process polls for
+it, so the two processes never need to be up at the same time.
+
+## How the bus uses a transport
+
+- `send(from, to, ...)`: when `to` has a handler on this bus, the message is delivered locally as
+  usual. Otherwise it goes to `transport.send`, and `send` resolves when the transport has accepted it.
+- `request(from, to, ...)`: works only with a local handler. Otherwise it rejects with
+  `A2ARemoteRequestUnsupportedError`. A transport carries one-way messages, not replies.
+- `pump()`: delivers messages that arrived from the transport. Nothing arrives until you call it.
+
+### `pump()`
+
+`pump()` goes through the addresses registered on the bus, in order. For each one it calls
+`transport.poll(address)` and passes each message to the handler, awaiting it, in the order `poll`
+returned them. It resolves with the number of messages handed to a handler.
+
+- A handler that throws is reported on the diagnostics channel
+  (`[loopzero-sdk] a2a: handler for "<id>" failed on a pumped message: <message>`) and counted as
+  delivered. The other messages are still delivered. The failed one is not retried.
+- If an address is unregistered while its batch is being delivered, the rest of the batch is sent
+  back to the transport. If the transport refuses them, the bus keeps them in memory and delivers
+  them on the next `pump()`.
+- A `poll` that throws makes `pump()` reject. Addresses after it are not polled in that call.
+- Without a transport, `pump()` resolves with `0`.
+
+The bus has no timer of its own. Call `pump()` on an interval, after a webhook, or whenever your
+process has time:
+
+```ts title="pump-loop.ts"
+import { inMemoryTransport, MessageBus } from "loopzero-sdk/a2a";
+
+const transport = inMemoryTransport(); // stands in for httpMailboxTransport(...)
+const sender = new MessageBus({ transport });
+const receiver = new MessageBus({ transport });
+receiver.register("reports", (msg) => console.log("report:", msg.payload, "from", msg.from));
+
+const timer = setInterval(() => {
+  receiver.pump().catch((err) => console.error("poll failed:", err));
+}, 200);
+
+await sender.send("collector", "reports", { type: "daily", payload: { errors: 3 } });
+await sender.send("collector", "reports", { type: "daily", payload: { errors: 0 } });
+
+await new Promise((resolve) => setTimeout(resolve, 500));
+clearInterval(timer);
+```
+
+```text
+report: { errors: 3 } from collector
+report: { errors: 0 } from collector
+```
+
+## The HTTP mailbox
+
+`createHttpMailboxHandler` returns a function from a Web `Request` to a `Response`. It answers two
+routes, matched on the last path segment, so you can mount it under any prefix:
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST <prefix>/put` | `{ "message": A2AMessage }` | `200 { "ok": true }` once the message is queued for `message.to` |
+| `POST <prefix>/take` | `{ "recipient": "<address>" }` | `200 { "envelopes": A2AMessage[] }`, and the queue for that address is emptied |
+
+### Options: `HttpMailboxOptions`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `token` | `string` | required | The bearer token every request must send as `Authorization: Bearer <token>`. Compared in constant time |
+| `maxPerRecipient` | `number` | `100` | Most messages waiting for one address. A `put` to a full queue answers `507` |
+| `maxBodyBytes` | `number` | `262144` (256 KiB) | Largest request body. Larger answers `413`, checked against `Content-Length` and again while reading |
+| `persistPath` | `string` | none | A JSON file the queues are written to after every change (atomic replace, mode `0600`) and read from at start. Without it the queues live in memory and are lost on restart |
+
+With `persistPath`, a change is applied only after the file was written. A file that exists but is
+not valid JSON, or does not hold queues of messages, makes `createHttpMailboxHandler` throw
+`A2AMailboxError` (`Mailbox file <path> is not valid: <why>`) and is left as it was.
+
+Changes are applied one at a time, so concurrent `put`s do not lose messages. The queue order is the
+order in which request bodies finished arriving, not the order the requests started: each body is read
+before the change is queued. Two concurrent sends from one process can land in either order. Await
+each `send` before the next one when order matters, and always with a
+[sealed transport](/loopzero/a2a/sealed-messages), which drops a message that lands after a later one.
+
+### Status codes
+
+Checked in this order. The token is checked before the body is read.
+
+| Status | Body | When |
+| --- | --- | --- |
+| `405` | `{ "error": "method not allowed" }` | Not a `POST`. Has `Allow: POST` |
+| `401` | `{ "error": "unauthorized" }` | Missing or wrong bearer token. Has `WWW-Authenticate: Bearer` |
+| `404` | `{ "error": "not found" }` | The last path segment is not `put` or `take` |
+| `413` | `{ "error": "body too large" }` | Body over `maxBodyBytes` |
+| `400` | `{ "error": "invalid JSON" }`, `"unreadable body"`, `"invalid message"` or `"invalid recipient"` | The body is not JSON, or not the shape of the route |
+| `507` | `{ "error": "mailbox full" }` | The queue for `message.to` holds `maxPerRecipient` messages |
+| `500` | `{ "error": "mailbox storage failed" }` | Writing `persistPath` failed |
+
+A message is valid when `type` and `from` are strings, `to` is a non-empty string, `timestamp` is a
+finite number, `payload` is present and `origin`, if present, is an object with a string `kind`.
+
+### Serve it
+
+The handler needs a server that speaks Web `Request` and `Response`. Any runtime or framework that
+does works as is. On plain Node, adapt `node:http`:
+
+```ts title="mailbox-server.ts"
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { createHttpMailboxHandler } from "loopzero-sdk/a2a";
+
+const mailbox = createHttpMailboxHandler({
+  token: process.env.A2A_MAILBOX_TOKEN ?? "change-me-to-a-long-random-token",
+  persistPath: "./a2a-mailbox.json",
+});
+
+const server = createServer(async (req, res) => {
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const request = new Request(`http://${req.headers.host ?? "localhost"}${req.url ?? "/"}`, {
+    method: req.method,
+    headers: Object.entries(req.headers).flatMap(([name, value]) =>
+      value === undefined ? [] : [[name, Array.isArray(value) ? value.join(", ") : value] as [string, string]],
+    ),
+    body: hasBody ? (Readable.toWeb(req) as ReadableStream<Uint8Array>) : undefined,
+    duplex: "half",
+  } as RequestInit);
+  const response = await mailbox(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+
+// Port 8787, or a free port if something else already holds it.
+let port = Number(process.env.PORT ?? 8787);
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE" || port === 0) throw error;
+  console.log(`port ${port} is in use, picking a free one`);
+  port = 0;
+  server.listen(port, "127.0.0.1");
+});
+server.on("listening", () => {
+  const { port: actual } = server.address() as { port: number };
+  console.log(`mailbox on http://127.0.0.1:${actual}/a2a`);
+});
+server.listen(port, "127.0.0.1");
+```
+
+### Connect to it: `httpMailboxTransport`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | required | The mailbox prefix, for example `https://mailbox.example.com/a2a`. `put` and `take` are appended |
+| `token` | `string` | required | Sent as `Authorization: Bearer <token>` |
+| `fetchImpl` | `typeof fetch` | global `fetch` | The function used to send requests. Pass your own for a proxy, retries or tests |
+
+`baseUrl` must use `https:`. Plain `http:` is accepted only for `localhost`, `127.0.0.1` and
+`[::1]`. Anything else, a URL with a user name or password in it, or a string that is not a URL
+throws `ConfigurationError` with code `a2a_mailbox_insecure_url` when the transport is created.
+
+A mailbox answer that is not 2xx rejects with `A2AMailboxError`: message
+`Mailbox put failed with HTTP <status>` or `Mailbox take failed with HTTP <status>`, with `status`
+set. `isRetryable` is `true` for 5xx (including `507`, a full queue) and `false` for 4xx. A `take`
+answer that is JSON but not `{ envelopes: [...] }` rejects with `Mailbox take answered with a malformed body`.
+A `2xx` answer that is not JSON at all rejects with the `SyntaxError` from `response.json()`, not
+`A2AMailboxError`. A network failure rejects with the `fetch` error unchanged.
+
+Two processes, each with its own bus, connected through the mailbox above. Start the server first:
+
+```ts title="two-processes.ts"
+// Needs: the mailbox server above running on port 8787 (change baseUrl if it printed another port)
+import { httpMailboxTransport, MessageBus } from "loopzero-sdk/a2a";
+
+const transport = httpMailboxTransport({
+  baseUrl: "http://127.0.0.1:8787/a2a",
+  token: process.env.A2A_MAILBOX_TOKEN ?? "change-me-to-a-long-random-token",
+});
+
+// In process A:
+const busA = new MessageBus({ transport });
+await busA.send("billing", "shipping", { type: "order.paid", payload: { order: "A-1001" } });
+
+// In process B:
+const busB = new MessageBus({ transport });
+busB.register("shipping", (msg) => console.log(msg.type, msg.payload, "from", msg.from));
+console.log("delivered:", await busB.pump());
+```
+
+```text
+order.paid { order: 'A-1001' } from billing
+delivered: 1
+```
+
+## Security model
+
+The HTTP mailbox protects the mailbox, not the messages:
+
+- One token guards the whole mailbox. Anyone with it can `put` as any sender and `take` any
+  address's queue, which removes those messages for the real receiver.
+- `from` is whatever the sender wrote.
+- The mailbox stores message bodies in clear text, in memory and in `persistPath`.
+
+When the agents do not fully trust each other or the mailbox's operator, wrap the transport in
+[`sealedTransport`](/loopzero/a2a/sealed-messages). The mailbox then cannot read `type` or
+`payload`, and the receiver knows who sent each message from its key. The mailbox still sees the
+public keys of both sides, sequence numbers and timestamps.
+
+## Limits
+
+- Delivery is at most once per `take`. A process that takes messages and crashes before handling
+  them loses them. `pump()` hands back only the messages of an address unregistered mid-batch.
+- Order is kept per address within one mailbox, in the order request bodies finished arriving.
+  Concurrent sends can swap. Nothing orders messages across addresses.
+- A full queue stays full until its address is polled. Senders get `507` in the meantime.
+- Queues for addresses nobody polls are never cleaned up.
+
+## Next
+
+- [Sealed messages](/loopzero/a2a/sealed-messages): encrypt and authenticate messages over this mailbox.
+- [Advanced](/loopzero/a2a/advanced#write-your-own-transport): write a transport for your own queue.
+- [Remote agents over HTTP](/loopzero/a2a/remote-agents): when you need an answer, not a mailbox.

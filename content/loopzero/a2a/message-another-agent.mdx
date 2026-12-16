@@ -1,30 +1,96 @@
 ---
 title: Message another agent
-description: Register two mailboxes on a MessageBus and send fire-and-forget + request/response messages between them — deterministic, no LLM.
+description: Give two agents addresses on a MessageBus, send a fire-and-forget note, ask for a reply, handle a timeout and a missing peer, then turn messages into agent runs.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Message another agent
 
-`MessageBus` routes messages between agents by id; `AgentMailbox` wraps it with a per-agent
-`send` / `request` / `onMessage` API. The whole exchange is in-process — deterministic, no LLM.
+A supervisor and a worker share a `MessageBus`. Each gets an `AgentMailbox`, which registers its
+address on the bus and gives it `send`, `request` and `onMessage`. The bus alone calls no model, so
+this example prints the same output on every run.
 
-<RunInSandbox example="a2a-mailbox" title="Message another agent" description="MessageBus + AgentMailbox request/response" />
+<RunInSandbox example="a2a-mailbox" title="Message another agent" description="MessageBus + AgentMailbox: send, request, timeout, missing peer" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/a2a-mailbox.ts</include>
 
 ## Output
 
-Deterministic — the worker's handler return value is the request's reply:
-
 <include cwd lang="text">components/example-outputs/a2a-mailbox.txt</include>
 
 ## What it shows
 
-- **`new AgentMailbox(id, bus)`** registers the agent on the bus; **`onMessage(handler)`** sets how it
-  reacts to incoming `A2AMessage`s.
-- **`send(to, { type, payload })`** is fire-and-forget; **`request(to, …)`** resolves to the handler's
-  return value (with an optional timeout via `RequestOptions`).
-- Each message carries **provenance** — `origin: { kind: "peer", from }` — so a receiver that turns a
-  message into a turn can forward it via `SendOptions.origin`.
+- `new AgentMailbox(id, bus)` registers `id` on the bus straight away. Call `onMessage` in the same
+  tick. A message that arrives before the handler is set is dropped, and a `request` for it resolves
+  with `undefined`.
+- `send` resolves as soon as the worker's handler has been called. It does not wait for a promise the
+  handler returns, and that return value is discarded.
+- `request` resolves with what the handler returned. It waits 30 seconds by default. Pass
+  `{ timeoutMs }` to change that. A peer that misses the deadline rejects the call with
+  `A2ARequestTimeoutError` (`a2a_request_timeout`). `isRetryable` is `true` on that error.
+- A handler can return nothing for message types it does not handle. The sender then gets
+  `undefined`, and cannot tell that apart from a handler that answered `undefined`.
+- Sending to an address with no handler rejects with `A2APeerNotRegisteredError`
+  (`a2a_peer_not_registered`) when the bus has no transport.
+- `dispose()` removes the address from the bus. A request still waiting on it is not cancelled. It
+  runs until its handler settles or its timeout fires.
+
+## Turn a message into an agent run
+
+A handler is an ordinary function, so it can start a run on an agent you created. Pass the message's
+`origin` to `agent.send()` so that `RunResult.origin` records which peer started the run.
+
+```ts title="worker-agent.ts"
+import { Agent } from "loopzero-sdk";
+import { AgentMailbox, MessageBus } from "loopzero-sdk/a2a";
+
+const summarizer = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Summarize the text you get in one sentence.",
+});
+
+const bus = new MessageBus();
+const inbox = new AgentMailbox("summarizer", bus);
+inbox.onMessage(async (msg) => {
+  if (msg.type !== "summarize" || typeof msg.payload !== "string") return undefined;
+  const run = await summarizer.send(msg.payload, { origin: msg.origin });
+  const result = await run.wait();
+  console.log("run status:", result.status, "started by:", result.origin);
+  return result.result;
+});
+
+const editor = new AgentMailbox("editor", bus);
+const summary = await editor.request(
+  "summarizer",
+  { type: "summarize", payload: "The meeting moved to Thursday. Bring the Q3 numbers." },
+  { timeoutMs: 120_000 },
+);
+console.log("summary:", summary);
+
+inbox.dispose();
+editor.dispose();
+await summarizer.dispose();
+```
+
+With a `loopzero_test_` key this prints:
+
+```text
+run status: finished started by: { kind: 'peer', from: 'editor' }
+summary: Done.
+```
+
+Raise `timeoutMs` when the handler runs a model. The 30-second default covers the whole run,
+including tool calls. When the timeout fires, the run keeps going: the timeout only stops the
+sender from waiting. To stop the run too, pass an `AbortSignal` to `agent.send` and abort it
+yourself.
+
+`payload` is typed `unknown`. Check its shape before you use it, as the handler above does with
+`typeof`. `MessageHandler<T>` only declares a type; the bus does not validate anything.
+
+## Next
+
+- [MessageBus and AgentMailbox](/loopzero/a2a/message-bus): every method and option, and what can go
+  wrong.
+- [Across processes](/loopzero/a2a/across-processes): the same mailboxes, with the agents in different processes.
+- [Remote agents over HTTP](/loopzero/a2a/remote-agents): let a model call another agent as a tool.
