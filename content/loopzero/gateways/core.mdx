@@ -22,9 +22,9 @@ pnpm add loopzero-gateway-telegram grammy
 
 | Module | Responsibility |
 |---|---|
-| `BasePlatformAdapter` | The contract every adapter implements: `connect`, `disconnect`, `sendMessage`, `onInbound` (plus optional `startTyping`/`stopTyping`). Idempotent lifecycle; never throws on a platform error — returns a typed `SendResult`. |
-| `GatewayRunner` | Orchestrator: holds the adapter map, runs the hook chain, dispatches each inbound `MessageEvent` to your handler, and auto-routes `ctx.reply` by `event.platform`. Drains in-flight replies on `stop()`. |
-| `SessionRouter` | Pure `MessageEvent → agentId` strategy (composes `Agent.resume`, ADR D174). Swap the strategy for custom session keys. |
+| `BasePlatformAdapter` | The contract every adapter implements: `connect`, `disconnect`, `sendMessage`, `onInbound`, `deliver` (plus optional `startTyping`/`stopTyping`). Idempotent lifecycle; on a platform error `sendMessage` returns a typed `SendResult` instead of throwing. |
+| `GatewayRunner` | Orchestrator: holds the adapter map, runs the hook chain, dispatches each inbound `MessageEvent` to your handler, and auto-routes `ctx.reply` by `event.platform`. On `stop()` it waits up to `drainTimeoutMs` (default 10 seconds) for in-flight handlers, then disconnects adapters even if some are still running. |
+| `SessionRouter` | Pure `MessageEvent → agentId` strategy (composes `Agent.getOrCreate`, ADR D174). Swap the strategy for custom session keys. |
 | `DeliveryRouter` | Dispatches outbound messages by platform (composes `Cron` for scheduled delivery, ADR D175). |
 | `HookExecutor` | Runs the `pre_inbound` / `post_outbound` / `on_error` chain — the gateway's own extension contract (ADR D176), lives in `hooks/executor.ts`. |
 
@@ -41,7 +41,7 @@ const adapter = new TelegramAdapter({ token: process.env.TELEGRAM_BOT_TOKEN! })
 const runner = new GatewayRunner({
   adapters: [adapter],
   handler: async (event, ctx) => {
-    const agent = await Agent.resume(router.resolveAgentId(event), {
+    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
       apiKey: process.env.OPENROUTER_API_KEY!,
       model: { id: 'openai/gpt-4o-mini' },
     })
@@ -60,20 +60,24 @@ await runner.start()
 Every adapter emits the same portable shape — a discriminated union keyed by `platform`
 with a `BaseMessageEvent` (id, sender, channel, text, `receivedAt`, optional `replyTo`)
 plus a platform-specific sibling field (`telegram?`, `discord?`, …) carrying the raw
-payload as an escape hatch. Narrowing is exhaustive:
+payload as an escape hatch. Switching on `platform` narrows the event:
 
 ```ts
-switch (event.platform) {
-  case 'telegram': return event.telegram.threadId // narrowed
-  case 'discord':  return event.discord.guildId   // narrowed
+import type { MessageEvent } from 'loopzero-gateway'
+
+function scopeOf(event: MessageEvent) {
+  switch (event.platform) {
+    case 'telegram': return event.telegram.threadId // narrowed
+    case 'discord':  return event.discord.guildId   // narrowed
+  }
 }
 ```
 
 <Callout type="info">
-  The union is intentionally **closed** — all ten platform variants are declared in the
-  core so consumer `switch`es are compiler-checked for exhaustiveness. Adding an
-  eleventh platform is a bounded edit to the core union, by design (see
-  `docs/adr/0001-message-event-closed-union.md`).
+  The union is built from `PlatformEventRegistry`, which declares thirty platform variants in
+  the core. A package outside the core can add a platform through declaration merging (see
+  `docs/adr/0002-platform-event-registry.md`). A `switch` that omits platforms still compiles, so
+  add a `never` check in the `default` branch if you need exhaustiveness.
 </Callout>
 
 ## Hooks
@@ -81,10 +85,12 @@ switch (event.platform) {
 Three fire points let you gate, observe, and recover around the handler without touching
 it. `pre_inbound` runs sequentially — the first `{ block: true }` short-circuits (and
 its `message`, if set, is replied before the handler is skipped); a throwing hook is
-treated fail-safe as a block. `post_outbound` and `on_error` are fire-and-forget.
+treated fail-safe as a block. `post_outbound` and `on_error` are awaited, but a hook that throws is only logged.
 
 ```ts
-const hook = {
+import type { GatewayHook } from 'loopzero-gateway'
+
+const hook: GatewayHook = {
   name: 'audit',
   pre_inbound: async ({ event }) => { /* return { block: true } to stop */ },
   post_outbound: async ({ event, outbound, result }) => { /* log delivery */ },
@@ -106,8 +112,9 @@ adapters used to copy:
   chunker used by LINE and SMS; never severs an emoji, regional-indicator pair, or
   combining sequence.
 - **`GatewayConfigurationError`** (+ `GatewayConfigurationErrorOptions`) — the shared
-  base each adapter's `ConfigurationError` extends, so a construction-time misconfig
-  carries one consistent `code` / `detail` contract across the cluster.
+  configuration error, with a `code` / `detail` contract, that most adapters throw or extend.
+  Some adapters (Zalo, IRC, Teams) still throw a plain `Error` or `TypeError` for invalid
+  constructor options.
 
 ## Design principles
 
