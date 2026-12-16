@@ -1,50 +1,120 @@
 ---
 title: Overview
-description: What an agent is, the parts it's made of, and the capabilities you attach to it.
+description: What an agent is, what happens when you send it a message, when to use an agent instead of a one-shot call, a workflow or a squad, and where each part is documented.
 ---
 
 # Agents
 
-An **agent** is a model with instructions and tools that runs a task to completion.
-You create one with `Agent.create()`, send it messages with `agent.send()`, and read or
-stream the result. Everything else — memory, structured output, subagents, guardrails — is
-a **capability you attach**, not a separate framework to learn.
+An agent is a model with instructions, tools and a conversation it remembers. You create one with
+`Agent.create()`, which returns a handle. Each `agent.send(message)` starts a **run**: the model
+reads the conversation so far, may call your tools any number of times, and ends with a reply.
+The next `send()` on the same handle continues the same conversation.
 
-## Anatomy of an agent
+```ts title="agent.ts"
+import { Agent } from "loopzero-sdk";
 
-| Part | What it is | Configured via |
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  systemPrompt: "You answer questions about orders. Be brief.",
+});
+
+const result = await (await agent.send("Where is order 1042?")).wait();
+console.log(result.status, result.result);
+
+await agent.dispose();
+```
+
+`send()` resolves as soon as the run has started and returns a `Run`. `run.wait()` resolves with the
+`RunResult` when the run ends. Everything else an agent can do, such as memory, skills, subagents
+or guardrails, is an option of `Agent.create()` that adds to this loop.
+
+## When to use an agent
+
+Use an agent when the model decides what to do next: which tool to call, with what arguments, and
+when it has enough to answer. Use something else when you already know the steps or need no
+conversation.
+
+| You want | Use | Why |
 | --- | --- | --- |
-| **Model** | the LLM and provider that reasons | `model` + `apiKey` |
-| **Instructions** | the system prompt: static, or resolved per send on a local agent | `systemPrompt` |
-| **Tools** | typed functions the model may call (local runtime only) | `tools: [Tool.create(...)]` |
-| **Memory** | durable facts recalled across sessions | `memory` |
-| **Runtime** | where it executes: local (in-process) or cloud | `local` / `cloud` |
+| A conversation, with tools the model chooses | `Agent.create()` + `agent.send()` | Keeps history between sends, runs the tool loop |
+| One answer, then nothing | `Agent.prompt(message, options)` | Creates an agent, sends once, waits, disposes |
+| A typed object instead of text | [`agent.generate()`](/loopzero/structured-output) | Runs the tool loop, then validates the answer against a Zod schema |
+| The same prompt over many inputs | [`Agent.batch()`](/loopzero/agents/advanced#run-many-prompts) | A fresh agent per prompt, with bounded concurrency |
+| Fixed steps in a known order | [Workflows](/loopzero/workflows) | Your code decides the order, not the model |
+| Several agents with roles that pass work along | [Squad](/loopzero/squad), [subagents](/loopzero/subagents), [handoffs](/loopzero/handoffs) | One agent per role, each with its own prompt and tools |
+| Keep going until a goal is judged met | [Goals](/loopzero/goals) | Sends, asks a judge model, sends again |
 
-A `cloud` agent also needs `LOOPZERO_API_BASE_URL` set; without it, `send()` today returns a simulated result instead of reaching the cloud.
+## What happens on each send
 
-## What you can do
+These are the steps of a run on a local agent, in order.
 
-Each of these is a runnable how-to. Open one and press **Run** to replay its recorded output:
+1. A per-send `model` is applied, and the agent keeps it.
+2. [Input guardrails](/loopzero/guardrails) (`inputProcessors`) run on the message. If one calls
+   `abort()`, `send()` returns a run that is already `cancelled` and steps 3 to 9 do not happen:
+   `onBeforeSend` is not called, the model is not called, and the message is not added to the
+   in-memory conversation. Today the blocked text is still appended to the transcript on disk, so
+   `Agent.transcript()` returns it.
+3. If more than `sessionIdleResetMinutes` passed since the previous send, the in-memory
+   conversation is cleared.
+4. `onBeforeSend` runs, if you set it. If it throws, `send()` rejects and the message is not stored.
+5. The message is added to the conversation. From here on it stays, even if a later step throws.
+6. The system prompt is resolved: a string, or your function called with the run's context.
+7. The SDK sends the model the system prompt, the conversation so far, the new message and the
+   tool definitions.
+8. If the model answers with tool calls, the SDK runs them, appends the results and calls the model
+   again. Each model call is one iteration.
+9. The run ends when the model answers with text and no tool call (`finished`), when a tool marked
+   `endsRun: true` returns (`finished`, with the tool's text as the reply and no further model
+   call), when you cancel it (`cancelled`), when a provider error is final or the iteration budget
+   runs out (`error`), or when a permission gate holds a tool call for a person (`deferred`).
+10. When the run produced a reply, the reply and the run's tool calls and results join the
+    in-memory conversation, so the next send sees them. A run that ends without a reply, such as
+    one stopped at the iteration budget, adds none of its tool work there: the next send sees the
+    earlier exchanges and this run's user message, without its tool calls. The transcript on disk
+    is written either way and keeps the tool calls and results of such a run.
 
-| Task | Guide |
-| --- | --- |
-| Create an agent and read its reply | [Run an agent](/loopzero/agents/run) |
-| Consume the output as it arrives | [Stream a response](/loopzero/streaming/stream-a-response) |
-| Get a validated, typed object back | [Return structured output](/loopzero/structured-output/return-structured-output) |
+A model call that fails with a transient error (a 5xx, a 429, a network error) before any output
+arrives is retried, up to 3 attempts in all. A 401 or other final error is not retried. The
+iteration budget is 8 by default, plus one grace call, and a guard stops the run when the model
+repeats the same tool call 5 times. [Runs and results](/loopzero/agents/runs) covers each ending.
 
-## Capabilities you attach
+## The parts of an agent
 
-| Group | Capabilities |
-| --- | --- |
-| **Model & tools** | [Tools](/loopzero/concepts/tools) · [Providers](/loopzero/concepts/providers-bedrock-vertex) · Skills · Structured output |
-| **Memory & context** | [Memory](/loopzero/concepts/memory) · [Sessions](/loopzero/concepts/sessions) |
-| **Multi-agent** | Subagents · [Handoffs](/loopzero/concepts/handoffs) · [Workflows](/loopzero/concepts/workflows) |
-| **Control & safety** | [Hooks](/loopzero/concepts/hooks) · [Security](/loopzero/concepts/security) · Guardrails |
-| **Operations** | [Schedules](/loopzero/concepts/cron) · [Evals](/loopzero/concepts/eval) · [Observability](/loopzero/concepts/telemetry) · [Budget](/loopzero/concepts/budget) · [Cache](/loopzero/concepts/cache) |
-| **Connections** | [MCP](/loopzero/concepts/mcp) · [Channels](/loopzero/concepts/gateways) |
+| Part | What it is | Option |
+| --- | --- | --- |
+| Model | The LLM and the provider that serves it | `model`, `apiKey` |
+| Instructions | The system prompt, fixed or computed per send | `systemPrompt` |
+| Tools | Functions the model may call, run in your process | `tools` ([Tools](/loopzero/tools)) |
+| Conversation | The messages of earlier sends, kept in memory and on disk | `agentId`, `local.sessionDir` ([Sessions](/loopzero/sessions)) |
+| Runtime | Where the loop runs: in your process, or on the LoopScale platform | `local` or `cloud` |
+
+## Local and cloud
+
+A local agent runs the loop in your Node process and calls the model provider directly. It is the
+default: an agent without `cloud` is local. Custom tools, `fork()`, `runToCompletion()` and per-send
+tool overrides work only on a local agent.
+
+A cloud agent (`cloud: { ... }`) asks the LoopScale platform to run the loop. It needs a key and
+`LOOPZERO_API_BASE_URL`; without the address, `send()` fails with `ConfigurationError` code
+`cloud_base_url_missing`, except with a `loopzero_test_` key, which gets a simulated reply.
+Cloud agents are pre-release and are not tested live here. See
+[Advanced](/loopzero/agents/advanced#cloud-agents).
+
+## Next
+
+- [Run an agent](/loopzero/agents/run): a complete agent with a tool, end to end, with no model key.
+- [Configure an agent](/loopzero/agents/configure): every option of `Agent.create()`, and what a
+  local agent writes to disk.
+- [Runs and results](/loopzero/agents/runs): the `Run` handle, every field of `RunResult`, errors,
+  cancelling and the per-send options.
+- [Conversations](/loopzero/agents/conversations): history, messages sent while a run is busy,
+  per-send overrides and resets.
+- [Agent lifecycle](/loopzero/agents/lifecycle): reuse an agent across requests and restarts, cache
+  it, list it, delete it.
+- [Advanced](/loopzero/agents/advanced): one-shot and batch calls, forks, factories, cloud agents
+  and the errors table.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) — the factory and its options
-- [`Run` / `RunResult`](/loopzero/reference/Run) — the handle a send returns
-- [`SDKMessage`](/loopzero/reference/SDKMessage) — the streamed event union
+- [`Agent`](/loopzero/reference/Agent) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult) · [`SDKMessage`](/loopzero/reference/SDKMessage)

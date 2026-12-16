@@ -1,34 +1,129 @@
 ---
 title: Return structured output
-description: Coerce an agent's answer into a validated, inferred-typed object with a Zod schema via agent.generate().
+description: Let an agent use its tools, then get its answer back as a typed, validated object with agent.generate. Runs locally against a scripted model.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Return structured output
 
-`agent.generate(message, { output: schema })` runs the normal tool loop, then coerces the final
-answer into your Zod schema and returns a **validated, inferred-typed object**.
+`agent.generate(message, { output: schema })` runs the agent as `send()` would, then turns its final
+answer into an object that matches `schema`. This example gives the agent a catalog tool, asks for a
+price, and gets back a typed quote.
 
-<RunInSandbox example="agent-structured-output" title="Return structured output" description="Typed object from agent.generate() + Zod" />
+A scripted model server plays the model, so the example needs no key and prints the same thing every
+time. The script has three steps: the agent calls `lookup_product`, the agent answers in text, and
+the structuring step calls `output`.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/agent-structured-output.ts</include>
+<RunInSandbox example="structured-output-generate" title="Return structured output" description="agent.generate with a tool and a Zod schema, against a scripted model" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/structured-output-generate.ts</include>
 
 ## Output
 
-Verified against `openai/gpt-4o-mini` via OpenRouter:
+The scripted server counts one input and one output token per request, so the token lines show
+request counts here. This is the exact output:
 
-<include cwd lang="text">components/example-outputs/agent-structured-output.txt</include>
-
-_Recorded from a real run. A model writes the reply, so yours will read differently._
+<include cwd lang="text">components/example-outputs/structured-output-generate.txt</include>
 
 ## What it shows
 
-- **`agent.generate(message, { output })`** returns `{ object, result, raw, usage }` — `object` is the
-  validated value, typed from your schema.
-- **`.describe()`** on a schema field becomes guidance the model sees — use it to steer the output.
-- **No parsing**: the SDK asks the model to call a synthetic tool whose schema is built from your Zod schema, then Zod-parses
-  the result, so the declared type is the returned type.
+- `object` has the type `z.infer<typeof Quote>`. `object.price + 1` compiles because `price` is a
+  `number`, with no cast and no `JSON.parse`.
+- `result` is the run of the agent's own loop, the same `RunResult` that `run.wait()` returns.
+  `result.result` is the text the structuring step worked from.
+- `usage` counts only the structuring step's last attempt. The run's tokens are in `result.usage`.
+- The structuring request has one tool, `output`, a fixed system prompt, and the answer text. The
+  question, the agent's system prompt and the tool result are not in it.
+- `.describe()` on a field becomes the `description` of that property in the JSON Schema the model
+  reads. See [Write the schema](/loopzero/structured-output/write-the-schema).
 
-For retries, the validation-failure strategy, the `raw` pre-parse value, and streaming, see
-[Advanced](/loopzero/structured-output/advanced).
+## With a real model
+
+Remove the scripted server and give the agent a model and a key. Keep the tool, so the facts come
+from your catalog and not from the model:
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const catalog: Record<string, { price: number; currency: string; stock: number }> = {
+  "KT-100": { price: 39.5, currency: "EUR", stock: 12 },
+};
+
+const lookup = Tool.create({
+  name: "lookup_product",
+  description: "Look up price and stock for a SKU.",
+  inputSchema: z.object({ sku: z.string() }),
+  handler: ({ sku }) => {
+    const item = catalog[sku];
+    return item ? `${sku}: ${item.price} ${item.currency}, ${item.stock} in stock` : `${sku}: unknown SKU`;
+  },
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt:
+    "You answer questions about the shop's catalog. Use lookup_product. " +
+    "Always state the SKU, the price, the currency and whether it is in stock.",
+  tools: [lookup],
+});
+
+const { object } = await agent.generate("How much is the KT-100 kettle?", {
+  output: z.object({ sku: z.string(), price: z.number(), currency: z.string(), inStock: z.boolean() }),
+});
+```
+
+The system prompt asks for every field the schema needs, because the structuring step reads only the
+answer.
+
+## Options
+
+`agent.generate` takes the message, as a string or an `SDKUserMessage`, and a `GenerateOptions`
+object. It accepts every [`SendOptions`](/loopzero/reference/SendOptions) field, such as `signal`,
+`tools`, `systemPrompt` or `model`, plus three of its own:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `output` | `ZodType` | required | The schema. It must convert to a JSON Schema with `"type": "object"`, such as a `z.object` ([why](/loopzero/structured-output/write-the-schema#the-top-level-must-be-an-object)) |
+| `maxRetries` | `number` | `1` | How many more times the structuring step is tried when the model does not call `output` or its arguments fail validation |
+| `errorStrategy` | `"throw" \| "return-partial" \| "return-raw"` | `"throw"` | What happens when every attempt failed validation ([details](/loopzero/structured-output/retries-and-failures#errorstrategy)) |
+
+The `SendOptions` fields apply to the agent's run only. The structuring step uses the agent's model
+as it was when `generate` was called. A per-call `model` changes the model of this run and stays on
+the agent, as it does with `send`, so this call structures with the old model and every later call
+structures with the new one. A per-call `systemPrompt` or `tools` never reaches the structuring step.
+
+## The result
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `object` | `z.infer<typeof output>` | The value Zod returned, with defaults and transforms applied. With `errorStrategy` other than `"throw"`, it may not match the schema |
+| `result` | `RunResult` | The agent's run: `status`, `result` (the final text), `usage`, `cost` and the rest |
+| `raw` | `unknown` | The arguments the model passed to `output`, before validation |
+| `usage` | `{ inputTokens: number; outputTokens: number }` | Tokens of the structuring step's last attempt only |
+
+## Things to know
+
+- Each call adds the agent's run to its history, as `send()` does: your message, any tool calls and
+  tool results, and the text answer. The structuring exchange is not added, so the next `send()` or
+  `generate()` never sees the `output` call.
+- `agent.generate` costs at least two model calls. When you already have the text to structure, call
+  [`Agent.generateObject`](/loopzero/structured-output/generate-object) instead, which usually
+  costs one model call per attempt. An empty reply makes the run ask the model to continue, up to
+  two more calls in the same attempt.
+- If the run fails, the error is a `GenerateObjectError` with code `upstream_run_failed`, and the
+  original error, when the run carries one, is its `cause`. An aborted `signal` produces this code too. On an agent created with
+  `throwOnError: true`, a failed run that carries a typed error throws that error instead, for
+  example a `ConfigurationError`, so catch it as well. A failed run without a typed error, such as a
+  cloud run that reports only an error status, still gives `upstream_run_failed`, with no `cause`
+  and the message ending in `unknown error [?]`.
+
+## Next
+
+- [Write the schema](/loopzero/structured-output/write-the-schema): what the model sees for each Zod
+  feature.
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): what happens when the
+  model gets the shape wrong.
+- [Advanced](/loopzero/structured-output/advanced): which agent settings reach the structuring step.

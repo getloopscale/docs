@@ -1,38 +1,98 @@
 ---
 title: Overview
-description: Get a validated, inferred-typed object back from an agent — not just text — with a Zod schema.
+description: What structured output is, the three ways to get a typed object from a model, when to use each, and how the SDK turns an answer into a validated object.
 ---
 
 # Structured output
 
-When you need data, not prose, declare a Zod schema and let the agent fill it. `agent.generate`
-runs the normal tool loop, then coerces the final answer into your schema and returns a **validated,
-inferred-typed object** — no manual JSON parsing, no casts.
+Structured output turns a model's answer into a value your code can use directly: an object that
+matches a Zod schema, checked by Zod, and typed by TypeScript from that same schema. Use it when the
+next step is code, not a person: a database row, a ticket, a routing decision, a form to prefill.
 
 ```ts
-const { object } = await agent.generate("Extract the invoice fields.", {
+import { Agent } from "loopzero-sdk";
+import { z } from "zod";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+
+const { object } = await agent.generate("Extract the invoice total from: 'Total due: 120.40 EUR'", {
   output: z.object({ total: z.number(), currency: z.string() }),
 });
-object.total; // typed as number
+
+object.total; // number
 ```
 
-Under the hood the SDK asks the model to call a single synthetic tool whose schema *is* your Zod schema, then
-Zod-parses the model's output — so the type you declare is the type you get.
+The SDK does not parse JSON out of free text. It gives the model one tool named `output` whose input
+schema is your Zod schema converted to JSON Schema, asks the model to call it, and validates the
+arguments of that call with `schema.safeParse`. What you get back is Zod's output, so defaults,
+coercions and transforms in the schema are applied.
 
-## Three forms
+## Three ways to get an object
 
-| Call | Shape |
+| Call | What runs | Model calls | Use it when |
+| --- | --- | --- | --- |
+| `agent.generate(message, { output })` | The agent's normal run (its tools, history and system prompt), then a separate structuring step over the final answer | At least 2: one or more for the run, one per structuring attempt | The object depends on work the agent does first: tool calls, files, earlier turns |
+| `Agent.generateObject({ schema, prompt, model, local })` | Only the structuring step, on a temporary agent | Usually 1 per attempt, plus the reasoning run with `structuringModel` | You have the input already and want one object from one prompt |
+| `Agent.streamObject({ schema, prompt, model, local })` | The same structuring step, as an async iterator of events | Usually 2 per attempt: the `output` call and the model's reply to its result | You want a final `complete` event in a `for await` loop. Read the limits on [Stream an object](/loopzero/structured-output/stream-an-object) first |
+
+The counts are typical, not a ceiling. A model that keeps calling tools makes more requests, for
+example after `output` in `streamObject`, or when you enable memory tools with
+`memory: { enabled: true }`.
+
+Two other tools solve nearby problems:
+
+| You want | Use |
 | --- | --- |
-| `agent.generate(message, { output })` | Instance method — returns `{ object, result, raw, usage }`. |
-| `Agent.generateObject(options)` | Static, buffered, no persistent agent. Returns `{ object, raw, usage, finishReason }`. |
-| `Agent.streamObject(options)` | Static, streaming: an `AsyncGenerator` that ends with a `complete` event. Today it yields `partial` events only for JSON the model writes as text, not for the output tool's arguments, so a normal tool response gives only `complete`. |
+| Prose for a person | `agent.send()` and the run's text result. No schema needed |
+| The model to pass typed arguments to your code in the middle of a run, and act on them | A [tool](/loopzero/tools) with an `inputSchema`. The handler receives the validated input and the run continues |
 
-## Next
+## How `agent.generate` works
 
-- [Return structured output](/loopzero/structured-output/return-structured-output) — a runnable example.
-- [Advanced](/loopzero/structured-output/advanced) — retries, validation-failure strategy, the raw
-  input, and streaming.
+1. It calls `agent.send(message, options)` with every option except `output`, `maxRetries` and
+   `errorStrategy`, and waits for the run. Your tools run, and the turn is added to the agent's history.
+2. If the run ended in an error, was cancelled, or finished with no text, it throws
+   `GenerateObjectError` with code `upstream_run_failed`, `run_cancelled` or `no_text_answer`.
+   Nothing is structured. On an agent created with `throwOnError: true`, a failed run that carries a
+   typed error throws that error here instead; a failed run without one still gives
+   `upstream_run_failed`.
+3. It converts your schema to JSON Schema and creates a temporary agent with one tool, `output`, and
+   this system prompt: "You produce structured output by calling the `output` tool exactly once.
+   Match the JSON schema."
+4. It sends the run's final text answer to that agent, followed by "Respond by calling the `output`
+   tool with the structured answer that matches the schema." The structuring model sees only that
+   text: not your question, not the agent's system prompt, not the tool results. It is the agent's
+   current model, which a per-call `model` on an earlier `send` or `generate` may have changed.
+5. The model calls `output`. The first call wins if it makes several. In `agent.generate` and
+   `Agent.generateObject` the run ends on that call without another model request.
+   `Agent.streamObject` returns the tool result to the model, so each attempt that calls `output`
+   costs one more request for the model's reply.
+6. Zod validates the arguments. If the model did not call the tool, or the arguments fail
+   validation, the SDK sends the same message again, up to `maxRetries` more times (default 1).
+7. It returns `{ object, result, raw, usage }`, or applies `errorStrategy` when every attempt failed.
+   The temporary agent is disposed and deleted either way.
+
+Step 4 has a practical consequence: every fact the object needs must be in the agent's final answer.
+If the answer says "it is in stock" without the price, the structuring model has no price to give.
+Ask for the facts in the message or the system prompt, for example "Answer with the SKU, the price
+and the currency."
+
+`Agent.generateObject` and `Agent.streamObject` run steps 3 to 7 on your `prompt` directly.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`GenerateOptions`](/loopzero/reference/GenerateOptions) · [`GenerateRunResult`](/loopzero/reference/GenerateRunResult)
+- [`Agent`](/loopzero/reference/Agent) · [`GenerateOptions`](/loopzero/reference/GenerateOptions) · [`GenerateRunResult`](/loopzero/reference/GenerateRunResult) · [`GenerateObjectOptions`](/loopzero/reference/GenerateObjectOptions) · [`StreamObjectOptions`](/loopzero/reference/StreamObjectOptions)
+
+## Next
+
+- [Return structured output](/loopzero/structured-output/return-structured-output): `agent.generate`
+  end to end, with a tool and a runnable example.
+- [Write the schema](/loopzero/structured-output/write-the-schema): what the model sees for each Zod
+  feature, and what it cannot express.
+- [Structure without an agent](/loopzero/structured-output/generate-object): `Agent.generateObject`,
+  every option, and a separate structuring model.
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): `maxRetries`,
+  `errorStrategy` and every error code.
+- [Stream an object](/loopzero/structured-output/stream-an-object): `Agent.streamObject` and what
+  its events contain today.
+- [Advanced](/loopzero/structured-output/advanced): what each step receives, token accounting,
+  testing without a model, and the errors table.

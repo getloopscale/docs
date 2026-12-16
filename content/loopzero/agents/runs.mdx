@@ -1,0 +1,315 @@
+---
+title: Runs and results
+description: The Run handle that send returns, the four ways a run ends, every field of RunResult, provider errors and retries, cancelling, the iteration budget and continuation, and every per-send option.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Runs and results
+
+`agent.send(message, options?)` starts a run and resolves with a `Run` handle, usually while the
+run is still going (`run.status` is `"running"`). One exception: when an input guardrail aborts
+the message, `send()` returns a run that is already `"cancelled"` and never reached the model. How
+you read the run is your choice:
+
+| Method | Returns | Use it to |
+| --- | --- | --- |
+| `run.wait()` | `Promise<RunResult>` | Get the outcome when only the end matters |
+| `run.events()` | `AsyncGenerator<RunTimelineEvent>` | Render a live UI: messages and token deltas in the order they happened |
+| `run.stream()` | `AsyncGenerator<SDKMessage>` | Read the messages only (`system`, `user`, `tool_call`, `assistant`, ...), no token deltas |
+| `run.conversation()` | `Promise<ConversationTurn[]>` | Read the finished run as turns of steps |
+| `run.cancel()` | `Promise<void>` | Stop the run |
+| `run.onDidChangeStatus(listener)` | an unsubscribe function | React when the status changes |
+| `run.supports(operation)` | `boolean` | Ask whether this run offers `"stream"`, `"wait"`, `"cancel"`, `"conversation"`, `"listArtifacts"`, `"downloadArtifact"` or another `RunOperation` |
+| `run.unsupportedReason(operation)` | `string \| undefined` | The sentence to show when `supports()` returned `false` |
+
+`events()` and `stream()` each start from the first event of the run, so you can call one after
+the other, or after `wait()`. In `events()`, an `assistant` message whose text already arrived as
+deltas has `textAlreadyStreamed: true`, so you can skip it. [Streaming](/loopzero/streaming) covers
+both.
+
+| Handle field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | The run's ID: `run-<uuid>`, or a bare UUID for a run an input guardrail cancelled |
+| `agentId` | `string` | The agent that ran it |
+| `status` | `RunStatus` | `"running"`, then how it ended |
+| `createdAt` | `number \| undefined` | When the run started, in milliseconds since the epoch. Absent on a run an input guardrail cancelled |
+| `result`, `model`, `durationMs` | | Fill in as the run progresses. On a run an input guardrail cancelled, `durationMs` is absent and `model` is set only when the send passed `model` |
+| `git` | `RunGitInfo \| undefined` | Branches and pull requests of a cloud run, when the service sends them |
+
+The two guardrails end a run in different ways:
+
+- An **input** guardrail stops the run before the model. The run supports only `stream`, `wait`,
+  `cancel` and `conversation`. `stream()`, `events()` and `conversation()` are empty, and `wait()`
+  resolves with `{ id, status: "cancelled", tripwire }`, plus `model` when the send passed one.
+- An **output** guardrail runs on the result after the model answered. The handle is an ordinary
+  run: its ID starts with `run-`, `conversation()` has the run's turns, and `run.status` is
+  `"finished"`. Only `wait()` changes: it resolves with `status: "cancelled"`, `tripwire` and no
+  `result`, and keeps `model`, `durationMs`, `usage` and `cost`. Read the outcome from `wait()`,
+  not from `run.status`.
+
+A local run does not support `listArtifacts` or `downloadArtifact`.
+
+## How a run ends
+
+| `status` | When | What to read |
+| --- | --- | --- |
+| `finished` | The model answered with text and no tool call; a tool marked `endsRun: true` returned without throwing, and its text is the reply with no further model call; or the repeated-call guard stopped it | `result` |
+| `error` | The provider failed for good, the iteration budget ran out, or setup failed | `error.code`, `error.message`, `error.cause` |
+| `cancelled` | You called `run.cancel()`, the send's `signal` was aborted during tool work, or a guardrail blocked the input or the output | `tripwire` for a guardrail |
+| `deferred` | A gate held a tool call for a person | `deferredToolCalls`; resume with `toolDecisions` ([Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first)) |
+
+`endsRun` is a field of `CustomTool`. `Tool.create()` does not take it, so add it to the tool it
+returns. A call that throws is reported to the model as an error result and the run goes on.
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const submitAnswer = {
+  ...Tool.create({
+    name: "submit_answer",
+    description: "Submit the final answer.",
+    inputSchema: z.object({ answer: z.string() }),
+    handler: async ({ answer }) => answer,
+  }),
+  endsRun: true,
+};
+```
+
+## Try it
+
+The example makes a run end five ways against a scripted model: a rejected key, the same with
+`throwOnError`, a 500 that is retried, a run past its iteration budget, and a cancel.
+
+<RunInSandbox example="agents-results" title="How a run ends" description="Errors, retries, the iteration budget and cancel against a scripted model" />
+
+<include cwd lang="ts" meta='title="results.ts"'>examples/agents-results.ts</include>
+
+<include cwd lang="text">components/example-outputs/agents-results.txt</include>
+
+## `RunResult`
+
+| Field | Type | Set when | What it holds |
+| --- | --- | --- | --- |
+| `id` | `string` | always | The run's ID, `run-<uuid>`; a bare UUID on a run an input guardrail cancelled |
+| `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | always | How the run ended |
+| `result` | `string` | the model replied | The final text. Absent on most errors and cancels |
+| `error` | `{ message, code?, cause? }` | `status` is `"error"` | `code` for branching, `cause` the typed error behind it |
+| `usage` | `TokenUsage` | at least one model call completed | `inputTokens`, `outputTokens`, `totalTokens`, cache and reasoning tokens when the provider reports them, and `requests`, one entry per model call that reported token counts, present only when two or more did. A failed attempt that was retried has no entry, so `requests` does not count HTTP requests |
+| `cost` | `CostBreakdown` | with `usage` | `amountUsd`, and `status`: `actual`, `estimated`, `included` or `unknown` (a model with no known price) |
+| `model` | `ModelSelection` | a local run that started, or an input-guardrail run whose send passed `model` | The model that ran |
+| `durationMs` | `number` | a run that started and ended | Wall time. Absent on a run an input guardrail cancelled |
+| `stoppedAtIterationLimit` | `boolean` | the budget ran out | `true` while the model still wanted tools |
+| `stoppedByDoomLoop` | `boolean` | the guard fired | `true` when repeated identical tool calls stopped the run |
+| `deferredToolCalls` | `DeferredToolCall[]` | `status` is `"deferred"` | The tool calls that wait for a decision |
+| `tripwire` | `ProcessorTripwire` | a guardrail called `abort()` | The processor ID and its reason ([Guardrails](/loopzero/guardrails)) |
+| `completionCheck` | `{ complete, reason, parseFailed }` | you passed `completionCheck` and the run finished | The judge's verdict ([Goals](/loopzero/goals)) |
+| `modelFallbackAttempts` | array | an attempt failed under `modelFallback` | The model and error code of each failed attempt |
+| `servedServiceTier` | `string` | the provider named a tier | The tier it served, which can differ from the one asked for |
+| `origin` | `MessageOrigin` | the send passed `origin` | Who triggered the turn, for your own routing |
+| `git` | `RunGitInfo` | a cloud run whose service sent branch data | Branches and pull requests |
+
+`usage` is absent when no model call completed, for example when a stream is cut before the
+provider's final frame. A run can then return partial text with no usage to bill against.
+
+## Errors
+
+A failed run resolves. Check `status` before using `result`:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { RateLimitError } from "loopzero-sdk/errors";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const result = await (await agent.send("Summarise this week's tickets.")).wait();
+
+if (result.status === "error") {
+  const { code, message, cause } = result.error ?? { message: "unknown" };
+  if (cause instanceof RateLimitError) console.error("rate limited, try later:", message);
+  else console.error(code, message);
+}
+```
+
+- `error.code` is a short code such as `auth_failed`, `server_error`, `iteration_limit_reached` or
+  `build_inputs_failed`. Branch on it.
+- `error.cause` is a `LoopZeroAgentError` subclass, and its `code` varies. A provider
+  failure carries a provider-prefixed code, such as `openrouter_auth_failed` on an
+  `AuthenticationError`. An iteration-limit failure has an `UnknownAgentError` cause with code
+  `iteration_limit_reached`. An invalid `maxIterations` gives `error.code` `build_inputs_failed`
+  with a `ConfigurationError` cause whose code is `invalid_max_iterations`. Use `instanceof` on
+  `cause` for the class, and `error.code` for the reason.
+- With `throwOnError: true` on the agent, `run.wait()` rejects with `error.cause`. Cancelled,
+  deferred and finished runs still resolve. `Agent.prompt()` alone wraps it in `AgentRunError`.
+- A model call that fails before any output with a transient error (5xx, 429, network) is retried
+  with backoff, up to 3 attempts, honouring `Retry-After`. A failure after output has started is
+  not retried, because the text or tool calls would arrive twice.
+- A 401 is not retried. The run ends with code `auth_failed`.
+- A function that throws before the model is called, such as `onBeforeSend` or a `systemPrompt`
+  function, makes the call reject with your error rather than resolving with `status: "error"`.
+  `onBeforeSend` runs before the message is stored; a `systemPrompt` function runs after, so the
+  message it rejected stays in the conversation.
+
+[Errors](/loopzero/errors) lists the error classes and their codes.
+
+## Cancel a run
+
+`run.cancel()` moves the run to `cancelled`, stops the model stream and aborts the tools that are
+running: a tool sees `ctx.signal` fire. No new model call starts after a cancel. The agent stays
+usable, and the next send continues the conversation.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const run = await agent.send("Write a long report.");
+const timer = setTimeout(() => void run.cancel(), 30_000);
+const result = await run.wait();
+clearTimeout(timer);
+console.log(result.status); // "cancelled" if it took longer than 30 s
+```
+
+`SendOptions.signal` also stops a run: it is combined with the run's own cancellation, so an
+aborted signal stops the model request and the tools. What the run reports depends on when the
+signal fires:
+
+| Signal aborted | `status` | `result` | `error` |
+| --- | --- | --- | --- |
+| While the model is answering | `"error"` | `"[aborted]"` | absent |
+| While tools run | `"cancelled"`, once that tool round ends | absent | absent |
+
+Use `run.cancel()` when you always want `"cancelled"`. With a signal, treat both rows as your own
+abort.
+
+## Long tasks: the iteration budget
+
+Each model call in a run is one iteration. The budget is `maxIterations` (8 by default) plus one
+grace call, so a run makes at most `maxIterations + 1` model calls. When the model still asks for
+tools after the last one, `stoppedAtIterationLimit` is `true`. What else you get depends on
+whether the model wrote any text along the way:
+
+- No text in any response: `status: "error"`, code `iteration_limit_reached`, no `result`.
+- Some text, such as "Checking" next to a tool call: `status: "finished"`, `result` is the last
+  text the model wrote, and there is no error code. The task is cut short all the same, so check
+  `stoppedAtIterationLimit`, not only the error code.
+
+Only a run with a `result` adds its tool calls and results to the in-memory conversation. After a
+run that ended with `iteration_limit_reached`, the next send or continuation gives the model the
+earlier exchanges and this run's user message without its tool calls, so the model has to redo
+them. The transcript on disk does record them, and `Agent.transcript()` shows them. After a
+truncated run that has a `result`, the tool calls and results are in the conversation and the
+next send sees them. Size the budget so a task finishes within one send.
+
+You have two ways to let a long task finish:
+
+- Raise the budget for one send: `send(message, { maxIterations: 30 })`. It must be a positive
+  integer; another value ends the run with code `build_inputs_failed` before any model call.
+- Call `agent.runToCompletion(message, options?)`. It sends, and while a round stops at the budget
+  it sends a continuation prompt, up to `maxRounds` (default 5) more times. Each continuation
+  starts from the stored conversation, so it has the same gap as a plain second send. It returns
+  `{ terminal, rounds, lastResult, usage }`. `streamToCompletion()` is the same with each message
+  yielded as it arrives; the result is the generator's return value, so read it with `gen.next()`
+  rather than `for await`.
+
+| `terminal` | When |
+| --- | --- |
+| `"done"` | A round ended without hitting the budget. That includes a round that ended in `error` for another reason, such as a 401 |
+| `"step_limit"` | The rounds ran out, or `signal` was aborted when another continuation was due |
+| `"no_progress"` | The repeated-call guard stopped a round, or two rounds in a row stopped at the budget with no text |
+
+`"done"` does not mean success: check `lastResult.status`. `rounds` is the index of the last
+round, from 0, so a task that finished on the first send returns `rounds: 0`. `usage` sums the
+token counts of every round, without a `requests` list. With `throwOnError: true` on the agent, a
+round that ends in `error` makes `runToCompletion()` reject with the typed error.
+
+| `runToCompletion` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxRounds` | `number` | `5` | Continuation sends allowed after the first |
+| `continuationPrompt` | `string` | `"Continue from where you left off and finish the task. If it is already complete, give the final answer."` | The message each continuation sends |
+| `onTruncated` | `({ round }) => void \| Promise<void>` | none | Called, and awaited, before each continuation |
+| `signal` | `AbortSignal` | none | Checked only when a round stopped at the budget and a continuation is due, after `onTruncated`. It does not stop the round in progress. When aborted, the call returns `terminal: "step_limit"` instead of continuing. A round that already ended as `"done"` or `"no_progress"` keeps that result |
+| `sendOptions` | `SendOptions` | none | Passed to every send, such as `maxIterations` |
+
+Both are local only and are optional in the `SDKAgent` type, so strict TypeScript needs
+`agent.runToCompletion?.(...)` or a check first. The repeated-call guard, `activeTools` and
+`toolChoice` are explained in [Control tool calls](/loopzero/tools/control-tool-calls).
+
+## Send options
+
+The second argument of `send()`. Every field is optional.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxIterations` | `number` | `8` | The iteration budget of this send |
+| `queueMode` | `"followup" \| "steer" \| "collect"` | `"followup"` | What to do when a run is already going ([Conversations](/loopzero/agents/conversations#send-while-a-run-is-going)) |
+| `model` | `string \| ModelSelection` | the agent's | Use another model from this send on |
+| `systemPrompt` | `string` | the agent's | Replace the system prompt for this send. `""` sends none |
+| `tools` | `CustomTool[]` | the agent's | Replace the agent's own `tools` for this send. Subagent, plugin, reasoning (`think`), decision and skill (`skill_search`, `skill_read`) tools are still added, so `[]` does not remove every tool. Local only |
+| `activeTools` | `string[]` | all | Only these tool names may run. It does not change the tool list sent to the model: with `[]`, every tool is still declared, and every call is blocked |
+| `toolChoice` | `"auto" \| "none" \| "required"` | `"auto"` | Force or forbid a tool call. Applies only to OpenAI-compatible providers on a local agent |
+| `mcpServers` | `Record<string, McpServerConfig>` | the agent's | Replace the agent's `mcpServers` for this send. Servers from `<cwd>/.loopzero/mcp.json` and `~/.loopzero/mcp.json`, when `settingSources` reads them, are still added; a server of the same name here wins |
+| `contextPaths` | `string[]` | none | Files in scope, which activate path-scoped rules ([Context](/loopzero/context)) |
+| `doomLoop` | `false \| DoomLoopThresholds` | soft 3, hard 5 | The repeated-call guard |
+| `perToolTimeoutMs` | `number` | none | Time limit per tool call; a timed-out tool returns an error result |
+| `toolResultGuard` | `{ delimit?, redactPii? }` | none | Mark tool output as data, redact emails and phone numbers |
+| `pruneToolResults` | `{ olderThanRounds }` | none | Stub out tool results older than `n` rounds in the request |
+| `currentTime` | `{ precision?, timeZones?, now? }` | none | Tell the model the current time |
+| `promptCache` | `{ ttl?, scope? }` | system prompt only | Anthropic prompt caching for tools and the conversation |
+| `completionCheck` | `{ criteria, judgeModel?, apiKey? }` | none | Ask a judge model whether the reply meets `criteria`; read `result.completionCheck` |
+| `toolDecisions` | `ToolCallDecision[]` | none | Resume the tool calls of a `deferred` run |
+| `permissionMode` | `PermissionMode` | the agent's | Mode for a permission plugin ([Permissions](/loopzero/permissions)) |
+| `conversation` | `ConversationRef` | the agent's | Passed to `pre_tool_call` plugins |
+| `context` | `unknown` | none | Passed to every tool handler as `ctx.context` |
+| `onStep`, `onDelta` | functions | none | Callbacks per step and per token ([Streaming](/loopzero/streaming/advanced)) |
+| `onRunEvent` | function | none | Runtime events: permission denials, tool progress, rate limits, compaction |
+| `origin` | `MessageOrigin` | none | Who triggered this turn; copied to `result.origin` |
+| `task` | `true \| { id?, meta? }` | none | Register the run as a [task](/loopzero/tasks) you can list and cancel |
+| `signal` | `AbortSignal` | none | Stops the run when aborted. It ends in `error` with `result: "[aborted]"` or in `cancelled`, depending on when ([Cancel a run](#cancel-a-run)). Also passed to memory adapter hooks |
+
+The fields, defaults and checks of `doomLoop`, `currentTime`, `promptCache`, `pruneToolResults`
+and `toolResultGuard` are in [Configure an agent](/loopzero/agents/configure#defaults-for-every-send).
+
+`SendOptions` also declares `local.force`. Today the local agent never reads it: a send with
+`local: { force: true }` waits behind the running one like any other. To stop the running one,
+call `cancel()` on its run.
+
+## Send images
+
+Pass an object instead of a string to attach images, by URL or as base64 data:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const run = await agent.send({
+  text: "What is in this picture?",
+  images: [{ url: "https://example.com/photo.jpg" }],
+});
+```
+
+| `SDKImage` field | Type | What it holds |
+| --- | --- | --- |
+| `url` | `string` | An image the provider fetches. Or, instead: |
+| `data`, `mimeType` | `string`, `string` | The image as base64, and its type such as `"image/png"` |
+| `dimension` | `{ width: number; height: number }` | Optional size in pixels, on either form |
+
+On an OpenAI-compatible provider, a `{ data, mimeType }` image is sent as a `data:` URL. The model
+must accept images. A message with images is never steered into a running turn: with
+`queueMode: "steer"` it waits and runs as its own turn
+([Conversations](/loopzero/agents/conversations#send-while-a-run-is-going)).
+
+A cloud agent sends only the message text to the platform. Attached images, and most send
+options, are not forwarded ([Advanced](/loopzero/agents/advanced#cloud-agents)).
+
+## Next
+
+- [Conversations](/loopzero/agents/conversations): what the next send sees, and sends while a run
+  is busy.
+- [Stream a response](/loopzero/streaming/stream-a-response): `events()` and `stream()` in a UI.
+- [Control tool calls](/loopzero/tools/control-tool-calls): the budget, the guard and approvals in
+  depth.
+- [Catch typed errors](/loopzero/errors/catch-typed-errors): the error classes.
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult) · [`SendOptions`](/loopzero/reference/SendOptions) · [`RunToCompletionOptions`](/loopzero/reference/RunToCompletionOptions) · [`SDKMessage`](/loopzero/reference/SDKMessage)

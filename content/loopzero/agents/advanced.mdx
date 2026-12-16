@@ -1,105 +1,302 @@
 ---
 title: Advanced
-description: The full agent surface — creation, running, continuation drivers, goal loops, forking, personalities, inspectors, lifecycle, and the cloud runtime.
+description: One-shot and batch calls, forks, shared defaults with AgentFactory and mergeAgentOptions, the builder, runtime capability checks, cache invalidation, the agent's inspectors, cloud agents, and the errors table.
 ---
 
 # Advanced agents
 
-An overview of the `Agent` (static namespace) and agent-handle (instance) surface. Most methods that touch
-a whole capability (memory, subagents, guardrails…) have their own section; this page indexes the
-main calls and the agent-level controls that live nowhere else.
+## One answer: `Agent.prompt`
 
-## Create, retrieve, manage — `Agent.*` (static)
+`Agent.prompt(message, options)` creates an agent, sends one message, waits and disposes it. It
+returns the `RunResult`. There is no `agent.prompt()`: on a handle you already have, call `send()`.
 
-| Call | What it does |
-| --- | --- |
-| `Agent.create(options)` | Create a fresh agent handle. |
-| `Agent.getOrCreate(agentId, options)` | Idempotent — return the existing agent for that id, or create it. |
-| `Agent.prompt(message, options)` | One-shot: create → send → dispose, returning the result. No persistent handle. |
-| `Agent.builder()` | A fluent [`AgentBuilder`](/loopzero/reference/AgentBuilder) for step-by-step configuration. |
-| `Agent.resume(agentId, options?)` | Re-attach to a persisted agent and continue it. |
-| `Agent.get(agentId, options?)` | Metadata for one agent (`SDKAgentInfo`). |
-| `Agent.list(options?)` | Paginated list of agents. |
-| `Agent.listRuns(agentId, options?)` / `Agent.getRun(runId, options?)` | Enumerate / fetch runs. |
-| `Agent.archive(id)` · `Agent.unarchive(id)` · `Agent.delete(id)` | Lifecycle management. |
-| `Agent.registry` | The live in-process agent registry. |
-| `Agent.lease` · `Agent.sessionPool` · `Agent.rename` · `Agent.compact` · `Agent.injectSessionTurn` · `Agent.transcript` · `Agent.describe` | Session and agent management. |
+```ts
+import { Agent } from "loopzero-sdk";
 
-`Agent.get` reports the runtime from the id prefix: `agent-…` is local and any other id is cloud, so a local agent created with a custom `agentId` shows `runtime: "cloud"` today.
+const result = await Agent.prompt("Translate 'good morning' into French.", {
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  throwOnError: true,
+});
+console.log(result.result);
+```
 
-## Run
+With `throwOnError: true`, a failed run rejects with `AgentRunError`, whose `cause` is the typed
+error. The agent is registered like any other, so it appears in `Agent.list()`.
 
-| Call | Returns |
-| --- | --- |
-| `agent.send(message, options?)` | A promise of a [`Run`](/loopzero/reference/Run), the core turn. |
-| `agent.generate(message, { output })` | A promise of a validated, typed object (`{ object, result, raw, usage }`). See [Structured output](/loopzero/structured-output). |
-| `Agent.generateObject(...)` / `Agent.streamObject(...)` | Static structured-output forms (buffered / streaming). |
-| `Agent.batch(prompts, options)` | Run many prompts with bounded concurrency — see [Batch below](#batch). |
+## Run many prompts
 
-`agent.supports(operation)` and `agent.unsupportedReason(operation)` tell you whether this handle's runtime performs an operation. The methods below marked local only are optional in the `SDKAgent` type, so strict TypeScript needs a check such as `agent.fork?.(...)` or `agent.fork!(...)` before calling them.
+`Agent.batch(prompts, options)` runs each prompt on a fresh agent (create, send, wait, dispose),
+several at a time. Once the prompts start, one failed prompt does not stop the others; each gets a
+result. Before any prompt starts, the whole list is checked: an empty or missing prompt rejects the
+call with `ConfigurationError` code `invalid_batch_item` and the message
+`Agent.batch prompt at index <i> must be a non-empty string`, and nothing runs.
 
-## Continuation drivers
+```ts
+import { Agent } from "loopzero-sdk";
 
-A single `send()` can stop at the loop's iteration ceiling. These drive it to a genuine terminal
-(`done` / `step_limit` / `no_progress`), re-prompting over the stateful session. **Local only** —
-cloud agents throw `UnsupportedRunOperationError` (the cloud runtime manages continuation server-side).
+const tickets = ["Printer is on fire", "Cannot log in", "Invoice is wrong"];
+const results = await Agent.batch(
+  tickets.map((text, row) => ({ prompt: `Classify this ticket: ${text}`, metadata: { row } })),
+  {
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: "openai/gpt-4o-mini",
+    concurrency: 2,
+    throwOnError: true,
+    onProgress: (p) => console.log(`${p.completed}/${p.total} done, ${p.failed} failed`),
+  },
+);
+for (const item of results) {
+  console.log(item.index, item.ok ? item.result.result : `failed: ${item.error.code}`);
+}
+```
 
-| Call | Shape |
-| --- | --- |
-| `agent.runToCompletion(message, options?)` | Buffered — resolves to the final `RunToCompletionResult`. |
-| `agent.streamToCompletion(message, options?)` | `AsyncGenerator` of `SDKMessage`s live; the result is the generator's return value. |
+`BatchOptions` is `AgentOptions` plus:
 
-## Goal loops
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `concurrency` | `number` | `4` | Prompts in flight at once. A value that is not a positive integer throws `invalid_concurrency` |
+| `onResult` | `(result) => void \| Promise<void>` | none | Called once per prompt as it ends. It holds that prompt's slot until it returns |
+| `onProgress` | `(progress) => void` | none | `{ total, completed, failed, pending, inFlight }` after each result |
+| `filter` | `(result) => boolean` | none | Drop results from the returned array |
+| `signal` | `AbortSignal` | none | Cancels prompts not started yet; running ones finish |
+| `task` | `true \| { id?, meta? }` | none | Register the batch as one [task](/loopzero/tasks) |
 
-- **`agent.runUntil(goal, options?)`** — an **ephemeral, per-call** goal-driven loop: `send → judge →
-  continuation` until the judge returns `done`, `skipped` (both report `completed`) or `blocked`,
-  the judge fails too often, max turns or the token budget are exhausted, or you abort. Yields a `GoalEvent` per transition, returns a `GoalResult`. Local
-  only. Pass the goal on every call — a no-goal `runUntil()` pauses. See [Goals](/loopzero/goals).
+Each item is a string or `{ prompt, systemPrompt?, metadata? }`. A result is
+`{ ok: true, index, prompt, result, metadata?, durationMs }` or
+`{ ok: false, index, prompt, error, metadata?, durationMs }`. Without `throwOnError`, a run that
+ends in error is still `ok: true` with `result.status === "error"`; set `throwOnError: true` to
+get `ok: false` and the typed `error`.
 
-## Fork a sub-agent
+Every prompt's agent is created with the same options, `agentId` included. Leave `agentId` out:
+with a fixed ID, the first prompt registers it and every later one fails with
+`agent_id_already_exists`.
 
-**`agent.fork(options)`** spins up a short-lived sub-agent with the parent's credentials, the parent's system prompt and a restricted tool whitelist (AsyncLocalStorage
-isolation). Today a fork copies only a string `systemPrompt`: a parent prompt given as a function is dropped. Local only. For richer delegation see [Subagents](/loopzero/subagents) and
-[Handoffs](/loopzero/handoffs).
+## Fork a short task
 
-## Personalities
+`agent.fork({ prompt, allowedTools, systemPrompt?, forkOrigin? })` runs one prompt on a short-lived
+copy of the agent: same key and model, the parent's system prompt, and only the tools in
+`allowedTools`. It returns `{ result, toolCalls, usage }` and does not touch the parent's
+conversation.
 
-**`agent.usePersonality(name, opts?)`** activates a personality preset for the next `send`. Reserved
-names `"none"` / `"default"` / `"neutral"` clear it. `{ save: true }` persists across restarts
-(`$LOOPZERO_HOME/personality.json`); `{ reset: true }` also clears the session. Today both options are ignored when the named personality is already active. Returns the resolved
-`PersonalityPreset` (name, systemPrompt, tools, model, tags, source), or `null` when cleared. Local only.
+```ts
+import { Agent } from "loopzero-sdk";
 
-## Inspectors (read-only, conditionally populated)
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const fork = await agent.fork?.({
+  prompt: "Summarise the open tickets in one line.",
+  allowedTools: new Set(["list_tickets"]),
+});
+console.log(fork?.result, fork?.toolCalls.length);
+```
 
-| Property | Populated when | Surfaces |
+- The fork is built from the parent's options with `skills` removed and only memory code plugins
+  kept. It declares the parent's own `tools` to the model and no tools of other plugins, even
+  when `allowedTools` names them. The skill tools that `skills` generates (`skill_search`,
+  `skill_read`) are dropped, but skill tools you passed yourself in `tools`, such as
+  `SkillReadTool.create([])`, stay declared and run when `allowedTools` allows them.
+- `allowedTools` limits which declared tools run: a call to a tool outside it does not run, and
+  the model gets the result
+  `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`.
+- `toolCalls` lists every call the model made, blocked ones included, as `{ name, input }`. It
+  does not tell you which handlers ran. `usage` has only `inputTokens` and `outputTokens`.
+- Today a fork copies only a string `systemPrompt`. When the parent's prompt is a function, the
+  fork runs with no system prompt; pass `systemPrompt` to the fork.
+- Local only. For delegation with its own prompt, tools and model, use
+  [subagents](/loopzero/subagents).
+
+## Shared defaults: `AgentFactory`
+
+A server that builds many agents with mostly the same options can hold them in a factory:
+
+```ts
+import { AgentFactory } from "loopzero-sdk";
+
+const factory = AgentFactory.create({
+  defaults: { apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" },
+  pinned: { withheldBuiltinTools: ["shell"], sendDefaults: { perToolTimeoutMs: 30_000 } },
+});
+
+const agent = await factory.getOrCreate("user-42", { name: "Ada's assistant" });
+```
+
+- `factory.forSession(agentId, overrides?)` is `Agent.create()` with the merged options;
+  `factory.getOrCreate(agentId, overrides?)` is `Agent.getOrCreate()`.
+- `defaults` are overridden by the per-session `overrides`. `pinned` options are applied last, so an
+  override cannot change them: `local`, `memory`, `cloud` and `sendDefaults` merge key by key with
+  pinned keys winning, and `withheldBuiltinTools` is the union.
+- `AgentFactory.create(options)` with plain options, without a `defaults` or `pinned` key, treats
+  them as `defaults`.
+
+`mergeAgentOptions(...layers)` merges options yourself, later layers winning. Unlike the factory,
+it combines collections: `tools` are merged by name (a later tool replaces the earlier one in its
+position), `plugins` are concatenated, and `local`, `memory` and `cloud` merge key by key.
+
+## The builder
+
+`Agent.builder()` sets options one call at a time and ends with `.build()` (returns
+`AgentOptions`), `.create()` or `.getOrCreate(agentId)`:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.builder()
+  .apiKey(process.env.OPENROUTER_API_KEY ?? "")
+  .model("openai/gpt-4o-mini")
+  .name("support")
+  .systemPrompt("You answer questions about orders.")
+  .create();
+```
+
+It has a method for `model`, `apiKey`, `name`, `systemPrompt`, `local`, `cloud`, `memory`, `tools`,
+`mcpServers`, `agents`, `context`, `providers`, `plugins`, `skills` and `agentId`. For any other
+option, use `.build()` and spread the result into `Agent.create()`.
+
+## Check what a runtime supports
+
+One `SDKAgent` type covers local and cloud agents, which do not offer the same operations. Ask
+before calling:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+if (agent.supports("runToCompletion")) {
+  await agent.runToCompletion?.("Migrate every file in src/.");
+} else {
+  console.warn(agent.unsupportedReason("runToCompletion"));
+}
+```
+
+| Operation | Local | Cloud |
 | --- | --- | --- |
-| `agent.context` | `AgentOptions.context` enabled | The `SDKContextManager`. |
-| `agent.providers` | ≥ 1 provider route configured | Provider routing inspector. |
-| `agent.skills` | project skills / `skills.enabled` | `list()` / `get(name)` of skills. |
-| `agent.plugins` | project plugins / `plugins.enabled` | `list()` of plugin metadata. |
-| `agent.memory` | always on a local agent; calls throw `ConfigurationError` until a memory adapter is registered via `plugins` | Direct `write` (to every adapter, returns the first id) / `recall` (merged, deduped by content) / `delete` (only the adapter named by the id prefix). |
+| `send`, `generate` | yes | yes |
+| `runUntil`, `fork`, `runToCompletion`, `streamToCompletion`, `usePersonality` | yes | no: throws `UnsupportedRunOperationError` |
+| `invalidateCache` | yes | no, but calling it does nothing and resolves without an error |
+| `listArtifacts`, `downloadArtifact` | no: `listArtifacts()` returns `[]`, `downloadArtifact()` throws | only in fixture mode: a `loopzero_test_` key and `LOOPZERO_API_BASE_URL` unset. Otherwise, even with a test key, they reject with `ConfigurationError` code `cloud_runtime_pre_release` |
 
-## Lifecycle & cache
+The local-only methods are optional in the type, so call them as `agent.fork?.(...)`.
+`unsupportedReason()` returns a sentence such as
+`Operation "fork" is not available on a cloud agent.`
 
-- **`agent.dispose()`** / **`await using`** (`[Symbol.asyncDispose]`) — async, idempotent resource release.
-- **`agent.close()`** marks a local handle closed so new sends are refused. Today it does nothing on a cloud handle. It does not release resources, so still call `dispose()`.
-- **`agent.reload()`** re-reads filesystem config (context, skills, plugins, subagents) on a local agent without disposing. On a cloud handle it reads no files and makes no request.
-- **`agent.invalidateCache(reason, { applyNow? })`** — signal a prompt-cache rebuild. Deferred to the
-  next `send` by default; `applyNow: true` disposes the handle, so create a new one. Local only. A cache rebuild is a **cost regression** (the provider recharges full price),
-  so use it deliberately.
+## Personalities and cache invalidation
 
-## Batch
+- `agent.usePersonality(name, { save?, reset? })` switches the agent to a personality preset from
+  the next send. See [Personalities](/loopzero/personalities).
+- `agent.invalidateCache(reason, { applyNow? })` on a local agent marks the agent stale. At the
+  next send, before anything else, the agent reloads its context files, skills, file plugins and
+  subagents, as `reload()` does. It sends nothing to the provider. With `applyNow: true` it disposes
+  the handle at once instead, and the next send throws `agent_disposed`. Use it after you changed
+  files the agent reads. See [Cache](/loopzero/cache) for provider prompt caching.
 
-`Agent.batch(prompts, options)` runs many prompts with **bounded concurrency** (a positive integer)
-— the primitive behind fan-out jobs. Invalid concurrency throws a `ConfigurationError`.
+## Inspectors on the handle
 
-## Cloud runtime (pre-release)
+| Property | Defined when | What it gives |
+| --- | --- | --- |
+| `agent.agentId` | always | The agent's ID |
+| `agent.name` | `name` was set | The label; `undefined` otherwise |
+| `agent.model` | a model was set | The current model, a `ModelSelection`, or `undefined` |
+| `agent.skills` | `settingSources` includes `"project"` or `"all"`, or `skills` is set | `list()` and `get(name)` ([Skills](/loopzero/skills)) |
+| `agent.plugins` | `settingSources` includes `"plugins"` or `"all"`, or `plugins` is set in either form, even `[]` | `list()` of plugin metadata |
+| `agent.context` | `context` is set | The context manager ([Context](/loopzero/context)) |
+| `agent.providers` | `providers` is set, even `{}`, or `plugins.enabled` names a plugin | The provider routing inspector |
+| `agent.memory` | always on a local agent | `write`, `recall`, `delete` on memory adapter plugins. Throws `no_memory_adapter` until one is registered ([Memory](/loopzero/memory)) |
 
-Cloud agents (id prefix `bc-`) add cloud-only surfaces a local agent does not:
-`agent.listArtifacts()` (local returns `[]`), `agent.downloadArtifact(path)` (local throws
-`UnsupportedRunOperationError`), plus the `cloud.autoCreatePR` option. Today `cloud.envVars` is validated but not sent to the cloud runtime. The cloud runtime
-depends on **LoopScale**, currently pre-release — the local runtime is the primary tested path.
+## Cloud agents
+
+Pass `cloud` instead of `local` to run the loop on the LoopScale platform. Everything here is
+pre-release and was checked in the code, with a `loopzero_test_` key and with a stubbed `fetch`,
+not against the live platform.
+
+The agent ID depends on `LOOPZERO_API_BASE_URL`. Without it, the ID is the `agentId` you pass, or
+`bc-<uuid>`. With it, `Agent.create()` registers the agent with the service, does not send your
+`agentId`, and the handle takes the ID the service returns.
+
+| `cloud` field | Type | What it does |
+| --- | --- | --- |
+| `env` | `{ type: "cloud" \| "pool" \| "machine"; name? }` | Where the agent runs |
+| `repos` | `{ url, startingRef?, prUrl? }[]` | Repositories cloned into the agent's machine |
+| `workOnCurrentBranch` | `boolean` | Work on the branch as it is |
+| `autoCreatePR` | `boolean` | Open a pull request with the agent's changes |
+| `skipReviewerRequest` | `boolean` | Do not request reviewers on that pull request |
+| `envVars` | `Record<string, string>` | Credentials for the agent. Names may not start with `LOOPZERO_` (`reserved_env_prefix`) |
+
+- `LOOPZERO_API_BASE_URL` must point at the service. When it is set, `Agent.create()` sends
+  `model`, `name`, the whole `cloud` object (`envVars` included), `mcpServers` and `agents` to it.
+  When it is unset, no request is made and `send()` throws `cloud_base_url_missing`, except with a
+  `loopzero_test_` key, which gets a simulated run.
+- Each send posts the message text, the send's `mcpServers`, a system prompt and the agent's
+  configuration. Attached images and the other send options, such as `maxIterations`, `model` or
+  `queueMode`, are not sent.
+- A run's `git` is set only when the service returns valid branch data.
+
+What a cloud agent refuses:
+
+| Where | What | Code |
+| --- | --- | --- |
+| `Agent.create` | non-empty `tools` | `cloud_custom_tools_rejected` |
+| `Agent.create` | a function `systemPrompt`, a function `skills`, or non-empty `inputProcessors` or `outputProcessors` | `cloud_incompatible_function_resolver` |
+| `Agent.create` | `skills.autoInject: false`, non-empty `skills.inline` or `skills.bundledDirs`, `skills.skillsDir` or `skills.userDir`. `skills.enabled`, `autoInject: true` and empty lists are accepted | `cloud_incompatible_skills_setting` |
+| `Agent.create` | `skills.search` or `toolSearch` | `cloud_on_demand_catalog_rejected` |
+| `Agent.create` | non-empty `plugins.paths` | `cloud_plugin_path_rejected` |
+| `Agent.create` | a stdio MCP server with a `cwd`, or with a local command path | `cloud_stdio_cwd_rejected`, `cloud_incompatible_mcp_stdio_local` |
+| `send` | non-empty `tools` | `cloud_custom_tools_rejected` |
+| `send` | `toolDecisions` | `cloud_tool_decisions_rejected` |
+| `send` | `task` | `task_op_unsupported`, on an `UnsupportedTaskOperationError` |
+
+## Errors
+
+These are thrown by `Agent.create()`, `send()` or the management calls, before a run exists. Errors
+of a run itself are in `result.error` ([Runs and results](/loopzero/agents/runs#errors)).
+
+| Code | Class | Thrown by | Message |
+| --- | --- | --- | --- |
+| `missing_api_key` | `AuthenticationError` | `Agent.create`, local agent whose provider needs a key | Two parts joined by a long dash: `Missing API key` and ``set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().`` When `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` is set, a sentence follows saying it is not read from the environment automatically |
+| `missing_api_key` | `ConfigurationError` | `Agent.create`, cloud agent | `Missing API key for cloud agent` |
+| `malformed_api_key` | `AuthenticationError` | `Agent.create` | The key's shape does not fit the provider, e.g. `API key must be at least 16 chars (got 4).` |
+| `missing_model` | `ConfigurationError` | `Agent.create` with `local` | `Local agents require a model selection` |
+| `runtime_exclusive` | `ConfigurationError` | `Agent.create` | Two parts joined by a long dash: `Pass either local or cloud` and `they are mutually exclusive runtimes` |
+| `agent_id_already_exists` | `ConfigurationError` | `Agent.create` | `Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.` |
+| `programmatic_hooks_rejected` | `ConfigurationError` | `Agent.create` | Two parts joined by a long dash: `Programmatic hooks are not supported` and `hooks are file-based only (.loopzero/hooks.json)` |
+| `invalid_local_registry` | `ConfigurationError` | `Agent.create` | `` `local.registry` must be a boolean `` |
+| `invalid_prune_tool_results` | `ConfigurationError` | `Agent.create`, `send` | `SendOptions.pruneToolResults.olderThanRounds must be an integer of at least 1, got <value>` |
+| `invalid_current_time` | `ConfigurationError` | `Agent.create`, `send` | One of `SendOptions.currentTime.precision must be one of minute, hour, day, got <value>`, `SendOptions.currentTime.timeZones must name at least one time zone`, or `SendOptions.currentTime.timeZones holds "<zone>", which is not an IANA time zone` |
+| `invalid_prompt_cache` | `ConfigurationError` | `Agent.create`, `send` | `SendOptions.promptCache.ttl must be one of 5m, 1h, got <value>`, or `SendOptions.promptCache.scope must be one of conversation, system, got <value>` |
+| `invalid_doom_loop` | `ConfigurationError` | `send` | `doomLoop.window and doomLoop.windowRepeatLimit must be set together (missing <field>).`, or `doomLoop.<field> must be a positive integer (received <value>).` for a `window` or `windowRepeatLimit` that is not a positive integer |
+| `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` with `apiKey` and a non-empty `providers.apiKeys` | ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.`` |
+| `handoff_package_missing` | `ConfigurationError` | `Agent.create` with `handoffs` | `Agent.create({ handoffs: [...] }) requires loopzero-sdk-handoff. Install it: pnpm add loopzero-sdk-handoff. Or migrate to the preferred plugin pattern: plugins: [Handoff.asPlugin({ targets: [...] })] (see docs/migration/1-x-to-2-0.md#handoff).` |
+| `cloud_base_url_missing` | `ConfigurationError` | `send` on a cloud agent | `A cloud agent needs LOOPZERO_API_BASE_URL, the address of the service that runs it. Only a loopzero_test_ key gets a simulated run without it.` |
+| `cloud_custom_tools_rejected` | `ConfigurationError` | `Agent.create`, `send` on a cloud agent | Two parts joined by a long dash: `Custom inline tools are local-only in SDK v1.0` and `cloud agents cannot serialize handler functions` |
+| `cloud_tool_decisions_rejected` | `ConfigurationError` | `send` on a cloud agent | `toolDecisions resumes local deferred tool calls only` |
+| `task_op_unsupported` | `UnsupportedTaskOperationError` | `send` with `task` on a cloud agent | `Task operation "send" is not supported on CloudAgent (pre-release; see ADR D370)` |
+| `reserved_env_prefix` | `ConfigurationError` | `Agent.create` | `Cloud envVars cannot use the reserved LOOPZERO_ prefix (got "<name>")` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `Agent.getRun` with `runtime: "cloud"` | Two parts joined by a long dash: `Cloud runtime is pre-release. LoopScale PaaS endpoints are not wired yet` and `getRun({ runtime: 'cloud' }) will be enabled when the PaaS ships.` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `listArtifacts()` on a cloud agent outside fixture mode | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `downloadArtifact()` on a cloud agent outside fixture mode | `Cloud runtime is pre-release. downloadArtifact() will fetch real PaaS artifacts when the cloud runtime ships; today it is only available in fixture mode (loopzero_test_* keys).` |
+| `artifact_path_traversal` | `ConfigurationError` | `downloadArtifact(path)` on a cloud agent, checked first | `Artifact path must stay inside the workspace: <path>` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `fork`, `runUntil`, `runToCompletion`, `streamToCompletion`, `usePersonality` on a cloud agent | e.g. `Agent.fork() is not supported on cloud agents. Fork inheritance requires local credential + system-prompt access. Use a local agent.` |
+| `agent_disposed` | `AgentDisposedError` | `send` | `Agent "<id>" has been disposed. Create a new agent or use Agent.resume().` |
+| `unknown_agent` | `UnknownAgentError` | `Agent.resume` | `Agent "<id>" not found. Use Agent.create({ agentId, ... }) for first-time setup, or catch UnknownAgentError to branch resume-vs-create.` |
+| `unknown_agent` | `UnknownAgentError` | `get`, `rename`, `archive`, `unarchive`, `listRuns`, `describe` | `Agent <id> not found` |
+| none | `UnknownAgentError` | `transcript`, `injectSessionTurn`, `compact` | Two parts joined by a long dash: `No local agent "<id>" registered` and `<call> targets local sessions.` |
+| `agent_rehydration_failed` | `UnknownAgentError` | `Agent.resume` | Two parts joined by a long dash: `Agent "<id>" cannot be rehydrated` and `workspace cwd "<cwd>" is missing or inaccessible.`, or `workspace cwd "<cwd>" exists but is not a directory.` |
+| `run_not_found` | `UnknownAgentError` | `Agent.getRun` | `Run <id> is not in this process's registry. It may have been disposed, persisted in a previous process, or never created.` |
+| `invalid_concurrency` | `ConfigurationError` | `Agent.batch` | `Agent.batch concurrency must be a positive integer, got <value>` |
+| `invalid_batch_item` | `ConfigurationError` | `Agent.batch` | `Agent.batch prompt at index <i> must be a non-empty string` |
+| `session_pool_closed` | `SessionPoolClosedError` | `pool.lease` after `disposeAll` | `session pool is closed: no new lease for <key>` |
+| `generation_file_invalid` | `GenerationFileError` | `jsonGenerations(file)` | `generation file <file> is not a session-pool generation file: <reason>` |
+
+Tool, skill, MCP and memory options have their own codes, listed in their sections. All the
+classes are exported from `loopzero-sdk/errors` and extend `LoopZeroAgentError`
+([Errors](/loopzero/errors)).
+
+## Next
+
+- [Agent lifecycle](/loopzero/agents/lifecycle): the cache, leases and session pools these build on.
+- [Subagents](/loopzero/subagents): delegate a task to an agent with its own role.
+- [Cloud](/loopzero/cloud): the platform cloud agents run on.
+- [Errors](/loopzero/errors): the error hierarchy.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`AgentFactory`](/loopzero/reference/AgentFactory) · [`PersonalityPreset`](/loopzero/reference/PersonalityPreset)
+- [`Agent`](/loopzero/reference/Agent) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`AgentFactory`](/loopzero/reference/AgentFactory) · [`AgentBuilder`](/loopzero/reference/AgentBuilder) · [`BatchOptions`](/loopzero/reference/BatchOptions) · [`BatchResult`](/loopzero/reference/BatchResult) · [`AgentRunError`](/loopzero/reference/AgentRunError)

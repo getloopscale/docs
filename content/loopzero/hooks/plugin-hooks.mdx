@@ -1,0 +1,318 @@
+---
+title: Plugin hooks
+description: The ten hook points a plugin can attach to with ctx.on, what each handler receives and may return, injected messages, failure behaviour, and the rest of the plugin context.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Plugin hooks
+
+A plugin attaches hooks in `register(ctx)`, which runs once when the agent is created:
+
+```ts
+import { Agent, Plugin } from "loopzero-sdk";
+
+const audit = Plugin.create({
+  kind: "general",
+  name: "audit",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("post_tool_call", (call) => {
+      console.log(`${call.runId} ${call.name} exit=${call.result.exitCode}`);
+    });
+  },
+});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, plugins: [audit] });
+```
+
+| `Plugin.create` field | Type | What it does |
+| --- | --- | --- |
+| `kind` | `"general"` | The plugin kind that registers hooks, tools and commands. `"model-provider"` and `"memory"` plugins carry a provider profile or a memory adapter instead. |
+| `name` | `string` | The plugin's name. Two plugins with the same name both register. |
+| `version` | `string` | Free text, kept with the plugin. |
+| `register` | `(ctx: PluginContext) => void \| Promise<void>` | Called once per agent, during `Agent.create`. Attach every hook here; there is no later entry point. |
+
+`Plugin.create` returns its argument unchanged and only helps TypeScript infer the type.
+
+## The hook points
+
+The set is closed: `ctx.on` accepts these ten names and TypeScript rejects any other. What tells
+them apart is what the SDK does with the handler's return value.
+
+| Hook | Fires | Handler receives | Return value |
+| --- | --- | --- | --- |
+| `pre_user_send` | Once per `send()`, before the run starts | `PreUserSendContext` | `{ recalledContext }`, added in front of the prompt |
+| `on_session_start` | Once per run, at its start | `SessionLifecycleContext` | Ignored |
+| `pre_llm_call` | Before each model call | `LlmCallContext` | Ignored |
+| `post_llm_call` | After each model call | `LlmCallContext` | Ignored |
+| `transform_llm_output` | After each model call that returned text | `(text, TransformContext)` | A replacement for the text, or `undefined` to keep it |
+| `pre_tool_call` | Before each tool call | `PreToolCallContext` | `{ block: true, message }`, `{ defer: true, reason? }`, or `undefined` to allow |
+| `post_tool_call` | After each tool call that ran | `PostToolCallContext` | Ignored |
+| `transform_tool_result` | Once per step, after all its tool calls | `(results, ToolResultTransformContext)` | A replacement for the results, or `undefined` to keep them |
+| `on_session_end` | Once per run, at its end, also after an error | `SessionLifecycleContext` | Ignored |
+| `post_assistant_reply` | After the run finished, not awaited by `wait()` | `PostAssistantReplyContext` | Ignored |
+
+Return a value from a hook marked "Ignored" and nothing happens. A policy that must change a tool
+result belongs on `transform_tool_result`; on `post_tool_call` it only observes.
+
+<Callout type="warn" title="A session is one run">
+  `on_session_start` and `on_session_end` fire once per `send()`, with that run's `runId`. An
+  application that creates a new agent for every message sees them on every message, and so does
+  one that keeps the agent.
+</Callout>
+
+## See the order
+
+One plugin on every point, with a tool call in the run. It calls no real model.
+
+<RunInSandbox example="hooks-plugin-lifecycle" title="Plugin hook order" description="Every plugin hook point in one run" />
+
+<include cwd lang="ts" meta='title="hooks-plugin-lifecycle.ts"'>examples/hooks-plugin-lifecycle.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-plugin-lifecycle.txt</include>
+
+`pre_user_send` runs before the run exists. The injected system message and the recalled context
+reach the model on this run only: the next `send()` does not find them in the history.
+`transform_llm_output` changed the reply the caller gets, and the changed text is what the history
+keeps.
+
+## `pre_tool_call`
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `name` | `string` | The tool about to run. A name the model wrote in another case, such as `CRM_LOOKUP`, is already repaired to the registered `crm_lookup` |
+| `args` | `Record<string, unknown>` | The model's arguments after the SDK's [repair step](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs) (a JSON string parsed, `"12"` turned into `12` for a number field), not yet validated by the tool's schema |
+| `agentId` | `string` | The agent's ID |
+| `runId` | `string` | The run's ID |
+| `toolUseId` | `string?` | The model's ID for this call, the same as on the tool result |
+| `approvedOnResume` | `boolean?` | `true` when a person approved this deferred call with `toolDecisions` |
+| `permissionMode` | `PermissionMode?` | The run's mode: `SendOptions.permissionMode`, else `AgentOptions.permissionMode`. Absent when neither is set |
+| `cwd` | `string?` | The agent's working directory |
+| `conversation` | `ConversationRef?` | `SendOptions.conversation`, else `AgentOptions.conversation`: `{ platform?, channelId?, sessionKey? }`. Absent when neither is set |
+
+| Return | Effect |
+| --- | --- |
+| `undefined`, or nothing | The call goes on to the next check |
+| `{ block: true, message }` | The tool does not run. The model reads `Plugin blocked this tool call: <message>`. Later handlers are not called |
+| `{ defer: true, reason? }` | The call is held; the run ends with status `deferred`. A block from a later handler still wins. See [Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first) |
+
+A handler that throws ends the run with status `error`, code `agent_loop_failed`. With
+`throwOnError: true`, `wait()` rejects instead, with your error when it is already an SDK error and
+an `UnknownAgentError` otherwise. See
+[Block a tool call](/loopzero/hooks/block-a-tool-call) for a full example.
+
+## `post_tool_call`
+
+Fires after the handler returned or failed, and after `onToolEnd` or `onToolError`. It does not fire
+for a refused call.
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `name` | `string` | The tool |
+| `args` | `Record<string, unknown>` | The arguments |
+| `result` | `{ stdout: string; stderr: string; exitCode?: number \| null }` | The result as text. `exitCode` is `0` on success and non-zero when the handler threw, the arguments failed the schema, or the tool is unknown (`127`) |
+| `agentId`, `runId` | `string` | The agent and the run |
+
+## `transform_tool_result`
+
+Called once per model step with every tool result of that step, in call order, before the model sees
+them. Return a new array to change what the model reads; return `undefined` to keep it.
+
+The first argument is typed `unknown`. Each item has this shape:
+
+```ts
+type ToolResultPart = {
+  type: "tool_result";
+  toolUseId: string;
+  content: string | unknown[]; // text, or content blocks when the tool returned blocks
+  isError?: true;
+};
+```
+
+The context is a `ToolResultTransformContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `agentId` | `string` | The agent |
+| `runId` | `string` | The run |
+| `toolCalls` | `readonly ToolCallSummary[]` | `{ id, name, args }` for each call of the step, in call order. `id` equals the `toolUseId` of its result |
+
+`toolCalls` holds the calls as the model wrote them, before the repair step. When the model writes
+`CRM_LOOKUP`, the SDK runs `crm_lookup` but `toolCalls` says `CRM_LOOKUP`, so compare names without
+case. This hook replaces the text of results from one tool:
+
+```ts
+import { Plugin } from "loopzero-sdk";
+
+type ToolResultPart = { type: "tool_result"; toolUseId: string; content: unknown; isError?: true };
+
+const hideEmails = Plugin.create({
+  kind: "general",
+  name: "hide-emails",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("transform_tool_result", (value, { toolCalls }) => {
+      const crmCalls = new Set(toolCalls.filter((c) => c.name.toLowerCase() === "crm_lookup").map((c) => c.id));
+      return (value as ToolResultPart[]).map((part) =>
+        crmCalls.has(part.toolUseId) && typeof part.content === "string"
+          ? { ...part, content: part.content.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, "[email]") }
+          : part,
+      );
+    });
+  },
+});
+```
+
+The hook also receives results of refused calls. Handlers are chained: each receives what the
+previous one returned. Any value other than `undefined`, `null` included, replaces the current one,
+and the SDK does not check its shape, so keep the array and its order. A handler that throws is
+skipped and the value from before it is kept.
+
+## `transform_llm_output`
+
+Called after each model call that returned text, also when the same response asks for tools, with
+the text and a `TransformContext` (`{ agentId, runId }`, both `string`). Return a string to replace
+it. The replacement is what the caller receives in `result.result` and what the conversation history
+keeps.
+
+It runs after the model call has finished streaming. Text deltas sent to `SendOptions.onDelta`
+during the call carry the original text: with the [lifecycle example](#see-the-order), `onDelta`
+receives `It is 18:00 in Oslo.` while `result.result` is `It is 18:00 in Oslo. (checked)`. The
+same holds for tool results: the `tool-call-completed` update reaches `onDelta` before
+`transform_tool_result` runs. A redaction that must never reach a screen needs the UI to show
+`result.result`, not the stream. Chaining and failures work as
+for `transform_tool_result`. To check only the final answer, [output guardrails](/loopzero/guardrails)
+are the simpler tool.
+
+## `pre_llm_call` and `post_llm_call`
+
+Both receive `{ agentId, runId }`. The type also declares `iteration?: number`; the published SDK
+does not set it today. They are awaited, so a slow handler delays the model call.
+
+## `on_session_start` and `on_session_end`
+
+Both receive a `SessionLifecycleContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `agentId` | `string` | The agent |
+| `runId` | `string` | The run |
+| `usage` | `TokenUsage?` | `on_session_end` only: the run's tokens, as on `RunResult.usage`. Absent when the provider reported no usage |
+| `cost` | `CostBreakdown?` | `on_session_end` only: as on `RunResult.cost`. Absent without usage. See [The cost field](#the-cost-field) |
+
+`on_session_end` fires in a `finally` block, so it also runs after a failed or cancelled run.
+
+### The cost field
+
+`cost` on `on_session_end` and `post_assistant_reply` is picked in this order:
+
+1. When the provider reported a price, as OpenRouter does, for every model call that reported token
+   counts, it is that sum rounded to six decimals: `status: "actual"`, `source: "openrouter_api"`.
+   A call that reported no token counts is left out of the check, so `"actual"` does not prove every
+   call was priced. This holds for a model that is not in the pricing registry too.
+2. Otherwise, with no model id or with model id `"auto"`, `cost` is absent.
+3. For the subscription providers `openai-codex` and `codex` it is `status: "included"` and
+   `amountUsd: 0`.
+4. Otherwise the SDK prices the tokens from its pricing registry. When the model has no entry there,
+   it is `{ status: "unknown", currency: "USD", source: "unknown" }` with no `amountUsd`.
+
+So check `cost?.amountUsd !== undefined` before you add it to a total, not `cost` alone.
+
+## `pre_user_send` and `post_assistant_reply`
+
+The [cache](/loopzero/cache) plugin is built on these two, and any general plugin can use them.
+
+`pre_user_send` receives a `PreUserSendContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `prompt` | `string` | The user's text for this send |
+| `agentId` | `string` | The agent |
+| `runId` | `string` | An empty string today, because the run does not exist yet |
+| `memoryContext` | `MemoryContext?` | `AgentOptions.memoryContext`. Absent when it is not set |
+| `signal` | `AbortSignal?` | `SendOptions.signal`, so a slow lookup can be cancelled. Absent when the send has none |
+
+Return a `PreUserSendResult`, `{ recalledContext?: string }`, to add text in front of the prompt,
+or return nothing to add none. The SDK joins the texts of all handlers with a blank line, cuts the result at
+`maxRecallContextBytes` (default 16,000, counted in characters) with `…[truncated]`, and sends it
+wrapped in `<memory-context>` tags before the user's message. A handler that throws is skipped.
+
+`post_assistant_reply` receives a `PostAssistantReplyContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `prompt` | `string` | The user's text |
+| `reply` | `string` | The final text, after `transform_llm_output` |
+| `agentId`, `runId` | `string` | The agent and the run |
+| `usedTools` | `boolean` | `true` when the model asked for at least one tool call during the run, even one that was refused and never ran. Use it as a cautious "do not cache" signal, not as proof that a side effect happened |
+| `usage` | `TokenUsage?` | As on `RunResult.usage`. Absent when the provider reported no usage |
+| `cost` | `CostBreakdown?` | As on `RunResult.cost`. See [The cost field](#the-cost-field) |
+| `memoryContext` | `MemoryContext?` | `AgentOptions.memoryContext` |
+
+It runs after `wait()` resolved, and nothing waits for it.
+
+See [Memory](/loopzero/memory) for `MemoryContext`. A memory adapter plugin does not use these two
+hooks by itself.
+
+## Inject a message
+
+`ctx.injectMessage(content, role?)` queues a message, `"user"` by default or `"system"`. The SDK
+takes the queue when a run starts, after `on_session_start`, and puts the messages right before the
+user's message. Each message is used once and is not stored in the history.
+
+- Called in `register`, the message reaches the first run only.
+- Called in an `on_session_start` handler, it reaches every run: the usual way to add context that
+  changes per run.
+- Called during a run, it waits for the next run.
+
+Anthropic models receive a `"system"` message in the middle of a conversation with the `user` role,
+because that API takes system text only at the top.
+
+## Detach a handler
+
+`ctx.on` returns a function that detaches the handler.
+
+<Callout type="warn" title="Detaching does not work after Agent.create">
+  In loopzero-sdk 0.9.1 the function only detaches a handler when it is called during `register`.
+  Called later, for example from inside the handler, it returns without error and the handler keeps
+  running on every run. To turn a handler off, check a flag of your own at its start.
+</Callout>
+
+## The rest of the plugin context
+
+| Method | What it does |
+| --- | --- |
+| `ctx.on(hook, handler)` | Attaches a handler. A handler that is not a function is ignored, with a diagnostic only |
+| `ctx.injectMessage(content, role?)` | Queues a message for the next run, see above |
+| `ctx.registerTool(tool)` | Adds a tool, as if it were in `AgentOptions.tools`. `Handoff.asPlugin` adds its `transfer_to_*` tools this way |
+| `ctx.registerCommand(name, handler, { description? })` | Registers a slash command for CLI and chat wrappers. The agent loop never calls it |
+
+When `NODE_ENV` is not `"production"`, the context is sealed: assigning a property to `ctx` throws
+an error that starts with `[loopzero-sdk] PluginContext is sealed`, names the property and lists the
+methods plugins may use. Keep plugin state in variables of your own.
+
+## When a handler fails
+
+| Hook | A handler that throws |
+| --- | --- |
+| `pre_tool_call` | Ends the run: status `error`, code `agent_loop_failed`. With `throwOnError: true`, `wait()` rejects with `result.error.cause` |
+| `transform_tool_result`, `transform_llm_output` | Is skipped; the previous value is kept |
+| `pre_user_send` | Is skipped; its context is left out |
+| Every other hook | Is skipped; the run continues |
+
+The skipped failures are reported only to a diagnostics sink. Without one, nothing is printed. Set
+one while you develop a plugin:
+
+```ts
+import { setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => process.stderr.write(message)); // "[loopzero-sdk] post_tool_call hook failed: …"
+```
+
+## Next
+
+- [Block a tool call](/loopzero/hooks/block-a-tool-call): `pre_tool_call` end to end.
+- [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle): callbacks that need no
+  plugin.
+- [Advanced](/loopzero/hooks/advanced): typed handlers and every error code.

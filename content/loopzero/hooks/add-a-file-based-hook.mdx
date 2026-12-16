@@ -1,11 +1,16 @@
 ---
 title: Add a file-based hook
-description: Gate the agent with a shell command from disk — write a .loopzero/hooks.json (identical shape to Claude Code), block a dangerous tool call, no plugin code.
+description: Run a shell command on a lifecycle event from .loopzero/hooks.json. The file format, the four events, the JSON payload on stdin, how a command allows, denies or re-prompts, and the errors.
 ---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Add a file-based hook
 
-File-based hooks run a **shell command** on a lifecycle event, configured in `.loopzero/hooks.json`. The format **follows Claude Code's `settings.json` hooks**: same nested shape, same `matcher` / `type: "command"` / `timeout`. Local runtime only.
+A file-based hook is a shell command declared in the project's `.loopzero/hooks.json`. The agent
+runs it at a lifecycle event, sends it a JSON description of the event on stdin, and reads its exit
+code and output to decide whether to go on. The project owns the policy; your application needs no
+code for it.
 
 ## 1. Write `.loopzero/hooks.json`
 
@@ -14,76 +19,249 @@ File-based hooks run a **shell command** on a lifecycle event, configured in `.l
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "shell",
-        "hooks": [
-          { "type": "command", "command": "node .loopzero/policy.js", "timeout": 30 }
-        ]
+        "matcher": "^write_file$",
+        "hooks": [{ "type": "command", "command": "node .loopzero/policy.mjs", "timeout": 10 }]
       }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "node .loopzero/audit.mjs" }] }
     ]
   }
 }
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `hooks.<Event>` | An array of matcher-groups for that lifecycle event (see the events below). |
-| `matcher` | A regex. For `PreToolUse` / `PostToolUse` it matches the **tool name** (`shell`, `memory_search`, …). Omit to match every tool. |
-| `hooks[]` | The commands to run when the matcher hits. |
-| `type` | Always `"command"` (a shell command). |
-| `command` | The shell command (run via `sh -c`). |
-| `timeout` | Optional, in **seconds** (default 30). |
+Each event holds a list of groups. A group has an optional `matcher` and a list of commands.
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `hooks.<Event>` | array of groups | | One of `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` |
+| `matcher` | string | every tool | A regular expression tested against the tool name, unanchored: `"write"` also matches `rewrite_file`. Used by `PreToolUse` and `PostToolUse`; ignored by the other two events. A pattern that is not a valid regular expression matches only a tool of exactly that name |
+| `hooks[].type` | `"command"` | | The only type there is |
+| `hooks[].command` | string | | The command, run with `sh -c` in the agent's `cwd`. Must not be empty |
+| `hooks[].timeout` | number, seconds | `30` | How long the command may run. A value that is not a positive number means the default |
+
+A command object accepts no other field: an unknown one fails `Agent.create` (see [errors](#errors)).
+Groups and the root are not checked that way. An unknown key there is ignored, so a misspelled
+`"matchr"` leaves the group without a matcher and its commands run for every tool. Check the
+`matcher` of each entry from [`listProjectHooks`](/loopzero/hooks/approve-hook-commands#approve-by-fingerprint)
+when you add a file. A file without a `hooks` key declares no hooks and is not an error.
 
 ## 2. Write the command
 
-The command receives the hook **payload as JSON on stdin**, shaped as `{ event, tool?, input?, agentId?, runId? }` (`input` is the tool's arguments). **A non-zero exit on `PreToolUse` / `UserPromptSubmit` BLOCKS** it: a blocked tool call reaches the model as a denied result and the run continues, and a blocked prompt makes `send()` throw a `ConfigurationError` with code `hook_denied`. You can also print `{"decision":"deny","reason":"…"}` on stdout for a clean message.
+The command reads one JSON object on stdin. For the `write_file` call of the example below it
+looks like this:
 
-```js title=".loopzero/policy.js"
-let data = "";
-process.stdin.on("data", (c) => (data += c));
+```json
+{
+  "event": "preToolUse",
+  "tool": "write_file",
+  "input": { "path": ".env", "content": "TOKEN=abc" },
+  "agentId": "agent-…",
+  "runId": "run-…",
+  "cwd": "/path/to/project",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "write_file",
+  "tool_input": { "path": ".env", "content": "TOKEN=abc" }
+}
+```
+
+| Field | Events | What it is |
+| --- | --- | --- |
+| `event` | all | The SDK's name for the event: `preToolUse`, `postToolUse`, `preRun` (for `UserPromptSubmit`) or `stop` |
+| `hook_event_name` | all | The event as the config file wrote it, such as `PreToolUse` |
+| `cwd` | all | The agent's working directory, which is also the command's |
+| `agentId` | all | The agent's ID |
+| `runId` | all but `UserPromptSubmit` | The run's ID |
+| `tool`, `tool_name` | tool events | The tool's name |
+| `input`, `tool_input` | tool events, `UserPromptSubmit` | The tool's arguments. For `UserPromptSubmit`, `{ "message": "<the user's text>" }` |
+| `output`, `tool_response` | `PostToolUse` | `{ stdout, stderr, exitCode }` of the tool, plus `content` when it returned content blocks |
+
+The event, the tool name, the input and the output are sent under two names. The snake_case
+names (`hook_event_name`, `tool_name`, `tool_input`, `tool_response`) are the ones Claude Code hook
+scripts read, so a script written for it finds those fields here. `agentId`, `runId` and `cwd` have
+one name only: there is no `agent_id` or `run_id`.
+
+A Node.js policy that refuses writes to `.env` files:
+
+```js title=".loopzero/policy.mjs"
+let raw = "";
+process.stdin.on("data", (chunk) => (raw += chunk));
 process.stdin.on("end", () => {
-  const { input } = JSON.parse(data);
-  const cmd = typeof input?.command === "string" ? input.command : "";
-  if (/(^|\s)(rm|sudo|dd|mkfs|kill)(\s|$)/.test(cmd)) {
-    process.stderr.write(`Policy denied: ${cmd}`);
-    process.exit(1);          // ← blocks the shell tool call
+  const payload = JSON.parse(raw);
+  const path = String(payload.tool_input?.path ?? "");
+  if (path.endsWith(".env")) {
+    console.log(JSON.stringify({ decision: "deny", reason: "secrets live in .env; write config.json instead" }));
   }
-  process.exit(0);            // allow
 });
 ```
 
-## 3. Enable it
+## 3. Turn it on
 
-File-based hooks are discovered only when the agent opts into project settings:
+The SDK reads `hooks.json` only when the agent opts into project settings:
 
 ```ts
+import { Agent } from "loopzero-sdk";
+
 const agent = await Agent.create({
-  apiKey, model,
-  builtinTools: ["shell"],                                     // the shell tool is opt-in
-  local: { cwd: projectRoot, settingSources: ["project"] },   // discovers .loopzero/hooks.json
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [writeFile],
+  local: { cwd: "/path/to/project", settingSources: ["project"] }, // or ["all"]
 });
 ```
 
-Edit `.loopzero/hooks.json` while the agent is alive? `agent.reload()` does not re-read it today, so create a new agent to pick up the change.
+Without `"project"` or `"all"` in `settingSources`, no hook file is read. The file is read once, in
+`Agent.create`. `agent.reload()` does not read it again in loopzero-sdk 0.9.1, although its
+description says it does: create a new agent to apply a change.
 
-## Events
+## Try it
 
-The SDK fires four configurable lifecycle points; use the Claude Code event names in the config:
+The example writes the two files above into a temporary project, lets a scripted model try `.env`
+and then `config.json`, and lists the hooks with their fingerprints. No real model is called.
 
-| Config event | Fires | Can block? |
+<RunInSandbox example="hooks-file-policy" title="File-based hooks" description="A PreToolUse policy and a PostToolUse audit log" />
+
+<include cwd lang="ts" meta='title="hooks-file-policy.ts"'>examples/hooks-file-policy.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-file-policy.txt</include>
+
+The model read the denial as an ordinary tool result and tried another path. The audit hook saw
+only the call that ran. The fingerprints are what an owner approves, see
+[Approve hook commands](/loopzero/hooks/approve-hook-commands).
+
+## The events
+
+| Event | Fires | A denial |
 | --- | --- | --- |
-| `PreToolUse` | before a tool call (filtered by `matcher`) | **yes** (non-zero exit) |
-| `PostToolUse` | after a tool call | observe |
-| `UserPromptSubmit` | before a `send()` starts | **yes** |
-| `Stop` | when a run finishes | no, but plain text on stdout is sent to the model as a new prompt, up to twice |
+| `PreToolUse` | Before each tool call whose name the matcher matches, after the permission floor and plugin `pre_tool_call` hooks | The tool does not run. The model reads `Hook denied this tool call: <reason>` and the run goes on. For a [terminal tool](/loopzero/tools/define-a-tool#end-the-run-from-a-tool) (`endsRun: true`) that text becomes `result.result` and the run ends, unless another call of the same step was deferred (the run ends as `deferred`), `Stop` feedback re-prompts the model, or the model wrote the tool name in another case |
+| `PostToolUse` | After each tool call that ran. The run does not wait for it | Has no effect |
+| `UserPromptSubmit` | At `send()`, before the run starts | `send()` rejects with `ConfigurationError`, code `hook_denied`, message `preRun hook denied execution: <reason>`. Nothing is sent to the model |
+| `Stop` | When the model gives an answer without a tool call, or before a terminal tool ends the run. Not after a failed or cancelled run | Ends the run normally |
 
-> A Claude Code event with no SDK firing point (`SessionStart`, `SubagentStop`, `PreCompact`, …) is skipped with a warning rather than silently accepted — the runtime would never fire it.
+Any other event name, such as `SessionStart`, is skipped. The SDK writes a warning to stderr once per
+process that starts with `[loopzero-sdk] hooks: event "SessionStart" is not fired by the SDK runtime`,
+lists the supported events and ends with `skipping`. The other events of the file still load.
 
-## When to use which hook surface
+## How a command decides
 
-- **Just observing tool calls in code?** → the agent-level [`onTool*` callbacks](/loopzero/hooks/observe-the-tool-lifecycle).
-- **Vetoing / rewriting / session logic in code?** → a [plugin hook](/loopzero/hooks/advanced) (`ctx.on("pre_tool_call", …)`).
-- **Org policy as a shell command, no code?** → `.loopzero/hooks.json` (this page).
+The SDK reads the result of each command in this order:
 
-## Reference
+| The command | Decision |
+| --- | --- |
+| Ran past its `timeout` | Deny, reason `Hook timed out after <ms>ms`. The process group is killed |
+| Could not be started | Deny, reason `Hook spawn failed: <message>` |
+| Exited with a code other than 0 | Deny. The reason is its stderr, or `Hook exited with code <n>` when stderr is empty |
+| Exited 0, printed nothing | Allow |
+| Exited 0, printed text that is not JSON | Feedback, with the text |
+| Exited 0, printed `null` | An error, not a decision, with message `Cannot read properties of null (reading 'hookSpecificOutput')`. From `PreToolUse` or `Stop` the run fails with status `error`, code `agent_loop_failed`. From `UserPromptSubmit`, `send()` rejects with a plain `TypeError` and no run starts. From `PostToolUse` it is ignored |
+| Exited 0, printed `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"…"}}` | Deny. `"ask"` is read as deny too, because there is no one to ask. `"allow"` allows |
+| Exited 0, printed `{"decision":"deny","reason":"…"}` or `"decision":"block"` | Deny with that reason |
+| Exited 0, printed `{"decision":"feedback","feedback":"…"}` | Feedback, see `Stop` below |
+| Exited 0, printed any other JSON | Allow |
 
-- [`HookName`](/loopzero/reference/HookName) · [`Agent`](/loopzero/reference/Agent) · [`PreToolCallContext`](/loopzero/reference/PreToolCallContext)
+The nested `hookSpecificOutput.permissionDecision` is read first. When it is `allow`, `deny` or
+`ask`, a flat `decision` in the same output is ignored: `{"hookSpecificOutput":{"permissionDecision":"allow"},"decision":"deny"}`
+allows. Feedback counts as allow everywhere except `Stop`. Print nothing to allow; never print a
+bare `null`.
+
+Commands of one event run one after the other, in file order. The first denial stops the rest.
+
+### `Stop` can re-prompt
+
+When a `Stop` command exits 0 with feedback, the SDK adds the text as a new user message and calls
+the model again. It does this at most twice per run; the hook still runs after the third answer, but
+its feedback is ignored. A denial, an allow, or a non-zero exit ends the run with the answer it has.
+With several `Stop` commands, a denial from any of them wins over feedback printed by another, and
+the first non-empty feedback is sent. A command that prints `{}`, other JSON the SDK does not
+recognise, or `{"decision":"feedback","feedback":""}` gives none, so a later command's text wins.
+A command that prints `null` is the exception: the parser throws, later commands do not run, and
+the run ends as `error` with code `agent_loop_failed`.
+
+Feedback still needs an iteration left in the run's budget (`maxIterations`, plus one grace call).
+When the answer came on the last one, the SDK counts the feedback but makes no new model call, and
+`result.stoppedAtIterationLimit` is `true`. A plain answer stays `result.result`. A terminal tool's
+reply is dropped. The run ends as `finished` with the last non-empty assistant text of the run as
+`result.result`, counted after [`transform_llm_output`](/loopzero/hooks/plugin-hooks#transform_llm_output)
+ran. When no turn kept non-empty text, for example because a transform returned `""`, it ends as
+`error` with code `iteration_limit_reached`. Check
+`stoppedAtIterationLimit`, not the status, to catch the lost reply.
+
+```json title=".loopzero/hooks.json"
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "node .loopzero/check-answer.mjs" }] }]
+  }
+}
+```
+
+Print `Cite the file you changed.` from `check-answer.mjs` and the model gets that as its next
+prompt. The `Stop` payload has no answer text: a check that needs the answer has to read it from
+somewhere else, such as the session transcript.
+
+## Where hooks come from
+
+With `settingSources` on, the SDK reads, in this order, and runs the commands of all of them:
+
+1. `<cwd>/.loopzero/hooks.json`
+2. `<cwd>/.loopzero/settings.json`, its `hooks` key
+3. `<cwd>/.loopzero/settings.local.json`, its `hooks` key
+
+With `.claude/` admitted through `compatSources`, the same three files under `<cwd>/.claude/` follow
+each of the `.loopzero/` ones. See [Approve hook commands](/loopzero/hooks/approve-hook-commands#hooks-from-claude)
+for what that means and how to keep their hooks out.
+
+The old `.loopzero/hooks/*.md` format is not read. When that folder exists and no hook file does, the
+SDK reports it only to a [diagnostics sink](/loopzero/hooks/advanced#see-hook-failures).
+
+## The command's environment
+
+- It runs with `sh -c`, in the agent's `cwd`, so relative paths start there.
+- It inherits the process environment except variables whose names look like secrets:
+  names containing `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`,
+  `WEBHOOK`, `COOKIE` and similar, and database connection URLs. `OPENAI_API_KEY` is not passed;
+  `PATH` and `HOME` are.
+- stdout and stderr are each kept up to 5 MiB.
+- It is not sandboxed. It can do anything the user running the agent can do.
+
+## Limits
+
+- Local agents only. A cloud agent does not read the project's files.
+- A hook cannot change a tool's arguments or result. Use a
+  [plugin hook](/loopzero/hooks/plugin-hooks#transform_tool_result) for that.
+- Every matching command starts a process for every tool call. Keep `PreToolUse` commands fast, or
+  narrow them with `matcher`.
+
+## Errors
+
+These fail `Agent.create` with `ConfigurationError`:
+
+| Code | Cause | Message |
+| --- | --- | --- |
+| `hooks_json_invalid` | The file is not valid JSON, or a level has the wrong type | `Invalid JSON in hooks config: <path>`, or `hooks: expected <an object or an array> at <where> in <path>`. See the table below |
+| `hooks_unsupported_type` | `type` is not `"command"` | `hooks: only { "type": "command" } is supported (got "http") in <path>` |
+| `hooks_invalid_command` | `command` is missing or empty | `hooks: "command" must be a non-empty string in <path>` |
+| `hooks_unsupported_field` | A command object has a field other than `type`, `command`, `timeout` | `hooks.PreToolUse: unsupported field "if" (accepted: type, command, timeout) in <path>`. For Claude Code fields (`if`, `args`, `statusMessage`, `once`, `async`, `asyncRewake`, `shell`) it adds that this runtime does not implement them |
+| `hooks_read_error` | The file exists but cannot be read | `Failed to read hooks config: <path>` |
+
+The `hooks_json_invalid` shape messages name the level that is wrong. `PreToolUse` stands for the
+event name you wrote:
+
+| Message starts with | What is wrong |
+| --- | --- |
+| `hooks: expected an object at the root in <path>` | The file is an array, a string or `null` |
+| `hooks: expected an object at "hooks" in <path>` | `hooks` is not an object. The message adds a hint that hooks are keyed by event, with the shape |
+| `hooks: expected an array at hooks.PreToolUse in <path>` | The event holds an object or a command instead of a list of groups |
+| `hooks: expected an object at hooks.PreToolUse[] in <path>` | A group is not an object |
+| `hooks: expected an array at hooks.PreToolUse[].hooks in <path>` | A group has no `hooks` list, for example a command placed directly in the event's list |
+| `hooks: expected an object at hooks.PreToolUse[].hooks[] in <path>` | A command is not an object, such as a bare string |
+
+An event the SDK does not fire is skipped before its value is checked, so it never causes these
+errors.
+
+At run time, `hook_denied` is the code of the error `send()` rejects with when `UserPromptSubmit`
+denies.
+
+## Next
+
+- [Approve hook commands](/loopzero/hooks/approve-hook-commands): decide which commands may run.
+- [Block a tool call](/loopzero/hooks/block-a-tool-call): the same refusal from code.
+- [Advanced](/loopzero/hooks/advanced): the order of refusals and every error code.

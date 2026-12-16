@@ -1,0 +1,179 @@
+---
+title: Retries and failures
+description: How maxRetries works, what a retry sends to the model, the three errorStrategy values, and every error code and message structured output can throw. Runs locally against a scripted model.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Retries and failures
+
+A structuring attempt fails in one of two ways: the model answers in text instead of calling
+`output`, or it calls `output` with arguments the schema rejects. The SDK then tries again, up to
+`maxRetries` more times. When every attempt failed, `errorStrategy` decides whether you get an error
+or a value that did not pass validation.
+
+The example runs `Agent.generateObject` against a scripted model five times: a retry that succeeds,
+the three `errorStrategy` values on two invalid calls, and a model that never calls the tool.
+
+<RunInSandbox example="structured-output-retries" title="Retries and failures" description="maxRetries, errorStrategy and GenerateObjectError against a scripted model" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/structured-output-retries.ts</include>
+
+## Output
+
+The model is scripted, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/structured-output-retries.txt</include>
+
+## `maxRetries`
+
+`maxRetries` is the number of attempts after the first. The default, `1`, means two attempts at
+most. Each attempt of `Agent.generateObject` and of the structuring step of `agent.generate` is
+usually one model request. When the model replies with no text and no tool call, the run asks it to
+continue, up to two more times in the same attempt. The temporary agent has no shell tool. It has
+`output`, plus `memory_search` and `memory_get` when you pass `memory: { enabled: true }` to
+`Agent.generateObject` or `Agent.streamObject`. The `local` options are passed through unchanged, so
+when `local.settingSources` loads project or user settings, the tools of the MCP servers configured
+there are offered to the structuring model too. A model response that calls other tools instead of
+`output` adds one turn to the attempt, however many calls it holds: two `memory_search` calls in one
+response, then an `output` call, make two turns. A turn can send more than one request, even with
+`maxRetries: 0`. The SDK repeats a request that fails with a retryable error, such as an HTTP 503,
+before the first event, up to three requests in total with a backoff between them. With two or
+more keys for a provider in `providers.apiKeys`, each of those requests can become several, so a
+turn can pass three requests. After an HTTP 429 the SDK waits a backoff and picks a key again. With
+the default `fill_first` strategy that is the same key, and a second 429 moves to the next key. With
+`round_robin`, `least_used` or `random` in `providers.credentialPoolStrategy`, the request after the
+backoff can go to another key. An authentication error moves to the next key at once. An HTTP 402
+from Anthropic or an OpenAI-compatible provider ends the call at once, with no other key tried. With
+`providers.fallback`, a provider that fails before its first event with a network, rate-limit or
+authentication error hands the same turn to the next provider. Other errors, such as an HTTP 400,
+end the call with no fallback. An attempt stops after nine turns (the default `maxIterations` of 8 plus one last turn).
+If the model has not called `output` by then and no response of the attempt held text, the call
+throws `no_tool_call` at once, with a message that ends in `[iteration_limit_reached]` and no
+further attempts. If a response held text next to its tool calls, the attempt ends as a text answer:
+another attempt follows when retries remain. Five identical tool calls in a row, or six calls to the
+same tool with different arguments and the same result, also end the attempt, as a text answer.
+Script enough responses when you test with `maxRetries: 0`. Other requests come on top: the reasoning call of `structuringModel` runs once before
+the attempts, and each `Agent.streamObject` attempt that calls `output` makes one more request for
+the model's reply to the tool result.
+
+| Value | Attempts |
+| --- | --- |
+| `0` | 1 |
+| `1` (default) | 2 |
+| `n` | `n + 1` |
+
+Both kinds of failure use the budget: a text answer and an invalid call each cost one attempt. The
+first valid call ends the loop.
+
+The type is `number` and nothing checks the value at run time. Pass a whole number of 0 or more.
+Other values behave like this today:
+
+- A negative value makes no structuring attempt. The call throws `parse_failed` with no `cause`, or,
+  with `errorStrategy` `"return-raw"` or `"return-partial"`, resolves with `object` set to
+  `undefined`. Work before the attempts still runs and is paid for: the agent's run in
+  `agent.generate`, the reasoning run with `structuringModel`.
+- A fractional value, such as `0.5`, runs `Math.floor(n) + 1` attempts, but the last attempt is
+  never treated as last. A model that answers in text on the last attempt then gives `parse_failed`
+  instead of `no_tool_call`, or, with `"return-raw"` or `"return-partial"`, a resolved result with
+  `object` and `raw` both `undefined`. The `cause` is the `ZodError` of the latest earlier attempt
+  that failed validation, or none when no attempt called `output`.
+
+### What a retry sends
+
+A retry sends the same message again, on the same temporary agent. The model sees its earlier
+attempt in the history, with the tool result `"captured"`. It is not told which field failed or why.
+The first block of the output above shows the messages of the retry.
+
+A retry therefore helps when the model slipped once. It does not help when the schema is unclear to
+the model. If the same field fails again and again, fix the schema: add a `.describe()`, use a
+`z.enum`, or make the field `.nullable()` ([Write the schema](/loopzero/structured-output/write-the-schema)).
+
+## `errorStrategy`
+
+`errorStrategy` applies when the last attempt called `output` and validation failed. It works on the
+arguments of that last attempt. Earlier attempts do not count: when the last attempt answered in text,
+the result is the error `no_tool_call`, even if an earlier attempt called the tool with arguments
+that almost passed.
+
+| Value | Result |
+| --- | --- |
+| `"throw"` (default) | Throws `GenerateObjectError` with code `parse_failed` |
+| `"return-partial"` | Resolves. For a `z.object` schema, `object` keeps only the top-level fields that pass their own schema; the others are left out. A nested object is kept or dropped as a whole. For any other schema, `object` is the raw value |
+| `"return-raw"` | Resolves with `object` set to the model's arguments, unchecked |
+
+In both non-throwing cases `raw` holds the model's arguments, and the TypeScript type of `object`
+is still the full schema type. Required fields can be missing and values can have the wrong type, so
+check `object` before you use it, for example with `schema.safeParse(object)` or a check of the
+fields you need.
+
+`Agent.streamObject` has no `errorStrategy`. It always throws.
+
+## Errors
+
+A structured-output failure is a `GenerateObjectError` from `agent.generate` and
+`Agent.generateObject`, or a `StreamObjectError` from `Agent.streamObject`. Both carry the same codes
+and messages. The code describes the last attempt only, so it does not tell you what earlier
+attempts did:
+
+| `code` | Thrown by | When | `message` | `cause` |
+| --- | --- | --- | --- | --- |
+| `parse_failed` | all three | The last attempt called `output` and its arguments failed validation. Also the result of a negative or fractional `maxRetries` ([above](#maxretries)) | `Schema parse failed after all retries.` | The latest `ZodError` of the call. That is the last attempt's, except with a fractional `maxRetries`, where it can come from an earlier attempt. None when no attempt called `output` |
+| `no_tool_call` | all three | The last attempt answered without calling `output` | ``The model returned text instead of calling the `output` tool.`` | none |
+| `no_tool_call` | all three | A structuring run failed before the model called `output`, for example the provider returned an error. Thrown at once, without further attempts | `Agent run failed before the model could reply: <message> [<code>]` | The run's error |
+| `upstream_run_failed` | `agent.generate` | The agent's run ended with status `error`. An aborted `signal` ends here too. On an agent created with `throwOnError: true`, thrown only when the failed run carries no typed error; otherwise that error is thrown instead | `Agent run failed before an answer could be structured: <message> [<code>]`. Without an error on the run, such as a cloud run that reports only an error status: `Agent run failed before an answer could be structured: unknown error [?]` | The run's error, or none when the run carries no error |
+| `run_cancelled` | `agent.generate` | The agent's run ended with status `cancelled` | `Agent run was cancelled before an answer could be structured.` | none |
+| `no_text_answer` | `agent.generate` | The agent's run finished with no text, so there is nothing to structure | `"The tool loop finished with no text answer (tool-only completion) \u2014 there is nothing to structure."`, the JavaScript string in the SDK, where `\u2014` stands for one punctuation character | none |
+
+`isRetryable` is always `false`, even when the `cause` is a provider error that a later call might
+not hit. Decide from `code` and `cause` whether to try again, and change something first when the
+model kept getting the shape wrong, such as the model or the schema.
+
+Two failures reach you as other errors:
+
+- On an agent created with `throwOnError: true`, a failed run in `agent.generate` that carries a
+  typed error throws it, for example `ConfigurationError` with code `lmstudio_invalid_request` for an
+  HTTP 400. A failed run without one still throws `upstream_run_failed`, so handle both.
+- An async refinement or transform in the schema throws Zod's own error,
+  `Encountered Promise during synchronous parse. Use .parseAsync() instead.`, with no retry
+  ([details](/loopzero/structured-output/write-the-schema#keep-refinements-and-transforms-synchronous)).
+
+A schema whose top level is not an object fails when the structuring agent is created, with `ConfigurationError` code
+`tool_invalid_schema_type` ([details](/loopzero/structured-output/write-the-schema#the-top-level-must-be-an-object)).
+
+### Catch them
+
+```ts
+import { Agent, GenerateObjectError } from "loopzero-sdk";
+import { z } from "zod";
+
+const Ticket = z.object({ title: z.string(), priority: z.enum(["low", "high"]) });
+
+try {
+  const { object } = await Agent.generateObject({
+    model: "openai/gpt-4o-mini",
+    local: { cwd: process.cwd() },
+    schema: Ticket,
+    prompt: "SSO users get a blank page after login.",
+  });
+  console.log(object.priority);
+} catch (error) {
+  if (!(error instanceof GenerateObjectError)) throw error;
+  if (error.code === "parse_failed" && error.cause instanceof z.ZodError) {
+    for (const issue of error.cause.issues) console.error(issue.path.join("."), issue.message);
+  } else {
+    console.error(error.code, error.message);
+  }
+}
+```
+
+To handle both classes in one place, catch their common base, `StructuredOutputError` from
+`loopzero-sdk/errors`. See [Advanced](/loopzero/structured-output/advanced#error-classes).
+
+## Next
+
+- [Write the schema](/loopzero/structured-output/write-the-schema): fewer failures start with a
+  schema the model understands.
+- [Stream an object](/loopzero/structured-output/stream-an-object): the same failures, raised from an
+  async iterator.
+- [Advanced](/loopzero/structured-output/advanced): the error classes and the full errors table.

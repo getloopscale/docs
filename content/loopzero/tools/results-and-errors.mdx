@@ -1,0 +1,256 @@
+---
+title: Results and errors
+description: The exact tool result the model gets for every outcome, ToolError, the tool lifecycle hooks, per-tool timeouts, cancellation, and the context a handler receives.
+---
+
+# Results and errors
+
+When a call goes wrong inside the tool, through bad arguments, a thrown error, a timeout or a
+blocked call, the model gets a tool result that says so. It can then fix its arguments, try another
+tool or explain the problem to the user. Two things end the run instead:
+
+- **Three error rounds in a row.** After each step the SDK checks whether any result of that step
+  is marked as error. On the third such step in a row the run ends with status `error`, no
+  `result` and no `error` object, and the model never reads the third set of errors. A step whose
+  results are all fine resets the count. This limit is not configurable.
+- **A gate that throws.** A `pre_tool_call` plugin hook that throws ends the run with status
+  `error` and error code `agent_loop_failed`, whose message is the thrown message. Only a throwing
+  handler becomes an error result.
+
+## What the model receives
+
+| Outcome | Tool result text | Marked as error | Hook |
+| --- | --- | --- | --- |
+| The handler returns | The returned value (see [return values](/loopzero/tools/define-a-tool#what-the-handler-returns)) | No | `onToolEnd` |
+| The input fails the Zod parse | `[stderr]` and a line break, then the Zod issues as JSON | Yes | `onToolError`, `ZodError` |
+| `outputSchema` refuses the return value | The same, for the output | Yes | `onToolError`, `ZodError` |
+| The handler throws `ToolError` | The `ToolError` content, as written | Yes | `onToolError`, `ToolError` |
+| The handler throws any other error | `[stderr]`, a line break, then `error.message` | Yes | `onToolError` |
+| No tool has that name | `[stderr]` `Unknown tool cancel_order` | Yes | `onToolError` |
+| The call took longer than `perToolTimeoutMs` | `[stderr]` `tool execution timed out` | Yes | `onToolError` |
+| The run was cancelled during the call | Nothing: the run ends with status `cancelled` before the next model call | | `onToolError`, message `tool execution aborted` |
+| The name is not in `activeTools` | `Tool blocked by fork whitelist: Tool "delete_order" not available in this fork context` | No | none |
+| The built-in floor refused it | `refused by the protected-path floor: ...` or `refused by the critical-path floor: ...` | No | none |
+| A `pre_tool_call` plugin blocked it | `Plugin blocked this tool call: <message>` | No | none |
+| A file hook (`preToolUse`) blocked it | `Hook denied this tool call: <reason>` | No | none |
+| A `pre_tool_call` plugin threw | Nothing: the run ends with status `error`, code `agent_loop_failed` | | none |
+
+"Marked as error" sets `isError` on the tool result. The Anthropic wire passes it to the model as
+`is_error`; the OpenAI-compatible wire has no such field, so the `[stderr]` prefix is the only sign.
+A blocked call is not run, so no tool hook fires for it.
+
+### The built-in floor
+
+The floor runs on every call, before permission rules and plugins, with no configuration and no
+way to turn it off. It looks only at the tool name and two kinds of argument:
+
+- **A write to a protected path.** The tool name starts with `write`, `edit`, `create`,
+  `apply_patch`, `multi_edit` or `notebook_edit`, with or without the underscore and in any case
+  (so `Writer`, `applyPatch` and `notebookEdit` match too), and its `file_path`, `path` or
+  `notebook_path` argument has a segment `.git`, `.claude`, `.loopzero`, `.ssh` or `.gnupg`, or
+  names `.envrc`, `.npmrc`, `.mcp.json`, `.pre-commit-config.yaml` or `.netrc`. Your own tool
+  called `write_note` is covered too. A call to `write_note` with `path: ".loopzero/config.json"`
+  gets:
+
+  ```text
+  refused by the protected-path floor: writing ".loopzero/config.json" would change the .loopzero directory, which no allow rule can pre-approve. This tier is above every permission rule; nothing in your settings is misconfigured.
+  ```
+
+- **A destructive command.** Any tool whose `command` or `cmd` argument has `rm`, `rmdir`,
+  `shred`, `mkfs` (also `mkfs.ext4` and other dotted forms) or `dd` at the start of the line or
+  right after `;`, `&` or `|`, and either uses `$VAR`, `$(...)` or backticks anywhere, or has a
+  token that names the filesystem root, the home folder, the working folder or one of its parents.
+  Only absolute tokens and `~` are checked. Before comparing, the floor drops quotes and a trailing
+  `/*`, and resolves `..` in absolute paths, so `"/work/app"`, `/work/app/*` and
+  `/work/app/abc/..` all count as the working folder.
+
+  This is a narrow pattern match. With `cwd: "/work/app"`, a probe of the
+  published package refused `rm -rf /`, `rm -rf /work/app`, `rm -rf /work/app/*`,
+  `rm -rf /work/app/abc/..` and `echo hi && rm -rf /work`, and let
+  through `rm -rf .`, `rm -rf ..` (relative targets are not resolved), `sudo rm -rf /` (the verb
+  is not at a segment start) and `find / -delete`. It also refused `rm -rf ~/build` as "the home
+  directory", because any `~/...` token is read as the home folder itself. Keep your own deny
+  rules or a sandbox for real protection.
+
+The floor's refusal is not marked as error. `permissionFloorReason(toolName, args, { cwd })` from
+`loopzero-sdk` returns the same text, or `undefined`, if you want to test a call in advance.
+
+The `activeTools` message speaks of a fork because `activeTools` reuses the tool filter of
+`agent.fork()`. You will see it on a plain agent too.
+
+## See it run
+
+The model in this example calls seven tools in one step, and each call ends a different way. It
+runs offline.
+
+<include cwd lang="ts" meta='title="tools-failures.ts"'>examples/tools-failures.ts</include>
+
+<include cwd lang="text">components/example-outputs/tools-failures.txt</include>
+
+- `orderId: "12"` was a string; the SDK [repaired it](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs)
+  to `12` before the parse, so the call succeeded.
+- `cancel_order` does not exist, but `activeTools` is checked first, so the model gets the
+  `activeTools` message. Without `activeTools` it gets `Unknown tool cancel_order`.
+- The `report` handler kept running after its timeout; see [timeouts](#bound-each-call-with-a-timeout).
+
+## Report a failure with `ToolError`
+
+Any error your handler throws reaches the model, prefixed with `[stderr]`. Throw `ToolError` from
+`loopzero-sdk` when you want to choose the exact words, without the prefix, or send an image with
+the failure, such as a screenshot of the broken page.
+
+```ts
+import { Tool, ToolError } from "loopzero-sdk";
+import { z } from "zod";
+
+const fetchPage = Tool.create({
+  name: "fetch_page",
+  description: "Fetch a web page as text.",
+  inputSchema: z.object({ url: z.string() }),
+  async handler({ url }, ctx) {
+    const res = await fetch(url, { signal: ctx?.signal });
+    if (!res.ok) {
+      throw new ToolError(`The page answered ${res.status}. Check the URL or try another page.`, {
+        code: "fetch_failed",
+      });
+    }
+    return await res.text();
+  },
+});
+```
+
+| `new ToolError(content, options?)` | Type | What it does |
+| --- | --- | --- |
+| `content` | `string \| ToolResultContentBlock[]` | What the model receives. Blocks are `{ type: "text", text }` and `{ type: "image", source: { type: "base64", media_type, data } }` |
+| `options.code` | `string` | Kept on the error as `code`, for your hooks and logs. The model does not see it |
+| `options.cause` | `unknown` | The underlying error |
+| `options.metadata` | `ErrorMetadata` | Extra fields for your logs |
+
+`ToolError` extends `LoopZeroAgentError`, with `isRetryable: false`. Its `message` is the text of
+the content, with each image written as `[image/png image]`. An image in a `ToolError` follows the
+same rule as an image result: it reaches Anthropic models only, and ends the run with a
+`ConfigurationError` on the text-only wires.
+
+## Watch calls with the lifecycle hooks
+
+Three callbacks on `Agent.create` observe every call that runs. They cannot change the call or its
+result: each receives its own copy of the arguments and the result. A callback that throws is
+logged and ignored.
+
+| Hook | Fires | Fields |
+| --- | --- | --- |
+| `onToolStart` | Before the handler | `toolName`, `args`, `conversationId`, `callId` |
+| `onToolEnd` | After a successful call | the same, plus `result` and `durationMs` |
+| `onToolError` | After a failed call: parse error, throw, unknown tool, timeout, cancel | the same as `onToolStart`, plus `error` (always an `Error`), `durationMs`, `attempt` (always `1`) |
+
+`callId` is the same in the start event and the end or error event of one call. `result` in
+`onToolEnd` is the handler's own output: before trimming, and the full output when the tool has
+`toModelOutput`. To block or rewrite calls, use a `pre_tool_call` or `transform_tool_result`
+plugin hook instead; see [Hooks](/loopzero/hooks).
+
+## Bound each call with a timeout
+
+`perToolTimeoutMs` on `send()` gives every call of that run a deadline. A call that misses it
+answers the model with `tool execution timed out`, and the run moves on.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+const run = await agent.send("Build the monthly report.", { perToolTimeoutMs: 10_000 });
+```
+
+The timeout does not stop your handler. `ctx.signal` is not aborted when the deadline passes, so
+the handler keeps running in the background and its side effects still happen, after the model was
+told the call timed out. If a tool must stop at a deadline, give it its own timer. `ctx` and
+`ctx.signal` are optional in the types, so narrow them first:
+
+```ts
+import { Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const report = Tool.create({
+  name: "build_report",
+  description: "Build the monthly report.",
+  inputSchema: z.object({ month: z.string() }),
+  async handler({ month }, ctx) {
+    const deadline = AbortSignal.timeout(10_000);
+    const signal = ctx?.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
+    const res = await fetch(`https://reports.example.com/${month}`, { signal });
+    return await res.text();
+  },
+});
+```
+
+To apply a timeout to every send of an agent, set it once in `sendDefaults`:
+`Agent.create({ ..., sendDefaults: { perToolTimeoutMs: 10_000 } })`.
+
+## Cancellation
+
+`run.cancel()` ends the run with status `cancelled` and aborts `ctx.signal` at once. The model is
+not called again, and `onToolError` fires with `tool execution aborted`. Pass the signal to
+whatever your handler waits on, `fetch`, a child process, a database driver, so the work stops
+too. A handler that ignores the signal runs to its end, and its result is discarded.
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const download = Tool.create({
+  name: "download",
+  description: "Download a file and return its size in bytes.",
+  inputSchema: z.object({ url: z.string() }),
+  async handler({ url }, ctx) {
+    const res = await fetch(url, { signal: ctx?.signal });
+    return String((await res.arrayBuffer()).byteLength);
+  },
+});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, tools: [download] });
+const run = await agent.send("How big is https://example.com/big.iso?");
+setTimeout(() => void run.cancel(), 5_000);
+console.log((await run.wait()).status); // "cancelled" when the download took longer
+```
+
+## The tool context
+
+The handler's second argument, `ctx`, is optional, and so is every field in it. The agent loop
+fills `signal` and `threadId` on every call, but a handler can also be called directly (by your
+tests, by [code mode](/loopzero/tools/code-mode), by a wrapper), where they may be missing. Check
+them before use.
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `signal` | `AbortSignal \| undefined` | Aborted when the run is cancelled. Not aborted by `perToolTimeoutMs` |
+| `context` | `unknown` | The `context` you passed to `send()`, for every tool of the run. `undefined` when none was passed |
+| `threadId` | `string \| undefined` | The run's session identity: the ID given to `Agent.getOrCreate(id, options)`, or the agent's ID |
+| `messages` | `readonly { role, content }[] \| undefined` | The text of the current conversation, without tool calls and results. Typed only on a hand-written `CustomTool`; a tool with `toModelOutput` does not receive it |
+
+`context` lets one tool factory serve many users or projects. Pass the per-request values once:
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const listFiles = Tool.create({
+  name: "list_files",
+  description: "List the files of the current project.",
+  inputSchema: z.object({}),
+  handler: (_input, ctx) => {
+    const { projectRoot } = ctx?.context as { projectRoot: string };
+    return `files under ${projectRoot}`;
+  },
+});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, tools: [listFiles] });
+await agent.send("What is in this project?", { context: { projectRoot: "/srv/projects/42" } });
+```
+
+`context` is not checked or typed by the SDK; cast it in the handler. Use `threadId` to keep state
+per conversation when one tool object is shared by many sessions.
+
+## Next
+
+- [Control tool calls](/loopzero/tools/control-tool-calls): limits, subsets and result guards.
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): permission rules and approvals.
+- [Advanced](/loopzero/tools/advanced#errors): every error code in one table.

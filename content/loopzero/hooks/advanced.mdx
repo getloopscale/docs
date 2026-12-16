@@ -1,82 +1,179 @@
 ---
 title: Advanced
-description: The plugin hook names and their contexts, vetoing a tool call, transforming results, session hooks, and file-based shell hooks.
+description: Typed hook handlers and reusable plugin factories, the order in which the permission floor, plugins and file hooks refuse a call, seeing hook failures, and every hook error code.
 ---
 
 # Advanced hooks
 
-## Plugin hooks — `ctx.on(name, handler)`
+## Typed handlers
 
-A `Plugin` registers hooks in its `register(ctx)`:
+`ctx.on` checks an inline handler against the hook's name. To write a handler outside `register`,
+type it with `TypedHookHandler`:
 
 ```ts
-import { Agent, Plugin } from "loopzero-sdk";
+import { Plugin, type TypedHookHandler } from "loopzero-sdk";
 
-const audit = Plugin.create({
+const logCall: TypedHookHandler<"post_tool_call"> = (call) => {
+  console.log(call.name, call.result.exitCode);
+};
+
+const redact: TypedHookHandler<"transform_llm_output"> = (text) =>
+  typeof text === "string" ? text.replaceAll("db.internal.example.com", "[internal host]") : undefined;
+
+const plugin = Plugin.create({
   kind: "general",
   name: "audit",
   version: "1.0.0",
   register(ctx) {
-    ctx.on("pre_tool_call", (c) => { /* c: PreToolCallContext */ });
-    ctx.on("on_session_start", (c) => { /* c: SessionLifecycleContext */ });
+    ctx.on("post_tool_call", logCall);
+    ctx.on("transform_llm_output", redact);
   },
 });
-
-await Agent.create({ apiKey, model, plugins: [audit] });
 ```
 
-### The hook names
+| Type | What it is |
+| --- | --- |
+| `HookName` | The union of the ten hook names |
+| `HookContextMap[H]` | The context hook `H` receives. For the two transform hooks it is the second argument |
+| `HookResultMap[H]` | What hook `H` may return: `void` for the hooks whose return is ignored, `unknown` for the transforms, `PreToolCallDecision \| undefined \| void` for `pre_tool_call`, `PreUserSendResult \| undefined \| void` for `pre_user_send`. Every non-transform handler may simply return nothing |
+| `TypedHookHandler<H>` | `(value, ctx) => …` for the transform hooks, `(ctx) => …` for the others, sync or async |
+| `HookHandler` | `(ctx: unknown) => unknown`, the untyped form, still accepted |
+| `PreToolCallDecision` | `PreToolCallBlock \| PreToolCallDefer`: `{ block: true, message }` or `{ defer: true, reason? }` |
+| `GeneralPlugin` | The `kind: "general"` member of the `Plugin` union |
+| `PluginContext` | The `ctx` given to `register` |
 
-| Hook | When | Can change the run? |
-| --- | --- | --- |
-| `pre_tool_call` | before a tool runs | **veto** (return `{ block: true, message }`) |
-| `post_tool_call` | after a tool returns | observe |
-| `pre_llm_call` / `post_llm_call` | around each model call | observe |
-| `transform_tool_result` | after a tool result | **rewrite** the result |
-| `transform_llm_output` | after the model's output | **rewrite** the output |
-| `on_session_start` / `on_session_end` | start and end of each run | observe |
-| `pre_user_send` / `post_assistant_reply` | around a turn (memory-adapter hooks) | `pre_user_send` injects `<memory-context>` |
+`redact` changes `result.result` and the history. It does not change text already streamed through
+`onDelta`, which carries the model's original words; see
+[`transform_llm_output`](/loopzero/hooks/plugin-hooks#transform_llm_output).
 
-### Veto a tool call — `pre_tool_call`
+The context types are exported by name too: `PreToolCallContext`, `PostToolCallContext`,
+`ToolResultTransformContext`, `ToolCallSummary`, `TransformContext`, `SessionLifecycleContext`,
+`PreUserSendContext`, `PreUserSendResult`, `PostAssistantReplyContext`, `ConversationRef`.
+
+## A plugin you can configure
+
+Return the plugin from a function to ship a hook that takes options, as the SDK's own plugins do:
 
 ```ts
-ctx.on("pre_tool_call", (c) => {
-  // c: { name, args, agentId, runId }
-  if (c.name === "delete_file") return { block: true, message: "deletes are not allowed" };
-});
+import { Plugin, type GeneralPlugin } from "loopzero-sdk";
+
+export function denyTools(names: readonly string[], reason = "This tool is disabled here."): GeneralPlugin {
+  const denied = new Set(names);
+  return Plugin.create({
+    kind: "general",
+    name: "deny-tools",
+    version: "1.0.0",
+    register(ctx) {
+      ctx.on("pre_tool_call", (call) => (denied.has(call.name) ? { block: true, message: reason } : undefined));
+    },
+  });
+}
+
+// plugins: [denyTools(["shell", "delete_file"])]
 ```
 
-Returning a `PreToolCallDecision` (`{ block: true, message }`) stops the tool: the model sees
-`Plugin blocked this tool call: <message>` as the tool result and continues. Return nothing to allow it.
+Each agent calls `register` once with its own context, so one plugin object can be passed to many
+agents. State kept in the closure, like `denied` here, is shared by all of them.
 
-## Plugin capabilities beyond hooks
+## The order of refusals
 
-The same `ctx` also exposes:
+Before a tool runs, the SDK asks these in order. The first that refuses decides, the tool does not
+run, and none of the tool callbacks fire.
 
-- **`ctx.registerTool(tool)`** — add a tool from the plugin (this is how `Handoff.asPlugin` injects
-  `transfer_to_*` tools).
-- **`ctx.registerCommand(name, handler)`** — register a slash-command-style handler.
-- **`ctx.injectMessage(content, role?)`**: meant to inject a user/system message into the next turn, but today
-  the message is stored and never reaches the model.
+| Order | Check | The model reads | `permission_denied` `source` |
+| --- | --- | --- | --- |
+| 1 | A fork's `allowedTools`, or `SendOptions.activeTools` | `Tool blocked by fork whitelist: <reason>` | `fork_whitelist` |
+| 2 | The permission floor: protected and critical paths, in every permission mode | The floor's reason | `floor` |
+| 3 | Plugin `pre_tool_call` handlers, including a [permissions](/loopzero/permissions) plugin | `Plugin blocked this tool call: <message>` | `plugin` |
+| 4 | File `PreToolUse` commands | `Hook denied this tool call: <reason>` | `file_hook` |
 
-## File-based hooks — `.loopzero/hooks.json`
+None of these results is marked as an error. A plugin that defers a call ends the run at step 3;
+file hooks are not asked.
 
-With `local: { settingSources: ["project"] }`, a `.loopzero/hooks.json` runs a **shell command** on
-lifecycle events. The config is the **same shape as Claude Code's** `settings.json` hooks — nested
-`{ hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command, timeout }] }] } }`, with the
-events `PreToolUse` / `PostToolUse` / `UserPromptSubmit` / `Stop` mapped to the SDK's firing points.
-Local runtime only; useful for org-wide policy (run a linter on every write, block a command pattern)
-without shipping plugin code. (The old `.loopzero/hooks/*.md` markdown form is no longer supported. A stray dir is ignored silently unless you install a diagnostics sink with `setDiagnosticsSink`, which then receives a warning to migrate.)
+`permission_denied` events reach `SendOptions.onRunEvent` with `toolName`, `toolCallId` and
+`message`. For plugins `message` is your text without the prefix; for file hooks it is the reason
+(`blocked by hook` when there is none). See [run events](/loopzero/observability/subscribe-to-run-events).
 
-**See the step-by-step: [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook)** — the JSON
-format, the JSON-on-stdin payload, and blocking a tool via a non-zero exit.
+## See hook failures
 
-## Which surface
+The SDK does not write to stdout or stderr by default, because in a terminal UI those are the
+screen. Failures of your own hooks go to a diagnostics sink, and without one they are dropped:
 
-- **Just observing tool calls?** → the agent-level `onTool*` callbacks (simplest).
-- **Vetoing / rewriting / session logic in code?** → a plugin with `ctx.on`.
-- **Org policy as shell commands, no code?** → `.loopzero/hooks.json`.
+- a plugin hook that throws (all but `pre_tool_call`);
+- an `onToolStart`, `onToolEnd` or `onToolError` callback that throws;
+- `ctx.on` given something that is not a function;
+- a leftover `.loopzero/hooks/*.md` folder, which is no longer read.
 
-## Reference
+```ts
+import { setDiagnosticsSink } from "loopzero-sdk";
 
-- [`Plugin`](/loopzero/reference/Plugin) · [`PluginContext`](/loopzero/reference/PluginContext) · [`HookName`](/loopzero/reference/HookName) · [`PreToolCallContext`](/loopzero/reference/PreToolCallContext) · [`PreToolCallDecision`](/loopzero/reference/PreToolCallDecision)
+setDiagnosticsSink((message) => logger.warn(message.trimEnd()));
+```
+
+The sink is process-wide and receives every SDK diagnostic, not only hook ones. Pass `undefined` to
+remove it.
+
+Two hook messages are written to stderr even without a sink, because a guard the operator wrote
+would otherwise disappear unnoticed: an event name the SDK does not fire, and
+`disableAllHooks` in the operator's managed settings.
+
+<Callout type="warn" title="The type descriptions say stderr">
+  The descriptions of `HookName`, `PostAssistantReplyContext` and `onToolStart` in loopzero-sdk
+  0.9.1 say a throwing handler is logged to stderr. It is not: without a sink nothing is printed.
+</Callout>
+
+## Hooks and other agents
+
+- **Code plugins are per agent.** Pass them to each agent that needs them. A cloud agent ignores
+  them: its payload carries only plugin names from `plugins: { enabled: [...] }`. This was read from
+  the code, not tested against the platform.
+- **File hooks are per working directory.** Every local agent with project settings on reads the
+  files of its own `cwd`.
+- **Handoffs and the cache are general plugins.** `Handoff.asPlugin` registers `transfer_to_*`
+  tools with `ctx.registerTool`; the [cache](/loopzero/cache) uses `pre_user_send` and
+  `post_assistant_reply`. Their handlers run alongside yours, in the order of the `plugins` array.
+- **Memory adapters register no hooks.** A `kind: "memory"` plugin, such as the Mem0, Honcho or
+  Supermemory packages, gives the agent a memory backend reached through
+  [`agent.memory`](/loopzero/memory/advanced). It registers no hook handlers, so it takes no part in
+  the hook order. To recall on every turn, call it from your own `pre_user_send` hook.
+
+## Errors
+
+| Code | Thrown by | Cause |
+| --- | --- | --- |
+| `hook_denied` | `agent.send()` | A file `UserPromptSubmit` command denied. Message `preRun hook denied execution: <reason>` |
+| `agent_loop_failed` | On `result.error` | A `pre_tool_call` handler threw, or a file `PreToolUse` or `Stop` command printed JSON `null`; the run ended with status `error`. A `UserPromptSubmit` command that prints `null` makes `send()` reject with a `TypeError` instead, and from `PostToolUse` it is ignored |
+| `hooks_json_invalid` | `Agent.create` | A hook file is not JSON, or its structure is wrong |
+| `hooks_unsupported_type` | `Agent.create` | A command's `type` is not `"command"` |
+| `hooks_invalid_command` | `Agent.create` | A command's `command` is missing or empty |
+| `hooks_unsupported_field` | `Agent.create` | A command has a field other than `type`, `command`, `timeout` |
+| `hooks_read_error` | `Agent.create` | A hook file exists but cannot be read |
+| `hook_fingerprint_invalid` | `fingerprintHookGate` | A listed fingerprint is not 64 hex characters |
+| `programmatic_hooks_rejected` | `Agent.create` | A top-level `hooks` option; the gate belongs in `local.hooks` |
+
+All are `ConfigurationError` from `loopzero-sdk/errors`, except `agent_loop_failed`, which is the
+`code` of `result.error`. With `throwOnError: true`, `wait()` rejects with `result.error.cause`:
+an `UnknownAgentError` with code `agent_loop_failed` when the hook threw a plain `Error`, or the
+thrown error unchanged when it is already an SDK error, such as a `ConfigurationError` with your
+own code. Catch `LoopZeroAgentError` there, not one code. Errors thrown by `onBeforeCreate` and `onBeforeSend` reach the caller
+unchanged.
+
+```ts
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+try {
+  await agent.send(userText);
+} catch (error) {
+  if (error instanceof ConfigurationError && error.code === "hook_denied") {
+    reply("This message was refused by the project's policy.");
+  } else {
+    throw error;
+  }
+}
+```
+
+## Next
+
+- [Plugin hooks](/loopzero/hooks/plugin-hooks): what each hook receives and returns.
+- [Approve hook commands](/loopzero/hooks/approve-hook-commands): control which shell commands run.
+- [Permissions](/loopzero/permissions): rule-based tool gating built on `pre_tool_call`.

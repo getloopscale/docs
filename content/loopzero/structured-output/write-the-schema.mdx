@@ -1,0 +1,118 @@
+---
+title: Write the schema
+description: How a Zod schema becomes the JSON Schema of the output tool, what the model sees for each Zod feature, what JSON Schema cannot express, and how to write fields the model fills well.
+---
+
+# Write the schema
+
+The schema does two jobs. The SDK converts it to JSON Schema and sends it as the input schema of the
+`output` tool, so it is what the model reads. Then Zod validates the model's arguments with it, so it
+is also the contract your code relies on. A field the model cannot understand from the JSON Schema
+alone is a field it will get wrong.
+
+## The top level must be an object
+
+The `output` tool takes the converted schema as its input schema, and the SDK checks that this JSON
+Schema has `"type": "object"`. It checks the converted schema, not the Zod class: `z.object`,
+`z.looseObject`, `z.strictObject` and `z.record(z.string(), ...)` all pass. A list, a string or a
+union at the top level fails when the temporary structuring agent is created, with
+`ConfigurationError` code `tool_invalid_schema_type` and the message
+``Custom tool "output" inputSchema must declare `type: "object"` ``.
+
+When that happens, some model calls may already be spent:
+
+| Call | Model calls before the check |
+| --- | --- |
+| `Agent.generateObject`, `Agent.streamObject` | None |
+| `Agent.generateObject` with `structuringModel` | The reasoning run, which has already read the prompt |
+| `agent.generate` | The agent's whole run |
+
+Wrap a list or a single value in an object:
+
+```ts
+import { z } from "zod";
+
+// z.array(z.string()) at the top level throws tool_invalid_schema_type.
+const Tags = z.object({ tags: z.array(z.string()).describe("Lowercase tags, at most five") });
+```
+
+## What the model sees
+
+A `z.object` becomes an object with `"additionalProperties": false`, and every field that is not
+optional is listed in `required`. A `z.looseObject` gets `"additionalProperties": {}`, which allows
+any extra key, and a `z.record(z.string(), z.number())` gets `"additionalProperties": { "type": "number" }`.
+Field by field:
+
+| Zod | JSON Schema the model gets | What you get back |
+| --- | --- | --- |
+| `z.string().describe("…")` | `{ "type": "string", "description": "…" }` | The string |
+| `z.number()` | `{ "type": "number" }` | The number |
+| `z.number().int()` | `{ "type": "integer" }` with the safe integer range as `minimum` and `maximum` | The number |
+| `z.enum(["low", "high"])` | `{ "type": "string", "enum": ["low", "high"] }` | One of the values |
+| `z.literal("circle")` | `{ "type": "string", "const": "circle" }` | The value |
+| `.optional()` | The field is left out of `required` | The value, or no key |
+| `.nullable()` | `{ "type": ["string", "null"] }` | The value or `null` |
+| `.default(3)` | `{ "default": 3, "type": "number" }`, and the field stays in `required` | The model's value, or `3` when the model left it out |
+| `z.discriminatedUnion("kind", [...])` | `{ "oneOf": [...] }`, one object per option | The matching option |
+| `z.iso.date()` | `{ "type": "string", "format": "date", "pattern": "…" }` | The string, checked as a date |
+| `z.date()`, `z.coerce.date()` | `{}`: no type at all | `z.coerce.date()` turns an ISO string into a `Date`. `z.date()` fails, because JSON has no dates |
+| `z.string().transform(fn)` | `{}`: no type at all | The transformed value |
+
+The rows with `{}` come from a rule of the conversion: a Zod type that JSON Schema cannot represent
+becomes an empty schema, which accepts anything. The model gets no hint for that field. Validation
+still runs on your side, so a wrong value fails as `parse_failed`.
+
+## Give every field a hint
+
+- Put the unit and the format in `.describe()`: "Price in major units, for example 39.5", "ISO 4217
+  code", "Due date, YYYY-MM-DD".
+- Prefer `z.iso.date()` or a described `z.string()` over `z.date()`, so the model sees a type.
+- Validate the plain value and convert in your code, rather than with `.transform()`, when the model
+  needs to know the type of the input.
+- Use `z.enum` for a closed set of labels. The model sees the allowed values, and anything else fails
+  validation by name, for example `Invalid option: expected one of "low"|"high"`.
+- Make a field `.nullable()` or `.optional()` when the source may not contain it. A required field
+  with nothing to fill it invites the model to invent a value.
+
+## Defaults, coercion and transforms run on your side
+
+The value in `object` is what Zod returned, and `raw` is what the model sent. They differ whenever
+the schema changes the value:
+
+```ts
+import { z } from "zod";
+
+const Line = z.object({
+  qty: z.number().default(1),
+  amount: z.string().transform((s) => Number(s.replace(",", "."))),
+});
+
+// The model sends { amount: "12,50" }.
+// raw:    { amount: "12,50" }
+// object: { qty: 1, amount: 12.5 }
+```
+
+## Keep refinements and transforms synchronous
+
+The SDK validates with `schema.safeParse`, which is synchronous. A schema with an async
+`.refine()` or `.transform()` makes Zod throw its own error, with the message
+`Encountered Promise during synchronous parse. Use .parseAsync() instead.` That error is thrown as
+is: it is not a `GenerateObjectError`, `maxRetries` does not retry it, and `errorStrategy` does not
+apply. The model call has already been made.
+
+Run async checks, such as a database lookup, on `object` after the call returns.
+
+## Zod version
+
+`loopzero-sdk` 0.9.1 depends on `zod` `^4.2.0` and types `output` and `schema` as Zod's `ZodType`.
+The behaviour on these pages was checked with `zod` 4.6.7. Import `z` from `"zod"` in your project so
+your schema and the SDK use the same Zod.
+
+## Next
+
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): what happens when the
+  arguments fail validation.
+- [Structure without an agent](/loopzero/structured-output/generate-object): use the schema with
+  `Agent.generateObject`.
+- [Return structured output](/loopzero/structured-output/return-structured-output): use it with
+  `agent.generate`.

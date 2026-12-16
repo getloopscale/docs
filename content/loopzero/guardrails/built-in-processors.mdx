@@ -1,0 +1,144 @@
+---
+title: Built-in processors
+description: UnicodeNormalizer and TokenLimiter, every option with its default, the exact rules they apply, estimateTokens, and their limits.
+---
+
+# Built-in processors
+
+The SDK ships two processors. Both are deterministic: no model, no network, the same output for the
+same input. Each `create` returns a plain `Processor`, so you place it in a list like your own.
+
+| Processor | `id` | Handlers | Use it to |
+| --- | --- | --- | --- |
+| `UnicodeNormalizer.create(options?)` | `"unicode-normalizer"` | `processInput` | Make user text canonical before other checks match on it |
+| `TokenLimiter.create(options)` | `"token-limiter"` | `processInput`, `processOutput` | Cap the length of a message or of a reply |
+
+The `id` is fixed. If you use two limiters on one agent, a tripwire names both the same way; wrap
+one in a processor of your own to give it another id (see [below](#give-a-built-in-processor-its-own-id)).
+
+## `UnicodeNormalizer`
+
+```ts
+import { Agent, UnicodeNormalizer } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  inputProcessors: [UnicodeNormalizer.create({ stripControlChars: true, collapseWhitespace: true })],
+});
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `stripControlChars` | `boolean` | `false` | Removes the C0 controls U+0000 to U+001F, DEL (U+007F) and the C1 controls U+0080 to U+009F. Keeps tab, line feed and carriage return |
+| `collapseWhitespace` | `boolean` | `false` | Turns every run of whitespace inside a line into one space, removes spaces next to a line break, turns three or more line breaks into two, and trims the ends |
+
+It always applies Unicode NFC first, so `"café"` (e plus a combining accent) becomes `"café"`
+(one character) and the two spellings compare equal in the processors after it. With no options,
+NFC is all it does.
+
+The steps run in this order: NFC, then control characters, then whitespace. For example, with both
+options on, `"  Café\u0007   menu\n\n\n\n next "` becomes `"Café menu\n\nnext"`.
+
+What to know:
+
+- **It has no `processOutput`.** In `outputProcessors` it does nothing.
+- **"Whitespace" is JavaScript's `\s`.** That includes the no-break space U+00A0, the byte order mark
+  U+FEFF and the ideographic space U+3000, which all become a plain space. The `.d.ts` comment of
+  `collapseWhitespace` says the opposite; the code collapses them. Zero-width characters such as
+  U+200B are not whitespace and stay.
+- **Line endings change.** With `collapseWhitespace`, a carriage return is whitespace inside the line,
+  so `"\r\n"` becomes `"\n"`.
+- **It does not remove other invisible characters.** Zero-width spaces, joiners and bidirectional
+  marks are neither controls nor whitespace. Strip them in a processor of your own if your checks
+  must not be fooled by them.
+
+## `TokenLimiter`
+
+```ts
+import { Agent, TokenLimiter } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  inputProcessors: [TokenLimiter.create({ limit: 2_000, strategy: "block" })],
+  outputProcessors: [TokenLimiter.create({ limit: 1_000 })],
+});
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `limit` | `number` | Required | The budget in estimated tokens. Must be a positive integer |
+| `strategy` | `"truncate" \| "block"` | `"truncate"` | What to do over the limit: cut the text, or abort with a tripwire |
+
+The list decides what it limits. In `inputProcessors` it limits the user message of the send; in
+`outputProcessors` it limits the final reply.
+
+### How it counts
+
+It counts with `estimateTokens(text)`, which the SDK exports: `Math.ceil(text.length / 4)`, where
+`length` counts UTF-16 code units. It is an estimate. It does not use the tokenizer of your model,
+and it counts an emoji as two units and a character of Chinese as one.
+
+- Text with an estimate at or under `limit` passes unchanged.
+- With `"truncate"`, longer text is cut to its first `limit * 4` code units, or one fewer when the cut
+  would split an emoji or another character outside the Basic Multilingual Plane. With `limit: 2`,
+  `"Hi 😊 there!"` becomes `"Hi 😊 th"`. No marker is added to show that the text was cut.
+- With `"block"`, it calls `abort` with the reason `exceeds token limit <limit> (~<estimate> estimated)`,
+  for example `exceeds token limit 2 (~3 estimated)`.
+
+### What it does not limit
+
+On input it sees only the text of this message. The system prompt, the history, tool results and
+images are outside its view, so it does not keep a request under the model's context window. For
+that, see [Compaction](/loopzero/compaction) or trim the request with
+[`processRequest`](/loopzero/guardrails/shape-the-request).
+
+On output it cuts the reply after the model wrote it, so it saves no tokens. Ask for short answers in
+the system prompt, and keep `TokenLimiter` on output as the hard cap when the reply must fit a fixed
+space, such as an SMS.
+
+### Errors
+
+`TokenLimiter.create` throws `ConfigurationError` with code `invalid_processor_options` and the
+message ``createTokenLimiter: `limit` must be a positive integer.`` when `limit` is `0`, negative, not
+an integer, `NaN` or `Infinity`. It throws when you call it, before any agent exists.
+
+## `estimateTokens`
+
+```ts
+import { estimateTokens } from "loopzero-sdk";
+
+estimateTokens(""); // 0
+estimateTokens("abcd"); // 1
+estimateTokens("abcde"); // 2
+```
+
+Use it in your own processors to apply the same count as `TokenLimiter`, for example to `warn()`
+before you `abort()`.
+
+## Give a built-in processor its own id
+
+A built-in processor is an object like any other, so a processor of your own can call it:
+
+```ts
+import { TokenLimiter, type Processor } from "loopzero-sdk";
+
+const inner = TokenLimiter.create({ limit: 200, strategy: "block" });
+
+const smsLength: Processor = {
+  id: "sms-length",
+  processOutput: (ctx) => inner.processOutput?.(ctx),
+};
+```
+
+The `abort` that `inner` calls is the one in `ctx`, which belongs to `sms-length`, so the tripwire
+names `sms-length`.
+
+## Next
+
+- [Guard an agent](/loopzero/guardrails/guard-an-agent): both processors in a runnable example.
+- [Write a processor](/loopzero/guardrails/write-a-processor): build your own.
+- [Shape the request](/loopzero/guardrails/shape-the-request): limit what each model call sends.
+
+## Reference
+
+- [`UnicodeNormalizer`](/loopzero/reference/UnicodeNormalizer) · [`UnicodeNormalizerOptions`](/loopzero/reference/UnicodeNormalizerOptions) · [`TokenLimiter`](/loopzero/reference/TokenLimiter) · [`TokenLimiterOptions`](/loopzero/reference/TokenLimiterOptions) · [`estimateTokens`](/loopzero/reference/estimateTokens)
