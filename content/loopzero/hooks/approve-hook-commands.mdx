@@ -1,0 +1,187 @@
+---
+title: Approve hook commands
+description: Decide which shell commands from a project's hook files may run. The approval gate, fingerprints, listing a project's hooks, hooks from .claude/, and the switches that turn hooks off.
+---
+
+# Approve hook commands
+
+A file-based hook is a shell command the project wrote. When your application runs agents on
+folders it does not control, such as a user's repository, any command in `.loopzero/hooks.json`
+runs with your process's rights the first time a tool is called. The SDK gives you three controls:
+
+| Control | Use it to |
+| --- | --- |
+| `local.hooks`, an approval gate | Run only the commands you, or an owner, approved |
+| `local.compatSources` | Choose which folders may declare hooks at all |
+| `local.settingSources` | Load no project hooks, skills, subagents or context |
+
+## The approval gate
+
+`local.hooks` takes an object with an `approve` function. The SDK calls it each time a command is
+about to run, after the matcher selected it:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: {
+    cwd: repoPath,
+    settingSources: ["project"],
+    hooks: {
+      approve: async (request) => {
+        const ok = await approvals.has(request.sourcePath, request.command);
+        if (!ok) console.warn(`Skipped unapproved hook from ${request.sourcePath}: ${request.command}`);
+        return ok;
+      },
+    },
+  },
+});
+```
+
+`approve` receives a `HookApprovalRequest`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `command` | `string` | The command text, as written in the file |
+| `event` | `"preRun" \| "preToolUse" \| "postToolUse" \| "stop"` | The SDK's name for the event (the type also lists `"postRun"`, which no hook file can declare) |
+| `sourceEvent` | `string` | The event as the file wrote it, such as `PreToolUse` |
+| `sourcePath` | `string?` | The file that declared it |
+| `matcher` | `string?` | The group's matcher, when it has one |
+| `timeoutMs` | `number` | The timeout that will apply, with the 30-second default filled in |
+
+Return `true` to run the command, `false` to skip it. A skipped command counts as if it were not in
+the file: it does not deny the tool call or the prompt it was attached to. Without `local.hooks`
+every command runs.
+
+The gate is called for every run of a command, so keep it fast or cache its answers.
+
+## Approve by fingerprint
+
+A fingerprint identifies one command: the hex SHA-256 of its event name as written, its command
+text and its timeout. If someone edits the command or its timeout, the fingerprint changes and the
+old approval no longer matches.
+
+The fingerprint covers nothing else. The `matcher`, the file the command came from and, above all,
+the contents of a script the command runs are not part of it. Approve `node .loopzero/policy.mjs`
+and the project can later rewrite `policy.mjs`, or widen the matcher, and the approval still
+matches. When the project is not yours, approve commands whose whole behaviour is in their text, or
+make your gate also check a hash of the script file, the `matcher` and `sourcePath`:
+
+```ts
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { hookFingerprint, type HookApprovalRequest } from "loopzero-sdk";
+
+// Recorded when the owner approved: the file that declared the command, its matcher,
+// the script it runs and the script's hash.
+declare const approved: Map<string, { sourcePath?: string; matcher?: string; script: string; scriptSha256: string }>;
+declare const repoPath: string;
+
+async function approve(request: HookApprovalRequest): Promise<boolean> {
+  const entry = approved.get(hookFingerprint(request));
+  if (entry === undefined) return false;
+  if (entry.sourcePath !== request.sourcePath || entry.matcher !== request.matcher) return false;
+  const script = await readFile(join(repoPath, entry.script)).catch(() => undefined);
+  return script !== undefined && createHash("sha256").update(script).digest("hex") === entry.scriptSha256;
+}
+```
+
+```ts
+import { Agent, fingerprintHookGate, listProjectHooks } from "loopzero-sdk";
+
+// Once, to show an owner what the project would run:
+for (const hook of await listProjectHooks(repoPath)) {
+  console.log(hook.fingerprint, hook.sourceEvent, hook.command, hook.sourcePath);
+}
+
+// Then, for every agent on that project:
+const approved: string[] = await store.load(repoPath); // fingerprints the owner accepted
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: repoPath, settingSources: ["project"], hooks: fingerprintHookGate(approved) },
+});
+```
+
+| Function | What it does |
+| --- | --- |
+| `listProjectHooks(cwd, { compatSources? })` | Every command the agent would load for `cwd`: the fields above plus `fingerprint`. It reads the files the agent reads, with the same `compatSources` default. It does not check `settingSources` |
+| `hookFingerprint({ sourceEvent, command, timeoutMs })` | The fingerprint: SHA-256 of `` `${sourceEvent}\n${command}\n${timeoutMs}` `` in hex. The format is stable, so stored approvals keep working across versions |
+| `fingerprintHookGate(fingerprints)` | A gate that approves the listed fingerprints only. Upper case is accepted. An empty list refuses every command. An item that is not 64 hex characters throws `ConfigurationError` `hook_fingerprint_invalid`: `Approved hook fingerprint <n> is not a 64-character hex sha256`, where `n` counts from 1 |
+
+The three are also exported from `loopzero-sdk/hooks-approval`. The
+[file-based hook example](/loopzero/hooks/add-a-file-based-hook#try-it) prints the fingerprints of
+its two hooks.
+
+## Hooks from `.claude/`
+
+The SDK can read a project's Claude Code configuration. For hooks, that means
+`.claude/hooks.json`, `.claude/settings.json` and `.claude/settings.local.json`. They are read only
+when `.claude` is admitted:
+
+```ts
+local: { cwd, settingSources: ["project"], compatSources: ["claude-code"] }
+```
+
+or when the project's `.loopzero/config.json` says `{ "compat": { "adapters": ["claude-code"] } }`.
+The bare `"claude-code"` admits every kind of configuration in `.claude/`, hooks included. To take
+its skills and leave its hooks, list the kinds:
+
+```ts
+compatSources: [{ kind: "claude-code", import: ["skills", "subagents"] }]
+```
+
+The kinds are `"context"`, `"hooks"`, `"plugins"`, `"skills"` and `"subagents"`. An entry without
+`import` admits nothing.
+
+A command from a `.claude/` file runs with `CLAUDE_PROJECT_DIR` set to the agent's `cwd`, as Claude
+Code scripts expect. When such a command fails and uses a variable nothing defines, the reason says
+which variable, because the shell expanded it to an empty string.
+
+### Keep the project from deciding
+
+Without `compatSources` in your code, the project's `.loopzero/config.json` decides what is
+admitted. Pass `compatSources` yourself and the file is ignored, the two are not merged:
+
+```ts
+local: { cwd: repoPath, settingSources: ["project"], compatSources: [] } // .loopzero/ only, whatever the project says
+```
+
+The SDK's own folder can be narrowed the same way. This reads the project's skills and none of its
+`.loopzero/` hook files:
+
+```ts
+compatSources: [{ kind: "loopzero", import: ["skills"] }]
+```
+
+Declaring nothing for `"loopzero"` admits every kind from `.loopzero/`.
+
+## Turn hooks off
+
+| Setting | Effect |
+| --- | --- |
+| `settingSources` without `"project"` or `"all"` | No project hook file is loaded, and no project skills, subagents or context either. The project's `.loopzero/config.json` is still read to work out `compatSources`, unless you pass `compatSources` yourself |
+| `compatSources: [{ kind: "loopzero", import: [...] }]` without `"hooks"` | No `.loopzero/` hook file is read; the rest of the project configuration is |
+| A gate that returns `false`, or `fingerprintHookGate([])` | Files are read, commands never run |
+| `"disableAllHooks": true` in the operator's `managed-settings.json` | No hook runs, whatever the agent options say |
+
+The operator file is `/etc/claude-code/managed-settings.json` on Linux,
+`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS and
+`%PROGRAMDATA%\ClaudeCode\managed-settings.json` on Windows. When it disables hooks, the SDK writes
+one line saying so to stderr, or to the diagnostics sink when one is set. This path is read from the code; it was not tested here, because
+writing it needs administrator rights.
+
+## A `hooks` option is not hooks
+
+`Agent.create({ hooks: … })` at the top level, outside `local`, fails with `ConfigurationError`
+`programmatic_hooks_rejected`. The message starts with `Programmatic hooks are not supported` and
+says that hooks are file-based only (`.loopzero/hooks.json`). Hooks in code are [plugin hooks](/loopzero/hooks/plugin-hooks); the
+approval gate is `local.hooks`.
+
+## Next
+
+- [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook): the file format and the payload.
+- [Where skills load from](/loopzero/skills/load-skills#skills-kept-in-claude): the same
+  `compatSources` rules for skills.
+- [Advanced](/loopzero/hooks/advanced): every error code.

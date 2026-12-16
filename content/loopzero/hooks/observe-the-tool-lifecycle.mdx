@@ -1,33 +1,106 @@
 ---
 title: Observe the tool lifecycle
-description: Attach onToolStart / onToolEnd / onToolError to an agent and watch them fire around a tool call — a deterministic lifecycle over a real run.
+description: The callbacks on Agent.create that need no plugin. onToolStart, onToolEnd and onToolError around every tool call, and onBeforeCreate and onBeforeSend to refuse a create or a send.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Observe the tool lifecycle
 
-The `onToolStart` / `onToolEnd` / `onToolError` callbacks are the simplest
-hook surface. They fire around every tool call that runs; a call vetoed by a plugin `pre_tool_call` hook fires
-none of them. The **set and order** of hooks is deterministic (the same lifecycle every run), even
-though the model's reply varies; the model just has to call the tool.
+Five callbacks on `Agent.create` cover the common needs without a plugin. Three observe tool calls:
+use them for audit logs, latency metrics and alerts. Two run before the agent is created and before
+each send, and can refuse it: use them for quotas.
 
-<RunInSandbox example="hooks-lifecycle" title="Observe the tool lifecycle" description="onToolStart / onToolEnd fire around a tool call" />
+```ts
+import { Agent } from "loopzero-sdk";
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/hooks-lifecycle.ts</include>
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [searchTool],
+  onToolStart: ({ toolName, callId }) => metrics.start(callId, toolName),
+  onToolEnd: ({ callId, durationMs }) => metrics.end(callId, durationMs),
+  onToolError: ({ toolName, error }) => alerts.send(`${toolName} failed: ${error.message}`),
+});
+```
 
-## Output
+## Try it
 
-The lifecycle is deterministic in structure — start then end around the one tool call:
+Three calls in one step: one succeeds, one handler throws, one has arguments the schema rejects.
+Then `onBeforeSend` refuses a second message. A local scripted model stands in for the real one.
 
-<include cwd lang="text">components/example-outputs/hooks-lifecycle.txt</include>
+<RunInSandbox example="hooks-tool-callbacks" title="Tool callbacks" description="onToolStart, onToolEnd, onToolError and onBeforeSend" />
 
-## What it shows
+<include cwd lang="ts" meta='title="hooks-tool-callbacks.ts"'>examples/hooks-tool-callbacks.ts</include>
 
-- **`onToolStart({ toolName, args, callId, conversationId })`** fires before the handler runs;
-  **`onToolEnd({ …, result, durationMs })`** after it returns successfully.
-- **`onToolError({ …, error, attempt })`** fires when the handler throws **or** the args fail schema
-  validation — `error` is always an `Error`. (Try a handler that throws to see it.)
-- They only observe: they receive copies of `args` and `result`, so neither their return value nor a
-  mutation changes what the handler or the model sees. To **veto** a call, use a
-  plugin `pre_tool_call` hook (see [Advanced](/loopzero/hooks/advanced)).
+<include cwd lang="text">components/example-outputs/hooks-tool-callbacks.txt</include>
+
+The weather tool has no `outputSchema`, so TypeScript requires its handler to return a string; it
+returns `JSON.stringify(...)`. The lines are sorted because the three calls run in parallel, so their callbacks can arrive in any
+order. `callId` ties each end or error to its start.
+
+## The tool callbacks
+
+`onToolStart` fires right before the handler runs. Then exactly one of `onToolEnd` (the handler
+returned) or `onToolError` (it did not) fires for the same `callId`.
+
+| Field | In | Type | What it is |
+| --- | --- | --- | --- |
+| `toolName` | all three | `string` | The tool's name |
+| `args` | all three | `unknown` | A copy of the arguments after the SDK's [repair step](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs), so `"12"` for a number field arrives as `12` |
+| `callId` | all three | `string` | Unique per call, the same on the start and its end or error. It is not the model's tool call ID |
+| `conversationId` | all three | `string` | The agent's ID |
+| `result` | `onToolEnd` | `unknown` | A copy of what the handler returned, as text. A tool with an `outputSchema` returns an object, which comes as its JSON text; content blocks come as the blocks |
+| `durationMs` | `onToolEnd`, `onToolError` | `number` | Time from `onToolStart` to the end of the handler |
+| `error` | `onToolError` | `Error` | Always an `Error`. For arguments that fail the schema, its message is the list of issues as JSON |
+| `attempt` | `onToolError` | `number` | Always `1`; reserved for retries |
+
+What to expect:
+
+- **They cannot change anything.** They receive copies of `args` and `result`; the return value is
+  ignored. To refuse a call, use a [`pre_tool_call` hook](/loopzero/hooks/block-a-tool-call). To
+  rewrite a result, use [`transform_tool_result`](/loopzero/hooks/plugin-hooks#transform_tool_result).
+- **`onToolError` fires for every failed call**: the handler threw, the arguments failed the
+  schema, the model named a tool that does not exist (`Unknown tool <name>`), or the tool timed out.
+- **A refused call fires none of them.** A call stopped by the permission floor, a plugin, a
+  file-based hook, a fork's tool list or `activeTools` never reaches `onToolStart`. Use
+  [`onRunEvent`](/loopzero/observability/subscribe-to-run-events) and its `permission_denied`
+  events to see those.
+- **They are awaited.** The tool waits for `onToolStart`, and the run waits for `onToolEnd`. Hand
+  slow work, such as a network write, to a queue.
+- **A callback that throws is ignored.** The run continues as if it had returned. The error reaches
+  only a [diagnostics sink](/loopzero/hooks/advanced#see-hook-failures), so without one it is lost.
+
+## Refuse a create or a send
+
+| Callback | Fires | Receives | To refuse |
+| --- | --- | --- | --- |
+| `onBeforeCreate` | During `Agent.create`, before the agent is registered or saved | `{ conversationId, userId? }` | Throw: `Agent.create` rejects with your error |
+| `onBeforeSend` | At each `send()`, after input guardrails and before file `UserPromptSubmit` hooks, plugins or any model call | `{ conversationId, previousMessageCount }` | Throw: `send()` rejects with your error, unchanged |
+
+`conversationId` is the agent's ID: pass `agentId` to `Agent.create` to give each conversation its
+own. In `onBeforeCreate` it is the string `"auto"` when you pass no `agentId`, and `userId` is
+`metadata.userId` when that is a string. `previousMessageCount` is the number of messages the conversation already holds before this send
+adds its own. In the example, one question answered with one round of three tool calls left 4.
+
+Use them for per-user caps and abuse checks:
+
+```ts
+const agent = await Agent.create({
+  agentId: `support-${ticketId}`,
+  model: { id: "openai/gpt-4o-mini" },
+  onBeforeSend: async ({ conversationId, previousMessageCount }) => {
+    if (previousMessageCount > 200) throw new Error("This conversation is too long. Open a new ticket.");
+    if (!(await quota.take(conversationId))) throw new Error("Daily message quota reached.");
+  },
+});
+```
+
+Unlike the tool callbacks, these two are not wrapped: whatever they throw is what your caller
+catches.
+
+## Next
+
+- [Block a tool call](/loopzero/hooks/block-a-tool-call): refuse a call instead of observing it.
+- [Plugin hooks](/loopzero/hooks/plugin-hooks): ten hook points over the whole run.
+- [Run events](/loopzero/observability/subscribe-to-run-events): a stream of what the run does,
+  including refused calls.

@@ -1,40 +1,123 @@
 ---
 title: Overview
-description: Observe and gate the agent lifecycle — tool-lifecycle callbacks on the agent, plugin hooks over the run, and file-based shell hooks discovered from disk.
+description: What a hook is, the three ways to attach one (agent callbacks, plugin hooks, file-based shell hooks), when to use each, and the order they run in during a run.
 ---
 
 # Hooks
 
-Hooks let you **observe and gate** what an agent does — log tool calls, veto a dangerous one, inject
-context, react to session boundaries. There are three surfaces:
+A hook is code that runs at a fixed point of an agent run: before a tool call, after the model
+answers, when the run ends. Use hooks to log what the agent does, refuse a tool call, rewrite a tool
+result before the model reads it, or add context to a prompt.
 
-- **Tool-lifecycle callbacks** — `onToolStart` / `onToolEnd` / `onToolError` on `AgentOptions`. The
-  simplest surface: fire around every tool call for telemetry.
+LoopZero has three kinds, and they differ in who writes them and what they can change:
 
-  ```ts
-  const agent = await Agent.create({
-    apiKey, model, tools: [myTool],
-    onToolStart: ({ toolName, args }) => log("→", toolName, args),
-    onToolEnd: ({ toolName, durationMs }) => log("✓", toolName, durationMs),
-    onToolError: ({ toolName, error }) => log("✗", toolName, error.message),
-  });
-  ```
+```ts
+import { Agent, Plugin } from "loopzero-sdk";
 
-- **Plugin hooks** — a `Plugin` registers handlers with `ctx.on(name, handler)` over the run
-  lifecycle: `pre_tool_call` (can veto), `post_tool_call`, `pre_llm_call`, `post_llm_call`,
-  `transform_tool_result`, `transform_llm_output`, `on_session_start` / `on_session_end`, and the
-  memory-adapter hooks `pre_user_send` / `post_assistant_reply`.
+const guard = Plugin.create({
+  kind: "general",
+  name: "guard",
+  version: "1.0.0",
+  register(ctx) {
+    // Plugin hook: can refuse the call.
+    ctx.on("pre_tool_call", (call) =>
+      call.name === "delete_file" ? { block: true, message: "Deleting files is not allowed." } : undefined,
+    );
+  },
+});
 
-- **File-based hooks** — a `.loopzero/hooks.json` (the **same shape as Claude Code's** `settings.json`
-  hooks) discovered from the working directory (with `local: { settingSources: ["project"] }`) runs a **shell
-  command** on lifecycle events. No plugin code; local runtime only.
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  plugins: [guard],
+  // Agent callback: observes only.
+  onToolEnd: ({ toolName, durationMs }) => console.log(`${toolName} took ${durationMs} ms`),
+  // File-based hooks: shell commands from .loopzero/hooks.json in cwd.
+  local: { cwd: process.cwd(), settingSources: ["project"] },
+});
+```
+
+## Which kind to use
+
+| | Agent callbacks | Plugin hooks | File-based hooks |
+| --- | --- | --- | --- |
+| Where you write it | Options of `Agent.create` | `ctx.on(name, handler)` in a `Plugin` | `.loopzero/hooks.json`, a shell command |
+| Points | Around each tool call; before create and before each send | Ten points over the whole run | Four: `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` |
+| Can refuse a tool call | No | Yes, `pre_tool_call` | Yes, `PreToolUse` |
+| Can change data | No | Tool results, model output, injected context | No; `Stop` can send the model one more prompt |
+| Can stop a send | Yes, `onBeforeSend` throws | No | Yes, `UserPromptSubmit` |
+| Who owns it | Your application code | Your code, or a package you install | The project or the operator, no code change |
+| Page | [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle) | [Plugin hooks](/loopzero/hooks/plugin-hooks) | [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook) |
+
+`onBeforeCreate` runs for every agent, cloud included: `Agent.create` calls it before it picks the
+runtime, so it can refuse a cloud agent too. Everything else in this table runs in the local
+runtime. A cloud agent does not run the tool callbacks or code plugins: the payload sent to the
+platform carries only plugin names from `plugins: { enabled: [...] }`. This comes from the SDK's
+code; it was not tested against the platform.
+
+### Hooks or another feature
+
+Several features are built on the same points and cover common cases with less code:
+
+| You want to | Use |
+| --- | --- |
+| Allow, ask or deny tools by rule and mode | [Permissions](/loopzero/permissions), a ready-made `pre_tool_call` plugin |
+| Pause a call until a person approves it | A `pre_tool_call` hook that returns `{ defer: true }`, see [Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first) |
+| Check or rewrite the user's message and the final answer | [Guardrails](/loopzero/guardrails) (`inputProcessors`, `outputProcessors`) |
+| Recall memory before a turn and save it after | [Memory](/loopzero/memory). A memory adapter plugin (`kind: "memory"`) registers no hooks: it is reached through `agent.memory`. For recall on every turn, write a `pre_user_send` hook that calls it |
+| Reuse answers to similar prompts | The [cache](/loopzero/cache) plugin, built on `pre_user_send` and `post_assistant_reply` |
+| Stream what happens during a run to a UI or a log | [Run events](/loopzero/observability/subscribe-to-run-events) (`onRunEvent`), which cannot change the run |
+
+Write a hook when none of these fits: a policy that depends on your own data, an audit trail in
+your format, or a rewrite of what a tool returns.
+
+## What happens during a run
+
+For one `agent.send()` on a local agent, the points fire in this order. Each plugin hook runs its
+handlers one after the other, in the order the plugins were given, and the run waits for them.
+
+1. [Guardrail](/loopzero/guardrails) input processors run first, then `onBeforeSend`. If
+   `onBeforeSend` throws, `send()` rejects with that error.
+2. File `UserPromptSubmit` hooks run. A denial makes `send()` reject with `ConfigurationError`
+   (`hook_denied`).
+3. Plugin `pre_user_send` handlers return recalled context, which is put in front of the prompt.
+4. The run starts. Plugin `on_session_start` fires, then messages plugins injected with
+   `ctx.injectMessage` are added before the user's message.
+5. For each model call: `pre_llm_call`, the call, `post_llm_call`. Text the model returned goes
+   through `transform_llm_output`.
+6. For each tool call the model makes, in this order: the tool list of a fork or of `activeTools`,
+   the permission floor, plugin `pre_tool_call`, file `PreToolUse`. The first one that refuses wins and the tool does not run. Otherwise
+   `onToolStart`, the handler, `onToolEnd` or `onToolError`, plugin `post_tool_call`, and file
+   `PostToolUse` in the background.
+7. When all calls of the step are done, `transform_tool_result` receives their results together and
+   may rewrite them before the next model call. If one of them is a
+   [terminal tool](/loopzero/tools/define-a-tool#end-the-run-from-a-tool) whose result is not an
+   error, a refusal included, the run is about to end with that text as the final answer. Two
+   things come first: a call deferred in the same step ends the run as `deferred` with no result,
+   and the check uses the tool name as the model wrote it, so a name the SDK repaired,
+   `DELETE_FILE` for `delete_file`, does not end the run.
+8. When the model answers without a tool call, or a terminal tool is about to end the run, file
+   `Stop` hooks run. When none of them denies, the first non-empty feedback among them is sent to
+   the model as another prompt, up to twice per run, and its next answer replaces the terminal
+   tool's text. A denial from any `Stop` command, or a third feedback, keeps the answer as it is.
+   Feedback on the last iteration the budget allows gets no new model call: see
+   [`Stop` can re-prompt](/loopzero/hooks/add-a-file-based-hook#stop-can-re-prompt).
+9. Plugin `on_session_end` fires, also when the run failed. `wait()` resolves, and
+   `post_assistant_reply` runs without being waited for.
+
+The [plugin lifecycle example](/loopzero/hooks/plugin-hooks#see-the-order) prints this order from a
+real run.
 
 ## Next
 
-- [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle) — a runnable `onTool*` example.
-- [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook) — write a `.loopzero/hooks.json` shell hook that blocks a dangerous tool call.
-- [Advanced](/loopzero/hooks/advanced) — the plugin hook names + contexts, vetoing, and file-based hooks.
-
-## Reference
-
-- [`Agent`](/loopzero/reference/Agent) · [`Plugin`](/loopzero/reference/Plugin) · [`PreToolCallContext`](/loopzero/reference/PreToolCallContext) · [`HookName`](/loopzero/reference/HookName)
+- [Block a tool call](/loopzero/hooks/block-a-tool-call): a guard plugin end to end, with a runnable
+  example.
+- [Plugin hooks](/loopzero/hooks/plugin-hooks): all ten hook points, what each receives and
+  returns.
+- [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle): `onToolStart`,
+  `onToolEnd`, `onToolError`, `onBeforeCreate` and `onBeforeSend`.
+- [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook): shell commands from
+  `.loopzero/hooks.json`.
+- [Approve hook commands](/loopzero/hooks/approve-hook-commands): decide which project commands may
+  run.
+- [Advanced](/loopzero/hooks/advanced): typed handlers, the order of vetoes, diagnostics and every
+  error code.
