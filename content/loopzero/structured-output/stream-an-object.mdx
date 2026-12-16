@@ -1,0 +1,127 @@
+---
+title: Stream an object
+description: Agent.streamObject yields partial and complete events from a for await loop. What each event holds, when partial events appear today, its options, and how it differs from generateObject. Runs locally against a scripted model.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Stream an object
+
+`Agent.streamObject` is the structuring step of `Agent.generateObject` as an async iterator. It
+yields zero or more `partial` events and ends with one `complete` event, or throws, usually a
+`StreamObjectError`.
+
+Read the limits before you build a live view on it. Today `partial` events come only from JSON the
+model writes in its text. A model that answers the usual way, with an `output` tool call, produces no
+`partial` event, only `complete`. For a form or table that fills in while the model works, this call
+does not give you field-by-field progress.
+
+The example streams twice against a scripted model: once with a plain tool call, once with a JSON
+object in the text before the call.
+
+<RunInSandbox example="structured-output-stream" title="Stream an object" description="Agent.streamObject events against a scripted model" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/structured-output-stream.ts</include>
+
+## Output
+
+The model is scripted, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/structured-output-stream.txt</include>
+
+## Events
+
+Discriminate on `type`:
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `"partial"` | `partial: DeepPartial<T>`, `attempt: number` | When the text the model has written so far contains a complete JSON object that matches `schema.partial()`, or the schema itself when it has no `.partial()` |
+| `"complete"` | `object: T`, `raw: unknown`, `usage: { inputTokens; outputTokens }`, `finishReason: "tool_use" \| "error"` | Once, when an `output` call passes validation. The last event |
+
+`DeepPartial<T>` makes every nested field optional in the type. The check at run time is shallower,
+see below. `attempt` counts the `partial` events of the call, starting at 1. It is not the retry
+number.
+
+### How partial events are produced today
+
+- The SDK reads the text of each finished model turn, not token by token.
+- It looks for the first `{` in all the text so far and the longest balanced JSON object after it.
+  A half-written object is not balanced, so it gives no event.
+- It validates that object against `schema.partial()` and yields it when it passes. `.partial()`
+  makes only the top-level fields optional. A nested object still needs all its required fields:
+  with `z.object({ a: z.object({ b: z.number(), c: z.number() }) })`, the text `{"a":{"b":1}}`
+  gives no event.
+- A schema without `.partial()`, such as `z.record(z.enum(["x", "y"]), z.number())`, is used as it
+  is. Its partial events then need a value that passes the full schema: the text `{"x":1}` gives no
+  event, because that record requires both keys.
+- When the top-level object has a `.refine()` or `.superRefine()`, `.partial()` throws, as soon as the
+  text holds a JSON object. The loop then throws a plain `Error` with the message
+  `.partial() cannot be used on object schemas containing refinements`, not a `StreamObjectError`.
+  Put refinements on fields, or use `Agent.generateObject`.
+- Each later turn reads all the text again, so the same `partial` can repeat, as in the output above.
+
+So a `partial` is a whole JSON object the model printed, not a growing view of the tool call.
+
+## Options
+
+`StreamObjectOptions` has the options of [`Agent.generateObject`](/loopzero/structured-output/generate-object#options)
+with the same types and defaults, except two:
+
+| Option | In `streamObject` |
+| --- | --- |
+| `schema`, `prompt`, `model`, `local` | required |
+| `systemPrompt`, `apiKey`, `providers`, `maxRetries`, `withheldBuiltinTools`, `memory` | same as `generateObject` |
+| `errorStrategy` | not available. A failed last attempt throws: `parse_failed` when it called `output` with invalid arguments, `no_tool_call` when it answered in text |
+| `structuringModel` | not available |
+
+## How it differs from `generateObject`
+
+| | `generateObject` | `streamObject` |
+| --- | --- | --- |
+| Returns | `Promise` of the result | `AsyncGenerator` of events |
+| After the `output` call | The run ends on the call | The tool result `{"ok":true}` goes back to the model, and the run goes on until the model answers without a tool call. Usually two model calls per attempt, more if the model calls `output` again. Only the first `output` call is used; a later, corrected call is ignored. `usage` counts every request of the last attempt |
+| `errorStrategy`, `structuringModel` | yes | no |
+| Error class | `GenerateObjectError` | `StreamObjectError`, same codes and messages |
+
+## Stop early
+
+Leaving the loop with `break`, `return` or a thrown error stops the call. The SDK disposes and deletes
+the temporary agent in a `finally` block, so nothing is left running:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { z } from "zod";
+
+const schema = z.object({ city: z.string(), celsius: z.number() });
+
+for await (const event of Agent.streamObject({
+  model: "openai/gpt-4o-mini",
+  local: { cwd: process.cwd() },
+  schema,
+  prompt: "What is the weather in Oslo?",
+})) {
+  if (event.type === "complete") {
+    console.log(event.object.celsius);
+    break;
+  }
+}
+```
+
+## Errors
+
+`StreamObjectError` has the codes `no_tool_call` and `parse_failed`, with the messages listed on
+[Retries and failures](/loopzero/structured-output/retries-and-failures#errors). It is thrown from the
+`for await` loop, after any `partial` events already yielded.
+`StreamObjectError` is not an `instanceof GenerateObjectError`; catch `StructuredOutputError` from
+`loopzero-sdk/errors` to handle both.
+
+A failure after a valid `output` call is not reported. When the provider returns an error on the
+request that follows `output`, the loop still yields `complete` with the validated object and
+`finishReason` `"tool_use"`.
+
+## Next
+
+- [Structure without an agent](/loopzero/structured-output/generate-object): the buffered call, with
+  `errorStrategy` and `structuringModel`.
+- [Retries and failures](/loopzero/structured-output/retries-and-failures): the error codes.
+- [Streaming](/loopzero/streaming): stream an agent's text and events as it runs.
