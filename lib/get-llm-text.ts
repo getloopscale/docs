@@ -14,7 +14,8 @@ type DocPage = InferPageType<typeof loopzero>;
  * text the search index uses).
  */
 export async function getLLMText(page: DocPage): Promise<string> {
-  const body = await page.data.getText('processed').catch(() => '');
+  // The brand marks that remark-brand-cells puts in table cells are decoration, not text.
+  const body = (await page.data.getText('processed').catch(() => '')).replace(/<BrandCellMark[^>]*\/>\s?/g, '');
   const header = [
     `# ${page.data.title}`,
     page.data.description ? `\n> ${page.data.description}` : '',
