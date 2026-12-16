@@ -7,6 +7,7 @@ import {
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import type { InferPageType } from 'fumadocs-core/source';
 
+import { brandMarkFor } from '@/components/brand-mark';
 import { CloudCard } from '@/components/cloud-card';
 import { getMDXComponents } from '@/components/mdx';
 import { PageActions } from '@/components/page-actions';
@@ -42,7 +43,10 @@ export async function DocPage({
       tableOfContent={{ footer: inCloudSection ? undefined : <CloudCard /> }}
     >
       <div className="ls-page-head">
-        <DocsTitle>{page.data.title}</DocsTitle>
+        <DocsTitle>
+          {page.data.icon && <span className="ls-title-mark">{brandMarkFor(page.data.icon, 22)}</span>}
+          {page.data.title}
+        </DocsTitle>
         <PageActions markdown={markdown} url={`${siteUrl}${page.url}`} />
       </div>
       <DocsDescription>{page.data.description}</DocsDescription>
