@@ -1,0 +1,141 @@
+---
+title: Conversations
+description: What the next send sees, which per-send overrides last, how messages sent while a run is busy are queued or steered into it, and how to start over.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Conversations
+
+An agent handle holds one conversation. Each send adds the user's message and, when the run
+produced a reply, every tool call and tool result of the run and the reply. The next send gives the
+model all of it, after the system prompt. You never pass history yourself.
+
+A run that ends without a reply, for example at the iteration budget, adds only the user's
+message to the in-memory conversation. Earlier exchanges stay, but the run's tool calls and
+results are left out, and the next send does not see them. The transcript on disk still records
+them, so `Agent.transcript()` shows them
+([Runs and results](/loopzero/agents/runs#long-tasks-the-iteration-budget)).
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+await (await agent.send("My name is Ada.")).wait();
+const reply = await (await agent.send("What is my name?")).wait();
+console.log(reply.result); // the model sees the first exchange, so it can answer "Ada"
+```
+
+The conversation is kept in memory for the life of the handle and appended to a transcript on disk
+(see [Sessions](/loopzero/sessions)). A new handle for the same `agentId`, from `Agent.resume()` or
+`Agent.getOrCreate()`, reads that transcript and continues where it stopped
+([Agent lifecycle](/loopzero/agents/lifecycle)).
+
+## What lasts beyond one send
+
+| Per-send option | Lasts |
+| --- | --- |
+| `model` | For this send and every later one: the agent keeps the new model |
+| `systemPrompt` | This send only |
+| `tools`, `mcpServers`, `activeTools`, `toolChoice`, `maxIterations` | This send only |
+
+A conversation grows with every turn. Long ones are summarised by
+[compaction](/loopzero/compaction) when they approach the model's context window, and
+`pruneToolResults` keeps old tool output out of the request.
+
+## Send while a run is going
+
+A chat UI often lets the user type again before the agent has answered. `queueMode` decides what
+happens to a message sent while a run of the same agent is still going. With no run going, every
+mode just starts one.
+
+| `queueMode` | What happens | `send()` resolves |
+| --- | --- | --- |
+| `"followup"` (default) | The message waits, then runs as its own turn after the current one | When the current run ends, with a new `Run` |
+| `"steer"` | The message joins the running turn as a user message, read before the model's next call. A message with images is not steered: it waits and runs as its own turn, like `"followup"` | At once, with the running `Run`. An image message resolves when the current run ends, with a new `Run` |
+| `"collect"` | Every `"collect"` message sent during the run is joined, separated by a blank line, into one turn after it | When the current run ends; all of them get the same `Run` |
+
+A collected turn runs with the send options of the first `"collect"` message only. The `model`,
+`systemPrompt` or any other option passed with a later message of the same batch is ignored.
+
+Use `steer` for a correction the agent should take into account now ("only direct flights"), and
+`collect` when users send several short messages in a row and one answer should cover them. If a
+running turn ends before it can pick up a steered message, the message runs as a followup turn.
+
+Because a `followup` or `collect` send resolves only when the current run ends, do not await it in
+code that the current run waits on, such as inside a tool handler of the same agent: the two wait
+for each other.
+
+The example starts a turn whose tool waits, sends two more messages in each mode, then lets the
+tool finish. It shows which sends resolved early, which run each message joined, and the user
+messages each model request contained.
+
+<RunInSandbox example="agents-queue" title="Send while a run is going" description="followup, steer and collect against a scripted model" />
+
+<include cwd lang="ts" meta='title="queue.ts"'>examples/agents-queue.ts</include>
+
+<include cwd lang="text">components/example-outputs/agents-queue.txt</include>
+
+- `followup`: three runs and three replies. The second request is the model's answer to the tool
+  result of the first turn.
+- `steer`: one run. Both messages reached the model in the request after the tool result, and all
+  three sends got the same reply.
+- `collect`: two runs. The two messages became one user message.
+
+`queueMode` applies to local agents. A cloud agent always queues as `"followup"`.
+
+## Start over
+
+Pick the one that matches what "start over" means in your application:
+
+- **A new agent ID.** `Agent.create()` without `agentId`, or with an ID never used before, starts
+  an empty conversation. The old one stays on disk and can be resumed.
+- **After a quiet period.** `sessionIdleResetMinutes: 30` clears the in-memory conversation at the
+  start of a send when more than 30 minutes passed since the previous send began. The transcript on
+  disk is not deleted, and the first send of a process never resets.
+- **On demand, per user.** [`Agent.sessionPool()`](/loopzero/agents/lifecycle#one-agent-per-session-key)
+  maps a key to an agent, and `pool.reset(key)` moves the key to a new agent ID.
+- **Keep the agent, drop the details.** [`Agent.compact(agentId)`](/loopzero/compaction) replaces the
+  stored history with a summary.
+
+`Agent.delete(agentId)` removes the registry entry only. The transcript stays on disk, and an
+agent created later with the same `agentId` and the same `sessionDir` (or `sessionStore`) loads it
+and continues the old conversation. To start over for real, use a new ID.
+
+`onBeforeSend` receives `previousMessageCount`, the number of messages already stored before this
+send. Throw from it to cap a conversation:
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  sessionIdleResetMinutes: 30,
+  onBeforeSend: ({ previousMessageCount }) => {
+    if (previousMessageCount >= 40) throw new Error("This conversation is full. Start a new one.");
+  },
+});
+```
+
+A send refused this way rejects with your error; nothing is added to the conversation.
+
+## Read the conversation
+
+- `run.conversation()` returns one run as turns of steps.
+- `Agent.transcript(agentId)` returns the stored transcript of a local agent, each message with its
+  `role`, its `text`, and `parts` that keep tool calls and results with their IDs.
+
+Today the transcript is written after `run.wait()` resolves, so `Agent.transcript()` read right
+after a run may not contain that run yet. It does once the agent is disposed or after its next send.
+
+## Next
+
+- [Agent lifecycle](/loopzero/agents/lifecycle): reuse a conversation across requests and restarts.
+- [Sessions](/loopzero/sessions): where transcripts are stored, and custom stores.
+- [Compaction](/loopzero/compaction): keep long conversations within the context window.
+- [Runs and results](/loopzero/agents/runs): what each send returns.
+
+## Reference
+
+- [`SendOptions`](/loopzero/reference/SendOptions) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`Run`](/loopzero/reference/Run)

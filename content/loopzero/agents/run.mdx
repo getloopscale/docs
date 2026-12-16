@@ -1,54 +1,153 @@
 ---
 title: Run an agent
-description: Create a local agent, send it a message, and read the reply.
+description: Create an agent with a tool, send it a message, read the reply, the tool calls and the token usage, then continue the conversation. Runs with no model key.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Run an agent
 
-Create an agent with `Agent.create()`, send it a message with `agent.send()`, and read
-the reply from `run.wait()`. That is the whole loop.
+This page builds a support agent with one tool, asks it about an order, reads what it did, and asks
+a follow-up question. It uses `startScriptedModelServer` from `loopzero-sdk/testing` in place of a
+model, so it runs offline and prints the same output every time.
 
-<RunInSandbox example="agent-basics" title="Run an agent" description="Create an agent, send a message, read the reply" />
+<RunInSandbox example="agents-run" title="Run an agent" description="A tool call, a reply and a follow-up against a scripted model" />
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/agent-basics.ts</include>
+<include cwd lang="ts" meta='title="run.ts"'>examples/agents-run.ts</include>
 
-## Run
+## Run it
 
 ```bash
-export OPENROUTER_API_KEY=sk-or-...   # https://openrouter.ai/keys
-pnpm add loopzero-sdk
+npm install loopzero-sdk zod
 npm pkg set type=module
 npx tsx run.ts
 ```
 
+The SDK needs Node 22.19 or later.
+
 ## Output
 
-Verified against `openai/gpt-4o-mini` via OpenRouter:
-
-<include cwd lang="text">components/example-outputs/agent-basics.txt</include>
-
-_Sample of a real run. The model is non-deterministic, so your output will read differently._
+<include cwd lang="text">components/example-outputs/agents-run.txt</include>
 
 ## What it shows
 
-- `Agent.create({ apiKey, model, name, systemPrompt })` — the canonical factory. The
-  runtime is chosen by the option you pass: `local` selects the **local** runtime and `cloud` the cloud one.
-- `agent.send(message)` resolves to a `Run`; `await run.wait()` resolves to a `RunResult`.
-- `RunResult` carries `result` (the text), `status` (`finished` | `error` | `cancelled` | `deferred`),
-  `model`, `usage`, `cost`, and a typed `error` (populated only on `status: "error"`).
-- `agent.dispose()` releases the agent's resources. Prefer
-  `await using agent = await Agent.create(...)` when your TypeScript target supports it.
+- `Tool.create({ name, description, inputSchema, handler })` defines a tool. The handler gets the
+  input parsed by the Zod schema and returns a string, which is what the model reads. Serialise
+  structured data with `JSON.stringify`.
+- `Agent.create()` returns the agent handle. With no `local` and no `cloud`, the agent is local: the
+  loop runs in this process.
+- `agent.send()` resolves once the run has started, with `status` `"running"`. `run.wait()`
+  resolves when it ends.
+- The run made two model requests: one that asked for `get_order`, and one, after the SDK ran the
+  tool and sent back its result, that answered. `usage.requests` has one entry per model call that
+  reported token counts, and is present only when two or more did. It does not count HTTP
+  requests: a call that failed and was retried reports no tokens and has no entry, so a run with
+  a retried 500 can have no `requests` field at all.
+- `run.conversation()` returns the run as turns of steps (`toolCall`, `toolResult`,
+  `assistantMessage`), which is easier to render than the raw stream.
+- The second `send()` included the system prompt, the first question, the tool call, its result
+  and the first answer. The handle keeps the conversation; you do not pass history yourself.
+- `agent.dispose()` releases the agent. Call it when you are done, or declare the agent with
+  `await using agent = await Agent.create(...)`.
 
-## Error handling
+## Use a real model
 
-`run.wait()` does **not** throw on a provider error by default — it resolves with
-`status: "error"` and a typed `error` object (e.g. an expired key surfaces as
-`code: "auth_failed"`, HTTP 401). Inspect `result.status` before trusting `result.result`.
-To make `run.wait()` reject instead, pass `throwOnError: true` to `Agent.create`.
+Three changes turn the example into a call to a provider:
+
+1. Delete the `startScriptedModelServer(...)` block and the last two lines,
+   `model.assertConsumed()` and `model.close()`.
+2. Delete the lines that read `model.requests` (the last two `console.log` calls before
+   `dispose()`), since a provider has no request log.
+3. Replace the `Agent.create()` call with one that names a model id and a key, and keep the tool:
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const getOrder = Tool.create({
+  name: "get_order",
+  description: "Look up an order by its number.",
+  inputSchema: z.object({ orderId: z.number() }),
+  handler: async ({ orderId }) => JSON.stringify({ orderId, status: "shipped", shippedOn: "3 March" }),
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  name: "support",
+  systemPrompt: "You answer questions about orders. Be brief.",
+  tools: [getOrder],
+});
+```
+
+How `Agent.create()` finds a key:
+
+- `apiKey` falls back to `LOOPZERO_API_KEY`. A provider variable such as `OPENROUTER_API_KEY` is
+  not read on its own: pass it as `apiKey`.
+- A local agent with neither uses a key pool when you pass one: `providers.apiKeys`, keyed by the
+  model's provider, such as `{ routes: [], apiKeys: { openai: [keyA, keyB] } }` for an
+  `openai/...` model. `providers.credentialPoolStrategy` picks the order per provider:
+  `"fill_first"` (the default), `"round_robin"`, `"least_used"` or `"random"`. With the first
+  three, a run starts with the first non-empty key. With `"random"`, every pick, the first one
+  included, is a random key among those still available. A 401 or 403 moves to the next key at once. After a 429 the key is
+  picked again after a short backoff: with `fill_first` that is the same key once, and a second
+  429 moves to the next key; with `round_robin` or `least_used` the retry already goes to the
+  next key. What a 402 (credit exhausted) does depends on the provider. An `openai/...` model
+  does not rotate today: the run ends with error code `quota_exceeded` after the first key. A
+  `bedrock/...` model treats it as a rate limit and moves to the next key. A 5xx error does not
+  rotate.
+- Pass `apiKey` or a pool, not both. `apiKey` together with a pool that holds at least one key
+  throws `ConfigurationError` with code `credential_pool_ambiguous`. `LOOPZERO_API_KEY` in the
+  environment is not part of that check. A cloud agent does not read the pool.
+- Providers that need no key, such as `ollama/...`, `lmstudio/...` and `llamacpp/...` models, or
+  that authenticate another way (`bedrock/...`, `vertex/...`), are created without one.
+- A local agent whose provider needs a key, created with none, throws `AuthenticationError` with
+  code `missing_api_key`. When `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` is set,
+  the message adds that the variable is not read automatically.
+- A cloud agent created with no key throws `ConfigurationError` with code `missing_api_key` and
+  the message `Missing API key for cloud agent`.
+- A key too short for the provider it goes to throws `AuthenticationError` with code
+  `malformed_api_key`.
+
+See [Models and providers](/loopzero/providers-models) for model ids.
+
+A real model writes its own words, decides for itself whether to call the tool, and may call it
+more than once. Check `result.status` before you use `result.result`.
+
+## When the run fails
+
+`run.wait()` does not throw when the provider fails. It resolves with `status: "error"` and an
+`error` object:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { AuthenticationError } from "loopzero-sdk/errors";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const result = await (await agent.send("Hello")).wait();
+
+if (result.status === "error") {
+  console.error(result.error?.code, result.error?.message); // e.g. "auth_failed" for a rejected key
+  if (result.error?.cause instanceof AuthenticationError) {
+    // ask for a new key
+  }
+}
+```
+
+Pass `throwOnError: true` to `Agent.create()` to make `wait()` reject with the typed error instead.
+[Runs and results](/loopzero/agents/runs#errors) lists the endings and their codes.
+
+## What it leaves on disk
+
+A local agent writes three things by default, under the folder you run it from: an entry in
+`.loopzero/agents/registry.json`, a summary of each finished run in `.loopzero/memory/sessions/`,
+and the conversation transcript under `~/.loopzero/projects/`. Add `.loopzero/` to `.gitignore`.
+[Configure an agent](/loopzero/agents/configure#what-a-local-agent-writes-to-disk) says how to turn
+each one off.
 
 ## Next
 
-- [Stream a response](/loopzero/streaming) — consume the run as it happens.
-- [Return structured output](/loopzero/structured-output) — get a typed object back.
+- [Runs and results](/loopzero/agents/runs): stream the run, cancel it, read every result field.
+- [Configure an agent](/loopzero/agents/configure): the options used here and all the others.
+- [Give an agent a tool](/loopzero/tools/give-an-agent-a-tool): tools in depth.
+- [Stream a response](/loopzero/streaming/stream-a-response): show the reply as it is written.
