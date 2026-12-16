@@ -12,16 +12,38 @@ use them for audit logs, latency metrics and alerts. Two run before the agent is
 each send, and can refuse it: use them for quotas.
 
 ```ts
-import { Agent } from "loopzero-sdk";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
 
-const agent = await Agent.create({
-  model: { id: "openai/gpt-4o-mini" },
-  tools: [searchTool],
-  onToolStart: ({ toolName, callId }) => metrics.start(callId, toolName),
-  onToolEnd: ({ callId, durationMs }) => metrics.end(callId, durationMs),
-  onToolError: ({ toolName, error }) => alerts.send(`${toolName} failed: ${error.message}`),
+const searchTool = Tool.create({
+  name: "search",
+  description: "Search the docs.",
+  inputSchema: z.object({ query: z.string() }),
+  handler: ({ query }) => `3 results for ${query}`,
 });
+
+// A local model that calls the tool once, then answers.
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "search", input: { query: "hooks" } }] }, { text: "Found 3 pages." }],
+});
+
+const started = new Map<string, string>();
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  tools: [searchTool],
+  onToolStart: ({ toolName, callId }) => void started.set(callId, toolName),
+  onToolEnd: ({ callId, durationMs }) => console.log(`${started.get(callId)} ended after ${durationMs} ms`),
+  onToolError: ({ toolName, error }) => console.log(`${toolName} failed: ${error.message}`),
+});
+const result = await (await agent.send("Find the hooks pages.")).wait();
+console.log(result.result);
+await agent.dispose();
+await model.close();
 ```
+
+It prints `search ended after <n> ms`, then `Found 3 pages.`
 
 ## Try it
 
@@ -85,6 +107,23 @@ adds its own. In the example, one question answered with one round of three tool
 Use them for per-user caps and abuse checks:
 
 ```ts
+import { Agent } from "loopzero-sdk";
+
+// A quota of one message per conversation per UTC day, kept in memory.
+// The key includes the date, so each conversation gets a fresh quota every day.
+// Keys from past days stay in the map; a real app keeps counts in a store that expires them.
+const quotaLeft = new Map<string, number>();
+const quota = {
+  async take(conversationId: string): Promise<boolean> {
+    const day = new Date().toISOString().slice(0, 10);
+    const key = `${conversationId}:${day}`;
+    const left = quotaLeft.get(key) ?? 1;
+    quotaLeft.set(key, left - 1);
+    return left > 0;
+  },
+};
+
+const ticketId = "4711";
 const agent = await Agent.create({
   agentId: `support-${ticketId}`,
   model: { id: "openai/gpt-4o-mini" },
@@ -93,7 +132,18 @@ const agent = await Agent.create({
     if (!(await quota.take(conversationId))) throw new Error("Daily message quota reached.");
   },
 });
+
+const first = await (await agent.send("Where is my order?")).wait();
+console.log("first send:", first.status);
+try {
+  await agent.send("And my refund?");
+} catch (error) {
+  console.log("second send refused:", (error as Error).message);
+}
+await agent.dispose();
 ```
+
+It prints `first send: finished`, then `second send refused: Daily message quota reached.`
 
 Unlike the tool callbacks, these two are not wrapped: whatever they throw is what your caller
 catches.
