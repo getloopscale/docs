@@ -7,8 +7,14 @@ import {
 } from 'collections/server';
 import { loader } from 'fumadocs-core/source';
 
+import { brandMarkFor } from '@/components/brand-mark';
+
+/** A page's `icon` frontmatter names a product; the sidebar shows that product's mark. */
+const icon = (name: string | undefined) => brandMarkFor(name, 15);
+
 export const loopzero = loader({
   baseUrl: '/loopzero',
+  icon,
   source: loopzeroDocs.toFumadocsSource(),
 });
 

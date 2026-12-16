@@ -1,5 +1,10 @@
+import { Card as DefaultCard } from 'fumadocs-ui/components/card';
+import { CodeBlockTabsTrigger as DefaultTabsTrigger } from 'fumadocs-ui/components/codeblock';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
+import type { ComponentProps } from 'react';
 import type { MDXComponents } from 'mdx/types';
+import { BrandIcon } from './brand-icon';
+import { brandMarkFor } from './brand-mark';
 import { ComponentPreview } from './component-preview';
 import { PropsTable } from './props-table';
 import * as loopscaleuiComponents from './loopscaleui-mdx';
@@ -27,9 +32,34 @@ const componentExports: Record<string, unknown> = Object.fromEntries(
   ),
 );
 
+const packageManagers = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+
+/** The npm, pnpm, Yarn and Bun tabs of an install block, each with its tool's mark. */
+function CodeBlockTabsTrigger({ value, children, ...props }: ComponentProps<typeof DefaultTabsTrigger>) {
+  return (
+    <DefaultTabsTrigger value={value} {...props}>
+      {packageManagers.has(value) && <BrandIcon name={value as 'npm'} size={13} className="ls-pm-mark" />}
+      {children}
+    </DefaultTabsTrigger>
+  );
+}
+
+/** A card whose title names a product or company shows that product's mark, unless it has an icon already. */
+function Card({ icon, title, ...props }: ComponentProps<typeof DefaultCard>) {
+  return <DefaultCard icon={icon ?? brandMarkFor(typeof title === 'string' ? title : undefined)} title={title} {...props} />;
+}
+
+/** The mark that remark-brand-cells puts before a product's name in a table cell. */
+function BrandCellMark({ label }: { label: string }) {
+  return <span className="ls-brand-cell">{brandMarkFor(label, 14)}</span>;
+}
+
 export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
+    Card,
+    CodeBlockTabsTrigger,
+    BrandCellMark,
     // T2.1: live loopzero-ui component previews in MDX content.
     ComponentPreview,
     // T4.1: typed prop reference table generated from loopzero-ui's .d.ts.
