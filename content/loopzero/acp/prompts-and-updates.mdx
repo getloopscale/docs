@@ -1,0 +1,219 @@
+---
+title: Prompts and updates
+description: Which parts of an editor's prompt reach the agent, how maxPromptBytes counts them, how the agent's stream becomes ACP session updates and tool kinds, and how a finished run maps to a stop reason or an error.
+---
+
+# Prompts and updates
+
+A `session/prompt` carries a list of content blocks. `serveAcp` turns it into one string for
+`agent.send`, streams the run back as `session/update` notifications, and answers the prompt with a
+stop reason when the run ends.
+
+## What reaches the agent
+
+Only text. The server joins the prompt's text blocks with a newline, in order, and sends that
+string. Every other block is measured against the size cap and then dropped.
+
+| Block type | Counted against `maxPromptBytes` as | Reaches the agent |
+| --- | --- | --- |
+| `text` | UTF-8 bytes of the text | Yes, joined with `"\n"` |
+| `image` | Decoded size of the base64 `data`, computed as `floor(length * 3 / 4)` | No |
+| `audio` | Same as `image` | No |
+| `resource_link` | UTF-8 bytes of the `uri` | No |
+| `resource` (embedded file contents) | UTF-8 bytes of the whole block as JSON | No |
+
+The check for an empty prompt runs on the joined string, after the join. It answers `-32602`
+`empty prompt` only when that string has length 0:
+
+| Prompt | Joined text | Answer |
+| --- | --- | --- |
+| No text block, for example a pasted image alone | `""` | `empty prompt` |
+| One text block with `""` | `""` | `empty prompt` |
+| Two text blocks with `""` | `"\n"` | Sent to the agent |
+| One text block with `" "` | `" "` | Sent to the agent |
+
+Whitespace is not trimmed, so an editor that builds a prompt from several blocks should drop empty
+ones itself if it does not want a blank turn.
+When an editor attaches a file, the agent sees only the words around it. Give the agent a tool that
+reads files if it should open what the user points at.
+
+The `initialize` answer still advertises `image: true` and `embeddedContext: true` by default, so
+editors may offer those inputs. Turn the flags off with `capabilities.prompt` to tell the editor
+not to; they are hints, and the server accepts and counts such blocks either way.
+
+## The size cap
+
+`maxPromptBytes` defaults to 2 MiB (`2 * 1024 * 1024` bytes). The server adds up the blocks in
+order and stops at the first block that takes the total over the cap. The prompt is rejected with
+`-32602` and the message `prompt exceeds <limit> bytes (got <total>)`, where `<total>` is the
+running total at that block, not the size of the whole prompt. The agent is never called.
+
+## Try it
+
+A server in the same process, a scripted model, and three prompts sent as raw JSON-RPC lines:
+
+```ts title="prompts.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { serveAcp } from "loopzero-acp";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// A local model with one scripted answer, so no key is needed.
+const model = await startScriptedModelServer({ steps: [{ text: "It starts the HTTP server." }] });
+
+const toServer = new PassThrough();
+const fromServer = new PassThrough();
+const served = serveAcp({
+  agent: (sessionId) => Agent.create({ apiKey: "test", model: model.model, agentId: sessionId }),
+  permissionDefault: "auto",
+  maxPromptBytes: 64,
+  stdin: toServer,
+  stdout: fromServer,
+  log: () => {},
+});
+
+const waiting = new Map<number, (reply: any) => void>();
+createInterface({ input: fromServer }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "session/update") console.log("session/update:", JSON.stringify(message.params.update));
+  else if (message.id !== undefined) waiting.get(message.id)?.(message);
+});
+let nextId = 1;
+function call(method: string, params: object): Promise<any> {
+  const id = nextId++;
+  toServer.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  return new Promise((resolve) => waiting.set(id, resolve));
+}
+const show = (reply: any) => (reply.error ? `error ${reply.error.code}: ${reply.error.message}` : JSON.stringify(reply.result));
+
+await call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+const { sessionId } = (await call("session/new", { cwd: process.cwd(), mcpServers: [] })).result;
+
+// Two text blocks around a link to a file: only the text reaches the agent.
+const answer = await call("session/prompt", {
+  sessionId,
+  prompt: [
+    { type: "text", text: "What does this file do?" },
+    { type: "resource_link", uri: "file:///src/main.ts", name: "main.ts" },
+    { type: "text", text: "One sentence." },
+  ],
+});
+console.log("prompt ->", show(answer));
+console.log("the model received:", JSON.stringify(model.requests[0].messages.at(-1)?.content));
+
+// An image with no text has nothing to send.
+const imageOnly = await call("session/prompt", {
+  sessionId,
+  prompt: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+});
+console.log("image only ->", show(imageOnly));
+
+// 100 bytes of text against a 64-byte cap.
+const tooLarge = await call("session/prompt", { sessionId, prompt: [{ type: "text", text: "x".repeat(100) }] });
+console.log("too large ->", show(tooLarge));
+
+toServer.end();
+await served;
+await model.close();
+```
+
+```text
+session/update: {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"It starts the HTTP server."}}
+prompt -> {"stopReason":"end_turn"}
+the model received: "What does this file do?\nOne sentence."
+image only -> error -32602: empty prompt
+too large -> error -32602: prompt exceeds 64 bytes (got 100)
+```
+
+## What the editor receives
+
+The server reads the run's message stream (see [Streaming](/loopzero/streaming)) and sends one
+`session/update` per piece it can express in ACP:
+
+| SDK message | `session/update` sent | Fields |
+| --- | --- | --- |
+| `assistant`, each text block | `agent_message_chunk` | `content: { type: "text", text }` |
+| `assistant`, each `tool_use` block | `tool_call` | `toolCallId`, `title` (the tool name), `kind`, `status: "in_progress"` |
+| `thinking` | `agent_thought_chunk` | `content: { type: "text", text }` |
+| `tool_call` | `tool_call_update` | `toolCallId`, `status`, and `content` with the result as text when there is one |
+| `system`, `user`, `status`, `task`, `request`, `object_delta` | nothing | |
+
+The server forwards each text block whole, as the SDK emitted it; it does not split it further.
+
+`tool_call_update.status` maps the SDK status: `running` becomes `in_progress`, `completed` stays
+`completed`, `error` becomes `failed`. A result that is not a string is sent as its JSON. For the
+tools in these pages the result arrives as JSON text with `stdout`, `stderr` and `exitCode`, and a
+blocked call has the reason in `stderr` and exit code `126`.
+
+Today a local agent's `assistant` messages carry no `tool_use` blocks, so the editor gets
+`tool_call_update` messages for a `toolCallId` it never saw in a `tool_call`. Editors that need the
+`tool_call` first may show nothing for those tool calls.
+
+### Tool kinds
+
+`kind` tells the editor which icon to show. The server picks it from the tool name, compared
+without regard to case, against a fixed list:
+
+| Tool name | `kind` |
+| --- | --- |
+| `read_file`, `list_dir`, `git_diff`, `search_text` | `read` |
+| `write_file`, `apply_patch` | `edit` |
+| `run_command`, `run_vitest` | `execute` |
+| `web_search`, `fetch_url` | `fetch` |
+| anything else | `other` |
+
+The kind is display only. It never changes whether a tool runs. The same kind goes on the
+permission request.
+
+### When updates cannot be sent
+
+A failed `session/update` is logged as `[acp] sessionUpdate failed (<n>/10): <message>` and the
+run goes on. After 10 failures in a row the server stops sending updates for that turn and logs a
+line that starts `[acp] translator bailing`. It still waits for the run and answers the prompt
+with its stop reason.
+
+## Stop reasons
+
+When the run ends, the prompt's answer is decided from the run's status and error code:
+
+| Run ends with | Prompt answer |
+| --- | --- |
+| Status `finished` | `{ stopReason: "end_turn" }` |
+| Status `cancelled`, or error code `aborted` (what an SDK agent reports after a cancel from the editor) | `{ stopReason: "cancelled" }` |
+| Error code `safety_blocked` | `{ stopReason: "refusal" }` |
+| Error code `context_length_exceeded` or `max_tokens` | `{ stopReason: "max_tokens" }` |
+| Error code `max_iterations` | `{ stopReason: "max_turn_requests" }` |
+| An error code none of the rows above match, when that code or the error's message contains `aborted`, such as code `other` with message `operation aborted` | `{ stopReason: "cancelled" }`. The server builds its unmapped-run error from the code and message, then checks that text for `aborted` |
+| Any other error code | JSON-RPC error `-32603` with the message `run ended in status "error" with unmapped error code "<code>": <message>` |
+| `agent.send` throws, or `run.wait()` rejects while the run's `status` is not `"error"`, with an `Error` named `AbortError` or whose message contains `aborted` | `{ stopReason: "cancelled" }` |
+| `agent.send` throws, or `run.wait()` rejects while the run's `status` is not `"error"`, with anything else | JSON-RPC error `-32603` with the thrown error's message |
+
+The answer depends only on how the run ends. If the editor cancels and a custom agent ignores the
+signal and finishes, the answer is `end_turn`.
+
+An agent created with `throwOnError: true` makes `run.wait()` reject on a failed run. When the run's
+`status` is then `"error"`, the server keeps only the rejection's code and message and maps them
+like a failed run. The code it reads is `error.metadata.code` when that is a string, else
+`error.code` when that is a string, else `""`, so an `Error` with the numeric code `42` maps with
+an empty code. The message is `error.message` only for an `Error`; any other value is turned into
+text with `String()`, so a plain object `{ code: "other", message: "operation aborted" }` answers
+`-32603` with the detail `[object Object]` and is not treated as cancelled. A test error with `metadata.code` `max_iterations` and `code` `something`
+answered `max_turn_requests`. The error's name is dropped, so an `AbortError` with code `other` and
+message `stopped` answered `-32603`. A known code wins over the message: code `max_iterations` with
+message `operation aborted` answered `max_turn_requests`. A rejection while the status is not
+`"error"` is handled like `agent.send` throwing.
+
+## Keep stdout for the protocol
+
+stdout carries the JSON-RPC lines. A `console.log` in your entry file, your factory or a tool
+writes into that stream, and the editor receives a line that is not a protocol message. Write
+diagnostics with `console.error`, or pass them to the server's `log` option, which writes to stderr
+by default.
+
+## Next
+
+- [Tool permissions](/loopzero/acp/permissions): what happens between a tool call and its first update.
+- [Sessions](/loopzero/acp/sessions): cancel and the turn's abort handle.
+- [Advanced](/loopzero/acp/advanced): the handshake capabilities and the full errors table.

@@ -1,90 +1,200 @@
 ---
 title: Advanced
-description: The full Squad contract — options, the SquadRun and per-agent StepResult shapes, the sequential-only constraint, and the escape hatch to Workflow.
+description: The workflow a squad builds, how to rebuild it to pass the original input, retry an agent or stream progress, how member turns are tagged, and every squad error.
 ---
 
 # Advanced squad
 
-`Squad` is deliberately small — a convenience wrapper that compiles its agents into a
-[`Workflow`](/loopzero/workflows) of `agentStep`s. This page is the exact contract, verified against
-the SDK, and the escape hatch for when a squad is not enough.
+## What a squad builds
 
-## Options — `SquadOptions`
+`squad.run()` builds a [workflow](/loopzero/workflows) and runs it. For agents `[a, b, c]` it is
+this workflow, with the squad's `name`:
 
-```ts
-Squad.create({
-  agents,             // ReadonlyArray<SDKAgent | AgentDefinition>; MUST be non-empty; run order = array order
-  process: "sequential", // the default. "hierarchical" is rejected, see below
-  name: "squad",      // optional; default "squad" (surfaced on the underlying workflow)
-  ownsMembers: false, // optional; true disposes the SDKAgent members passed in after each run
-  // onDisposeError: optional (error, memberIndex) => void; receives a member disposal failure
-  // parent: a SubagentParent; required when an AgentDefinition member sets tools, withheldBuiltinTools
-  //   or sandbox, otherwise ConfigurationError (code: "squad_definition_scope_needs_parent")
-});
-```
-
-## The result — `SquadRun`
-
-```ts
-interface SquadRun {
-  readonly result: unknown;                 // the LAST agent's output (end of the pipeline)
-  readonly status: "running" | "completed" | "failed" | "suspended" | "cancelled";
-  readonly steps: ReadonlyArray<StepResult>; // one per agent step reached, in order; attempts: 0 if that agent was never called
-}
-```
-
-Each entry in `steps` is a `StepResult` — inspect what each agent contributed and how it went:
-
-```ts
-interface StepResult {
-  readonly stepId: string;
-  readonly kind: Step["kind"];              // "agent" for squad steps
-  readonly status: "completed" | "failed" | "skipped" | "suspended" | "cancelled";
-  readonly attempts: number;
-  readonly durationMs: number;
-  readonly output?: unknown;
-  readonly error?: { name: string; message: string };
-}
-```
-
-`run()` never throws on a mid-pipeline failure — the run's `status` becomes `"failed"` and the
-failing agent's `StepResult` carries the `error`.
-
-## Sequential only — the exact constraint
-
-`process` accepts `"sequential"` (the default) or `"hierarchical"`, but **`"hierarchical"` is
-rejected at runtime** with a typed `ConfigurationError` (`code: "squad_process_unsupported"`) that
-points you at the right primitive:
-
-> `createSquad only supports process "sequential"; for manager→worker delegation use subagents or loopzero-sdk-handoff`
-
-The SDK ships one orchestration model per primitive rather than a second, weaker one inside Squad.
-
-## Escape hatch — drop to a Workflow
-
-Because a squad **is** a `Workflow` of `agentStep`s under the hood, anything richer than a straight
-pipeline is a few lines of [Workflow](/loopzero/workflows) — with each agent expressed as an
-`agentStep`:
-
-| You need | Reach for |
-| --- | --- |
-| Branch on an agent's output, run agents in parallel, `foreach`, `dowhile` | [`Workflow`](/loopzero/workflows) — `.branch` / `.parallel` / `.foreach` / `.dowhile`. |
-| Retry a flaky agent step | [`Workflow`](/loopzero/workflows/advanced): `retry` on the step. |
-| Pause for human approval between agents | [`Workflow`](/loopzero/workflows/advanced) — `suspend` / `Workflow.resume`. |
-| A manager agent that decides which worker handles a task | [Subagents](/loopzero/subagents) or [Handoffs](/loopzero/handoffs). |
-
-```ts
-// The squad below (research, write and edit are SDKAgent instances) …
-Squad.create({ agents: [research, write, edit] });
-
-// … is equivalent to this workflow (which you can then extend with branch/retry/suspend):
+```text
 Workflow.create({ name: "squad" })
-  .then(agentStep("agent-0", research, (i) => String(i)))
-  .then(agentStep("agent-1", write, (i) => String(i)))
-  .then(agentStep("agent-2", edit, (i) => String(i)))
+  .then(agentStep("agent-0", a, (input) => String(input)))
+  .then(agentStep("agent-1", b, (input) => String(input), { origin: { kind: "peer", from: "agent-0" } }))
+  .then(agentStep("agent-2", c, (input) => String(input), { origin: { kind: "peer", from: "agent-1" } }))
   .commit();
 ```
 
+The `SquadRun` is the workflow run reduced to three fields: `output` becomes `result`,
+`stepResults` becomes `steps`, and `status` is kept. The workflow's run id, start and end times and
+`error` are dropped.
+
+Writing that workflow yourself gives the same steps and the same result, and from there you can
+add anything a workflow supports. This program runs both on the same local model:
+
+```ts title="squad-as-workflow.ts"
+import { Agent, Squad, Workflow, agentStep } from "loopzero-sdk";
+import { startFakeModelServer } from "loopzero-sdk/testing";
+
+const model = await startFakeModelServer({
+  reply: (request) => `${String(request.messages.find((m) => m.role === "system")?.content)} done`,
+});
+const draft = await Agent.create({ apiKey: "test", model: model.model, systemPrompt: "draft" });
+const edit = await Agent.create({ apiKey: "test", model: model.model, systemPrompt: "edit" });
+
+const viaSquad = await Squad.create({ agents: [draft, edit] }).run("A post about tides.");
+
+const workflow = Workflow.create({ name: "squad" })
+  .then(agentStep("agent-0", draft, (input) => String(input)))
+  .then(agentStep("agent-1", edit, (input) => String(input), { origin: { kind: "peer", from: "agent-0" } }))
+  .commit();
+const viaWorkflow = await workflow.run("A post about tides.");
+
+console.log("squad:   ", viaSquad.status, viaSquad.steps.map((s) => s.stepId), viaSquad.result);
+console.log("workflow:", viaWorkflow.status, viaWorkflow.stepResults.map((s) => s.stepId), viaWorkflow.output);
+
+await draft.dispose();
+await edit.dispose();
+await model.close();
+```
+
+```text
+squad:    completed [ 'agent-0', 'agent-1' ] edit done
+workflow: completed [ 'agent-0', 'agent-1' ] edit done
+```
+
+## Give every agent the original input
+
+In a squad, an agent is sent only the reply before it. Its own history adds its earlier turns:
+from an earlier position in the same run, when the instance is listed twice, and from earlier runs.
+Only `agent-0` is sent the original input by the squad. A later agent has it only if some
+message it received, now or at an earlier position, repeated it. In a workflow, each
+`agentStep` builds its own prompt, so it can add the original request:
+
+```ts title="original-input.ts"
+// Needs: an OpenRouter key in OPENROUTER_API_KEY
+import { Agent, Workflow, agentStep } from "loopzero-sdk";
+
+const outliner = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Reply with a numbered outline of three points for the request.",
+});
+const writer = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Write the post the request asks for, following the outline.",
+});
+
+async function writePost(request: string) {
+  const workflow = Workflow.create({ name: "post" })
+    .then(agentStep("outline", outliner, (input) => String(input)))
+    .then(agentStep("draft", writer, (outline) => `Request: ${request}\n\nOutline:\n${String(outline)}`))
+    .commit();
+  return workflow.run(request);
+}
+
+const run = await writePost("A 100-word post about tides for children.");
+console.log(run.status, "-", run.output);
+
+await outliner.dispose();
+await writer.dispose();
+```
+
+The workflow is built inside the function, so the template can read `request` from its scope.
+
+## Retry an agent and stream progress
+
+A squad never retries an agent and reports nothing until the run ends. An `agentStep` takes a
+`retry` policy, and `workflow.stream()` yields an event as each step starts and finishes. Here the
+writer's first model call fails and its second succeeds:
+
+```ts title="retry-and-stream.ts"
+import { Agent, Workflow, agentStep } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Three model turns: the outline, a failed call, the draft.
+const model = await startScriptedModelServer({
+  steps: [
+    { text: "1. What tides are 2. Why the moon matters" },
+    { error: { status: 400, body: { error: { message: "flaky provider" } } } },
+    { text: "Tides rise and fall twice a day." },
+  ],
+});
+const outliner = await Agent.create({ apiKey: "test", model: model.model });
+const writer = await Agent.create({ apiKey: "test", model: model.model });
+
+const workflow = Workflow.create({ name: "post" })
+  .then(agentStep("outline", outliner, (input) => String(input)))
+  .then(agentStep("draft", writer, (outline) => String(outline), { retry: { maxAttempts: 2, initialBackoffMs: 10 } }))
+  .commit();
+
+const stream = workflow.stream("A post about tides.");
+for await (const event of stream) {
+  console.log(event.type, "stepId" in event ? event.stepId : "");
+}
+const run = await stream.result;
+console.log(run.status, run.stepResults.map((s) => `${s.stepId}: ${s.attempts} attempt(s)`));
+
+await outliner.dispose();
+await writer.dispose();
+await model.close();
+```
+
+```text
+step_started outline
+step_completed outline
+step_started draft
+step_completed draft
+workflow_completed
+completed [ 'outline: 1 attempt(s)', 'draft: 2 attempt(s)' ]
+```
+
+Always read the outcome from `stream.result`: a failed or cancelled run does not end with
+`workflow_completed`. The retry policy fields and limits are on [Steps](/loopzero/workflows/steps#retry-a-step);
+branches, parallel agents and loops are on [Control flow](/loopzero/workflows/control-flow).
+
+## How member turns are tagged
+
+Every agent after the first is sent its message with `origin: { kind: "peer", from: "agent-<i-1>" }`,
+where `agent-<i-1>` is the step id of the agent whose reply it received. The first agent's message
+has no `origin`. The tag is metadata on the agent's run (`RunResult.origin`); it does not change what
+the model sees. A squad does not return the members' run results, so read the tag where you observe
+an agent's runs, for example in your own wrapper around `send`.
+
+## Tracing
+
+The workflow a squad builds is traced like any workflow: a `workflow.run` span with the attribute
+`workflow.name` set to the squad's `name` (default `"squad"`), and one `workflow.step.agent-<i>` span
+per agent. Give each squad a distinct `name` to tell them apart. Spans are emitted only when tracing
+is set up; see [Tracing](/loopzero/observability/tracing).
+
+`name` must be 1 to 128 characters. `Squad.create` does not check it; `run()` rejects with a
+`ZodError` when it is out of range.
+
+## Errors
+
+| Code or name | Thrown by | Cause | Message |
+| --- | --- | --- | --- |
+| `invalid_squad` | `Squad.create` | `agents` is empty or not an array | `createSquad requires a non-empty \`agents\` array` |
+| `squad_process_unsupported` | `Squad.create` | `process: "hierarchical"` | `createSquad only supports process "sequential"; for manager→worker delegation use subagents or loopzero-sdk-handoff` |
+| `squad_definition_scope_needs_parent` | `Squad.create` | A definition sets `tools`, `withheldBuiltinTools` or `sandbox` and there is no `parent` | ``createSquad member 0 sets `tools` but no `parent` was given to scope it over`` |
+| `missing_model` | `squad.run` (rejects) | A definition member has no `model` (or `"inherit"`) and there is no `parent.model` to inherit | `Local agents require a model selection` |
+| `missing_api_key` | `squad.run` (rejects) | A definition member's model is from a provider that needs a key (such as `openai`), and there is no `parent.apiKey` and no `LOOPZERO_API_KEY`. Keyless local providers such as `ollama` and `lmstudio` skip this check | Starts with `Missing API key` and tells you to set `LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create()` |
+| `agent_id_already_exists` | `squad.run` (rejects) | A definition member's id `squad-member-<i>` is already registered ([details](/loopzero/squad/members#agent-definitions)) | `Agent "squad-member-0" already exists. Use Agent.resume("squad-member-0") to reattach, or pick a different agentId.` |
+| `ZodError` | `squad.run` (rejects) | `name` is empty or longer than 128 characters | A JSON list of issues, such as `Too small: expected string to have >=1 characters` or `Too big: expected string to have <=128 characters` |
+| `AgentDisposedError` | In `steps[i].error` | The agent was disposed, for example by an earlier run with `ownsMembers: true` | `Agent "<id>" has been disposed. Create a new agent or use Agent.resume().` |
+| `AbortError` | In `steps[i].error` | `timeoutMs` ran out or the `signal` aborted | `Error: Squad run timed out after <ms>ms`, or the abort reason |
+| `Error` | In `steps[i].error` | The previous agent replied with empty text, or `run("")` | `agentStep "agent-<i>": rendered prompt must be a non-empty string` |
+| `UnsupportedRunOperationError` | In `steps[i].error` | The member is a cloud agent | `Workflow agent steps not supported on CloudAgent yet (D244). agent="<id>", step="agent-<i>"` |
+
+The three `Squad.create` errors and `missing_model` are `ConfigurationError` from
+`loopzero-sdk/errors`, and `missing_api_key` is an `AuthenticationError`, all with the code in
+`error.code`. The message for `missing_api_key` gets one more sentence when a provider variable such
+as `OPENROUTER_API_KEY` is set, saying that it is not read automatically. Errors in `steps` are plain `{ name, message }` objects; compare `name`.
+
+## Next
+
+- [Workflows](/loopzero/workflows): the engine a squad runs on.
+- [Workflow steps](/loopzero/workflows/steps): `agentStep`, retry policies and the step context.
+- [Workflow results and streaming](/loopzero/workflows/results-and-streaming): the full run record and
+  every stream event.
+- [Handoffs](/loopzero/handoffs) and [Subagents](/loopzero/subagents): when one agent should decide
+  who works next.
+
 ## Reference
 
-- [`Squad`](/loopzero/reference/Squad) · [`SquadOptions`](/loopzero/reference/SquadOptions) · [`SquadRun`](/loopzero/reference/SquadRun) · [`StepResult`](/loopzero/reference/StepResult)
+- [`Squad`](/loopzero/reference/Squad) · [`SquadOptions`](/loopzero/reference/SquadOptions) · [`SquadRun`](/loopzero/reference/SquadRun) · [`StepResult`](/loopzero/reference/StepResult) · [`agentStep`](/loopzero/reference/agentStep) · [`Workflow`](/loopzero/reference/Workflow) · [`MessageOrigin`](/loopzero/reference/MessageOrigin) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)

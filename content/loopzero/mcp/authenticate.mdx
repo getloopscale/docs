@@ -1,0 +1,189 @@
+---
+title: Authenticate
+description: Send a static token to a remote MCP server, or let the SDK run the OAuth sign-in with PKCE, discover the endpoints, store and refresh the tokens. Every option, where tokens live, and the errors.
+---
+
+# Authenticate to a remote server
+
+A remote MCP server that needs credentials takes one of two things:
+
+- **A token you already have**, such as an API key or a personal access token: put it in `headers`.
+- **A user's sign-in**, when the server uses OAuth: give `auth`, and the SDK runs the sign-in, keeps
+  the tokens and refreshes them.
+
+Stdio servers have no sign-in of their own; hand them a key in [`env`](/loopzero/mcp/configure-servers#the-environment-of-a-stdio-server).
+
+## A static token
+
+`headers` are sent with every request, and they win over the protocol's own headers:
+
+```ts title="token.ts"
+// Needs: an MCP server at MCP_URL that accepts the token in MCP_TOKEN
+import { connectMcpServer } from "loopzero-sdk/mcp";
+
+const tracker = await connectMcpServer("tracker", {
+  url: process.env.MCP_URL ?? "https://mcp.example.com/mcp",
+  headers: { Authorization: `Bearer ${process.env.MCP_TOKEN}` },
+});
+console.log((await tracker.listTools()).map((tool) => tool.name));
+await tracker.close();
+```
+
+The same `headers` work in an agent's `mcpServers`. A server that refuses the token answers 401, and
+`connectMcpServer` throws `NetworkError` code `mcp_http_error` (`MCP tracker returned 401`). In an
+agent run, [`mcp_server_failed`](/loopzero/mcp/connect-an-mcp-server#check-that-a-server-came-up)
+keeps that message for a `type: "sse"` server only. For a `type: "http"` server the cause is lost
+today: the event carries `MCP tracker is not initialized`. To see why, connect with `connectMcpServer`
+and the same configuration.
+
+## Sign in with OAuth
+
+With `auth.oauth`, the SDK gets a token before the first request and sends it as
+`Authorization: Bearer <token>`. It follows OAuth 2.1 with PKCE: it finds the authorization server,
+sends the user to sign in, receives the code on a local callback, and trades it for tokens.
+
+This program runs the whole flow offline. One local server plays the MCP server, its metadata and
+the authorization server, and a `fetch` plays the user who signs in:
+
+<include cwd lang="ts" meta='title="oauth.ts"'>examples/mcp-oauth.ts</include>
+
+<include cwd lang="text">components/example-outputs/mcp-oauth.txt</include>
+
+What happened, in order:
+
+1. The config names no endpoints, so the SDK discovered them. It sent a request with no token, read
+   the `resource_metadata` URL from the 401's `WWW-Authenticate` header, fetched that protected
+   resource metadata, and then the metadata of the authorization server it names.
+2. It started a callback server on `127.0.0.1` and handed the sign-in URL to `onAuthorizationUrl`.
+   The URL carries `client_id`, `scope`, a PKCE `code_challenge` (method `S256`), a random `state`
+   and the `resource`.
+3. The authorization server redirected to the callback with a code. The SDK checked `state` and
+   posted the code with the PKCE verifier to the token endpoint.
+4. It stored the tokens under the server name `oauth-demo-calendar` and used the access token on
+   every request.
+5. The second connection found a valid stored token and never asked the user.
+
+In an agent, put the same `auth` in `mcpServers`. The sign-in then happens during the first run
+that uses the server, and the run waits for it. `auth` is honoured on local agents only.
+
+### How long the user has to sign in
+
+The sign-in runs inside the first request to the server, so that request's deadline applies, and it
+is usually shorter than the OAuth `timeoutMs`:
+
+| Server config | The user must finish within | Then | When `timeoutMs` is shorter |
+| --- | --- | --- | --- |
+| No `protocolVersion`, `type: "http"` (the default) | 10 seconds, or `requestTimeoutMs` if lower. The first request is the question about revision `2026-07-28`, which has that deadline | `mcp_timeout`, `MCP <name> request timed out after <requestTimeoutMs>ms`, even when 10 seconds passed | The failed question makes the client retry with `initialize`, which starts a second sign-in: `onAuthorizationUrl` is called twice and the whole attempt can last about twice `timeoutMs`. Then `oauth_timeout` |
+| `protocolVersion: "2025-06-18"` (or another 2025 or 2024 revision) | `requestTimeoutMs`, 30 seconds by default | `mcp_timeout` | `timeoutMs`, then `oauth_timeout` |
+| `protocolVersion: "2026-07-28"` | `requestTimeoutMs` | `mcp_timeout` | `timeoutMs`, then `NetworkError` `mcp_protocol_unsupported`, with a message that ends `Version negotiation probe failed: OAuth flow timed out` (`OAuth manual input timed out` with `redirectMode: "manual"`) |
+| `type: "sse"` | `requestTimeoutMs` | `mcp_timeout` | `timeoutMs`, then a plain `Error` with no `code` and the message `SSE error: OAuth flow timed out` (`SSE error: OAuth manual input timed out` with `redirectMode: "manual"`) |
+
+Raising `timeoutMs` alone has no effect. For an interactive sign-in, set `protocolVersion: "2025-06-18"`
+and `requestTimeoutMs: 300_000`, or run the sign-in before the agent starts with the
+[building blocks](/loopzero/mcp/advanced#oauth-building-blocks) and store the tokens with `setTokens`.
+These deadlines were measured against a local server that always answers 401, with a user who never
+finishes, `requestTimeoutMs: 1000` and `timeoutMs` of 180 or 5000, in localhost mode. The `redirectMode: "manual"` messages come from the same runs with `timeoutMs: 120`.
+
+This flow was tested against the local server above, not against a commercial provider.
+
+### `auth` options
+
+`McpAuthConfig`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `CLIENT_ID` | `string` | required | The OAuth client id your app registered. An `https://` URL is a Client ID Metadata Document, which needs no registration; discovery refuses it when the authorization server does not advertise `client_id_metadata_document_supported` (`oauth_client_metadata_unsupported`) |
+| `CLIENT_SECRET` | `string` | none | Accepted, and never sent today: the flow runs as a public client, so a server that requires a client secret refuses the token request |
+| `scopes` | `string[]` | none | Joined with spaces into the `scope` parameter |
+| `oauth` | `McpOAuthConfig` | none | The sign-in flow. Without it, `Agent.create` throws `ConfigurationError` code `mcp_auth_unsupported`: use `headers` for a static token |
+
+`McpOAuthConfig`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `redirectMode` | `"localhost" \| "manual"` | required | How the code comes back. `"localhost"` starts a callback server at `http://127.0.0.1:<port>/callback`. `"manual"` prints the sign-in URL on the terminal and reads the callback URL, or the bare code, from stdin |
+| `onAuthorizationUrl` | `(url: string) => void \| Promise<void>` | none | Receives the sign-in URL to open or show. Without it the URL goes to the [diagnostics sink](/loopzero/mcp/advanced#diagnostics). With `"localhost"` and neither, the flow fails at once with `oauth_url_not_shown` |
+| `authorizationEndpoint` | `string` | discovered | Where the user signs in. Give it together with `tokenEndpoint` to skip discovery |
+| `tokenEndpoint` | `string` | discovered | Where codes and refresh tokens are traded for tokens |
+| `resource` | `string` | from the metadata, else the server `url` | The resource indicator (RFC 8707) sent with the sign-in and token requests |
+| `localhostPort` | `number` | `0`, a free port | The callback port. A port in use fails with `oauth_bind_failed` |
+| `timeoutMs` | `number` | `300000` (5 minutes) | How long the callback server or the terminal prompt waits for the user. Then `oauth_timeout`. The request deadline usually ends the wait first ([above](#how-long-the-user-has-to-sign-in)) |
+
+The authorization server's metadata decides the sign-in URL. If you pass it to a shell command to
+open a browser, check it first.
+
+### Discovery
+
+When `authorizationEndpoint` or `tokenEndpoint` is missing, the SDK finds both:
+
+1. It posts a `ping` to the server `url` without credentials. A 401 whose `WWW-Authenticate` header
+   has `resource_metadata="<url>"` gives the metadata URL.
+2. Otherwise it tries `/.well-known/oauth-protected-resource<path of url>`, then
+   `/.well-known/oauth-protected-resource`, on the server's origin.
+3. The first entry of `authorization_servers` in that document is the authorization server. The SDK
+   tries its `/.well-known/oauth-authorization-server`, then `/.well-known/openid-configuration`
+   (with the issuer's path appended, and for an issuer with a path, also `<issuer>/.well-known/openid-configuration`).
+
+The result is kept for the life of the process, per server URL and client id. A failed discovery is
+not kept, so the next request tries again. When nothing is found, the error is
+`oauth_discovery_failed` with the URLs it tried.
+
+### Tokens: where they live and when they refresh
+
+Before each request the SDK looks up the stored token for the server's name:
+
+- A token that is valid for more than 30 more seconds is used.
+- An expired one with a refresh token is refreshed. Two requests that find it expired at the same
+  moment share one refresh, which matters when the server rotates refresh tokens.
+- When there is no token, or the refresh is refused, the sign-in runs again.
+
+A token response without `expires_in` counts as valid for one hour.
+
+Tokens are stored in the operating system's keychain when the optional `keytar` package is
+installed (service `loopzero-mcp`, account = server name). `LOOPZERO_HOME` does not change that.
+Without `keytar` they go to `$LOOPZERO_HOME/mcp-tokens.json`, or `~/.loopzero/mcp-tokens.json`:
+
+- The file is written with mode `600`.
+- A folder the SDK creates gets mode `700`. `~/.loopzero` is set to `700` on every write, even when
+  it already existed. A `LOOPZERO_HOME` folder that already exists keeps its permissions.
+- On Linux and macOS, reading the tokens throws `CredentialError` when the folder can be written by
+  group or others (`<folder> is writable by other users (mode <mode>) ... Fix it with:  chmod 700 <folder>`)
+  or the file has any group or other permission (`<file> is readable by other users (mode <mode>).
+  A credential file must not be. Fix it with:  chmod 600 <file>`). Writing is not checked, so a
+  sign-in can succeed and the next request fail. Run the `chmod` the message names.
+
+Tokens are keyed by the server name alone. Two configurations that both call a server `github`
+share one token, even if they point at different URLs. Give each server a distinct name. To sign
+out, delete the server's entry from the file or the keychain.
+
+## Errors
+
+These errors reach you from `connectMcpServer` as thrown errors. All are `ConfigurationError` with
+these codes, except where noted. In an agent run, a sign-in that fails during the run's first
+connection of a `type: "http"` server shows only as `mcp_server_failed` with the message
+`MCP <name> is not initialized`; the code and message below are not in the event today. Reproduce the failure with `connectMcpServer`
+to read them.
+
+| Code | Message (start) | Cause |
+| --- | --- | --- |
+| `mcp_auth_unsupported` | `MCP server "<name>" declares auth without auth.oauth` | `auth` without `oauth`. Thrown by `Agent.create` |
+| `mcp_auth_unsupported` | `MCP server "<name>" declares auth.oauth, which the SDK cannot run for a cloud agent` | `auth.oauth` on a cloud agent. Thrown by `Agent.create` |
+| `oauth_url_not_shown` | `MCP server "<name>" needs an OAuth sign-in and nothing shows its URL` | `"localhost"` mode with no `onAuthorizationUrl` and no diagnostics sink |
+| `oauth_discovery_failed` | `MCP OAuth discovery: ...` | No metadata found, or metadata without the endpoints |
+| `oauth_endpoints_missing` | `OAuth authorizationEndpoint is not set` | An endpoint missing where discovery cannot run |
+| `oauth_client_metadata_unsupported` | `MCP OAuth: CLIENT_ID <url> is a client metadata URL` | An `https://` client id the authorization server does not accept |
+| `oauth_bind_failed` | `OAuth localhost callback failed to bind to port <port>` | `localhostPort` is taken |
+| `oauth_timeout` | `OAuth flow timed out`, or `OAuth manual input timed out` | The user did not finish within `timeoutMs`. With a `2026-07-28` pin or `type: "sse"` another error arrives instead ([above](#how-long-the-user-has-to-sign-in)). In `"localhost"` mode this also ends a sign-in whose callbacks all carried a wrong `state`: the callback server answers those with HTTP 400 and keeps waiting |
+| `oauth_state_mismatch` | `OAuth state mismatch` | `"manual"` mode only: the pasted callback URL has no `state` or a different one. A bare code is accepted as is. The token exchange is not attempted |
+| `mcp_timeout` | `MCP <name> request timed out after <ms>ms` | `NetworkError`: the request deadline ran out during the sign-in ([above](#how-long-the-user-has-to-sign-in)) |
+| `oauth_token_exchange_failed` | `OAuth token exchange failed: HTTP <status>` | The token endpoint refused the code |
+| `mcp_http_error` | `MCP <name> returned <status>` | `NetworkError`: the server refused the token |
+
+A refused refresh (`oauth_refresh_failed`) is not thrown: the SDK runs the sign-in again.
+
+## Next
+
+- [Advanced](/loopzero/mcp/advanced#oauth-building-blocks): `runPkceFlow`, `refreshAccessToken` and
+  the token store as functions, for an app that runs the flow itself.
+- [Configure servers](/loopzero/mcp/configure-servers): the other options of an HTTP server.
+- [Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp): the server side.

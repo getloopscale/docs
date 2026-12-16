@@ -1,0 +1,245 @@
+---
+title: Sessions
+description: How serveAcp turns editor sessions into agents, what a per-session factory isolates and what still sits on a shared disk, the working folder, session/list, cancel, session/load before and after a restart, and the methods it refuses.
+---
+
+# Sessions
+
+An editor opens a session per conversation, often one per tab. `serveAcp` keeps each session in
+memory with the agent that serves it, the folder the editor sent and the handle that cancels the
+current turn. Nothing about sessions is written by `loopzero-acp` itself; what reaches disk is what
+your agents write.
+
+## A factory gives each session its own agent
+
+`agent` takes a function `(sessionId) => AgentLike | Promise<AgentLike>`. On every `session/new`
+the server makes a random UUID, awaits your function with it and stores the agent under that id.
+
+```text
+type AgentFactory = (sessionId: string) => AgentLike | Promise<AgentLike>;
+
+interface AgentLike {            // from loopzero-sdk; an SDKAgent qualifies
+  readonly agentId: string;
+  send(message: string | SDKUserMessage, options?: SendOptions): Promise<RunLike>;
+  dispose?(): Promise<void>;
+}
+```
+
+- The function receives only the session id. The working folder the editor sends is not passed to
+  it, so choose the agent's folder yourself, usually `local: { cwd: process.cwd() }`.
+- Set `agentId: sessionId` if you want `session/load` to work.
+- If the function throws or rejects, the editor gets JSON-RPC error `-32603` with the message
+  `agent factory threw: <your message>`, and no session is created.
+- Any function is accepted when the server starts. A function that returns something unusable
+  fails only when a session uses it.
+
+## A single agent shares everything
+
+`agent` also accepts one agent object. It must have a string `agentId` and a `send` function;
+anything else makes `serveAcp` reject with `InvalidAgentError` before it reads a byte. Every
+session then talks to that one agent:
+
+| | Factory | Single agent |
+| --- | --- | --- |
+| Conversation | One per session | One for all sessions: session 2's first request carries session 1's messages |
+| Permission questions | Asked in the session that made the tool call | Every session that has sent a prompt registers its own permission hook on the shared agent. The hooks run one after another, in the order they were registered, and the first that blocks ends the check: a refusal or timeout in one session blocks the call, and the sessions after it are never asked. The call runs only if every session allows it |
+| Warning | None | On the first session, `log` gets `[acp] WARN: serveAcp received a single SDKAgent instance; sessions will share conversation state. Pass a factory (sessionId) => Agent.create(...) for per-session isolation (D351).` |
+| `session/list` titles | Each agent's `agentId` | The same `agentId` for every session |
+
+Use a single agent only when one editor session at a time is all you expect.
+
+## What a session does not isolate
+
+A factory isolates what lives in the agent object: the conversation and in-process state. The
+agents still share the disk. Two session agents created with the same `local.cwd` both write their
+run records to `<cwd>/.loopzero/memory/sessions/` and register in `<cwd>/.loopzero/agents/registry.json`,
+and their transcripts go to `~/.loopzero/projects/<folder>/`. Anything your tools write is shared
+too. See [Memory](/loopzero/memory) and [Sessions in the SDK](/loopzero/sessions) for what reads those
+files back.
+
+## The working folder
+
+`session/new` and `session/load` must carry a `cwd`:
+
+- A missing `cwd` is caught by the ACP SDK before `loopzero-acp` sees the request. It answers
+  `-32602` `Invalid params`, and `data.cwd._errors` says `Invalid input: expected string, received undefined`.
+  The same happens on `session/fork`.
+- An empty string answers `-32602` `cwd is required` on `session/new` and `session/load`.
+  `session/fork` does not check an empty `cwd` (see [Fork](#fork-close-and-the-methods-with-no-handler)).
+- A relative `cwd` is resolved against the server process's folder, not the editor's.
+- A folder that does not exist answers `-32602` `cwd not found: <absolute path>`. The server
+  never creates it.
+
+The server keeps the folder for `session/list` and passes it to `Agent.resume` on load. A new
+session's agent does not see it.
+
+## Try it
+
+This program opens two sessions on a server running in the same process and sends the requests an
+editor would, as raw JSON-RPC lines. It calls no model. `Agent.create` still needs a key, so the factory passes a `loopzero_test_` key,
+which puts the SDK in fixture mode.
+
+```ts title="sessions.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
+import { serveAcp } from "loopzero-acp";
+import { Agent } from "loopzero-sdk";
+
+// Two pipes stand in for the editor's end of stdin and stdout.
+const toServer = new PassThrough();
+const fromServer = new PassThrough();
+const served = serveAcp({
+  agent: (sessionId) =>
+    Agent.create({ apiKey: "loopzero_test_sessions", model: { id: "openai/gpt-4o-mini" }, agentId: sessionId }),
+  permissionDefault: "auto",
+  stdin: toServer,
+  stdout: fromServer,
+  log: (line) => console.log(`log: ${line}`),
+});
+
+// A minimal JSON-RPC caller: one JSON object per line, answers matched by id.
+const waiting = new Map<number, (reply: any) => void>();
+createInterface({ input: fromServer }).on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.id !== undefined) waiting.get(message.id)?.(message);
+});
+let nextId = 1;
+function call(method: string, params: object): Promise<any> {
+  const id = nextId++;
+  toServer.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+  return new Promise((resolve) => waiting.set(id, resolve));
+}
+const show = (reply: any) =>
+  reply.error ? `error ${reply.error.code}: ${reply.error.message.split(" \u2014 ")[0]}` : JSON.stringify(reply.result);
+
+await call("initialize", { protocolVersion: 1, clientCapabilities: {} });
+const a = (await call("session/new", { cwd: process.cwd(), mcpServers: [] })).result.sessionId;
+const b = (await call("session/new", { cwd: process.cwd(), mcpServers: [] })).result.sessionId;
+console.log("two sessions with different ids:", a !== b);
+
+const { sessions } = (await call("session/list", {})).result;
+console.log("session/list:", sessions.length, "sessions, titled with the agent id:", sessions.every((s: any) => s.title === s.sessionId));
+
+console.log("session/new in a missing folder ->", show(await call("session/new", { cwd: "/no/such/dir", mcpServers: [] })));
+console.log("session/load of an open session ->", show(await call("session/load", { sessionId: a, cwd: process.cwd(), mcpServers: [] })).replace(a, "<id>"));
+console.log("session/load of an unknown id ->", show(await call("session/load", { sessionId: "nope", cwd: process.cwd(), mcpServers: [] })));
+console.log("session/fork ->", show(await call("session/fork", { sessionId: a, cwd: process.cwd(), mcpServers: [] })));
+console.log("session/close ->", show(await call("session/close", { sessionId: b })));
+
+toServer.end(); // the editor went away
+await served;
+console.log("serveAcp resolved");
+```
+
+It prints these lines on stdout. The ACP SDK also writes an `Error handling request` dump to stderr
+for each error reply, which `log` does not capture.
+
+```text
+two sessions with different ids: true
+session/list: 2 sessions, titled with the agent id: true
+session/new in a missing folder -> error -32602: cwd not found: /no/such/dir
+session/load of an open session -> error -32602: session <id> already loaded
+log: [acp] load_session Agent.resume threw for nope: Agent "nope" not found. Use Agent.create({ agentId, ... }) for first-time setup, or catch UnknownAgentError to branch resume-vs-create.
+session/load of an unknown id -> error -32001: session not found: nope
+session/fork -> error -32602: session/fork is deferred to loopzero-acp v0.2
+session/close -> error -32601: "Method not found": session/close
+log: [acp] stdin closed; disposing 2 session(s)
+serveAcp resolved
+```
+
+The `log` line comes before the error it explains: the server logs the cause, then answers with
+the shorter message.
+
+## List sessions
+
+`session/list` returns every session this server process holds, whatever filter the request
+carries:
+
+| Field | Value |
+| --- | --- |
+| `sessionId` | The ACP session id |
+| `cwd` | The resolved folder from `session/new` or `session/load` |
+| `title` | The agent's `agentId` |
+| `lastUpdatedAt` | ISO time of the last `session/prompt` or `session/cancel` on the session, including a cancel with no turn running. It is not the time of the last agent output |
+
+The list lives in memory. A restart empties it, and it never reads conversations from disk.
+
+## Cancel a turn
+
+`session/cancel` is a notification, so it has no answer. It aborts the `signal` the server passed to
+`agent.send` for the turn in progress:
+
+- With an SDK agent, the prompt being answered resolves with stop reason `cancelled`.
+- The stop reason comes from the run's result. A custom agent that sees the aborted signal and still
+  ends its run with status `finished` makes the prompt answer `end_turn`. Cancellation is
+  cooperative: the agent decides.
+- The server checks the abort between stream messages, so the update it is sending when the cancel
+  arrives still reaches the editor.
+- Each prompt gets a fresh abort handle, so the next prompt on the same session runs normally.
+- A cancel for an unknown session does nothing. A cancel with no turn running aborts nothing but
+  updates the session's `lastUpdatedAt`.
+
+## Reopen a session with `session/load`
+
+`initialize` advertises `loadSession: true` unless you pass `capabilities: { loadSession: false }`.
+On `session/load` the server does not call your factory. It calls
+`Agent.resume(sessionId, { local: { cwd } })`, which looks for an agent whose `agentId` is the ACP
+session id, in this process first, then in the folder's `.loopzero/agents/registry.json`.
+
+| Case | Answer |
+| --- | --- |
+| The id is already open in this process | `-32602` `session <id> already loaded` |
+| `Agent.resume` throws, for example because the factory did not set `agentId: sessionId` | `-32001` `session not found: <id>`, followed by a hint to pass `conversationStorage` to `Agent.create`. The real cause goes to `log` |
+| The agent is found | An empty result; the id stays valid and the next prompt continues the conversation |
+
+The server sends no history back on load. The editor shows whatever it kept itself, while the agent
+holds the earlier messages.
+
+A session that is open on this server cannot be loaded again: the answer is `already loaded`, and
+no method closes a session. So `session/load` is useful after a restart, when the new process finds
+the agent in `.loopzero/agents/registry.json`.
+
+After a restart the agent is rebuilt from that registry file, without calling your factory. The
+server passes `Agent.resume` only `{ local: { cwd } }` from the request. What the registry kept from
+your factory's `Agent.create` options:
+
+| Option | Kept | Lost |
+| --- | --- | --- |
+| `model` | `id` | `url` and every other field, so a model served from a custom URL is not used. The file also keeps a full copy of the model, `url` included, in a separate top-level `model` field, but `Agent.resume` does not read it |
+| `apiKey` | | All of it |
+| `systemPrompt` | A string | A function |
+| `local` | `cwd` when it is one string, `settingSources`, `compatSources`, and whether the sandbox is on | A `cwd` array (the file keeps only its first folder, in a separate top-level `cwd` field), the other sandbox options |
+| `sendDefaults` | All of it, copied as JSON | Values JSON cannot hold, such as functions |
+| `skills`, `plugins` | The `enabled` list | `inline` skills, a skills function, code plugins |
+| `memory` | `enabled`, `namespace`, `userId`, `scope`, `activeRecall`, `maxFacts`, `directory`, and `index.tools`, `index.backend`, `index.embedding.provider` and `.model` | `autoInject`, `storePath` and every other field |
+| `context` | `manager`, `maxTokens` | `maxBytesPerFile`, `maxBytesTotal` and every other field |
+| `providers` | `routes` (`capability`, `provider`, `model`) and `fallback` | `apiKeys`, `credentialPoolStrategy` and every other field |
+| `agents` | Each subagent's `description`, `prompt`, `model`, `tools`, `sandbox` | `mcpServers` and every other field |
+| Tools | | Tools made with `Tool.create` |
+
+So the next prompt can fail or behave differently. In a test with a model served from a custom URL,
+that prompt failed with `-32603` and a `transport_failure` against a different endpoint. If your
+agent needs its key, URL or tools after a restart, pass `capabilities: { loadSession: false }` so
+editors do not offer to reload. The handler still answers an editor that calls it anyway.
+
+## Fork, close and the methods with no handler
+
+- `session/fork` is refused every time. When the parent session is not open in this process the
+  answer is `-32001` `parent session not loaded: <id>`. When it is, a non-empty `cwd` that does
+  not exist answers `cwd not found`, and otherwise, including an empty `cwd`, `-32602` with a message that starts
+  `session/fork is deferred to loopzero-acp v0.2`.
+- There is no way to end one session. `session/close`, `session/resume` and `session/set_mode`
+  answer `-32601` `"Method not found"`. Sessions live until stdin closes.
+- When stdin ends or closes, the server calls `dispose()` on the agent of every session stored at
+  that moment, waits for all of them, and resolves. A `session/new` still running its factory then
+  is missed ([Shutdown](/loopzero/acp/serve-an-acp-agent#shutdown)). A `dispose()` that throws is logged as
+  `[acp] dispose of <id> threw: <message>` and does not stop the others. `serveAcp` never calls
+  `process.exit`.
+
+## Next
+
+- [Prompts and updates](/loopzero/acp/prompts-and-updates): what a prompt carries to the agent and
+  what comes back.
+- [Tool permissions](/loopzero/acp/permissions): the permission hook each session installs.
+- [Advanced](/loopzero/acp/advanced): the errors table and the `log` lines.

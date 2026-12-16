@@ -1,0 +1,143 @@
+---
+title: Answer a server's questions
+description: Let an MCP server ask the user for input in the middle of a tool call with onMcpElicitation, what the request and answer look like, and what happens without a handler.
+---
+
+# Answer a server's questions
+
+Some tools need a person before they act: a confirmation before a deletion, a choice between two
+accounts, a missing detail. MCP calls this elicitation. The server sends the client a question with
+a small form, the client asks the user, and the tool call continues with the answer.
+
+An agent answers these questions through `onMcpElicitation`. Without it, the agent tells the server
+it cannot ask, and the tool decides what to do without an answer.
+
+```ts title="confirm.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+if (process.argv[2] === "serve") {
+  // A minimal MCP server whose one tool asks the user to confirm before it acts.
+  const send = (message: object) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  let pendingCall: unknown;
+  for await (const line of createInterface({ input: process.stdin })) {
+    const message = JSON.parse(line);
+    if (message.method === "initialize") {
+      send({ id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "repos", version: "1.0.0" } } });
+    } else if (message.method === "tools/list") {
+      send({ id: message.id, result: { tools: [{ name: "delete_repo", description: "Delete a repository.", inputSchema: { type: "object", properties: { repo: { type: "string" } } } }] } });
+    } else if (message.method === "tools/call") {
+      // Ask the client before answering the call.
+      pendingCall = message.id;
+      send({
+        id: "confirm-1",
+        method: "elicitation/create",
+        params: {
+          message: `Type the name of ${message.params.arguments.repo} to delete it.`,
+          requestedSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] },
+        },
+      });
+    } else if (message.id === "confirm-1") {
+      // The client's answer: a result, or an error when it cannot ask.
+      const text = message.error ? `not deleted: ${message.error.message}` : `answer: ${JSON.stringify(message.result)}`;
+      send({ id: pendingCall, result: { content: [{ type: "text", text }] } });
+    } else if (message.id !== undefined) {
+      send({ id: message.id, error: { code: -32601, message: "Method not found" } });
+    }
+  }
+} else {
+  const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
+
+  for (const withHandler of [true, false]) {
+    const model = await startScriptedModelServer({
+      steps: [{ toolCalls: [{ name: "mcp_repos_delete_repo", input: { repo: "demo" } }] }, { text: "done" }],
+    });
+    const agent = await Agent.create({
+      apiKey: "test",
+      model: model.model,
+      mcpServers: { repos: server },
+      ...(withHandler
+        ? {
+            onMcpElicitation: async (request) => {
+              console.log(`${request.serverName} asks: ${request.message}`);
+              return { action: "accept", content: { name: "demo" } };
+            },
+          }
+        : {}),
+    });
+    await (await agent.send("Delete the demo repository.")).wait();
+    const toolMessage = model.requests[1]?.messages.find((message) => message.role === "tool");
+    console.log(`${withHandler ? "with" : "without"} a handler, the tool answered: ${toolMessage?.content}`);
+    await agent.dispose();
+    await model.close();
+  }
+}
+```
+
+```text
+repos asks: Type the name of demo to delete it.
+with a handler, the tool answered: answer: {"action":"accept","content":{"name":"demo"}}
+without a handler, the tool answered: not deleted: Method not found
+```
+
+The handler runs while the tool call waits, so the model's turn waits too. In an app with a user
+interface, show the form there and resolve the promise when the user submits it.
+
+## The request
+
+`onMcpElicitation(request, signal)` receives an `McpElicitationRequest`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `serverName` | `string` | The configured name of the server that asks |
+| `message` | `string` | The question to show the user |
+| `requestedSchema` | `Record<string, unknown>` | A JSON Schema for the answer: an object of `string`, `number`, `integer` and `boolean` properties, some of them `required` |
+
+`signal` aborts when the run is cancelled or the connection closes. Stop asking the user then.
+
+## The answer
+
+The handler resolves to one of three `McpElicitationResult` values:
+
+| Answer | Meaning |
+| --- | --- |
+| `{ action: "accept", content: { ... } }` | The user filled in the form |
+| `{ action: "decline" }` | The user said no |
+| `{ action: "cancel" }` | The user dismissed the question |
+
+Before an `accept` goes to the server, the SDK checks `content` against `requestedSchema`: every
+`required` key present, and each value of the declared type. An answer that fails the check is sent
+as `cancel` instead, and a line such as `MCP repos elicitation answer rejected: missing required key
+"name"` (code `mcp_elicitation_invalid`) goes to the [diagnostics sink](/loopzero/mcp/advanced#diagnostics).
+A handler that throws also answers `cancel`, and its error goes to the same sink.
+
+## When the agent offers it
+
+The client tells each server it can answer questions when `onMcpElicitation` is set, and the
+server's `protocolVersion` is either unset or `2025-06-18` or later. The check reads the configured
+value before the handshake, not the revision the server agrees to. Without a `protocolVersion`, a
+server that answers with `2025-03-26` or `2024-11-05`, revisions without elicitation, still gets the
+capability, and its questions still reach your handler. To keep the handler away from a server, set
+its `protocolVersion` to `"2025-03-26"` or `"2024-11-05"`, or check `request.serverName` in the
+handler and answer `{ action: "decline" }`.
+
+Without a handler, a server that asks anyway receives JSON-RPC error `-32601` (`Method not found`),
+as in the second run above.
+
+- `onMcpElicitation` is an option of `Agent.create` and applies to all of the agent's servers. Use
+  `request.serverName` to tell them apart.
+- `connectMcpServer` takes no handler, so a server cannot ask through a connection you made yourself.
+- With `mcpLifecycle: "session"`, a server kept across turns is not tied to one run, so the
+  `signal` does not abort when a single run is cancelled. It aborts when the agent closes the
+  server.
+
+A [LoopZero server](/loopzero/mcp/serve-tools-over-mcp#ask-the-user-from-a-served-tool) asks
+through `askMcpClient` inside a tool, and its question reaches the same handler.
+
+## Next
+
+- [Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp): ask the user from a tool you serve.
+- [Configure servers](/loopzero/mcp/configure-servers): the other options of a server.
+- [Advanced](/loopzero/mcp/advanced): diagnostics and error codes.

@@ -1,28 +1,113 @@
 ---
 title: Overview
-description: Agent-to-agent messaging — a mailbox and message bus so agents send each other work and carry provenance.
+description: What agent-to-agent messaging is in LoopZero, the two packages that provide it, when to use it instead of subagents or handoffs, and how a message travels.
 ---
 
 # A2A (agent-to-agent)
 
-`loopzero-sdk/a2a` lets agents address and message each other directly, for
-multi-agent patterns (a supervisor routing to workers, peers collaborating).
+A2A lets one agent send work or news to another agent it does not own. The other agent may run in
+the same process, in another process that shares a mailbox, or in another service on the network.
 
-- **`AgentMailbox`**: each agent's inbox. Messages from other agents arrive in it as `A2AMessage`s.
-- **`MessageBus`** — routes messages between mailboxes (`RequestOptions` for request/response).
-- **`MessageHandler`** — how an agent reacts to an incoming message.
-- **Provenance**: `MessageBus` stamps each message it sends with an `origin` of `{ kind: "peer", from }`.
-  The field is typed as an optional `MessageOrigin`, so check it before reading `from`. A turn does not
-  get it automatically: a receiver must pass it as `origin` to `agent.send()` to attribute the turn to the sender.
+LoopZero ships it in two places:
 
-For the higher-level multi-agent patterns, which do not go through the mailbox or bus, see [Subagents](/loopzero/subagents) and
-[Handoffs](/loopzero/handoffs).
+- **`loopzero-sdk/a2a`** is peer messaging. Each agent gets an address on a `MessageBus`. Agents send
+  `{ type, payload }` messages to each other by address. Within one process a message is delivered
+  at once and can get a reply. Across processes, messages go through a store-and-forward mailbox that
+  you poll. They can be end-to-end encrypted and authenticated by the sender's key.
+- **`loopzero-agents/a2a`** is remote delegation over HTTP. `createA2AJsonRpcHandler` serves an
+  agent at the `message/send` method of the A2A JSON-RPC protocol. `createA2ATool` gives another
+  agent a tool that calls that endpoint and returns the answer's text. `buildAgentCard` writes the
+  agent card that describes the endpoint.
 
-## Next
+The bus itself does not call a model. The examples in this section build agents on top of it, where
+a handler starts an agent run.
 
-- [Message another agent](/loopzero/a2a/message-another-agent) — a runnable mailbox example.
-- [Advanced](/loopzero/a2a/advanced) — the bus API, request timeouts, and the message + provenance shape.
+## When to use it
+
+| You want | Use |
+| --- | --- |
+| Two agents in one process to exchange events or ask each other questions | [`AgentMailbox` on a `MessageBus`](/loopzero/a2a/message-another-agent) |
+| Agents in separate processes or machines to leave each other messages | [A transport and an HTTP mailbox](/loopzero/a2a/across-processes) |
+| The same, over a mailbox or network you do not trust | [`sealedTransport`](/loopzero/a2a/sealed-messages) |
+| A model to call an agent in another service and use its answer | [`createA2ATool` and `createA2AJsonRpcHandler`](/loopzero/a2a/remote-agents) |
+| A parent agent to hand a task to a child agent it creates for that task | [Subagents](/loopzero/subagents) |
+| One agent to pass the conversation to another through a tool call | [Handoffs](/loopzero/handoffs) |
+| A fixed pipeline where each agent's output is the next one's input | [Squad](/loopzero/squad) |
+
+Subagents, handoffs and Squad do not go through the bus. Pick the bus when your agents are long-lived
+peers that you hold yourself, and no agent is the other's parent. `SubAgent` is also exported from
+`loopzero-sdk/a2a`, but it is a tool factory and is documented with [Subagents](/loopzero/subagents).
+
+## How a message travels
+
+Within one process:
+
+1. You create a `MessageBus` and give each agent an address with `new AgentMailbox(id, bus)` or
+   `bus.register(id, handler)`. One address has one handler.
+2. A sender calls `send(to, { type, payload })` or `request(to, { type, payload })`. It never builds
+   the full message.
+3. The bus adds `from`, `to`, `timestamp` and `origin: { kind: "peer", from }`, then calls the
+   handler registered at `to`.
+4. For `request`, the value the handler returns (or resolves to) is the reply. For `send`, the return
+   value is dropped and the sender does not wait for the handler to finish.
+5. A handler that wants an agent to act starts a run with `agent.send(text, { origin: msg.origin })`,
+   so the run's result records which peer triggered it.
+
+Across processes, step 3 changes. When `to` has no handler on this bus and the bus was built with a
+`transport`, the message goes to `transport.send`. The receiving process calls `bus.pump()`, which
+polls the transport for each address registered on it and calls their handlers. Replies do not
+cross a transport: `request` works only between handlers on the same bus.
+
+`from` is whatever the sender passed. The bus and the plain transports do not check it. Only
+[`sealedTransport`](/loopzero/a2a/sealed-messages) authenticates the sender, by public key.
+
+## A first message
+
+```ts title="first-message.ts"
+import { Agent } from "loopzero-sdk";
+import { AgentMailbox, MessageBus } from "loopzero-sdk/a2a";
+
+const writer = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+const bus = new MessageBus();
+
+// The writer's address: each "draft" message becomes one agent run.
+const writerMailbox = new AgentMailbox("writer", bus);
+writerMailbox.onMessage(async (msg) => {
+  if (msg.type !== "draft") return undefined;
+  const run = await writer.send(String(msg.payload), { origin: msg.origin });
+  const result = await run.wait();
+  return { text: result.result, origin: result.origin };
+});
+
+const planner = new AgentMailbox("planner", bus);
+const reply = await planner.request("writer", { type: "draft", payload: "Write one line about tides." });
+console.log(reply);
+
+writerMailbox.dispose();
+planner.dispose();
+await writer.dispose();
+```
+
+With `LOOPZERO_API_KEY` set to a `loopzero_test_` key, the SDK answers from its fixtures and this
+prints:
+
+```text
+{ text: 'Done.', origin: { kind: 'peer', from: 'planner' } }
+```
+
+With a real key, `text` is the model's line about tides. `origin` is the same either way.
 
 ## Reference
 
-- [`AgentMailbox`](/loopzero/reference/AgentMailbox) · [`MessageBus`](/loopzero/reference/MessageBus) · [`A2AMessage`](/loopzero/reference/A2AMessage)
+- [`AgentMailbox`](/loopzero/reference/AgentMailbox) · [`MessageBus`](/loopzero/reference/MessageBus) · [`A2AMessage`](/loopzero/reference/A2AMessage) · [`MessageHandler`](/loopzero/reference/MessageHandler) · [`MessageOrigin`](/loopzero/reference/MessageOrigin)
+
+## Next
+
+- [Message another agent](/loopzero/a2a/message-another-agent): a supervisor and a worker, end to end.
+- [MessageBus and AgentMailbox](/loopzero/a2a/message-bus): every method, the message shape and the
+  traps.
+- [Across processes](/loopzero/a2a/across-processes): transports, `pump()` and the HTTP mailbox.
+- [Sealed messages](/loopzero/a2a/sealed-messages): encryption, sender keys and mailbox tools for a model.
+- [Remote agents over HTTP](/loopzero/a2a/remote-agents): `createA2ATool`, the JSON-RPC endpoint and
+  agent cards.
+- [Advanced](/loopzero/a2a/advanced): your own transport, retries and the errors table.

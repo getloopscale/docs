@@ -1,67 +1,214 @@
 ---
 title: Advanced
-description: The MessageBus routing API, request timeouts, the A2AMessage shape and provenance, and how a2a relates to subagents and handoffs.
+description: Write your own A2A transport or sequence store, retry on the errors that allow it, watch the diagnostics lines, every export of the two a2a entry points, and all A2A errors in one table.
 ---
 
 # Advanced A2A
 
-Verified against `loopzero-sdk/a2a`.
+## Write your own transport
 
-## `MessageBus` — the router
+A transport is two functions. Implement them over any queue you already run: a database table, a
+message broker, a cloud queue.
 
-`AgentMailbox` is a convenience wrapper; the bus is the primitive:
-
-```ts
-import { MessageBus } from "loopzero-sdk/a2a";
-
-const bus = new MessageBus();
-bus.register("worker", async (msg) => (msg.type === "ping" ? "pong" : undefined));
-await bus.send("supervisor", "worker", { type: "note", payload: "hi" });        // fire-and-forget
-const reply = await bus.request("supervisor", "worker", { type: "ping", payload: null }); // → "pong"
-bus.unregister("worker");
-```
-
-On a bus without a transport, sending to or requesting an **unregistered** agent rejects with `A2APeerNotRegisteredError` (`Agent "<id>" not registered on MessageBus`).
-
-## Request timeouts — `RequestOptions`
-
-`request(..., { timeoutMs })` rejects if the target doesn't reply in time:
-
-```ts
-await mailbox.request("worker", { type: "translate", payload: "…" }, { timeoutMs: 2000 });
-// throws: "A2A request timeout: worker did not respond within 2000ms"
-```
-
-Fire-and-forget `send` never waits for the handler; only `request` has a timeout.
-
-## The message — `A2AMessage`
-
-```ts
-interface A2AMessage<T = unknown> {
-  type: string;
-  payload: T;
-  from: string;
-  to: string;
-  timestamp: number;
-  origin?: MessageOrigin;  // provenance: { kind: "peer", from }
+```text
+interface A2ATransport {
+  send(message: A2AMessage): Promise<void>;     // store one message for message.to
+  poll(agentId: string): Promise<A2AMessage[]>; // return the waiting messages for agentId and remove them
 }
 ```
 
-`origin` is a thin projection of `from` (not a parallel system). A handler that turns a message into
-an agent turn forwards it via `SendOptions.origin`, so `RunResult.origin` attributes the turn to the
-peer that triggered it.
+The bus relies on this contract:
 
-## Where a2a sits
+- `send` resolves once the message is stored, or rejects. The bus passes a rejection to the caller of
+  `bus.send`.
+- `poll` returns messages in the order they should be handled and removes them. A message returned
+  twice is delivered twice: the bus does not deduplicate.
+- The bus may call `send` with a message it polled, to hand back messages of an address that was
+  unregistered during `pump()`. Treat it like any other message.
+- `from`, `to` and `timestamp` are set when the bus calls `send`. `origin` is set on a message from
+  `bus.send`, but a handed-back message keeps what it had when polled, so it can lack `origin`. Accept
+  both. `inMemoryTransport` and `httpMailboxTransport` keep `origin` as supplied. `sealedTransport` does
+  not carry it: it encrypts only `type`, `payload` and `timestamp`, and on receipt sets `origin` to
+  `{ kind: "peer", from }` with `from` being the receiver's own name for the sender's key.
+- A message stored by your transport is whatever the sender wrote, including `from`. Wrap your
+  transport in `sealedTransport` to get encryption and sender keys on top; it needs nothing more
+  than `send` and `poll`.
 
-`a2a` is low-level peer messaging; these higher-level patterns do not route through `MessageBus`:
+This one keeps each queue as JSON, which also catches payloads that would not survive a real queue:
 
-- [Subagents](/loopzero/subagents) — a supervisor delegates to a specialist and gets the answer back.
-- [Handoffs](/loopzero/handoffs): one agent passes the user's question to another through a tool call and gets the reply back.
-- [Squad](/loopzero/squad) — a fixed sequential pipeline.
+```ts title="json-queue-transport.ts"
+import { type A2AMessage, type A2ATransport, MessageBus } from "loopzero-sdk/a2a";
 
-Reach for `MessageBus` / `AgentMailbox` directly when you need free-form peer messaging that those
-patterns don't model — e.g. long-lived agents exchanging events.
+function jsonQueueTransport(): A2ATransport {
+  const queues = new Map<string, string[]>();
+  return {
+    async send(message) {
+      const text = JSON.stringify(message); // throws on a BigInt or a cycle, as a network queue would fail
+      queues.set(message.to, [...(queues.get(message.to) ?? []), text]);
+    },
+    async poll(agentId) {
+      const waiting = queues.get(agentId) ?? [];
+      queues.delete(agentId);
+      return waiting.map((text) => JSON.parse(text) as A2AMessage);
+    },
+  };
+}
+
+const transport = jsonQueueTransport();
+const a = new MessageBus({ transport });
+const b = new MessageBus({ transport });
+b.register("audit", (msg) => console.log(msg.type, msg.payload, msg.origin));
+
+await a.send("api", "audit", { type: "login", payload: { user: "ada", at: new Date(0) } });
+console.log("delivered:", await b.pump());
+
+try {
+  await a.send("api", "audit", { type: "bad", payload: { id: 1n } });
+} catch (err) {
+  console.log("send rejected:", (err as Error).message);
+}
+```
+
+```text
+login { user: 'ada', at: '1970-01-01T00:00:00.000Z' } { kind: 'peer', from: 'api' }
+delivered: 1
+send rejected: Do not know how to serialize a BigInt
+```
+
+A `Date` in a payload arrives as a string, as it would over the HTTP mailbox. Only the in-process
+bus passes objects through unchanged.
+
+## Write your own sequence store
+
+`sealedTransport` takes any `SequenceStore`. Write one when several processes of one agent share an
+identity and need one counter, for example in a database row.
+
+```text
+interface SequenceStore {
+  nextSent(peerKey: string): Promise<number>;            // the next number for messages to this peer: 1, 2, 3...
+  acceptReceived(peerKey: string, seq: number): Promise<boolean>; // false when seq is not above the last accepted
+}
+```
+
+`peerKey` is the peer's public key, not its name. `acceptReceived` must record `seq` when it answers
+`true`, atomically with the check. The transport calls it only after the message was authenticated. If
+`acceptReceived` rejects, `poll` does not: the message is dropped with reason `malformed` and is
+already gone from the mailbox. If `nextSent` rejects, `send` rejects with that error.
+
+## Retry what can be retried
+
+Every LoopZero error has `isRetryable`. Among the A2A errors it is `true` for `A2ARequestTimeoutError`,
+`A2ATimeoutError` and `A2AMailboxError` with a 5xx status or no status. A small wrapper is enough:
+
+```ts title="retry.ts"
+import { MessageBus } from "loopzero-sdk/a2a";
+import { LoopZeroAgentError } from "loopzero-sdk/errors";
+
+async function withRetry<T>(attempt: () => Promise<T>, tries = 3, delayMs = 100): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      const retryable = err instanceof LoopZeroAgentError && err.isRetryable;
+      if (!retryable || i === tries) throw err;
+      console.log(`attempt ${i} failed (${err.code}), retrying`);
+      await new Promise((resolve) => setTimeout(resolve, delayMs * i));
+    }
+  }
+}
+
+const bus = new MessageBus();
+let calls = 0;
+bus.register("flaky", async () => {
+  calls++;
+  if (calls < 3) await new Promise((resolve) => setTimeout(resolve, 200)); // too slow twice
+  return "ok";
+});
+
+const reply = await withRetry(() => bus.request("client", "flaky", { type: "ping", payload: null }, { timeoutMs: 50 }));
+console.log("reply:", reply, "after", calls, "calls");
+```
+
+```text
+attempt 1 failed (a2a_request_timeout), retrying
+attempt 2 failed (a2a_request_timeout), retrying
+reply: ok after 3 calls
+```
+
+A timed-out request does not stop the handler. Here the first two handler calls still finish later.
+Retry only requests that are safe to run twice, or put an id in the payload and have the handler
+ignore ids it has seen.
+
+## Diagnostics lines
+
+Failures that have no caller to reject go to the SDK's diagnostics channel. It is silent until you
+install a sink with `setDiagnosticsSink(fn)` from `loopzero-sdk`; `fn` gets each line, ending in a
+newline. Pass `undefined` to remove it.
+
+| Line | When |
+| --- | --- |
+| `[loopzero-sdk] a2a: handler for "<id>" failed on a fire-and-forget send: <message>` | A handler's promise rejected after `send` |
+| `[loopzero-sdk] a2a: handler for "<id>" failed on a pumped message: <message>` | A handler threw during `pump()` |
+| `[loopzero-sdk] a2a: requeue for "<id>" failed, will retry on next pump: <message>` | Handing messages back to the transport failed. They stay in memory for the next `pump()` |
+| `[loopzero-sdk] a2a: sealed message dropped (<reason>)` | A sealed message failed a check. See the [reasons](/loopzero/a2a/sealed-messages#how-it-works) |
+
+The sink is shared by the whole SDK, so it also receives lines from other parts of it. Filter on
+`a2a:` if you only want these.
+
+## Every export
+
+`loopzero-sdk/a2a`:
+
+| Export | Page |
+| --- | --- |
+| `MessageBus`, `AgentMailbox`, `A2AMessage`, `MessageHandler`, `RequestOptions` | [MessageBus and AgentMailbox](/loopzero/a2a/message-bus) |
+| `A2APeerNotRegisteredError`, `A2ARemoteRequestUnsupportedError`, `A2ARequestTimeoutError` | [MessageBus and AgentMailbox](/loopzero/a2a/message-bus#errors) |
+| `A2ATransport`, `inMemoryTransport`, `createHttpMailboxHandler`, `HttpMailboxOptions`, `httpMailboxTransport`, `A2AMailboxError` | [Across processes](/loopzero/a2a/across-processes) |
+| `sealedTransport`, `generateA2AIdentity`, `A2AIdentity`, `TrustedPeers`, `SequenceStore`, `memorySequenceStore`, `jsonSequenceStore`, `SealedDropReason`, `A2AUntrustedPeerError` | [Sealed messages](/loopzero/a2a/sealed-messages) |
+| `jsonIdentityStore`, `JsonIdentityStoreOptions`, `A2AIdentityFileError` | [Sealed messages](/loopzero/a2a/sealed-messages#identities) |
+| `sealedMailboxTools`, `SealedMailboxToolsOptions` | [Sealed messages](/loopzero/a2a/sealed-messages#give-a-model-mailbox-tools) |
+| `SubAgent`, `SubAgentSpec`, `MaxDelegationDepthError`, `agentOptionsFromDefinition`, `SubagentParent`, the `Delegation*` types, `MessageFilterArgs`, `ToolContextMessage` | [Subagents](/loopzero/subagents). They live in this entry point but do not use the bus |
+
+`loopzero-agents/a2a`:
+
+| Export | Page |
+| --- | --- |
+| `createA2AJsonRpcHandler`, `A2AJsonRpcHandlerOptions` | [Remote agents](/loopzero/a2a/remote-agents#serve-an-agent-createa2ajsonrpchandler) |
+| `createA2ATool`, `A2AToolConfig`, `A2AAuth`, `A2ATimeoutError` | [Remote agents](/loopzero/a2a/remote-agents#call-a-remote-agent-createa2atool) |
+| `buildAgentCard`, `wellKnownCardPath`, `agentCardPath`, `AgentCard`, `A2ASkill`, `A2ACapabilities`, `BuildAgentCardOptions`, `PlainAgentCardInput` | [Remote agents](/loopzero/a2a/remote-agents#agent-cards-buildagentcard) |
+
+## Errors
+
+| Class | `code` | Message | `isRetryable` | Thrown by |
+| --- | --- | --- | --- | --- |
+| `A2APeerNotRegisteredError` | `a2a_peer_not_registered` | `Agent "<to>" not registered on MessageBus` | `false` | `send`, `request` on a bus without a transport |
+| `A2ARemoteRequestUnsupportedError` | `a2a_remote_request_unsupported` | `Agent "<to>" is not local: request is local-only, use send for remote peers` | `false` | `request` to a non-local address on a bus with a transport |
+| `A2ARequestTimeoutError` | `a2a_request_timeout` | `A2A request timeout: <to> did not respond within <timeoutMs>ms` | `true` | `request` |
+| `A2AMailboxError` | `a2a_mailbox_error` | `Mailbox put failed with HTTP <status>`, `Mailbox take failed with HTTP <status>`, `Mailbox take answered with a malformed body`, `Mailbox file <path> is not valid: <why>` | `true` for 5xx or no status | `httpMailboxTransport`, `createHttpMailboxHandler` |
+| `ConfigurationError` | `a2a_mailbox_insecure_url` | `Mailbox baseUrl refused: <why>` | `false` | `httpMailboxTransport` |
+| `A2AUntrustedPeerError` | `a2a_untrusted_peer` | `a2a: peer "<name>" is not in trustedPeers` | `false` | `sealedTransport` `send` |
+| `A2AIdentityFileError` | `a2a_identity_file_invalid` | `a2a identity file <file> <reason>; it was left unchanged.` | `false` | `jsonIdentityStore(...).load()` |
+| `A2ATimeoutError` | `A2A_TIMEOUT` | `A2A call to "<name>" failed: no answer within <ms> ms` | `true` | `createA2ATool` with `timeoutMs` |
+| `Error` | none | `A2A call to "<name>" failed: <reason>` | none | `createA2ATool` for most other failures. The reasons are listed in [Remote agents](/loopzero/a2a/remote-agents#when-a-call-fails) |
+| `TypeError` | none | `buildAgentCard: pass options with a manifest entry, or baseUrl in the plain form` | none | `buildAgentCard` |
+
+All classes with a `code` extend `LoopZeroAgentError` from `loopzero-sdk/errors`. `A2AIdentityFileError`
+also extends `ConfigurationError`. Errors from the mailbox tools (`This turn read a peer's message; send in a later turn.`,
+`Unknown peer: <name>`) are plain `Error` objects. An error from your own handler reaches `request`
+unchanged, so it can be any class, including one of the A2A classes above when the handler made its
+own `request`. `httpMailboxTransport` can also reject with a `SyntaxError` when a `2xx` answer is not
+JSON, and with the `fetch` error on a network failure. On cancellation with `timeoutMs` set,
+`createA2ATool` rejects with your abort reason when it is an `Error` and wraps any other reason, so
+`AbortSignal.abort("stop")` gives `new Error("stop")`. Check `signal.aborted` rather than comparing
+the error with `signal.reason`. Without `timeoutMs`, a `fetchImpl` that ignores the signal still gets
+a rejection on the default stream protocol, but a resolved answer with `protocol: "jsonrpc"`, as described in
+[When a call fails](/loopzero/a2a/remote-agents#when-a-call-fails).
 
 ## Reference
 
-- [`MessageBus`](/loopzero/reference/MessageBus) · [`AgentMailbox`](/loopzero/reference/AgentMailbox) · [`A2AMessage`](/loopzero/reference/A2AMessage) · [`MessageHandler`](/loopzero/reference/MessageHandler) · [`RequestOptions`](/loopzero/reference/RequestOptions)
+- [`MessageBus`](/loopzero/reference/MessageBus) · [`AgentMailbox`](/loopzero/reference/AgentMailbox) · [`A2AMessage`](/loopzero/reference/A2AMessage) · [`MessageHandler`](/loopzero/reference/MessageHandler) · [`RequestOptions`](/loopzero/reference/RequestOptions) · [`MessageOrigin`](/loopzero/reference/MessageOrigin)
+
+## Next
+
+- [Overview](/loopzero/a2a): which piece to use when.
+- [Subagents](/loopzero/subagents) and [Handoffs](/loopzero/handoffs): the multi-agent patterns that do not use the bus.

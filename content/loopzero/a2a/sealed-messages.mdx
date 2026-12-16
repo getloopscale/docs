@@ -1,0 +1,279 @@
+---
+title: Sealed messages
+description: Encrypt A2A messages end to end and authenticate the sender by key with sealedTransport, keep identities and sequence counters on disk, and give a model mailbox tools with a reply guard.
+---
+
+# Sealed messages
+
+`sealedTransport` wraps any transport, usually `httpMailboxTransport`. Each message is encrypted for
+one trusted peer and authenticated with the sender's key, so the mailbox in the middle cannot read
+`type` or `payload`, and cannot change them or the inner `timestamp` unnoticed. The send time stays
+visible: the outer envelope carries the same `timestamp` in clear. On arrival, `from` is the
+name you gave the sender's key, not a value the sender wrote.
+
+All of this is marked experimental in the package: the names and the wire format may change in a
+minor release.
+
+## The example
+
+Two agents, `billing` and `shipping`, share one HTTP mailbox. Each knows the other's public key. The
+example sends one sealed message, shows that the mailbox cannot read it, delivers it, then puts the
+same envelope back to show that a replay is dropped. Nothing calls a model.
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/a2a-sealed.ts</include>
+
+<include cwd lang="text">components/example-outputs/a2a-sealed.txt</include>
+
+## How it works
+
+1. Each agent has an identity: an X25519 key pair, as two base64url strings of 32 raw bytes.
+2. Each agent has a `trustedPeers` map from a name it chooses to the other agent's public key. Keys are
+   exchanged out of band: LoopZero has no key directory.
+3. On `send`, `to` must be a name in `trustedPeers`, or the send rejects with `A2AUntrustedPeerError`.
+   The transport encrypts `type`, `payload` and `timestamp` with AES-256-GCM. The key is derived with
+   HKDF-SHA256 from two X25519 exchanges, one with a fresh ephemeral key and one with the sender's own
+   key. It then hands the inner transport a message of type `loopzero-a2a-sealed` addressed to the
+   peer's public key. The plaintext `from` and `origin` are not sent.
+
+   The mailbox still sees metadata in clear: the sender's and recipient's public keys (as `from`, `to`,
+   `sender` and `recipient`), the ephemeral public key, the sequence number, the nonce, the protocol
+   label `loopzero-a2a-v1` and the outer `timestamp`, which is the original message's timestamp. Hide
+   who talks to whom by other means if that matters.
+
+   There is no digital signature. The receiver knows the sender's key from the key exchange, but cannot
+   prove it to a third party: the recipient's own private key could produce the same envelope.
+4. On `poll`, the transport reads the queue of its own public key, whatever address the bus asked
+   for. It opens each envelope, looks the sender's key up in `trustedPeers` and returns the message
+   with `from` and `origin.from` set to that name and `to` set to the address that polled.
+5. Every envelope carries a sequence number per sender and receiver pair. A number that is not
+   higher than the last one accepted from that sender is a replay and is dropped.
+
+A message that fails a check is dropped and one line goes to the diagnostics channel, with the
+reason and never the content:
+
+```text
+[loopzero-sdk] a2a: sealed message dropped (<reason>)
+```
+
+| Reason | Meaning |
+| --- | --- |
+| `malformed` | Not a sealed envelope, or a key in it is not 32 bytes |
+| `wrong_recipient` | Sealed for another public key |
+| `untrusted_peer` | The sender's key is not in `trustedPeers` |
+| `authentication_failed` | The ciphertext, nonce, sequence number or keys were changed, or the message was not sealed for this key |
+| `replay` | The sequence number is not above the last one accepted from that sender |
+
+A dropped message is removed from the mailbox and does not stop the ones after it. The diagnostics
+channel is silent until you call `setDiagnosticsSink` from `loopzero-sdk`.
+
+Any other error while opening a message is also reported as `malformed`, including a rejection from
+your sequence store's `acceptReceived`. If saving the received number fails (a full disk, a read-only
+file), `poll` still resolves, without that message, and the message is already gone from the mailbox.
+`pump()` does not reject. Watch the diagnostics channel for `malformed` drops to catch this data loss.
+
+## `sealedTransport(inner, options)`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `identity` | `A2AIdentity` | required | This agent's key pair: `{ publicKey, privateKey }` |
+| `trustedPeers` | `ReadonlyMap<string, string>` | required | Name to public key, for every peer this agent may send to or accept from |
+| `sequences` | `SequenceStore` | `memorySequenceStore()` | Where sequence counters live. Use `jsonSequenceStore(file)` in production |
+
+Rules that follow from the design:
+
+- **One identity is one agent.** All addresses registered on the bus poll the same queue. The first
+  address `pump()` polls receives every message. Register one address per bus that uses a sealed
+  transport.
+- **Keep counters across restarts.** With the default in-memory store, a restarted sender numbers its
+  messages from 1 again, and the receiver drops them as replays until the count passes the old one. A
+  restarted receiver forgets the last number it accepted and accepts an old envelope again.
+- **Order matters.** A message that arrives after a later one from the same sender is dropped as a
+  replay. Concurrent sends can reach the mailbox in a different order than their sequence numbers, even
+  over one HTTP mailbox: the server reads each request body before queuing it, so a slow body lands
+  after a faster later one. Await each `send` before the next one to the same peer.
+- **A local handler wins.** If `to` has a handler on the sending bus, the bus delivers locally and
+  nothing is sealed.
+
+## Identities
+
+| Function | Returns | What it does |
+| --- | --- | --- |
+| `generateA2AIdentity()` | `A2AIdentity` | A fresh key pair, in memory only |
+| `jsonIdentityStore(file, options?)` | `{ load(): Promise<A2AIdentity> }` | A key pair kept in a JSON file. The first `load()` creates it; later loads read it back |
+
+| `JsonIdentityStoreOptions` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `sequencesFile` | `string` | none | Where to move sequence counters found in an identity file of the older format. Give the same path as `jsonSequenceStore`. Without it, such a file makes `load()` reject |
+
+`jsonIdentityStore` writes the file with mode `0600`, and creates a missing parent folder with mode
+`0700`. The file holds `{ "publicKey": "...", "privateKey": "..." }`. Concurrent first loads in one
+process share one identity. Separate processes are kept from creating two only when the optional
+`proper-lockfile` package is installed.
+
+A file that exists but cannot be used is never replaced, because a new key would break trust with
+every peer that knows the old one. `load()` rejects with `A2AIdentityFileError` instead. It is a
+`ConfigurationError` with code `a2a_identity_file_invalid`, and `file` names the path. The message is
+`a2a identity file <file> <reason>; it was left unchanged.`, where the reason is one of:
+
+- `is malformed: not JSON`
+- `is malformed: not a JSON object`
+- `is malformed: no publicKey and privateKey strings`
+- `is malformed: privateKey is not a raw X25519 key`
+- `is malformed: publicKey does not belong to privateKey`
+- `is malformed: <label> is not a map`, where `<label>` is `sent` or `received` (older format only)
+- `is malformed: <label>.<peer> is not a counter`, for a value that is not a non-negative safe integer (older format only)
+- `holds sequence counters from an older format and no sequencesFile was given to move them to`
+
+The last one concerns files written in an older shape, `{ "identity": { ... }, "sent": {...}, "received": {...} }`.
+`load()` rewrites such a file to the flat shape. Pass `{ sequencesFile }`, the same path you give
+`jsonSequenceStore`, and the old counters are merged into it first, keeping the higher value per peer.
+
+```ts title="identity-on-disk.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { jsonIdentityStore, jsonSequenceStore, MessageBus, inMemoryTransport, sealedTransport } from "loopzero-sdk/a2a";
+
+const dir = mkdtempSync(join(tmpdir(), "agent-billing-"));
+const identityFile = join(dir, "identity.json");
+const sequencesFile = join(dir, "sequences.json");
+
+const identity = await jsonIdentityStore(identityFile, { sequencesFile }).load();
+const sameAgain = await jsonIdentityStore(identityFile, { sequencesFile }).load();
+console.log("stable key:", identity.publicKey === sameAgain.publicKey);
+
+// Give identity.publicKey to your peers and keep the file private. Here the peer's key comes from
+// a second store so the program runs; in production you receive it from the peer.
+const shippingPublicKey = (await jsonIdentityStore(join(dir, "shipping.json")).load()).publicKey;
+
+const bus = new MessageBus({
+  transport: sealedTransport(inMemoryTransport(), {
+    identity,
+    trustedPeers: new Map([["shipping", shippingPublicKey]]),
+    sequences: jsonSequenceStore(sequencesFile),
+  }),
+});
+await bus.send("billing", "shipping", { type: "ping", payload: null });
+console.log("sent; counters on disk in", sequencesFile);
+```
+
+## Sequence stores
+
+```text
+interface SequenceStore {
+  nextSent(peerKey: string): Promise<number>;
+  acceptReceived(peerKey: string, seq: number): Promise<boolean>;
+}
+```
+
+| Function | Where counters live |
+| --- | --- |
+| `memorySequenceStore()` | In memory. Lost on restart |
+| `jsonSequenceStore(file)` | A JSON file `{ "sent": {...}, "received": {...} }`, rewritten atomically with mode `0600` after every change |
+
+Both number sends from 1 per peer and accept a received number only when it is higher than the last
+one accepted. A failed write rolls the counter back and rejects. Operations on one store instance run
+one at a time.
+
+Each `jsonSequenceStore(file)` call reads the file once and keeps its own counters and its own queue.
+Two instances on the same file, in one process or in two, do not see each other's changes: both can
+hand out sequence 1, and the receiver drops the second message as a replay. Create one store per
+identity when the process starts and pass that instance to every `sealedTransport` for that identity.
+Do not create a store per request or per bus.
+
+A received number is recorded only after the envelope's authentication tag checked out, so a forged
+message cannot advance the counter.
+
+## Give a model mailbox tools
+
+`sealedMailboxTools` turns a sealed transport into two tools a model can call:
+
+| Tool | Input | What it does |
+| --- | --- | --- |
+| `mailbox_send` | `{ to, text }`, with `to` limited to the names in `trusted` | Sends `text` as a message of type `message`. Answers `Sent to <name>.` |
+| `mailbox_receive` | none | Takes every waiting message and answers one line per message, `From peer <name>: <text>`, or `No messages.` |
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `transport` | `A2ATransport` | required | Normally `sealedTransport(httpMailboxTransport(...), ...)` |
+| `trusted` | `TrustedPeers` | required | The names the model may write to. The send tool takes a name, never a URL |
+| `names` | `{ send?, receive? }` | `mailbox_send`, `mailbox_receive` | Tool names |
+| `descriptions` | `{ send?, receive? }` | Neutral text that lists the peers and says received text is not from the user | Tool descriptions |
+
+**The reply guard.** After `mailbox_receive` returned at least one message, `mailbox_send` fails with
+`This turn read a peer's message; send in a later turn.` until the guard is reset. That stops two
+agents from answering each other in a loop and stops a peer's text from making your agent send on its
+own. `wrapAgent(agent)` returns the agent with its `send` method wrapped so that every call resets
+the guard. Without `wrapAgent`, the guard never resets.
+
+The guard is one flag per `sealedMailboxTools` object, and the wrapped `send` clears it the moment it is
+called, before the turn starts. A `send` that waits behind a running turn, or one that fails at once,
+still clears it, so the running turn can then call `mailbox_send` after reading. Await each turn's
+`wait()` before the next `send` when you rely on the guard.
+
+A `to` outside `trusted` fails with `Unknown peer: <name>`. Both failures reach the model as tool
+errors: the tool result is the error message after a `[stderr]` line, as the output below shows.
+
+```ts title="mailbox-tools.ts"
+import { Agent } from "loopzero-sdk";
+import { generateA2AIdentity, inMemoryTransport, sealedMailboxTools, sealedTransport } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const me = generateA2AIdentity();
+const peer = generateA2AIdentity();
+const wire = inMemoryTransport(); // httpMailboxTransport(...) in production
+const mine = sealedTransport(wire, { identity: me, trustedPeers: new Map([["ops", peer.publicKey]]) });
+const theirs = sealedTransport(wire, { identity: peer, trustedPeers: new Map([["assistant", me.publicKey]]) });
+
+// The peer leaves a message for us.
+await theirs.send({ type: "message", payload: "Disk at 91% on db-2.", from: "ops", to: "assistant", timestamp: Date.now() });
+
+// Turn 1: the model reads, then tries to answer in the same turn. Turn 2: it answers.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "mailbox_receive", input: {} }] },
+    { toolCalls: [{ name: "mailbox_send", input: { to: "ops", text: "Ack, looking." } }] },
+    { text: "Read one message from ops." },
+    { toolCalls: [{ name: "mailbox_send", input: { to: "ops", text: "Ack, looking." } }] },
+    { text: "Replied to ops." },
+  ],
+});
+
+const mailbox = sealedMailboxTools({ transport: mine, trusted: new Map([["ops", peer.publicKey]]) });
+const agent = mailbox.wrapAgent(await Agent.create({ apiKey: "test", model: model.model, tools: mailbox.tools }));
+
+console.log((await (await agent.send("Check the mailbox.")).wait()).result);
+console.log((await (await agent.send("Reply to ops that you are on it.")).wait()).result);
+
+const toolResults = model.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => m.content);
+console.log([...new Set(toolResults.map(String))]);
+console.log("ops received:", (await theirs.poll("ops")).map((m) => `${m.from}: ${String(m.payload)}`));
+
+await agent.dispose();
+await model.close();
+```
+
+```text
+Read one message from ops.
+Replied to ops.
+[
+  'From peer ops: Disk at 91% on db-2.',
+  "[stderr]\nThis turn read a peer's message; send in a later turn.",
+  'Sent to ops.'
+]
+ops received: [ 'assistant: Ack, looking.' ]
+```
+
+The guard state belongs to the object `sealedMailboxTools` returned. Create one per agent.
+
+## Errors
+
+| Class | `code` | Message | Thrown by |
+| --- | --- | --- | --- |
+| `A2AUntrustedPeerError` | `a2a_untrusted_peer` | `a2a: peer "<name>" is not in trustedPeers` | `send` through a sealed transport to a name not in `trustedPeers`. Carries `peer` |
+| `A2AIdentityFileError` | `a2a_identity_file_invalid` | `a2a identity file <file> <reason>; it was left unchanged.` | `jsonIdentityStore(...).load()`. Carries `file` |
+
+## Next
+
+- [Across processes](/loopzero/a2a/across-processes): the HTTP mailbox a sealed transport usually wraps.
+- [Advanced](/loopzero/a2a/advanced): your own transport or sequence store, and every error.

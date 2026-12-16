@@ -1,86 +1,312 @@
 ---
 title: Advanced
-description: Read-only backends, the stale-write guard, FileStat, custom backends, and per-request multi-tenant filesystem providers.
+description: Write a backend for your own storage, implement the optional operations, check for them with supportsFilesystemOperation, put the file tools on a remote host with SshFilesystem, and every error of the filesystem.
 ---
 
 # Advanced filesystem
 
-Verified against `loopzero-sdk/filesystem` (ADR 0011).
+## Write your own backend
 
-## Read-only backends
+Extend `FilesystemBackend` and implement four methods. `exists()`, the `basePath` and `readOnly`
+getters and the protected `assertWritable()` come from the base class.
 
-```ts
-const ro = new LocalFilesystem({ basePath: "./data", readOnly: true });
-await ro.readFile("report.md");   // fine
-await ro.writeFile("x", "y");     // throws FilesystemReadOnlyError
-```
-
-A read-only backend rejects **every** write. Note the ordering: a traversal path on a read-only backend
-reports the **security** error first (fail-clear) — the boundary check runs before the read-only check.
-
-## Stale-write guard — `expectedMtime`
-
-Optimistic concurrency for writes: pass the `mtime` you last read, and the write fails if the file's
-current `mtime` differs. The check is a separate `stat` before the write, so it does not stop two concurrent
-writers that use different backend instances or processes, and it lets the write recreate a file that was deleted since your `stat`.
-
-```ts
-const stat = await fs.stat("notes.txt");
-await fs.writeFile("notes.txt", "new content", { expectedMtime: stat.mtimeMs });
-// throws StaleFileError if the file's mtime no longer equals stat.mtimeMs
-```
-
-`StaleFileError` carries `expectedMtime` and `actualMtime` so you can surface a precise conflict.
-
-## `FileStat`
-
-```ts
-interface FileStat {
-  readonly size: number;
-  readonly mtimeMs: number;
-  readonly isFile: boolean;
-  readonly isDirectory: boolean;
+```text
+abstract class FilesystemBackend {
+  constructor(config?: { basePath?: string; readOnly?: boolean });
+  abstract readFile(path: string): Promise<string>;
+  abstract writeFile(path: string, content: string, opts?: { expectedMtime?: number }): Promise<FileStat>;
+  abstract stat(path: string): Promise<FileStat>;
+  abstract list(path: string): Promise<string[]>;
+  exists(path: string): Promise<boolean>;     // stat() resolves → true; FileNotFoundError → false
+  protected assertWritable(): void;           // throws FilesystemReadOnlyError when readOnly
+  get basePath(): string;                     // config.basePath ?? process.cwd()
+  get readOnly(): boolean;                    // config.readOnly ?? false
 }
 ```
 
-Returned by `writeFile` and `stat`. `mtimeMs` feeds the stale-write guard above.
+The tools rely on the errors more than on anything else, so a backend has to keep these rules:
 
-## Custom backends — `FilesystemBackend`
+- Paths are relative to the backend's root, `/`-separated. `.` and `""` mean the root.
+- Refuse a path that leaves the root with `FilesystemSecurityError`, before anything else, including
+  before the read-only check.
+- Throw `FileNotFoundError(path)` for a missing path. The tools turn it into `not_found`, and
+  `exists()` into `false`.
+- Throw only the classes in the [errors table](#errors). Each tool turns the ones it knows into a
+  result such as `path_traversal`, `read_only`, `stale_file` or `write_failed`; which tool maps which
+  class is on [File tools on a backend](/loopzero/filesystem/tools-on-a-backend#which-errors-become-results).
+  What happens to a class a tool does not map, including any error of your own, depends on the tool:
+  `read_file`, `write_file` and `edit_file` throw it and the model sees a failed tool call;
+  `list_dir` throws it from `list`, but swallows any error from an entry's `stat` and reports that
+  entry as a `file`, so a failing `stat` turns a folder into a file without an error; `glob_files` and `search_text` skip the entry and can return an empty `ok: true` result;
+  `apply_patch` returns `io_error` with your message in `detail`.
+- Call `this.assertWritable()` at the start of every write, delete and rename.
+- Honour `opts.expectedMtime` in `writeFile`: throw `new StaleFileError(path, expected, actual)` when
+  the file exists with another `mtimeMs`. `write_file` relies on it for
+  [read-before-write](/loopzero/filesystem/read-before-write).
+- Return a real `mtimeMs` that changes on every write. The stale-write check is only as good as it.
+- `list` returns the names of the direct entries, and throws `FileNotFoundError` for a missing folder.
+- A path is a file or a folder, never both. Refuse a write onto a folder, or under a file, with
+  `FilesystemError`. Otherwise `stat` and `list` disagree, and `glob_files` and `search_text` stop
+  visiting files that `read_file` can still read.
 
-Implement the four abstract methods and you have an S3 / GCS / in-memory backend:
+Here is a complete backend that keeps files in memory, used by the file tools:
 
 ```ts
-import { FilesystemBackend, type FileStat, type WriteFileOptions } from "loopzero-sdk/filesystem";
+import { posix } from "node:path";
+import {
+  FileNotFoundError,
+  type FileStat,
+  FilesystemBackend,
+  FilesystemError,
+  FilesystemSecurityError,
+  StaleFileError,
+  type WriteFileOptions,
+} from "loopzero-sdk/filesystem";
+import { createListDirTool, createReadFileTool, createWriteFileTool } from "loopzero-sdk-tools";
 
-class InMemoryFs extends FilesystemBackend {
-  async readFile(path: string): Promise<string> { throw new Error("TODO"); }
-  async writeFile(path: string, content: string, opts?: WriteFileOptions): Promise<FileStat> { throw new Error("TODO"); }
-  async stat(path: string): Promise<FileStat> { throw new Error("TODO"); }
-  async list(path: string): Promise<string[]> { throw new Error("TODO"); }
+class MemoryFilesystem extends FilesystemBackend {
+  private readonly files = new Map<string, { content: string; mtimeMs: number }>();
+  private clock = 0;
+
+  constructor(options: { readOnly?: boolean } = {}) {
+    super({ basePath: "/", readOnly: options.readOnly });
+  }
+
+  private key(path: string): string {
+    const normalized = posix.normalize(path === "" ? "." : path);
+    if (posix.isAbsolute(normalized) || normalized === ".." || normalized.startsWith("../") || normalized.includes("\0")) {
+      throw new FilesystemSecurityError(`Path escapes basePath: ${path}`);
+    }
+    return normalized.replace(/\/$/, "");
+  }
+
+  private isDirectory(key: string): boolean {
+    return key === "." || [...this.files.keys()].some((file) => file.startsWith(`${key}/`));
+  }
+
+  async readFile(path: string): Promise<string> {
+    const file = this.files.get(this.key(path));
+    if (file === undefined) throw new FileNotFoundError(path);
+    return file.content;
+  }
+
+  async writeFile(path: string, content: string, opts?: WriteFileOptions): Promise<FileStat> {
+    const key = this.key(path);
+    this.assertWritable();
+    if (this.isDirectory(key)) throw new FilesystemError(path, new Error("is a folder"));
+    for (let parent = posix.dirname(key); parent !== "."; parent = posix.dirname(parent)) {
+      if (this.files.has(parent)) throw new FilesystemError(path, new Error(`${parent} is a file`));
+    }
+    const current = this.files.get(key);
+    if (opts?.expectedMtime !== undefined && current !== undefined && current.mtimeMs !== opts.expectedMtime) {
+      throw new StaleFileError(path, opts.expectedMtime, current.mtimeMs);
+    }
+    this.files.set(key, { content, mtimeMs: ++this.clock });
+    return this.stat(path);
+  }
+
+  async stat(path: string): Promise<FileStat> {
+    const key = this.key(path);
+    const file = this.files.get(key);
+    if (file !== undefined) {
+      return { size: Buffer.byteLength(file.content), mtimeMs: file.mtimeMs, isFile: true, isDirectory: false };
+    }
+    if (this.isDirectory(key)) return { size: 0, mtimeMs: 0, isFile: false, isDirectory: true };
+    throw new FileNotFoundError(path);
+  }
+
+  async list(path: string): Promise<string[]> {
+    const key = this.key(path);
+    if (!this.isDirectory(key)) throw new FileNotFoundError(path);
+    const prefix = key === "." ? "" : `${key}/`;
+    const names = new Set<string>();
+    for (const file of this.files.keys()) {
+      if (file.startsWith(prefix)) names.add(file.slice(prefix.length).split("/")[0]!);
+    }
+    return [...names].sort();
+  }
 }
+
+const filesystem = new MemoryFilesystem();
+const projectRoot = "/";
+const writeTool = createWriteFileTool({ projectRoot, filesystem });
+const listTool = createListDirTool({ projectRoot, filesystem });
+const readTool = createReadFileTool({ projectRoot, filesystem });
+
+console.log(await writeTool.handler({ path: "docs/intro.md", content: "# Intro" }));
+// {"ok":true,"path":"docs/intro.md","bytes":7}
+console.log(await listTool.handler({ path: "." }));
+// {"ok":true,"entries":[{"name":"docs","type":"directory"}],"truncated":false,"totalCount":1}
+console.log(await readTool.handler({ path: "docs/intro.md" }));
+// {"ok":true,"content":"# Intro","size":7}
+console.log(await readTool.handler({ path: "../etc/passwd" }));
+// {"ok":false,"error":"path_traversal","path":"../etc/passwd"}
+console.log(await writeTool.handler({ path: "docs", content: "a file where a folder is" }));
+// {"ok":false,"error":"write_failed","path":"docs"}
 ```
 
-`exists()` and the `readOnly` / `basePath` accessors derive on the base class. Tools
-that need `deleteFile`, `rename` or `readFileBytes` (such as `apply_patch`) throw
-`FilesystemUnsupportedOperationError` for a backend that does not also implement them.
+`edit_file`, `glob_files` and `search_text` work on it as they are. `apply_patch`, `view_image`,
+`read_pdf` and `extract_document` refuse it at construction, because it lacks the optional operations
+below.
 
-## Multi-tenant roots — `FilesystemProvider` + `resolveFilesystem`
+## Optional operations
 
-A `FilesystemProvider` is either a backend instance or a **factory of `(ctx) => backend`** — so a
-multi-tenant app can hand each request its own boundary root:
+Three operations are not abstract. A backend may add them as methods with these exact names and
+signatures:
+
+| Operation | Signature | Needed by | Must |
+| --- | --- | --- | --- |
+| `deleteFile` | `(path: string) => Promise<void>` | `apply_patch` | Delete one file, not a folder. `FileNotFoundError` when missing, `FilesystemReadOnlyError` when read-only |
+| `rename` | `(fromPath: string, toPath: string) => Promise<void>` | `apply_patch` | Move a file, create the destination's parents, replace a file already there. Check both paths. `FileNotFoundError` naming `fromPath` |
+| `readFileBytes` | `(path: string) => Promise<Uint8Array>` | `view_image`, `read_pdf`, `extract_document` | Return the raw bytes in a new array that the caller may keep or detach, never a view of a cache |
+
+Two functions check for them at run time:
+
+| Function | What it does |
+| --- | --- |
+| `supportsFilesystemOperation(backend, op)` | `true` when `backend[op]` is a function. In TypeScript it narrows `backend`, so the operation can be called without `!` |
+| `requireFilesystemOperations(backend, ops, consumer)` | Throws `FilesystemUnsupportedOperationError` for the first operation in `ops` the backend lacks. `consumer` names who needs it in the message |
+
+Call `requireFilesystemOperations` in your own tool before it does any work, so a missing operation
+never leaves a job half done:
 
 ```ts
-import { resolveFilesystem, LocalFilesystem } from "loopzero-sdk/filesystem";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type FilesystemBackend,
+  FilesystemUnsupportedOperationError,
+  LocalFilesystem,
+  requireFilesystemOperations,
+} from "loopzero-sdk/filesystem";
 
-const provider = (ctx: { tenantId: string }) =>
-  new LocalFilesystem({ basePath: `./tenants/${ctx.tenantId}` });
+async function archive(fs: FilesystemBackend, path: string): Promise<void> {
+  requireFilesystemOperations(fs, ["rename"], "archive");
+  await fs.rename(path, `archive/${path}`);
+}
 
-const fs = await resolveFilesystem(provider, { tenantId: "acme" }); // concrete backend for this request
+const local = new LocalFilesystem({ basePath: await mkdtemp(join(tmpdir(), "archive-")) });
+await local.writeFile("report.md", "done");
+await archive(local, "report.md");
+console.log(await local.list("archive")); // [ 'report.md' ]
+
+// A backend without rename.
+class NoRenameFilesystem extends LocalFilesystem {
+  readonly rename = undefined;
+}
+try {
+  await archive(new NoRenameFilesystem({ basePath: local.basePath }), "report.md");
+} catch (error) {
+  if (error instanceof FilesystemUnsupportedOperationError) {
+    console.log(error.operation, error.consumer); // rename archive
+    console.log(error.message);
+  } else {
+    throw error;
+  }
+}
+// archive needs the filesystem operation "rename", which the backend NoRenameFilesystem does not implement. Add a rename() method to the backend, or do not give archive this backend.
 ```
 
-`resolveFilesystem(provider, ctx)` always returns a promise, so await it: it resolves to `provider` itself if it is already an instance,
-or calls the factory with `ctx` — the seam for per-request isolation.
+The error carries `operation`, `consumer` and `backendName`, the backend's class name.
+
+## Files on a remote host: `SshFilesystem`
+
+`loopzero-agents/sandbox-backends` exports `SshFilesystem`, a backend whose root is the working
+directory of an SSH target. Give it the same target as an `SshSandbox` and the file tools see the
+same files as the agent's shell. It implements all three optional operations.
+
+```ts
+// Needs: an SSH host you can reach with a key, and loopzero-agents installed
+import { SshFilesystem } from "loopzero-agents/sandbox-backends";
+
+const filesystem = new SshFilesystem({
+  target: {
+    host: "build.example.com",
+    user: "agent",
+    identityFile: "/home/me/.ssh/agent_ed25519",
+    remoteWorkDir: "/srv/agent/workspace",
+  },
+  timeoutMs: 30_000,
+});
+
+console.log(filesystem.describe()); // agent@build.example.com:22:/srv/agent/workspace
+await filesystem.writeFile("hello.txt", "written over ssh");
+console.log(await filesystem.list("."));
+```
+
+Pass it to the file tools as `filesystem`, as you would a `LocalFilesystem`. The constructor checks
+the target before anything runs and throws `ConfigurationError` with `code`
+`invalid_ssh_sandbox_config` when:
+
+- `host` is empty, starts with `-` or holds characters other than letters, digits and `._:[]%-`.
+- `user` is not a plain user name.
+- `port` is not an integer from 1 to 65535, or `connectTimeoutSeconds` is not a positive integer.
+- `remoteWorkDir` is not an absolute POSIX path, or holds a newline or NUL.
+- `identityFile` or `knownHostsFile` is not an absolute path to a readable regular file, for example
+  `SSH sandbox identityFile /home/me/.ssh/agent_ed25519 is not readable: ENOENT`. A
+  `knownHostsFile` must not contain `"`.
+
+`ConfigurationError` is the class exported by `loopzero-sdk/errors`. Checking
+`error.code === "invalid_ssh_sandbox_config"` also works when npm installed two copies of the SDK.
+
+`loopzero-agents` depends on its own range of `loopzero-sdk`. If npm installs a second copy of
+`loopzero-sdk` under `loopzero-agents` (`npm ls loopzero-sdk` shows two versions), `SshFilesystem` is
+not an instance of the `FilesystemBackend` the tools import: TypeScript rejects it for `filesystem`,
+and at run time every tool call that resolves the backend fails with `TypeError: provider is not a function`. Install versions
+that resolve to one copy of `loopzero-sdk`.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `target` | `SshTarget` | | `host`, `user`, `identityFile` and `remoteWorkDir`, which must already exist and is the boundary. Optional `port` (22), `knownHostsFile`, `connectTimeoutSeconds` (10), `sshBin` (`ssh`) |
+| `spawn` | `SshSpawn` | `child_process.spawn` | With `target` only: the function that starts the `ssh` process, `(command, args, options) => ChildProcess`. Use it to wrap or record the process, or in tests |
+| `channel` | `RemoteShellChannel` | | In place of `target`: the channel of a remote sandbox, such as an `OpenShellSandbox`, whose working directory becomes the root |
+| `readOnly` | `boolean` | `false` | Every write throws `FilesystemReadOnlyError` |
+| `maxFileBytes` | `number` | 5 MiB | `readFile` and `readFileBytes` refuse larger files with `FilesystemError` (`larger than <n> bytes`), so it also caps `view_image`, `read_pdf` and `extract_document` |
+| `timeoutMs` | `number` | 30 s | Deadline of each remote command. A timeout is a `FilesystemError` (`<op> on <target> timed out after <n> ms`) |
+
+Each remote command is one `ssh` invocation running a POSIX `sh` script on the host. Most methods
+run one. `list` runs one and keeps the stat of each entry for 2 seconds: a `stat` of that entry in
+that time runs no command and uses the cached value once. Any write, delete or rename clears the
+cache. A `writeFile` with `expectedMtime` runs two commands, a fresh `stat` and the write, each with
+its own `timeoutMs`. The file tools' `list_dir` and `glob_files` therefore cost one command per
+folder, not one per entry. `search_text` also runs one read command per text file under `maxFileSize`:
+a folder with two text files costs three commands when the walk takes under 2 seconds. A cached stat
+that has expired, for example after a slow read, costs one more `stat` command for that entry. A path is checked
+locally (absolute, NUL, `..` leaving the root) and again on the host with `realpath`, so a symbolic
+link that leads outside is refused; both raise `FilesystemSecurityError`. A write goes to a temporary
+file beside the target and is renamed over it. `mtimeMs` is the host's time rounded to whole
+milliseconds (`Math.round`): GNU coreutils reports finer times and the SDK rounds them, BusyBox
+reports whole seconds. Two writes whose times round to the same number look unchanged to the
+stale-write check. Times 0.2 ms apart can still round to different numbers, for example
+123.1234 s and 123.1236 s give 123123 and 123124.
+
+These facts come from the published types and code. `SshFilesystem` was not run against a live host
+for this page.
+
+## Errors
+
+All classes are exported from `loopzero-sdk/filesystem` and extend `LoopZeroAgentError` (from
+`loopzero-sdk/errors`), so each has `code` and `isRetryable`.
+
+| Class | `code` | `isRetryable` | Extra fields | Message |
+| --- | --- | --- | --- | --- |
+| `FilesystemSecurityError` | `filesystem_security` | `false` | | `LocalFilesystem`: `Path escapes basePath: <path>` or `Path escapes basePath via symlink: <path>`. `SshFilesystem`: `absolute path refused; paths are relative to <dir>: <path>`, `path contains a NUL byte: "<path>"`, `path escapes the remote working directory <dir>: <path>`, or `<path>: <reason>` when the host's `realpath` check refuses it |
+| `FilesystemReadOnlyError` | `filesystem_readonly` | `false` | | `Filesystem is read-only (basePath: <basePath>)` |
+| `FileNotFoundError` | `filesystem_not_found` | `false` | `path` | `File not found: <path>` |
+| `StaleFileError` | `filesystem_stale` | `false` | `path`, `expectedMtime`, `actualMtime` | `Stale write to "<path>": expected mtime <n>, found <m> (file changed since last read — re-read before writing)` |
+| `FilesystemError` | `filesystem_io` | `true` | `path`, `cause` | `Filesystem operation failed on "<path>": <cause message>` |
+| `FilesystemUnsupportedOperationError` | `filesystem_unsupported_operation` | `false` | `operation`, `backendName`, `consumer` | `<consumer> needs the filesystem operation "<op>", which the backend <name> does not implement. Add a <op>() method to the backend, or do not give <consumer> this backend.` |
+
+`FilesystemError` wraps every Node error other than a missing file, for example `EISDIR` when reading
+a folder, `ENOTDIR` when listing a file and `EACCES` or `ENOSPC`. It is the only one marked retryable.
+
+## Next
+
+- [LocalFilesystem](/loopzero/filesystem/local-filesystem): the reference backend these rules come from.
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): how each tool maps these errors.
+- [Sandbox](/loopzero/sandbox): run commands, not only files, in another environment.
 
 ## Reference
 
-- [`LocalFilesystem`](/loopzero/reference/LocalFilesystem) · [`FilesystemBackend`](/loopzero/reference/FilesystemBackend) · [`FilesystemProvider`](/loopzero/reference/FilesystemProvider) · [`resolveFilesystem`](/loopzero/reference/resolveFilesystem) · [`StaleFileError`](/loopzero/reference/StaleFileError)
+- [`FilesystemBackend`](/loopzero/reference/FilesystemBackend) · [`FilesystemProvider`](/loopzero/reference/FilesystemProvider) · [`FilesystemError`](/loopzero/reference/FilesystemError) · [`FilesystemSecurityError`](/loopzero/reference/FilesystemSecurityError) · [`FilesystemReadOnlyError`](/loopzero/reference/FilesystemReadOnlyError) · [`StaleFileError`](/loopzero/reference/StaleFileError)

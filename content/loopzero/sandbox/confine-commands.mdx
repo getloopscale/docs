@@ -1,0 +1,307 @@
+---
+title: Confine commands on Linux
+description: createSandboxBackend and LinuxSandbox, the three sandbox modes, network off, on or through an allowlist, paths a command cannot read, and how to know whether you are confined.
+---
+
+# Confine commands on Linux
+
+`createSandboxBackend` runs each command under [bubblewrap](https://github.com/containers/bubblewrap)
+(`bwrap`) when the host has it. The command sees the whole filesystem read-only, can write only
+where the mode allows, has no network unless you allow it, and gets a short, fixed environment.
+
+```ts
+import { createSandboxBackend, resolveSandboxPosture } from "loopzero-sdk/sandbox";
+
+const sandbox = createSandboxBackend({ mode: "workspace-write", workDir: process.cwd() });
+const posture = resolveSandboxPosture({ mode: "workspace-write" });
+if (!posture.enforced) console.warn(`Commands are not confined: ${posture.detail}`);
+
+const result = await sandbox.execute("npm test");
+```
+
+The returned object is a `LinuxSandbox` when bubblewrap works and a plain `LocalSandbox` when it
+does not. Both have the [same methods](/loopzero/sandbox/run-commands).
+
+This page is checked against the code and the generated command lines. The confinement itself has
+not been run on a host with bubblewrap for these docs.
+
+## Requirements
+
+`createSandboxBackend` probes the host once per process. bubblewrap counts as available when all
+three checks pass:
+
+1. `bwrap` is on `PATH`, outside the current directory.
+2. `bwrap --help` lists `--perms`, which rules out old versions.
+3. `bwrap` can create a user namespace. Many containers and some hardened kernels forbid it.
+
+On macOS, on Windows and in most containers the probe fails. That is expected: you get a
+`LocalSandbox`, no confinement, and one warning on the console:
+
+```text
+[sandbox] OS-level enforcement unavailable (bwrap not found in PATH) — falling back to tool-level gating only (sandbox_mode=workspace-write).
+```
+
+The warning is printed once per process, however many backends you create. Pass `warn` to send it
+somewhere else. The other reasons are `bwrap at <bin> lacks --perms support (too old)`,
+`user namespaces unavailable (container/kernel restriction)` and `bwrap probe failed: <error>`.
+
+The result of the probe is kept for the life of the process. If you install bubblewrap while a
+long-running server is up, call `resetBwrapMemo()` so the next backend probes again.
+
+## The three modes
+
+| Mode | Writable | Network default | Backend |
+| --- | --- | --- | --- |
+| `"read-only"` | Nothing | None | `LinuxSandbox` |
+| `"workspace-write"` | `workDir` and `/tmp`. `<workDir>/.git` stays read-only | None | `LinuxSandbox` |
+| `"danger-full-access"` | Everything your user can write | The host's | `LocalSandbox`, with no warning |
+
+`writableRootsFor(mode, cwd)` returns the same answer without starting anything: `[]` for
+`read-only`, `[cwd, "/tmp"]` for `workspace-write` and `null`, meaning no limit, for
+`danger-full-access`. Use it to scope a file tool to the same folders the shell can write.
+
+To read a mode from a config file or an environment variable, `parseSandboxMode(value)` returns it
+or throws `ConfigurationError` with code `invalid_sandbox_mode`:
+`Invalid sandbox mode "full"; expected one of: read-only, workspace-write, danger-full-access`.
+`SANDBOX_MODES` is the list.
+
+## Options
+
+`createSandboxBackend(options)`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `mode` | `"read-only" \| "workspace-write" \| "danger-full-access"` | required | What the command may write. See above |
+| `workDir` | `string` | `process.cwd()` for confined commands, but `"/tmp"` for `glob` and on the fallback | The working directory, and the writable folder under `workspace-write`. Set it, so commands, `glob` and the fallback all use the same folder |
+| `timeoutMs` | `number` | `30000` | Timeout of each command |
+| `network` | `boolean \| { allow, credentials? }` | `false` | `false` removes the network, `true` keeps the host's, `{ allow }` allows only listed destinations. See below |
+| `denyReadPaths` | `string[]` | none | Absolute paths the command cannot read. See below |
+| `detect` | `() => BwrapDetection` | the real probe | Replaces the probe, for tests |
+| `warn` | `(message: string) => void` | `console.warn` | Receives the fallback warning |
+
+`maxOutputBytes` and `env` are not options here. The backend keeps the default 5 MiB output limit,
+and a confined command gets the fixed environment described below.
+
+## What a confined command gets
+
+- **Filesystem.** `/` is mounted read-only, with fresh `/dev` and `/proc`. The mode adds the
+  writable folders.
+- **Processes.** The command runs in its own user and PID namespaces and ends with its parent.
+- **Environment.** The environment is cleared. No host variable outside this list reaches the
+  command, whatever its name, so a secret in an oddly named variable stays out. The command gets:
+  - `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `USER`, `TMPDIR` and `SHELL`, copied
+    from the host where they are set.
+  - `CODEX_SANDBOX_NETWORK_DISABLED=1` unless `network` is `true`.
+  - Under `network: { allow }`: `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy`, all
+    `http://127.0.0.1:3128`, and `NO_PROXY` set to an empty string.
+  - With `credentials`: `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and
+    `GIT_SSL_CAINFO`, all pointing to the proxy's trust bundle, and each rule's `envVar` set to its
+    `placeholder`.
+- **System calls.** When the network is off, a seccomp filter also blocks network system calls and
+  a set of dangerous ones such as `ptrace` and `io_uring`. It is installed on x86_64 and arm64 only.
+  With `network: true` there is no seccomp filter.
+
+A write outside the writable folders fails in the command, with `exitCode: 1` and the reason on
+`stderr`. `uploadFile` and `writeFile` go through the same confinement, so a blocked write throws an
+`Error` with the message `uploadFile blocked or failed under confinement (<path>): <stderr>`.
+
+## Network
+
+| `network` | What the command can reach | `networkPolicy` |
+| --- | --- | --- |
+| `false` (default) | Nothing. The network namespace is empty | `{ mode: "none" }` |
+| `true` | Whatever the host can reach | `{ mode: "unrestricted" }` |
+| `{ allow: [...] }` | Only the listed hosts and ports, through a proxy on the host | `{ mode: "allowlist", allow }`, where `allow` lists only the `host` of each rule. The ports are not in it |
+
+### Allow a list of destinations
+
+```ts
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
+
+const sandbox = createSandboxBackend({
+  mode: "workspace-write",
+  workDir: process.cwd(),
+  network: {
+    allow: [{ host: "registry.npmjs.org" }, { host: "*.github.com" }, { host: "api.example.com", ports: [8443] }],
+  },
+});
+
+await sandbox.execute("npm install");
+await sandbox.dispose(); // stops the proxy
+```
+
+Each `EgressRule`:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `host` | `string` | required | A host name, `*.example.com` for its subdomains only, or an IP address |
+| `ports` | `number[]` | `[80, 443]` | The destination ports allowed |
+
+How it works: creating the backend creates a temporary folder (`loopzero-egress-*`) and starts a
+proxy on the host, on a Unix socket in that folder, right away, whether or not a command ever runs.
+A listening proxy keeps a Node process alive, so call `dispose()` when you are done. Inside the sandbox the network stays off, and the command reaches the proxy through
+`HTTP_PROXY` and `HTTPS_PROXY`, set to `http://127.0.0.1:3128`. A program that ignores those
+variables reaches nothing. The proxy answers `403` to a destination no rule allows. It resolves
+names itself and refuses a name that resolves to a loopback, link-local or private address, unless
+that address is listed.
+
+An allowlist is never dropped quietly. Without bubblewrap, `createSandboxBackend` throws
+`SandboxNotAvailableError` with
+`network: { allow } needs bubblewrap and will not fall back to an unconfined sandbox (<reason>)`.
+With `mode: "danger-full-access"` it throws
+`network: { allow } cannot be enforced under danger-full-access: nothing is confined`.
+
+Call `dispose()` when you are done. After it, a command on that backend fails with
+`sandbox disposed: egress proxy is closed` on `stderr`.
+
+### Keep credentials out of the sandbox
+
+`credentials` lets a command call an API without holding its key. The command sees a placeholder.
+The proxy replaces it with the real value in one header, for one host:
+
+```ts
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
+
+const sandbox = createSandboxBackend({
+  mode: "workspace-write",
+  workDir: process.cwd(),
+  network: {
+    allow: [{ host: "api.github.com" }],
+    credentials: [
+      {
+        host: "api.github.com",
+        header: "authorization",
+        value: () => `Bearer ${process.env.GITHUB_TOKEN}`,
+        placeholder: "LOOPZERO_PLACEHOLDER_GITHUB",
+        envVar: "GITHUB_AUTH",
+      },
+    ],
+  },
+});
+
+// Inside the sandbox, $GITHUB_AUTH is the placeholder. The proxy sends the real header.
+await sandbox.execute('curl -s -H "authorization: $GITHUB_AUTH" https://api.github.com/user');
+await sandbox.dispose(); // closes the proxy, or the process does not exit
+```
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `host` | `string` | The host the credential is for. It must match an `allow` rule |
+| `header` | `string` | The request header the value goes in. A valid HTTP header name |
+| `value` | `() => string \| Promise<string>` | Read on the host for every request. Never written into the sandbox |
+| `placeholder` | `string` | What the command sends. The proxy replaces it in `header`. Non-empty, one line |
+| `envVar` | `string` | Optional. A variable set to `placeholder` inside the sandbox. Letters, digits and `_`, not starting with a digit |
+
+When the proxy uses a credential, for each HTTPS request to a host that has a rule:
+
+| The request's `header` | What the proxy sends |
+| --- | --- |
+| Missing | The header, set to `value()` |
+| Contains `placeholder` | The header, with every `placeholder` replaced by `value()` |
+| Present without `placeholder` | The header unchanged. No credential is added |
+
+Requests the proxy refuses or fails:
+
+| Request | Answer |
+| --- | --- |
+| Plain `http://` with any rule's placeholder in its URL or headers | `403` `egress denied`. Credentials only travel over HTTPS |
+| HTTPS to a host with its own credential rule, carrying the placeholder of a rule for another host in its URL or headers | `403` `egress denied`, and the refusal is recorded with reason `credential_misroute`. HTTPS to an allowed host without a rule is tunnelled unopened, and request bodies are never checked, so a placeholder there passes |
+| `value()` throws, or returns an empty string or one with a line break or NUL | `502` `credential unavailable`. The cause is not echoed |
+
+To read the header, the proxy terminates HTTPS for these hosts with its own certificate authority,
+and sets the trust variables listed [above](#what-a-confined-command-gets) so programs trust it. The
+bundle also holds Node's built-in root certificates (`tls.rootCertificates`), not the host's
+certificate store. Whether a certificate signed by a corporate or privately installed CA still
+verifies depends on how the client combines trust sources. A client that trusts only the given
+file can reject it. OpenSSL also reads the system certificate directory, because the backend sets
+no `SSL_CERT_DIR`, so `openssl verify` can still accept a system root that the bundle lacks. Test
+your client inside the sandbox.
+
+Rules that cannot be enforced throw
+`ConfigurationError` when the backend is created:
+
+| `code` | Message |
+| --- | --- |
+| `credential_host_not_allowed` | `credential rule for "<host>" has no matching egress rule` |
+| `invalid_credential_rule` | `invalid header "<header>"` |
+| `invalid_credential_rule` | `placeholder must be a non-empty single-line string` |
+| `invalid_credential_rule` | `invalid envVar "<envVar>"` |
+| `invalid_credential_rule` | `duplicate envVar "<envVar>"` |
+| `invalid_credential_rule` | `placeholders must be distinct and must not contain one another` |
+
+## Hide paths from the command
+
+`denyReadPaths` hides files and folders the read-only filesystem would otherwise show, such as your
+home's `.ssh` or a folder of answer keys:
+
+```ts
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const sandbox = createSandboxBackend({
+  mode: "workspace-write",
+  workDir: process.cwd(),
+  denyReadPaths: [join(homedir(), ".ssh"), join(homedir(), ".aws")],
+});
+```
+
+A hidden folder is replaced by an empty one. A hidden file is replaced by `/dev/null`, so it is
+still listed in its folder and has no content. Symbolic links are resolved first.
+The list is checked when the backend is created, and it never falls back to an unconfined run:
+
+| Cause | Error |
+| --- | --- |
+| A relative path | `TypeError`: `denyReadPaths: "<path>" is not an absolute path` |
+| A path that does not exist | `TypeError`: `denyReadPaths: "<path>" cannot be resolved: <error>` |
+| A path that contains `workDir`, `/tmp` or `/` | `TypeError`: `denyReadPaths: "<path>" would hide "<folder>", which the command needs` |
+| A non-empty list with `danger-full-access`. An empty list is accepted | `TypeError`: `denyReadPaths cannot be honoured under danger-full-access: no sandbox is applied` |
+| No bubblewrap | `SandboxNotAvailableError`: `denyReadPaths needs kernel confinement and it is unavailable (<reason>); refusing to run unconfined` |
+
+## Know whether you are confined
+
+`createSandboxBackend` is typed as returning `SandboxBackend` either way, and its warning prints only
+once. To show the state in your UI or logs, ask:
+
+```ts
+import { resolveSandboxPosture } from "loopzero-sdk/sandbox";
+
+const posture = resolveSandboxPosture({ mode: "workspace-write" });
+// { mode: "workspace-write", enforced: false, detail: "tool-gating only — bwrap not found in PATH" }
+```
+
+| `detail` | When |
+| --- | --- |
+| `kernel (bwrap)` | bubblewrap is available and the mode confines (`enforced: true`) |
+| `tool-gating only — <reason>` | bubblewrap is missing (`enforced: false`) |
+| `no confinement (danger-full-access)` | The mode asks for none (`enforced: false`) |
+
+`networkPolicy` on the backend tells you the network side: `"none"`, `"unrestricted"` or
+`"allowlist"`. A `LocalSandbox` from the fallback reports `"unrestricted"`.
+
+## `LinuxSandbox` directly
+
+`new LinuxSandbox(config, { mode, network?, env?, denyReadPaths?, bin? })` builds the backend
+without the fallback. What that means depends on the options:
+
+- In `read-only` and `workspace-write`, it wraps every command in `bin` (default `bwrap`, found on
+  `PATH` when the command runs). On a host without bubblewrap every command then fails instead of
+  running unconfined.
+- In `danger-full-access`, it wraps nothing and runs commands on the host, even when `bin` does not
+  exist.
+- With `network: { allow }` and no `bin`, it still probes for bubblewrap and throws
+  `SandboxNotAvailableError` when it is missing.
+- Without `workDir`, confined commands run in `process.cwd()`, but `glob` without `cwd` searches
+  `/tmp`, and in `danger-full-access` commands run in `/tmp`. Pass `workDir`.
+- Its `env` option replaces the copied host variables above with the object you pass. The proxy and
+  credential variables are still added.
+
+Use it when you have checked the host yourself; otherwise use `createSandboxBackend`.
+
+## Next
+
+- [Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent): hand this backend to an agent.
+- [Docker and cloud sandboxes](/loopzero/sandbox/containers-and-cloud): isolation that also works on
+  macOS and Windows.
+- [Advanced](/loopzero/sandbox/advanced#confinement-building-blocks): the argv builder, the seccomp
+  filter and the wrap for a terminal.

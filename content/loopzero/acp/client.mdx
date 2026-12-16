@@ -1,0 +1,215 @@
+---
+title: Drive an ACP agent from code
+description: Start any ACP agent as a child process with connectAcpAgent from loopzero-acp/client, prompt it and read its updates, answer its permission requests, cancel, close, and handle AcpAgentSpawnError.
+---
+
+# Drive an ACP agent from code
+
+`loopzero-acp/client` is the other direction: your code plays the editor. `connectAcpAgent`
+starts an ACP agent as a child process, completes the handshake, opens one session and gives you
+`prompt()` and `close()`. The agent can be any program that speaks ACP over stdio, including a
+`loopzero-acp` server.
+
+It is a separate entry point, so a server that imports only `loopzero-acp` never loads it.
+
+## Prompt an agent
+
+This file is both sides. Started with no argument, it launches itself with `serve` as a child ACP
+agent and prompts it.
+
+```ts title="client.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install), and a model key
+import { fileURLToPath } from "node:url";
+import { serveAcp } from "loopzero-acp";
+import { connectAcpAgent } from "loopzero-acp/client";
+import { Agent } from "loopzero-sdk";
+
+if (process.argv[2] === "serve") {
+  // Child mode: this same file, started by connectAcpAgent below, is the ACP agent.
+  await serveAcp({
+    agent: (sessionId) => Agent.create({ model: { id: "openai/gpt-4o-mini" }, agentId: sessionId }),
+    permissionDefault: "auto",
+  });
+} else {
+  // The child gets only the variables listed here: nothing is inherited.
+  const env: Record<string, string> = {};
+  for (const name of ["PATH", "HOME", "OPENROUTER_API_KEY", "LOOPZERO_API_KEY"]) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+
+  const agent = await connectAcpAgent({
+    command: process.execPath, // node, as an absolute path
+    args: [fileURLToPath(import.meta.url), "serve"],
+    cwd: process.cwd(),
+    env,
+    onPermission: async () => ({ outcome: { outcome: "selected", optionId: "deny" } }),
+  });
+
+  for await (const { update } of agent.prompt("Say hello in five words.")) {
+    if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+      console.log("agent:", update.content.text);
+    } else {
+      console.log("update:", update.sessionUpdate);
+    }
+  }
+  await agent.close();
+  console.log("child stopped");
+}
+```
+
+The child runs the `.ts` file with plain `node`, which works on Node 22.19 or later. With the docs'
+test key (`LOOPZERO_API_KEY=loopzero_test_...`) the SDK answers from its fixtures and it prints:
+
+```text
+agent: Done.
+child stopped
+```
+
+With a real key, the `agent:` line holds the model's answer.
+
+## Options
+
+```text
+interface ConnectAcpAgentOptions {
+  command: string;
+  args?: readonly string[];
+  cwd: string;
+  env: Record<string, string>;
+  onPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse>;
+  initializeTimeoutMs?: number;
+}
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `command` | `string` | required | An absolute path, or a bare name looked up on `env.PATH`. A relative path such as `./bin/agent` is refused |
+| `args` | `readonly string[]` | `[]` | Arguments for the child |
+| `cwd` | `string` | required | The child's working folder. It is also the `cwd` of the session the client opens |
+| `env` | `Record<string, string>` | required | The child's whole environment. Nothing from `process.env` is added, so pass `PATH`, `HOME` and the keys the agent needs |
+| `onPermission` | `(request) => Promise<response>` | required | Answers the agent's `session/request_permission`. Its return value is sent back unchanged |
+| `initializeTimeoutMs` | `number` | `10000` | Time allowed for `initialize` plus `session/new` together |
+
+`RequestPermissionRequest` and `RequestPermissionResponse` are the types of
+`@agentclientprotocol/sdk`. Answer with `{ outcome: { outcome: "selected", optionId } }`, using one
+of the `optionId` values in `request.options`, or with `{ outcome: { outcome: "cancelled" } }`.
+
+### How `command` is found
+
+- An absolute path must be an executable file.
+- A bare name is searched only in `env.PATH`, never in your process's `PATH`.
+- If `env.PATH` is missing, empty, or has an empty or relative entry such as `.`, a bare name is
+  refused before anything starts. This keeps a file in the current folder from being picked up as
+  the agent.
+
+`process.execPath`, as in the example, is the absolute path of the running Node.js.
+
+## The connection
+
+```text
+interface AcpAgentConnection {
+  prompt(text: string, signal?: AbortSignal): AsyncIterable<SessionNotification>;
+  close(): Promise<void>;
+}
+```
+
+- `prompt(text)` sends one text block and yields each `session/update` notification for the
+  session, as `{ sessionId, update }`. The loop ends when the agent answers the prompt.
+- The stop reason is not returned, and a loop that ends normally does not prove the agent answered.
+  If you call `close()` while a prompt runs, the loop also ends normally, with no error and no
+  answer. Track whether you closed the connection yourself; read the updates to know what the agent did.
+- Leaving the loop early, with `break`, `return` or a throw, does not cancel the turn. The agent
+  keeps working, and its later updates go to whichever loop is running on the connection: the next
+  `prompt()` loop receives updates from both turns, mixed. Abort the signal before you leave the
+  loop if you want the turn stopped.
+- One prompt at a time. Starting a second loop while one runs throws
+  `a prompt is already in flight on this connection`.
+- One session per connection. To open another, connect again, which starts another child.
+- `close()` kills the child and, on Linux and macOS, its whole process group. It waits up to 2
+  seconds after `SIGTERM` before sending `SIGKILL`. It does not close the child's stdin first, so a
+  `loopzero-acp` child never reaches its shutdown and does not call `dispose()` on its agents. Calling it twice is safe. A `prompt()` after
+  `close()` throws `AcpAgentSpawnError` `ACP agent connection is closed`.
+
+The client tells the agent it has no file system and no terminal (`clientCapabilities: {}`) and
+sends no MCP servers. An agent that needs the editor to read files for it will not get that from
+this client.
+
+### Cancel a prompt
+
+Pass an `AbortSignal` and abort it while the loop runs. The client sends `session/cancel`; the
+agent decides what to do and the loop ends when it answers. A signal that is already aborted when
+you call `prompt()` sends the cancel before the prompt. A `loopzero-acp` server then runs the prompt
+anyway, because each turn starts with a fresh cancel handle.
+
+## When it fails
+
+Almost every failure to start, and a child that dies, is an `AcpAgentSpawnError`, a
+`LoopZeroAgentError` with three optional fields. They are `undefined` when the failure did not set
+them, so check before you use them:
+
+| Field | Type | Set when |
+| --- | --- | --- |
+| `exitCode` | `number \| null`, optional | The child exited |
+| `exitSignal` | `string \| null`, optional | The child exited |
+| `stderrTail` | `string`, optional | The child exited or the connection broke; the last 20 lines of its stderr, each cut to 500 characters |
+
+The exception: arguments that Node's `spawn` itself rejects before starting anything, such as an
+`args` entry containing a NUL byte, reject with Node's `TypeError`
+(`The argument 'args[0]' must be a string without null bytes...`), not `AcpAgentSpawnError`. A
+`catch` that rethrows everything else, as below, lets those through.
+
+```ts title="client-errors.ts"
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+import { AcpAgentSpawnError, connectAcpAgent } from "loopzero-acp/client";
+
+const deny = async () => ({ outcome: { outcome: "cancelled" as const } });
+const attempts = [
+  { label: "relative path", command: "./bin/agent", env: { PATH: "/usr/bin:/bin" } },
+  { label: "relative PATH entry", command: "node", env: { PATH: ".:/usr/bin" } },
+  { label: "not on PATH", command: "no-such-acp-agent", env: { PATH: "/usr/bin:/bin" } },
+  { label: "exits at start", command: "/bin/sh", args: ["-c", "echo missing API key >&2; exit 3"], env: { PATH: "/usr/bin:/bin" } },
+];
+
+for (const { label, ...options } of attempts) {
+  try {
+    const agent = await connectAcpAgent({ ...options, cwd: process.cwd(), onPermission: deny });
+    await agent.close();
+  } catch (error) {
+    if (!(error instanceof AcpAgentSpawnError)) throw error;
+    console.log(`${label}: ${error.message.replaceAll("\n", " | ")} (exitCode ${error.exitCode ?? "none"})`);
+  }
+}
+```
+
+```text
+relative path: ACP agent command "./bin/agent" is a relative path; use an absolute path or a bare command name (exitCode none)
+relative PATH entry: refusing to resolve "node": PATH has a relative or empty entry (exitCode none)
+not on PATH: ACP agent command not found on PATH: no-such-acp-agent (exitCode none)
+exits at start: ACP agent exited during initialize (code 3); stderr: | missing API key (exitCode 3)
+```
+
+The other messages:
+
+| Message | Cause |
+| --- | --- |
+| `ACP agent command is empty` | `command` is `""` |
+| `ACP agent command not found or not executable: <path>` | An absolute path that is not an executable file |
+| `failed to spawn <path>: <message>` | The operating system refused to start it |
+| `ACP agent did not initialize within <ms>ms` | The handshake took longer than `initializeTimeoutMs`; the child is killed |
+| `ACP agent exited during prompt (code <n>); stderr: ...` | The child died while a prompt ran; the `for await` loop throws it |
+| `ACP agent connection failed during initialize` | The handshake failed and the child did not exit within a second |
+| `ACP agent connection failed during prompt; stderr: ...` | The agent answered the prompt with a JSON-RPC error. The loop throws it about a second later |
+
+The connection is closed and the child killed whenever `connectAcpAgent` throws.
+
+An error answer to a prompt also arrives as `AcpAgentSpawnError`, although the child is still
+running and the connection still works. The agent's own error is in `error.cause`: for a prompt
+over a `loopzero-acp` server's size cap, `cause.code` is `-32602` and `cause.message` is
+`prompt exceeds <limit> bytes (got <total>)`. The next `prompt()` on the same connection runs
+normally.
+
+## Next
+
+- [Serve an agent to an editor](/loopzero/acp/serve-an-acp-agent): the server side this client talks to.
+- [Prompts and updates](/loopzero/acp/prompts-and-updates): the updates a `loopzero-acp` server sends.
+- [Tool permissions](/loopzero/acp/permissions): the requests `onPermission` receives from it.

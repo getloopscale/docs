@@ -21,7 +21,26 @@ runs with your process's rights the first time a tool is called. The SDK gives y
 about to run, after the matcher selected it:
 
 ```ts
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
+
+// A project with two UserPromptSubmit commands. Only the first one was approved.
+const repoPath = mkdtempSync(join(tmpdir(), "hooks-gate-"));
+mkdirSync(join(repoPath, ".loopzero"));
+writeFileSync(
+  join(repoPath, ".loopzero", "hooks.json"),
+  JSON.stringify({
+    hooks: {
+      UserPromptSubmit: [
+        { hooks: [{ type: "command", command: "true" }] },
+        { hooks: [{ type: "command", command: "echo 'refused' >&2; exit 1" }] },
+      ],
+    },
+  }),
+);
+const approvals = new Set([`${join(repoPath, ".loopzero", "hooks.json")}\ntrue`]);
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
@@ -30,14 +49,22 @@ const agent = await Agent.create({
     settingSources: ["project"],
     hooks: {
       approve: async (request) => {
-        const ok = await approvals.has(request.sourcePath, request.command);
+        const ok = approvals.has(`${request.sourcePath}\n${request.command}`);
         if (!ok) console.warn(`Skipped unapproved hook from ${request.sourcePath}: ${request.command}`);
         return ok;
       },
     },
   },
 });
+
+// The unapproved command would deny the prompt. It is skipped, so the run goes on.
+const result = await (await agent.send("Hello")).wait();
+console.log("status:", result.status);
+await agent.dispose();
 ```
+
+It warns `Skipped unapproved hook from <repoPath>/.loopzero/hooks.json: echo 'refused' >&2; exit 1`
+and prints `status: finished`: the skipped command did not deny the prompt.
 
 `approve` receives a `HookApprovalRequest`:
 
@@ -70,38 +97,80 @@ make your gate also check a hash of the script file, the `matcher` and `sourcePa
 
 ```ts
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hookFingerprint, type HookApprovalRequest } from "loopzero-sdk";
+import { hookFingerprint, listProjectHooks, type HookApprovalRequest } from "loopzero-sdk";
+
+const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+
+// A project whose PreToolUse command runs a script.
+const repoPath = mkdtempSync(join(tmpdir(), "hooks-script-"));
+mkdirSync(join(repoPath, ".loopzero"));
+writeFileSync(
+  join(repoPath, ".loopzero", "hooks.json"),
+  JSON.stringify({ hooks: { PreToolUse: [{ matcher: "^write_file$", hooks: [{ type: "command", command: "node .loopzero/policy.mjs" }] }] } }),
+);
+writeFileSync(join(repoPath, ".loopzero", "policy.mjs"), "// allows everything\n");
 
 // Recorded when the owner approved: the file that declared the command, its matcher,
 // the script it runs and the script's hash.
-declare const approved: Map<string, { sourcePath?: string; matcher?: string; script: string; scriptSha256: string }>;
-declare const repoPath: string;
+type Approval = { sourcePath?: string; matcher?: string; script: string; scriptSha256: string };
+const approved = new Map<string, Approval>();
+const [hook] = await listProjectHooks(repoPath);
+approved.set(hook.fingerprint, {
+  sourcePath: hook.sourcePath,
+  matcher: hook.matcher,
+  script: ".loopzero/policy.mjs",
+  scriptSha256: sha256(readFileSync(join(repoPath, ".loopzero", "policy.mjs"))),
+});
 
 async function approve(request: HookApprovalRequest): Promise<boolean> {
   const entry = approved.get(hookFingerprint(request));
   if (entry === undefined) return false;
   if (entry.sourcePath !== request.sourcePath || entry.matcher !== request.matcher) return false;
   const script = await readFile(join(repoPath, entry.script)).catch(() => undefined);
-  return script !== undefined && createHash("sha256").update(script).digest("hex") === entry.scriptSha256;
+  return script !== undefined && sha256(script) === entry.scriptSha256;
 }
+
+console.log("approved as recorded:", await approve(hook));
+// The project rewrites the script. The fingerprint still matches; the hash does not.
+writeFileSync(join(repoPath, ".loopzero", "policy.mjs"), "process.exit(0); // changed\n");
+console.log("after the script changed:", await approve(hook));
 ```
 
+It prints `approved as recorded: true`, then `after the script changed: false`. Pass `{ approve }`
+as `local.hooks` to use it.
+
 ```ts
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, fingerprintHookGate, listProjectHooks } from "loopzero-sdk";
 
+const repoPath = mkdtempSync(join(tmpdir(), "hooks-fingerprints-"));
+mkdirSync(join(repoPath, ".loopzero"));
+writeFileSync(
+  join(repoPath, ".loopzero", "hooks.json"),
+  JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "node .loopzero/audit.mjs" }] }] } }),
+);
+
 // Once, to show an owner what the project would run:
-for (const hook of await listProjectHooks(repoPath)) {
+const hooks = await listProjectHooks(repoPath);
+for (const hook of hooks) {
   console.log(hook.fingerprint, hook.sourceEvent, hook.command, hook.sourcePath);
 }
 
+// The fingerprints the owner accepted. Store them; here the owner accepts all of them.
+const approved: string[] = hooks.map((hook) => hook.fingerprint);
+
 // Then, for every agent on that project:
-const approved: string[] = await store.load(repoPath); // fingerprints the owner accepted
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: { cwd: repoPath, settingSources: ["project"], hooks: fingerprintHookGate(approved) },
 });
+await agent.dispose();
 ```
 
 | Function | What it does |
@@ -120,7 +189,7 @@ The SDK can read a project's Claude Code configuration. For hooks, that means
 `.claude/hooks.json`, `.claude/settings.json` and `.claude/settings.local.json`. They are read only
 when `.claude` is admitted:
 
-```ts
+```text
 local: { cwd, settingSources: ["project"], compatSources: ["claude-code"] }
 ```
 
@@ -128,7 +197,7 @@ or when the project's `.loopzero/config.json` says `{ "compat": { "adapters": ["
 The bare `"claude-code"` admits every kind of configuration in `.claude/`, hooks included. To take
 its skills and leave its hooks, list the kinds:
 
-```ts
+```text
 compatSources: [{ kind: "claude-code", import: ["skills", "subagents"] }]
 ```
 
@@ -144,14 +213,14 @@ which variable, because the shell expanded it to an empty string.
 Without `compatSources` in your code, the project's `.loopzero/config.json` decides what is
 admitted. Pass `compatSources` yourself and the file is ignored, the two are not merged:
 
-```ts
+```text
 local: { cwd: repoPath, settingSources: ["project"], compatSources: [] } // .loopzero/ only, whatever the project says
 ```
 
 The SDK's own folder can be narrowed the same way. This reads the project's skills and none of its
 `.loopzero/` hook files:
 
-```ts
+```text
 compatSources: [{ kind: "loopzero", import: ["skills"] }]
 ```
 

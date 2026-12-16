@@ -1,0 +1,121 @@
+---
+title: Provision a repository
+description: Clone a repository at a branch, tag or commit into a sandbox with provisionRepo, for code evaluations, with retries, input checks and every error.
+---
+
+# Provision a repository
+
+`provisionRepo` clones a repository into a folder of a sandbox and checks out a ref. It is the first
+step of a code evaluation: clone the project at the commit of a dataset row, apply the model's
+patch, then grade it by running the tests with [`Scorers.verifyGate`](/loopzero/evals/advanced).
+
+```ts
+import { LocalSandbox, provisionRepo } from "loopzero-sdk/sandbox";
+
+const sandbox = new LocalSandbox({ workDir: "/srv/evals" });
+
+const { repoDir } = await provisionRepo(sandbox, {
+  repoUrl: "https://github.com/acme/widget.git",
+  ref: "v1.4.0",           // a branch, a tag or a commit SHA
+  instanceId: "widget-17", // the folder name, and the id in errors
+});
+// repoDir === "/srv/evals/widget-17"
+```
+
+Every `git` command runs through `sandbox.execute`, so the clone happens wherever the backend runs
+commands: on the host, in a container or in a remote sandbox. `repoDir` is the path in that place.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `repoUrl` | `string` | required | A URL or a local path `git clone` accepts |
+| `ref` | `string` | required | The branch, tag or commit to check out. A tag or commit leaves the repository on a detached HEAD |
+| `instanceId` | `string` | required | The folder created under the sandbox's `workDir`. Letters, digits, `.`, `_` and `-`, starting with a letter or digit |
+| `timeoutMs` | `number` | the backend's `timeoutMs` | Timeout of each clone attempt. It must be positive and finite |
+| `attempts` | `number` | `1` | How many times to try the clone. Before each retry the partial folder is removed |
+
+The checkout uses the backend's default timeout, not `timeoutMs`. A large repository over a slow
+network needs a `timeoutMs` above the 30 second default.
+
+## Without a sandbox
+
+`provisionRepo(options)` with no sandbox uses `new LocalSandbox()`, whose `workDir` is `/tmp`. The
+repository lands in `/tmp/<instanceId>`, not in the current directory. Two runs with the same
+`instanceId` on one machine then collide. Pass a sandbox with a `workDir` of your own.
+
+## What it does
+
+1. Checks `instanceId` and `ref`, before running anything.
+2. With `attempts` above 1, checks that `<workDir>/<instanceId>` does not exist yet, because a retry
+   deletes that folder. With one attempt there is no check, and `git clone` decides: it clones into
+   an empty folder and refuses one that has files.
+3. Runs `git -c protocol.ext.allow=never clone --quiet -- <repoUrl> <instanceId>`. The `--` stops a
+   URL from being read as an option, and the `ext::` transport, which can run commands, is off.
+4. On a failed clone with attempts left, runs `rm -rf -- <instanceId>` and tries again.
+5. Reads the absolute path with `git rev-parse --show-toplevel`.
+6. Runs `git checkout --quiet <ref>` and returns `{ repoDir }`.
+
+All values are quoted for `sh`, so a URL or ref from a dataset cannot inject a command.
+
+A clone that succeeds followed by a checkout that fails leaves the cloned folder in place. The next
+call with the same `instanceId` then fails: `clone failed: fatal: destination path ... already exists`
+with one attempt, `target directory already exists` with more. Remove the
+folder, or use a new `instanceId`, before you try again.
+
+## Errors
+
+Every invalid input and every failed `git` step throws `RepoProvisionError`, with
+`code: "repo_provision_failed"` and the `instanceId` as a property and at the start of the message.
+An error the backend itself throws passes through unchanged: a `DockerSandbox` whose `docker` command
+is missing makes `provisionRepo` reject with `SandboxNotAvailableError` (`sandbox_not_available`),
+`docker could not be started: spawn <dockerBin> ENOENT`. Catch both.
+
+| Cause | Message |
+| --- | --- |
+| `instanceId` with other characters, such as `../x` | `[../x] invalid instanceId: must match [A-Za-z0-9._-] (no path traversal)` |
+| `ref` that starts with `-` | `[r2] invalid ref: must not begin with '-' (got --upload-pack=x)` |
+| `timeoutMs` zero, negative or infinite | `[r6] invalid timeoutMs: must be positive and finite` |
+| `attempts` not a positive integer | `[r5] invalid attempts: must be a positive integer` |
+| Folder exists and `attempts` is above 1 | `[row-1] target directory already exists` |
+| `git clone` failed on the last attempt | `[r4] clone failed: fatal: repository '/tmp/sbx/missing' does not exist` |
+| `rm -rf` of the partial folder failed before a retry | `[<id>] clone failed: <stderr>; cleanup before retry failed: <stderr>` |
+| Folder exists with files in it and `attempts` is 1 | `[row-1] clone failed: fatal: destination path 'row-1' already exists and is not an empty directory.` |
+| `git rev-parse --show-toplevel` failed after the clone | `[<id>] resolve repoDir failed: <stderr>` |
+| The ref does not exist | `[r3] checkout nope failed: error: pathspec 'nope' did not match any file(s) known to git` |
+
+The clone and checkout messages end with `git`'s own `stderr`, so they vary with the `git` version.
+
+```ts
+import { LocalSandbox, provisionRepo, RepoProvisionError } from "loopzero-sdk/sandbox";
+
+const sandbox = new LocalSandbox({ workDir: "/srv/evals" });
+const rows = [{ id: "widget-17", repo: "https://github.com/acme/widget.git", commit: "3f2c1e9" }];
+
+for (const row of rows) {
+  try {
+    await provisionRepo(sandbox, { repoUrl: row.repo, ref: row.commit, instanceId: row.id, attempts: 3 });
+  } catch (error) {
+    if (error instanceof RepoProvisionError) console.error(`skip ${error.instanceId}: ${error.message}`);
+    else throw error; // the backend failed, such as SandboxNotAvailableError: stop the run
+  }
+}
+```
+
+## Grade the patch
+
+`Scorers.verifyGate` takes the same backend and the `repoDir`, runs the command you build from the
+test names, and reads its exit code. The command builder is required and you own the quoting of test
+names from a dataset. On `LocalSandbox` and `DockerSandbox` the gate sees only `0` or non-zero,
+which is all it needs. See [Advanced evals](/loopzero/evals/advanced) for its options.
+
+## Next
+
+- [Run commands](/loopzero/sandbox/run-commands): apply a patch with `writeFile` and `execute`.
+- [Docker and cloud sandboxes](/loopzero/sandbox/containers-and-cloud): clone into a container or a
+  remote sandbox.
+- [Advanced evals](/loopzero/evals/advanced): `Scorers.verifyGate` and running a dataset.
+
+## Reference
+
+- [`provisionRepo`](/loopzero/reference/provisionRepo) · [`ProvisionRepoOptions`](/loopzero/reference/ProvisionRepoOptions) · [`RepoProvisionError`](/loopzero/reference/RepoProvisionError)
