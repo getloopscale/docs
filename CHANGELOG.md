@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Fixed
 
-- The favicon, the touch icon and the share image showed the old Theo logo and the "Theo Docs" name. They now use the LoopScale mark.
+- The favicon, the touch icon and the share image showed the old logo and the old site name. They now use the LoopScale mark.
 
 ## [0.3.2] - 2026-12-15
 
