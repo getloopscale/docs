@@ -1,0 +1,242 @@
+---
+title: Steps
+description: Function steps, agent steps and nested workflows, with every option; step IDs; the step context; retry policies; and saga-style compensation.
+---
+
+# Steps
+
+A workflow is built from three kinds of leaf step, plus the control-flow blocks on
+[Control flow](/loopzero/workflows/control-flow):
+
+| Factory | Step kind | What it runs | Output |
+| --- | --- | --- | --- |
+| `fn(id, handler, options?)` | `fn` | Your function, with the input and a context | What the function returns or resolves to |
+| `agentStep(id, agent, prompt, options?)` | `agent` | One `agent.send()` with a prompt built from the input | The reply text, a string |
+| `workflowStep(child, { id? })` | `fn` | A whole committed workflow | The child run's `output` |
+
+All three are imported from `loopzero-sdk/workflow`. The first step gets the value passed to `run()`,
+and each later step gets what the step before it returned.
+
+## Step IDs
+
+A step ID names the step in `stepResults`, in stream events, in snapshots and on resume.
+
+- It must match `^[a-z0-9][a-z0-9_-]*$`, compared without regard to case, and be at most 64
+  characters. A bad ID throws `ConfigurationError` with code `invalid_identifier` from the call that
+  received it (`fn`, `agentStep`, `.parallel`, ...).
+- It must be unique in the whole workflow, including the steps inside `parallel`, `branch`,
+  `foreach` and `dowhile`. A duplicate throws `WorkflowDuplicateStepIdError` (code
+  `workflow_duplicate_step_id`) from `.commit()`, not from the call that added it.
+- The block methods take an optional `id`. Without one they use the kind and the step's position:
+  `parallel_2` is a parallel block added when the workflow already had two top-level steps.
+  Inserting a step earlier renames the later blocks, so give an `id` to every block that a snapshot,
+  an event consumer or `foreach` refers to.
+
+## `fn`
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+import { z } from "zod";
+
+const total = fn(
+  "total",
+  (order: { items: Array<{ price: number; qty: number }> }) =>
+    order.items.reduce((sum, item) => sum + item.price * item.qty, 0),
+  {
+    inputSchema: z.object({ items: z.array(z.object({ price: z.number(), qty: z.number().int() })) }),
+    outputSchema: z.number().nonnegative(),
+  },
+);
+
+const wf = Workflow.create({ name: "checkout" }).then(total).commit();
+```
+
+The handler may be synchronous or `async`. Its type parameters (`fn<I, O>`) type the handler only;
+the workflow does not check them against the neighbouring steps.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `inputSchema` | `ZodType` | none | Checked against the input before the handler runs. A mismatch fails the step with the `ZodError`, and `attempts` is `0`. |
+| `outputSchema` | `ZodType` | none | Checked against the return value. A mismatch fails the step. |
+| `retry` | `RetryPolicy` | none | Run the handler again when it throws. See [Retry a step](#retry-a-step). |
+| `compensate` | `(input, output, error) => void \| Promise<void>` | none | Undo this step when a later step fails. See [Compensation](#compensation). |
+
+The schemas only check. The handler receives the original input and the next step receives the
+original return value, so a schema's `.transform()`, `.default()` or coercion has no effect on the
+data.
+
+## `agentStep`
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Workflow, agentStep } from "loopzero-sdk/workflow";
+
+const writer = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+
+const wf = Workflow.create({ name: "summary" })
+  .then(agentStep("summarize", writer, (input) => `Summarize in one line:\n${String(input)}`, {
+    retry: { maxAttempts: 3, initialBackoffMs: 2000 },
+  }))
+  .commit();
+```
+
+| Argument | Type | What it does |
+| --- | --- | --- |
+| `id` | `string` | The step ID. |
+| `agent` | `SDKAgent` | A local agent from `Agent.create()`. Each run of the step makes one `send()` on it. |
+| `promptTemplate` | `string \| (input: unknown) => string` | The prompt. A function receives the step input. |
+| `options.retry` | `RetryPolicy` | Send again when the run ends in an error. Default: no retry. |
+| `options.origin` | `MessageOrigin` | Stamped on the `send()` as its origin, such as `{ kind: "human" }`. Default: none. |
+
+How it behaves:
+
+- The output is the reply text of the finished run, a string. To get structured data, parse it in a
+  following `fn` step.
+- A prompt function that throws fails the step with that error and `attempts: 0`. A prompt that is
+  empty or not a string fails it with `agentStep "<id>": rendered prompt must be a non-empty string`.
+- A run that ends in an error fails the step with the provider's message, for example
+  `lmstudio API error: invalid_request (HTTP 400): bad request`.
+- Aborting the workflow's signal cancels the agent run and ends the step with `status: "cancelled"`.
+- An agent created for the cloud (ID starting with `bc-`) is refused: the step fails with
+  `UnsupportedRunOperationError`, `attempts: 0`. Workflows run agent steps locally only.
+
+## `workflowStep`
+
+`workflowStep(child, { id })` runs a committed workflow as one step of another. The child gets the
+step input and the parent's abort signal, runs with its own executor, and its output becomes the
+step output.
+
+```ts
+import { Workflow, fn, workflowStep } from "loopzero-sdk/workflow";
+
+const enrich = Workflow.create({ name: "enrich" })
+  .then(fn("lookup", (email: string) => ({ email, plan: "pro" })))
+  .commit();
+
+const onboarding = Workflow.create({ name: "onboarding" })
+  .then(workflowStep(enrich, { id: "enrich-user" }))
+  .then(fn("welcome", (user: { email: string; plan: string }) => `Welcome, ${user.plan} user ${user.email}`))
+  .commit();
+```
+
+- Without `id`, the step ID is `workflow_<child name>`. A child named `My Child` gives an invalid ID
+  and `workflowStep` throws `invalid_identifier`, so pass `id` when the name has spaces or other
+  characters outside the grammar.
+- The child's step IDs live in their own space and never clash with the parent's.
+- The parent's `stepResults` has one entry for the whole child. The child's own steps are not listed.
+- A child that does not complete fails the parent step with `WorkflowNestedError` (code
+  `workflow_nested_failed`). That includes a child that suspends: its pause cannot be resumed from
+  the parent, and the message says `ended with status "suspended"`. Put the pause in the parent.
+
+## The step context
+
+The second argument of an `fn` handler is a `StepContext`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `runId` | `string` | The run's ID. Stable across resume and recovery, so use it with the step ID as an idempotency key for side effects. |
+| `signal` | `AbortSignal` | Aborts when the caller's signal aborts. Pass it to `fetch` and other I/O; the SDK only checks it between steps. |
+| `log.debug/info/warn` | `(msg, attrs?) => void` | Writes `[workflow <runId>] <level>: <msg> <attrs as JSON>` to the SDK's diagnostics channel, which drops it unless you install a sink with `setDiagnosticsSink` from `loopzero-sdk`. |
+| `suspend` | `(payload?) => Promise<never>` | Pauses the run. See [Suspend and resume](/loopzero/workflows/suspend-and-resume). |
+| `state` | `unknown` | The workflow's shared state. See [State and validation](/loopzero/workflows/state-and-validation). |
+| `setState` | `(next) => void` | Replaces the shared state for the following steps. |
+
+An `agentStep` has no context argument; its prompt function receives only the input.
+
+## Retry a step
+
+A `retry` policy on an `fn` or `agentStep` runs the step again when it throws, after a pause that
+grows with each attempt:
+
+```ts
+import { fn } from "loopzero-sdk/workflow";
+
+let calls = 0;
+const flaky = fn("fetch-rates", async () => {
+  calls += 1;
+  if (calls < 3) throw new Error("503 from rates API");
+  return { eur: 1.08 };
+}, {
+  retry: { maxAttempts: 5, initialBackoffMs: 200, backoffCoefficient: 2, nonRetryableErrors: ["TypeError"] },
+});
+// Attempt 1 fails, waits 200 ms; attempt 2 fails, waits 400 ms; attempt 3 succeeds.
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxAttempts` | integer 1 to 20 | required | Total attempts, the first one included. `1` means no retry. |
+| `initialBackoffMs` | integer ≥ 0 | `1000` | Wait after the first failure. |
+| `backoffCoefficient` | number ≥ 1 | `2` | Each wait is the previous one times this. |
+| `maximumBackoffMs` | integer ≥ 0 | `30000` | Upper bound of one wait. |
+| `nonRetryableErrors` | `string[]` | `["AbortError", "WorkflowSnapshotNotFoundError", "ConfigurationError"]` | Error `name`s that fail the step at once. Your list replaces the default list. |
+
+- The wait before attempt `n + 1` is `min(initialBackoffMs × backoffCoefficient^(n-1), maximumBackoffMs)`.
+- Names are compared exactly. A subclass with its own `name`, such as `WorkflowDefinitionError`, is
+  not matched by `"ConfigurationError"`.
+- A policy outside these rules throws a `ZodError` from `fn()` or `agentStep()`.
+- Aborting the run during a wait stops the retries. An `fn` step fails with `AbortError` and the run
+  ends `failed`. An `agentStep` ends `cancelled`, and so does the run.
+- On success, `stepResults[i].attempts` is the number of attempts used. When every attempt fails,
+  `attempts` reads `1` today, whatever the number of attempts made.
+- Do not put a retry policy on a step that calls `ctx.suspend()`. Today the SDK treats the pause as a
+  failure and runs the handler `maxAttempts` times, with the waits, before the run suspends.
+
+Only `fn` and `agentStep` take a policy. To retry a block, wrap it in a workflow and retry a step that
+calls it, or retry the whole run.
+
+## Compensation
+
+`compensate` undoes a completed step when a later step fails. Use it for side effects that have an
+inverse: a reservation, a charge, a created resource.
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const booking = Workflow.create({ name: "booking" })
+  .then(fn("hold-seat", () => "seat-12A", {
+    compensate: async (_input, seat, error) => console.log(`release ${String(seat)}: ${error.message}`),
+  }))
+  .then(fn("charge", () => "ch_1", {
+    compensate: async (_input, chargeId) => console.log(`refund ${String(chargeId)}`),
+  }))
+  .then(fn("issue-ticket", () => { throw new Error("ticketing down"); }))
+  .commit();
+
+const run = await booking.run(undefined);
+// refund ch_1, then release seat-12A: ticketing down
+console.log(run.status, run.compensation);
+// failed [ { stepId: "charge", status: "compensated" }, { stepId: "hold-seat", status: "compensated" } ]
+```
+
+- When a top-level step fails, after its retries, the SDK calls `compensate(input, output, error)` of
+  every earlier completed top-level `fn` step that declares one, newest first. `error` is the error
+  that failed the run, rebuilt with its `name` and `message`.
+- The failing step does not compensate itself.
+- A `compensate` that throws is recorded as `{ stepId, status: "failed", error }` in
+  `run.compensation`, and the others still run. `run.compensation` is absent when nothing was
+  compensated.
+- A cancelled run is not compensated. Neither is a run that fails while its signal is aborted (an
+  `AbortError` from a sleep, a retry wait or I/O ends it `failed`, with nothing undone), a run that
+  fails its workflow `outputSchema` after the last step, nor a run whose worker lost its lease.
+- With `durability: "step"`, compensation does not remove the checkpoints. `Workflow.resume()` of the
+  compensated run continues at the failed step with the output of a step that was undone: a `pay`
+  step runs with a hold already released. Start a new run instead of resuming a compensated one.
+- After `Workflow.resume()`, only the steps completed since the resume are compensated.
+- `compensate` works on top-level steps only. On a step inside `parallel`, `branch`, `foreach` or
+  `dowhile`, the step fails with `WorkflowCompensateNotImplementedError` (code
+  `workflow_compensate_not_implemented`) before its handler runs. That name reaches `run.error` from
+  a `branch` or a `dowhile` only. From a `foreach` the run error is `AggregateError`
+  (`foreach "<id>" had 1 failure(s)`), from a `"fail-fast"` parallel it is `WorkflowParallelError`,
+  and a `"collect"` parallel completes with the message in that branch's `{ ok: false }` entry.
+
+`workflow.stream()` reports each call as a `step_compensated` or `step_compensation_failed` event.
+
+## Next
+
+- [Control flow](/loopzero/workflows/control-flow): the blocks that group these steps.
+- [Suspend and resume](/loopzero/workflows/suspend-and-resume): `ctx.suspend()` and the `.suspend()` step.
+- [Results and streaming](/loopzero/workflows/results-and-streaming): what a step result contains.
+
+## Reference
+
+- [`fn`](/loopzero/reference/fn) · [`agentStep`](/loopzero/reference/agentStep) · [`workflowStep`](/loopzero/reference/workflowStep) · [`AgentStep`](/loopzero/reference/AgentStep) · [`StepContext`](/loopzero/reference/StepContext) · [`RetryPolicy`](/loopzero/reference/RetryPolicy) · [`WorkflowNestedError`](/loopzero/reference/WorkflowNestedError) · [`WorkflowCompensateNotImplementedError`](/loopzero/reference/WorkflowCompensateNotImplementedError)

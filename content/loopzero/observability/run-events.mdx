@@ -1,0 +1,290 @@
+---
+title: Run events
+description: Every RunEvent type with its fields, the code path that emits it and when it arrives, plus the rules of the sink, background-task events and how to narrow the union.
+---
+
+# Run events
+
+`RunEvent` is a union of thirteen event types, told apart by `type`. A run delivers them to the
+`onRunEvent` function of its `send()`. A background task started with `Task.submit` delivers its
+`task_*` events to the `onRunEvent` of its own options.
+
+| `type` | Fires when | Delivered to |
+| --- | --- | --- |
+| `permission_denied` | A tool call was refused before it ran | `send()` |
+| `tool_progress` | A tool call passed the permission checks and is being dispatched | `send()` |
+| `rate_limit` | A key pool got HTTP 429 and backs off before retrying | `send()` |
+| `tripwire` | An input or output processor called `abort()` | `send()` |
+| `completion_check` | The judge of `completionCheck` returned a verdict | `send()` |
+| `compaction_fallback` | The model's context window is unknown, so compaction uses a floor | `send()`, after the reply |
+| `compact_boundary` | The conversation was compacted automatically | `send()`, after the reply |
+| `mcp_server_ready` | An MCP server listed its tools | `send()` |
+| `mcp_server_failed` | An MCP server's tools could not be listed | `send()` |
+| `memory_degraded` | A memory stage failed and the run went on without it | `send()` |
+| `task_started` | A background task started | `Task.submit` |
+| `task_updated` | A background task reported progress | `Task.submit` |
+| `task_completed` | A background task finished, failed or was cancelled | `Task.submit` |
+
+## Tool calls
+
+### `permission_denied`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `toolName` | `string` | The tool the model called, after the SDK repaired its name if needed |
+| `toolCallId` | `string` | The `call_id` of the matching `tool_call` message in `run.stream()` |
+| `source` | `"plugin" \| "file_hook" \| "fork_whitelist" \| "floor"` | The layer that refused the call |
+| `message` | `string` | The reason. The model receives it in the tool result |
+
+The checks run in this order, and the first refusal ends the call:
+
+| `source` | Refused by |
+| --- | --- |
+| `fork_whitelist` | The tool is not in `activeTools` of this `send()`, or not in `allowedTools` of a fork |
+| `floor` | The protected-path floor, which runs for every call in every permission mode |
+| `plugin` | A plugin's `pre_tool_call` hook, which includes the [permission rules](/loopzero/permissions) |
+| `file_hook` | A `preToolUse` [file hook](/loopzero/hooks/add-a-file-based-hook) that blocked the call |
+
+A call that a plugin defers for approval is not refused and emits no event: the run ends with
+status `deferred`.
+
+### `tool_progress`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `toolName` | `string` | The tool about to run |
+| `toolCallId` | `string` | The `call_id` of the matching `tool_call` message |
+
+It fires once per call, after the permission checks and before `onToolStart`. It does not say the
+handler will run. Two checks come after it and fail the call without running the handler: a tool
+name the agent does not have, and input that does not match the tool's schema. In a run where the
+model sent `42` for a `z.string()` field, the SDK emitted `tool_progress`, called `onToolStart` and
+`onToolError`, and the handler never ran. Nothing fires while the tool runs or when it ends; the
+`tool_call` message with status `completed` or `error` tells you how it ended.
+
+## Model calls
+
+### `rate_limit`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `attempt` | `number` | Always `1` today |
+| `retryAfterMs` | `number`, optional | The backoff the SDK is about to sleep, with jitter. Not the provider's `Retry-After` |
+
+It comes from the multi-key credential pool, used when `providers.apiKeys` lists two or more keys
+for the provider. With a single `apiKey`, a 429 is retried without this event. This path was read in
+the code; the example environment has no provider that answers 429 through a key pool.
+
+### `tripwire`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `reason` | `string` | The text passed to `abort()` |
+| `processorId` | `string` | The `id` of the processor that aborted |
+
+The run ends with status `cancelled` and the same values in `result.tripwire`. See
+[Handle a blocked run](/loopzero/guardrails/blocked-runs).
+
+### `completion_check`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `complete` | `boolean` | `true` when the judge ruled the reply meets `completionCheck.criteria` |
+| `reason` | `string` | The judge's reason |
+
+It fires when you pass `completionCheck` to `send()` and the run finished with a reply. The judge
+runs once per run, on the first `wait()`, and the post-run work calls `wait()` itself. So it runs
+even when your code only reads `run.stream()` and never calls `run.wait()`: a stream-only run with
+`completionCheck` emitted `completion_check`. Leave `completionCheck` out of a send you do not want
+judged. The judge is a separate model call with `judgeModel` (default `openai/gpt-4o-mini`) and
+`apiKey` (default `OPENROUTER_API_KEY`), not the agent's model, and it is billed like any call.
+Without a key the event still fires, with `complete: false` and a reason that starts with
+`judge unavailable:`. Other failures look like this:
+
+| Judge outcome | What you get |
+| --- | --- |
+| The judge model answers an HTTP error (401, 403, 404, 500 and others), or the connection fails before any text arrives | `complete: false`, reason `judge response malformed: ""` |
+| The connection drops after some text arrived | The partial text is parsed as the verdict: `partial` gives `judge response malformed: "partial"`, and `DONE: yes` gives `complete: true`, reason `yes` |
+| The judge agent cannot be set up, for example an `apiKey` shorter than 16 characters | `complete: false`, reason starts with `judge call failed:` |
+
+In every case `wait()` resolves and the event fires. A failed judge request reaches you as the text
+it got so far, so a bad judge key or model looks like a malformed verdict, and a truncated reply that
+already starts with `DONE:` counts as complete. `JudgeCredentialError` is exported, but in 0.9.1 a
+401, 403 or 404 from the judge does not raise it.
+
+The event has only `complete` and `reason`. To tell a real "not complete" from a judge that gave no
+usable verdict, read `completionCheck.parseFailed` on the result of `run.wait()`. It is `true` for a
+missing key, a failed call and an unparsable reply, and `false` for a parsed `DONE:`, `CONTINUE:`,
+`BLOCKED:` or `SKIPPED:` verdict. The reason string cannot tell them apart: a judge that answers
+`CONTINUE: judge response malformed: ""` gives the same reason with `parseFailed: false`.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.LOOPZERO_API_KEY! });
+const run = await agent.send("Write the summary.", {
+  completionCheck: { criteria: "The summary has three bullet points." },
+});
+const result = await run.wait();
+if (result.completionCheck?.parseFailed) {
+  console.log("judge gave no verdict:", result.completionCheck.reason);
+}
+```
+
+## Compaction
+
+### `compaction_fallback`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `model` | `string` | The model whose context window is unknown |
+| `window` | `number` | The token budget used instead, after the safety margin |
+
+The SDK knows the context window of the models in its catalog. For another model, set
+`model.contextWindow` to stop this event and budget against the real window. It fires once per run,
+from the post-run work.
+
+### `compact_boundary`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `trigger` | `"manual" \| "auto"` | Always `"auto"` from `onRunEvent` |
+| `preTokens` | `number`, optional | Declared, never set today |
+
+It fires when the post-run work compacted the transcript because the last request's tokens came near
+the window. See [Compaction](/loopzero/compaction).
+
+<Callout type="warn" title="Post-run events can arrive after wait()">
+  `compaction_fallback` and `compact_boundary` are emitted after the reply is out, in the work that
+  saves the transcript. `run.wait()` may already have resolved. `agent.dispose()` and the next
+  `send()` to the same agent wait for that work, so read them after one of those.
+</Callout>
+
+## MCP and memory
+
+### `mcp_server_ready` and `mcp_server_failed`
+
+| Event | Field | Type | What it holds |
+| --- | --- | --- | --- |
+| `mcp_server_ready` | `serverName` | `string` | The key of the server in `mcpServers` |
+| | `tools` | `readonly string[]` | The tool names as the server reports them, not the names the model sees. Can be empty |
+| `mcp_server_failed` | `serverName` | `string` | The key of the server |
+| | `message` | `string` | Why listing failed, for example `MCP broken reconnect exhausted` for a command that does not exist |
+
+One of the two fires for each configured server on every run that reaches the model. A run that an
+input processor stops never lists tools, so it emits neither: a run with a broken server and an
+input processor calling `abort()` emitted only `tripwire` and `compaction_fallback`. Do not wait for
+one event per server; treat the end of the run as the end of the MCP events. A failed server does
+not fail the run: its tools are missing for that run.
+
+The model sees an MCP tool as `mcp_<server>_<tool>` when the server name has only letters, digits
+and `-`, the tool name only letters, digits, `_` and `-`, and the result is at most 64 characters.
+Otherwise the name is `mcp__` followed by a shortened readable part and a 32-character hash, so you
+cannot rebuild it from the two names.
+
+### `memory_degraded`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `stage` | `string` | `"init"`, `"buildTools"` or `"activePass"` |
+| `message` | `string` | The error message of the memory provider |
+
+`init` failed means no memory tool this run, `buildTools` no provider tools, and `activePass` no
+recalled facts in the system prompt. The run continues in each case. See [Memory](/loopzero/memory).
+
+A memory provider's `sync()` and `dispose()` failures do not emit `memory_degraded`. They are
+recorded only as the span events `memory.sync.failed` and `memory.dispose.failed` on `agent.send`,
+each with a `message` attribute, with or without `includeContent`. To catch them you need
+[telemetry](/loopzero/observability/tracing#span-events) on.
+
+## Background tasks
+
+`Task.submit(kind, work, { onRunEvent })` forwards the task's lifecycle:
+
+| Event | Field | Type | What it holds |
+| --- | --- | --- | --- |
+| `task_started` | `taskId` | `string` | The task id |
+| | `description` | `string`, optional | The task kind, for example `"custom"`. Always set today |
+| `task_updated` | `taskId` | `string` | The task id |
+| | `status` | `string` | Declared as any string. Always `"progress"` today |
+| `task_completed` | `taskId` | `string` | The task id |
+| | `status` | `"completed" \| "failed" \| "stopped"` | `"failed"` when the work threw, `"stopped"` when it was cancelled |
+
+`Task.submit` resolves as soon as the task is queued, before the work starts. Right after it,
+`handle.state` is `"queued"` and the array below is empty. Wait for the end with `Task.subscribe`,
+which closes after the terminal event:
+
+```ts
+import { Task, type RunEvent } from "loopzero-sdk";
+
+const events: RunEvent[] = [];
+const handle = await Task.submit("custom", async () => 21 * 2, {
+  id: "answer",
+  onRunEvent: (event) => events.push(event),
+});
+// here: handle.state === "queued", events.length === 0
+
+for await (const event of Task.subscribe(handle.id)) {
+  if (event.type === "finished" || event.type === "errored" || event.type === "cancelled") break;
+}
+// now: task_started { taskId: "answer", description: "custom" }, task_completed { status: "completed" }
+```
+
+The queued state has no event. A run started with `send(message, { task })` is registered as a task
+but does not forward these events; use `Task.subscribe(id)` for it. See [Tasks](/loopzero/tasks).
+
+## Rules of the sink
+
+`RunEventSink` is `(event: RunEvent) => void`.
+
+- It is called synchronously, in the order the events happen. The run waits while it runs.
+- An error it throws is caught and dropped. Nothing is logged.
+- A promise it returns is ignored. A rejected one is an unhandled rejection in your process.
+- It cannot change or stop the run. To act on an event, such as cancelling after a refusal, call
+  `run.cancel()` from your own code.
+- The event object is shared, not copied. Do not change it.
+- A cloud agent does not call it. This was checked in the code, not on the platform.
+
+## Narrow the union
+
+Switch on `type` and keep a `default` branch, so a type added in a later version does not break your
+code:
+
+```ts
+import type { RunEvent } from "loopzero-sdk";
+
+function label(event: RunEvent): string {
+  switch (event.type) {
+    case "tool_progress":
+      return `running ${event.toolName}`;
+    case "permission_denied":
+      return `refused ${event.toolName} (${event.source})`;
+    case "mcp_server_failed":
+      return `MCP server ${event.serverName} is down`;
+    default:
+      return event.type;
+  }
+}
+```
+
+Ten of the event interfaces are exported by name, such as `RunToolProgressEvent`. Three are not:
+`mcp_server_ready`, `mcp_server_failed` and `compaction_fallback`. Get their type from the union:
+
+```ts
+import type { RunEvent } from "loopzero-sdk";
+
+type McpServerFailed = Extract<RunEvent, { type: "mcp_server_failed" }>;
+```
+
+## Next
+
+- [Subscribe to run events](/loopzero/observability/subscribe-to-run-events): a run that emits three
+  of these.
+- [Traces and metrics](/loopzero/observability/tracing): durations and token counts in a tracing
+  backend.
+- [Advanced](/loopzero/observability/advanced#fan-out-to-several-consumers): send one run's events to
+  several consumers.
+
+## Reference
+
+- [`RunEvent`](/loopzero/reference/RunEvent) · [`RunEventSink`](/loopzero/reference/RunEventSink) · [`RunPermissionDeniedEvent`](/loopzero/reference/RunPermissionDeniedEvent) · [`RunToolProgressEvent`](/loopzero/reference/RunToolProgressEvent) · [`RunRateLimitEvent`](/loopzero/reference/RunRateLimitEvent) · [`RunTripwireEvent`](/loopzero/reference/RunTripwireEvent) · [`RunCompletionCheckEvent`](/loopzero/reference/RunCompletionCheckEvent) · [`RunCompactBoundaryEvent`](/loopzero/reference/RunCompactBoundaryEvent) · [`RunTaskStartedEvent`](/loopzero/reference/RunTaskStartedEvent) · [`RunTaskCompletedEvent`](/loopzero/reference/RunTaskCompletedEvent) · [`TaskSubmitOptions`](/loopzero/reference/TaskSubmitOptions)

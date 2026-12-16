@@ -1,78 +1,105 @@
 ---
 title: Overview
-description: Declarative multi-step orchestration over agents — steps, branching, parallelism, and suspend/resume.
+description: What a workflow is, when to use one instead of an agent loop, a squad or a subagent, and how a run moves from step to step, pauses and resumes.
 ---
 
 # Workflows
 
-An **agent** decides its own next step inside a single `send()`. A **workflow** is the opposite:
-*you* declare the steps and the order, and each step is a small, testable unit. Use a workflow
-when the control flow is known up front — validate, classify, route, fan-out, retry — and you want
-it explicit and resumable rather than left to the model.
+A workflow is a fixed list of steps that your code declares and the SDK runs in order. Each step is
+a function, an agent call, or a block that branches, fans out, loops, sleeps or pauses. The output of
+one step is the input of the next.
 
-```ts
-const pipeline = Workflow.create({ name: "refund" })
-  .then(fn("validate", (input: { text: string }) => { /* pure function */ return input; }))
-  .then(agentStep("classify", classifier, (i) => `Classify: ${(i as { text: string }).text}`))
+An agent decides its own next move inside one `send()`. A workflow does not ask the model what to do
+next: the order is in your code. Use one when you already know the steps, such as validate, classify,
+route, fan out, wait for approval, and want each of them testable, retried on its own and resumable
+after a pause or a crash.
+
+```ts title="triage.ts"
+import { Agent } from "loopzero-sdk";
+import { Workflow, agentStep, fn } from "loopzero-sdk/workflow";
+
+const classifier = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+
+const triage = Workflow.create({ name: "ticket-triage" })
+  .then(fn("normalize", (input: { text: string }) => input.text.trim()))
+  .then(agentStep("classify", classifier, (text) => `Classify: ${String(text)}`))
   .commit();
 
-const run = await pipeline.run({ text: "I was charged twice" });
+const run = await triage.run({ text: "I was charged twice" });
+console.log(run.status, run.output); // "completed", then the model's reply
 ```
 
-`Workflow.create()` returns a builder; you chain steps, call `.commit()` to freeze it, then
-`.run(input)` to execute. The result is a `WorkflowRun` with `status` and `output`.
+`Workflow.create()` returns a builder. Each builder method appends a step; `.commit()` freezes the
+list into a `Workflow` you can run as often as you like, also concurrently.
 
-<Callout type="info">
-`Agent` is on the main entrypoint; `Workflow`, `fn`, and `agentStep` are imported from the
-`loopzero-sdk/workflow` sub-path.
+<Callout type="info" title="Imports">
+  `Workflow`, `fn` and `agentStep` are exported by both `loopzero-sdk` and `loopzero-sdk/workflow`,
+  and both names point to the same class. Everything else on these pages (`workflowStep`,
+  `workflowAsTool`, the error classes, the types) is exported only by `loopzero-sdk/workflow`.
 </Callout>
 
-## Step types
+## Workflows, agents, squads and subagents
 
-| Step | What it is |
-| --- | --- |
-| `fn(id, handler, opts?)` | A plain, typed function step — no LLM. Optional Zod `inputSchema`/`outputSchema` and `retry`. |
-| `agentStep(id, agent, prompt, opts?)` | Renders a prompt from the previous step's output and calls `agent.send()`. Optional `retry`. |
+| | Workflow | [Agent](/loopzero/agents) | [Squad](/loopzero/squad) | [Subagent](/loopzero/subagents) |
+| --- | --- | --- | --- | --- |
+| Who picks the next step | Your code | The model | A fixed order of agents | The parent agent's model |
+| A step is | A function, an agent call, a branch, a loop, a fan-out or a pause | A model turn or a tool call | One agent turn | One delegated run |
+| Good for | Pipelines with a known shape | Open-ended tasks | "Draft, then review" chains of agents | Work that needs its own context |
 
-Each step receives the **previous step's output** as its input.
+A workflow and an agent combine both ways: an [`agentStep`](/loopzero/workflows/steps#agentstep)
+calls an agent from a workflow, and [`workflowAsTool`](/loopzero/workflows/workflows-as-tools)
+hands a whole workflow to an agent as one tool. To run a workflow on a timer, give it to
+[`Cron`](/loopzero/schedules) as a `workflow` target.
 
-## Control-flow primitives
+## How a run works
 
-| Primitive | Purpose |
-| --- | --- |
-| `.then(step)` | Run a step sequentially. |
-| `.parallel([[a], [b]], { concurrency })` | Fan out concurrent branches, each an array of steps (`errorPolicy: "fail-fast" \| "collect"`). |
-| `.branch([[pred, [...]], …], { fallback })` | First-match-wins routing on the upstream output. |
-| `.foreach(srcStepId, step, { concurrency })` | Map a step over an upstream array (default concurrency 4). |
-| `.dowhile(step, cond, { maxIterations })` | Loop until the condition is false (default cap 100). |
-| `.sleep(ms, id?)` | Pause (abortable). |
-| `.suspend({ payloadSchema })` | Pause until `Workflow.resume(...)` — the human-in-the-loop seam. |
+1. `workflow.run(input, options?)` mints a run ID (`wfr-` and 8 hex characters) unless you pass
+   `runId`, and checks `input` against the workflow's `inputSchema` when there is one.
+2. The SDK runs the top-level steps one after another. Each step gets the previous step's output; the
+   first step gets `input`. A step also gets a [`ctx`](/loopzero/workflows/steps#the-step-context)
+   with the run ID, an abort signal, the shared state and `suspend()`.
+3. Between two steps the SDK checks the abort signal. With `durability: "step"` it also stores a
+   checkpoint of the run.
+4. A step that throws ends the run with `status: "failed"`, after its own `retry` policy, and after
+   calling `compensate` on the earlier steps that declare one. `run()` does not throw for that: it
+   resolves with the error on `run.error`.
+5. A step that calls `ctx.suspend()`, or a `.suspend()` step, stores a snapshot and ends the run with
+   `status: "suspended"`. `Workflow.resume({ runId, workflow, payload })` continues it from the next
+   step, in this process or in another one when the snapshot is on disk or in a database.
+6. After the last step the output is checked against `outputSchema`, when there is one, and the run
+   ends with `status: "completed"` and `output`.
 
-## Retry, suspend, resume
+`workflow.stream(input)` runs the same steps and also yields an event as each top-level step starts,
+completes or fails. See [Results and streaming](/loopzero/workflows/results-and-streaming).
 
-- **Retry** — pass `retry: { maxAttempts, initialBackoffMs?, backoffCoefficient?, nonRetryableErrors? }`
-  to an `fn` or `agentStep` step. Backoff sleeps are abortable; non-retryable errors skip the loop.
-- **Suspend / resume**: `return ctx.suspend(payload)` (or `await` it) inside a `fn` pauses the run (`status: "suspended"`);
-  later, `Workflow.resume({ runId, workflow, payload })` continues from where it stopped. With a `"json"` or `"store"`
-  persistence backend, this is how a workflow waits for human approval without holding a process open.
+## What it does not do
 
-## Streaming
-
-`workflow.stream(input)` emits step-level `WorkflowEvent`s (such as `step_started` / `step_completed` /
-`step_failed` / `workflow_suspended` / `workflow_completed`) in execution order, plus a `result`
-promise resolving to the same terminal `WorkflowRun`. Distinct from the token-level agent stream.
-
-## Reuse
-
-- **`workflowAsTool(workflow, { name, description, inputSchema })`** — expose a whole workflow as a
-  tool an agent can call (`loopzero-sdk/workflow`).
-- **Nested workflows** — `workflowStep(child)` runs a committed workflow as a step; `cloneWorkflow`
-  copies one under a new id.
+- Workflows run in your process. An `agentStep` with a cloud agent fails with
+  `UnsupportedRunOperationError`, and a `Cron` job with a workflow target always runs locally.
+- A suspend inside a nested workflow or a `parallel` branch is a failure of that step, not a pause. A suspend in a `foreach`
+  item pauses the run at once, while the other items go on running in the background. Put the pause at the top level. See [Suspend and resume](/loopzero/workflows/suspend-and-resume#where-a-run-can-pause).
+- Types do not flow through the builder. Only `.then()` carries an output type, and nothing checks
+  that one step's output matches the next step's input. Use `inputSchema` on a step when you need a
+  check at run time.
 
 ## Next
 
-- [Run a workflow](/loopzero/workflows/run-a-workflow) — a runnable two-step example.
+- [Run a workflow](/loopzero/workflows/run-a-workflow): a complete example with a function step, an
+  agent step and a branch, runnable without an API key.
+- [Steps](/loopzero/workflows/steps): `fn`, `agentStep`, nested workflows, retries and compensation.
+- [Control flow](/loopzero/workflows/control-flow): `parallel`, `branch`, `foreach`, `dowhile` and `sleep`.
+- [Suspend and resume](/loopzero/workflows/suspend-and-resume): wait for a person or an external
+  system.
+- [State and validation](/loopzero/workflows/state-and-validation): shared state and schemas.
+- [Results and streaming](/loopzero/workflows/results-and-streaming): `WorkflowRun`, step results,
+  events and cancellation.
+- [Persistence and recovery](/loopzero/workflows/persistence): where snapshots live, checkpoints,
+  crash recovery, history and reruns.
+- [Workflows from JSON](/loopzero/workflows/definitions): linear workflows described as data.
+- [Workflows as tools](/loopzero/workflows/workflows-as-tools): let an agent start and resume a workflow.
+- [Advanced](/loopzero/workflows/advanced): `describe`, cloning, the step-by-step cursor, and the
+  errors table.
 
 ## Reference
 
-- [`Workflow`](/loopzero/reference/Workflow) · [`WorkflowRun`](/loopzero/reference/WorkflowRun) · [`WorkflowEvent`](/loopzero/reference/WorkflowEvent)
+- [`Workflow`](/loopzero/reference/Workflow) · [`WorkflowBuilder`](/loopzero/reference/WorkflowBuilder) · [`WorkflowOptions`](/loopzero/reference/WorkflowOptions) · [`WorkflowRun`](/loopzero/reference/WorkflowRun) · [`fn`](/loopzero/reference/fn) · [`agentStep`](/loopzero/reference/agentStep)

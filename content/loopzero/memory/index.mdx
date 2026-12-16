@@ -1,51 +1,104 @@
 ---
 title: Overview
-description: Give an agent memory that survives the conversation, with recall of facts, auto-injected into context, backed by a store you choose.
+description: What agent memory is in LoopZero, when to use it instead of the session, a skill or an adapter, and what happens to memory on each send().
 ---
 
 # Memory
 
-By default an agent only knows the current conversation. Turn on **memory** and it recalls relevant
-facts from past sessions and can search them with tools.
+A session remembers one conversation. Memory keeps facts that outlive it: the user's preferred
+units, the project's deploy command, the name of the staging host. A new agent with an empty
+conversation starts with those facts already in its prompt.
+
+The built-in memory is a folder of Markdown files, one file per fact, under
+`<cwd>/.loopzero/memory/`. You can read, edit, commit or delete them by hand. An SQLite index over
+the same folder lets the model search it.
 
 ```ts
+import { Agent } from "loopzero-sdk";
+
 const agent = await Agent.create({
-  apiKey, model,
-  local: { cwd },            // where the memory store lives
-  memory: { enabled: true }, // that's the whole opt-in
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+  memory: { enabled: true },
 });
+
+await (await agent.send("Remember: the deploy command is 'make ship'.")).wait();
 ```
 
-With `memory.enabled`, the SDK stores facts you send as `Remember: <fact>`, recalls the relevant ones before each
-run, and (by default) injects them into the system prompt as a `<memory>` block — so the model just
-*knows*.
+That message writes `.loopzero/memory/deploy-command-make-ship.md`. From then on, every agent with
+the same `cwd` and memory on gets the fact in a `<memory>` block of its system prompt, and the
+tools `memory_search` and `memory_get` to look for more.
 
-## Two layers
+## When to use memory
 
-| Layer | What it is |
+| You want the agent to know | Use |
 | --- | --- |
-| **Built-in memory** (`AgentOptions.memory`) | A local store (SQLite + FTS5, optionally a vector index) with `memory_search` / `memory_get` tools, active recall, and auto-injection. Zero external services. |
-| **Memory adapters** (`agent.memory`) | Plug a third-party memory backend ([Honcho](https://honcho.dev), [Mem0](https://mem0.ai), Supermemory, or your own) via `plugins`, and use the direct `write` / `recall` / `delete` API (Honcho does not support `delete`). |
+| What was said earlier in this conversation | The [session](/loopzero/sessions). Nothing to turn on |
+| Facts about a user or a project, in any later conversation | Built-in memory, this section |
+| The same facts in a memory service you already run (Mem0, Honcho, Supermemory, LoopMem) | A [memory adapter](/loopzero/memory/adapters), alone or mirrored from the built-in store |
+| A procedure or house rule it should follow when a task calls for it | A [skill](/loopzero/skills) |
+| Project instructions it must always read, such as `AGENTS.md` | [Context files](/loopzero/context) |
 
-## What it does
+Memory is for facts that change and that someone learns along the way. If you would write the text
+yourself and check it into the repository, it is a context file or a skill.
 
-- **Semantic recall**: find facts by meaning. With an embedding provider configured and the `sqlite-vec`
-  package installed, `memory_search` adds vector search; without a provider, it
-  runs FTS-only (lexical). Today, if a provider is configured and that package is missing, the agent gets no memory tools at all.
-- **Auto-inject** — recalled facts prepend to the system prompt (`autoInject`, default `true`).
-- **Memory tools** — `memory_search` and `memory_get` let the model query its own memory mid-run.
-- **Active recall**: an opt-in blocking pass that runs *before* each `send()` and adds an
-  `<active-memory>` block to the system prompt.
-- **Dreaming**: an offline consolidation sweep (`Memory.runDreamingSweep`) that writes consolidated
-  notes grouping related stored memories. It does not remove or change the stored facts.
-- **Scoping**: `userId` gives each user a separate store.
+## How facts get in
+
+| Way | Who decides what is stored | Page |
+| --- | --- | --- |
+| The user sends `Remember: <fact>` | The user, word for word | [Remember and recall](/loopzero/memory/remember-and-recall) |
+| `memory.review` | A small reviewer model, after each finished turn | [Save facts automatically](/loopzero/memory/save-automatically) |
+| `addMemoryFact(cwd, text, settings)` | Your code, without an agent | [Where memory lives](/loopzero/memory/where-memory-lives#read-and-write-facts-from-your-code) |
+| A file you write into the folder | You | [Where memory lives](/loopzero/memory/where-memory-lives#the-fact-file) |
+
+The model has no tool to save a fact itself. `memory_search` and `memory_get` only read.
+
+## What happens on each send()
+
+With `memory: { enabled: true }`, every `agent.send()` on a local agent goes through these steps:
+
+1. **Capture.** If the message starts with `Remember:`, `Remember (<kind>):` or
+   `Remember this durable preference:`, and the fact after the colon is on one line, the SDK writes
+   the fact to a new file and adds a line to `MEMORY.md`, before the model runs. A message that
+   starts with "remember" and matches none of these, such as `Remember that x` or a fact that runs
+   over two lines, stores nothing and prints a warning to stderr.
+2. **Select.** The SDK reads every fact file, ranks the facts by the words they share with the
+   message and by how recent they are, and keeps at most 10.
+3. **Active recall**, only when `activeRecall.enabled` is set. The SDK searches the index with the
+   message and adds the best hits as an `<active-memory>` block.
+4. **Inject.** The selected facts go into the system prompt as a `<memory>` block, unless
+   `autoInject: false`. Your `systemPrompt` function receives them in `ctx.memory` either way.
+5. **Tools.** The model gets `memory_search` and `memory_get`, unless `index.tools: false`.
+6. **After the run.** A finished run writes an excerpt of its prompt and reply to
+   `.loopzero/memory/sessions/run-<id>.md`, which `memory_search` can find later. Secrets are
+   masked and each side is cut at 2,000 characters. With `memory.review` set, the turn is queued
+   for review.
+
+[How recall works](/loopzero/memory/recall) covers steps 2 to 5 in detail.
+
+<Callout type="warn" title="Transcripts are written even without memory">
+  Step 6 also runs when `memory` is left unset: a local agent writes each finished run to
+  `.loopzero/memory/sessions/`. `memory: { enabled: false }` turns it off, and so does a
+  [`memoryProvider`](/loopzero/memory/advanced#replace-the-memory-layer) whose
+  `recordSessionSummary` writes nothing. If `cwd` is a git
+  repository, add `.loopzero/` to `.gitignore` unless you mean to commit what is in it.
+</Callout>
 
 ## Next
 
-- [Remember and recall](/loopzero/memory/remember-and-recall) — a runnable two-turn example.
-- [Advanced](/loopzero/memory/advanced): the main `MemorySettings` options, the `agent.memory` API, adapters,
-  embedding providers, backends, active recall, and dreaming.
+- [Remember and recall](/loopzero/memory/remember-and-recall): store a fact and recall it in a new
+  agent, end to end.
+- [Where memory lives](/loopzero/memory/where-memory-lives): the folder, the file format, one store
+  per user, a fact ceiling, and the functions that read and write facts.
+- [How recall works](/loopzero/memory/recall): the `<memory>` block, the two tools, search by
+  meaning, and active recall.
+- [Save facts automatically](/loopzero/memory/save-automatically): a reviewer that picks facts
+  from each turn.
+- [Memory adapters](/loopzero/memory/adapters): Mem0, Honcho, Supermemory, LoopMem or your own
+  service.
+- [Advanced](/loopzero/memory/advanced): the index outside an agent, consolidation, your own
+  memory provider, backend selection from the environment, and every error code.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`MemorySettings`](/loopzero/reference/MemorySettings) · [`AgentMemory`](/loopzero/reference/AgentMemory)
+- [`MemorySettings`](/loopzero/reference/MemorySettings) · [`AgentMemory`](/loopzero/reference/AgentMemory) · [`Memory`](/loopzero/reference/Memory) · [`SystemPromptContext`](/loopzero/reference/SystemPromptContext)

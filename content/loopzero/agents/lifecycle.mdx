@@ -46,10 +46,10 @@ process race to create the same ID, the loser resumes the winner's agent.
 In the same process, `resume` reuses the options the agent was created with. After a restart it
 has only what the registry stored, which is less:
 
-| Stored in the registry | Not stored: pass it to `resume` again |
+| Restored by `resume` from the registry | Not restored: supply it again |
 | --- | --- |
-| `name`, string `systemPrompt`, `sendDefaults` | `apiKey` (or set `LOOPZERO_API_KEY`) |
-| The model ID | The model's `url`, `params`, `serviceTier` and `contextWindow` |
+| `name`, string `systemPrompt`, `sendDefaults` | `apiKey`: pass it to `resume` or set `LOOPZERO_API_KEY` |
+| The model ID | The model's `url`, `params`, `serviceTier` and `contextWindow`: `registry.json` stores them, but `resume` rebuilds the model from the ID and ignores a `model` you pass it. Pass the whole model on the first send instead |
 | `local.cwd` when it is a string, `settingSources`, `compatSources`, and `sandboxOptions.enabled` only | `local.sessionDir`, `sessionStore`, `sessionOwnerId`, `usageStore`, `registry`, other `sandboxOptions` fields |
 | `memory`: `enabled`, `namespace`, `userId`, `scope`, `activeRecall`, `index` (`tools`, `backend`, the embedding `provider` and `model`), `maxFacts`, `directory` | Other `memory` fields, such as `autoInject`, `review` and `mirror` |
 | `context`: `manager` and `maxTokens` | Other `context` fields |
@@ -63,18 +63,42 @@ Two consequences:
 - Pass `local.sessionDir` or `local.sessionStore` to `resume` when you set one at creation.
   Without it, the agent reads the default folder, finds no transcript and starts with an empty
   conversation, without an error. Pass the key pool and any other unstored field again too.
-- A local model's `url` is lost at a restart, and `resume` ignores a `model` you pass to it. A
+- A local model's `url` does not come back at a restart: `registry.json` records it, but `resume`
+  rebuilds the model from the stored ID alone, and it ignores a `model` you pass to it. A
   per-send `model` is applied, though, and the agent keeps it: pass the whole model on the first
   send after a restart, and later sends use the same address.
 
 ```ts
 import { Agent } from "loopzero-sdk";
+import { UnknownAgentError } from "loopzero-sdk/errors";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const model = { id: "lmstudio/qwen2.5-7b-instruct", url: "http://127.0.0.1:1234" };
-const agent = await Agent.resume("support-7");
+// A local model server whose url changes on every run. resume rebuilds the model from its ID only.
+const server = await startScriptedModelServer({
+  steps: [{ text: "We were checking order 1042." }, { text: "It shipped on 3 March." }],
+});
+const model = server.model; // { id, url }
+
+let agent;
+try {
+  agent = await Agent.resume("support-7", { apiKey: "test" }); // after a restart: the model has its ID, no url
+  console.log("resumed support-7");
+} catch (error) {
+  if (!(error instanceof UnknownAgentError)) throw error;
+  agent = await Agent.create({ agentId: "support-7", apiKey: "test", model }); // first run in this folder
+  console.log("created support-7");
+}
 const first = await (await agent.send("Where were we?", { model })).wait(); // restores the url
 const next = await (await agent.send("Go on.")).wait(); // still uses it
+console.log(first.result, "|", next.result);
+console.log("requests the local server got:", server.requests.length);
+await agent.dispose();
+await server.close();
 ```
+
+Run it twice in the same folder. The first run creates `support-7`, the second resumes it, and
+both print `requests the local server got: 2`: the second send went to the new url without a
+`model`.
 
 <RunInSandbox example="agents-lifecycle" title="Agent lifecycle" description="getOrCreate, dispose, resume, list and delete against a scripted model" />
 
@@ -149,6 +173,10 @@ async function handleMessage(userId: string, text: string) {
     lease.release();
   }
 }
+
+const result = await handleMessage("ada", "Hello");
+console.log(result.status, Agent.registry.ids()); // finished [ 'user-ada' ]
+await Agent.registry.evictAll();
 ```
 
 A lease reserves its ID before the agent is built, and eviction skips reserved and held agents.
@@ -290,11 +318,22 @@ human operator. A live handle of the agent sees it at its next send, and so does
 ```ts
 import { Agent } from "loopzero-sdk";
 
+// injectSessionTurn needs a registered local agent in this folder.
+const agent = await Agent.create({ agentId: "customer-42", model: "openai/gpt-4o-mini" });
+
 await Agent.injectSessionTurn("customer-42", {
   userText: "Can I change my delivery address?",
   assistantText: "An operator changed it to 12 Rue Lafayette.",
 });
+
+for (const message of await Agent.transcript("customer-42")) {
+  console.log(`${message.role}: ${message.text}`);
+}
+await agent.dispose();
 ```
+
+It prints the two injected messages, `user: Can I change my delivery address?` and
+`assistant: An operator changed it to 12 Rue Lafayette.`
 
 `Agent.prompt()` registers the agent it creates too, so one-shot calls appear in `Agent.list()`
 under `"Untitled agent"` unless you pass a `name`, or `local: { registry: false }`.

@@ -1,0 +1,263 @@
+---
+title: Memory adapters
+description: Connect Mem0, Honcho, Supermemory, LoopMem or your own memory service. The agent.memory API, MemoryContext, mirroring the built-in store, writing an adapter, and the errors. Runs offline.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Memory adapters
+
+A memory adapter connects an agent to a memory service outside the SDK. It is a plugin with
+`kind: "memory"`. Once one is registered, `agent.memory` writes to it and recalls from it.
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { mem0Memory } from "loopzero-memory-mem0";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  plugins: [mem0Memory({ apiKey: process.env.MEM0_API_KEY! })],
+  memoryContext: { userId: "user-42" },
+});
+
+await agent.memory?.write("The user's home city is Lisbon.");
+const facts = await agent.memory?.recall("where does the user live", undefined, 5);
+```
+
+An adapter and the built-in memory are separate. With only an adapter, nothing reaches the model by
+itself: no `<memory>` block, no tools. Your code calls `agent.memory`, or you link the two with
+[`mirror`](#mirror-the-built-in-store).
+
+## The adapters
+
+| Package | Service | Needs | Recall returns |
+| --- | --- | --- | --- |
+| `loopzero-memory-mem0` | Mem0 cloud | `mem0ai@^3.0.0` | Up to `k` facts, default 10, across all sessions of the user |
+| `loopzero-memory-honcho` | Honcho | `@honcho-ai/sdk@^2.1.0` | One synthesized answer for any `k` of 1 or more; `[]` when `k` is 0 or less, or when the answer is empty |
+| `loopzero-memory-supermemory` | Supermemory | `supermemory@^4.21.0` | Up to `k` documents, default 10 |
+| `loopzero-memory-loopmem` | A LoopMem server | nothing, it uses `fetch` | Up to `k` facts, default 10, at most 100, stored under the `scope` you choose, from any session. `[]` for a blank query |
+| `loopzero-storage-postgres` (`postgresMemory`) | Your PostgreSQL | nothing more (`pg` is a dependency); pgvector for vector search | Up to `k` facts, default 10, keyword or hybrid ranked. `[]` for a blank query |
+
+The vendor package is a required peer. Without it, importing the adapter package fails with
+`Cannot find package '@honcho-ai/sdk'` (or `mem0ai`, `supermemory`). None of the adapters reads its
+key from the environment for you: pass it in the options, or use
+[`memoryBackendFromEnv`](/loopzero/memory/advanced#pick-a-backend-from-the-environment).
+
+These adapters talk to paid or self-hosted services. Their behaviour on this page is read from
+their code and was not run against the services.
+
+### Options
+
+| Factory | Option | Type | What it does |
+| --- | --- | --- | --- |
+| `mem0Memory` | `apiKey` | string, required | Mem0 key |
+| | `host` | string | Another Mem0 API host |
+| | `organizationId`, `projectId` | string | Mem0 scoping, sent only when set |
+| | `breaker.threshold` | number | Failures in a row that open the breaker. Default `5`. Two failures count: an HTTP 5xx (code `network`), and an error with no HTTP status whose message contains `network` in any case (code `network`). HTTP 401 and 403 become `auth_failed`, 429 becomes `rate_limited` and 404 becomes `not_found`; none of them count. Any other raw error, such as a transport failure reported as `fetch failed`, becomes code `unknown` and does not count. An error that is already a `MemoryAdapterError` keeps its code and counts unless that code is `rate_limited`, `auth_failed`, `not_found` or `invalid_input`, so a `MemoryAdapterError` with code `unknown` does count. One success resets the count |
+| | `breaker.cooldownMs` | number | How long the breaker stays open. Default `120000` |
+| `honchoMemory` | `apiKey` | string, required | Honcho key |
+| | `workspaceId` | string | Honcho workspace. Unset, the vendor uses `HONCHO_WORKSPACE_ID` or `"default"` |
+| | `baseUrl` | string | A self-hosted Honcho |
+| `supermemoryMemory` | `apiKey` | string, required | Supermemory key |
+| | `baseUrl` | string | A self-hosted Supermemory |
+| | `containerTagPrefix` | string | Default `"loopzero"`. Changing it hides everything written under the old prefix |
+| `loopmemMemory` | `baseUrl` | string, required | The LoopMem server |
+| | `apiKey` | string | Sent when set |
+| | `timeoutMs` | number | How long one request may take. Default `30000` |
+| | `scope` | `"user"`, `"agent"` or `"session"` | Which `MemoryContext` id memories are stored under: `userId` (the default), `agentId` or `sessionId`. A call whose context lacks that id fails with `invalid_input`: `write: the agent scope needs ctx.agentId` |
+| | `fetch` | function | Your own `fetch`, for tests or a proxy |
+| `postgresMemory` | `connectionString` or `pool` | string or `pg.Pool` | Exactly one of the two. A pool you pass is never closed by the adapter |
+| | `schemaName` | string | Default `"loopzero"`, created when missing. Must match `[a-z_][a-z0-9_]{0,62}` and not start with `pg_`; `"Bad"` fails with `ConfigurationError` `invalid PostgreSQL schema name "Bad": ...` |
+| | `embedder` | `{ model, dimension, embed(texts) }` | Turns on vector and hybrid search through pgvector. Without it, keyword search only |
+| | `vectorWeight`, `textWeight` | number | Hybrid weights. Default `0.6` and `0.4`. Scaled to sum to 1, so `3` and `1` mean `0.75` and `0.25`. A negative weight, or both `0`, fails with `MemoryAdapterError` code `invalid_input`: `PostgresMemory weights must be non-negative and not both zero` |
+| | `vectorIndex` | `"hnsw"` or `"exact"` | Default `"hnsw"` |
+| | `efSearch` | integer, 1 to 1000 | HNSW candidate list per search. Default `100` |
+
+`loopzero-memory-loopmem` also exports `loopmemStandingNotes({ baseUrl, apiKey?, agentId, categories?, limitPerCategory? })`,
+a general plugin that is not an adapter. Before each send it reads the notes stored under
+`agentId` in each category (default `instructions`, `index`, `reported`, at most 50 per category,
+newer notes replacing older ones) and adds them to the user message as a
+[`<memory-context>` block](/loopzero/memory/advanced#recall-through-a-plugin-hook), one `## <category>`
+section each.
+
+### Differences to know
+
+- **Honcho** `delete` always throws `MemoryAdapterError` with code `invalid_input`: its SDK has no
+  delete. Treat it as append-only. `userId` and `sessionId` must match `[a-zA-Z0-9_-]+`; other
+  characters fail with code `unknown`.
+- **Mem0** is the only adapter with `history(id)`. `sessionId` does not separate recalls: a recall
+  returns what any session of the user wrote. `write` returns the id of the first memory Mem0
+  extracted, which may differ from the text you sent. When Mem0 extracts nothing, `write` returns
+  a made-up id, `mem0:mem0-<timestamp>`, that names no memory in the service. When the breaker is
+  open, every call fails at once with code `rate_limited`, even when the cause was a server error.
+- **LoopMem** stores a string as given. A list of turns goes through LoopMem's extraction, and
+  when that keeps nothing, `write` still succeeds and returns `loopmem:nothing-stored`. Check for
+  that id before you treat the write as saved. `delete` of it fails with `invalid_input`.
+- **PostgreSQL** (`postgresMemory`) keeps the facts in a database you run, with no other service.
+  It has `list` and `get`, and `importFacts(facts, ctx)` to load existing facts once (below).
+  Failed calls are `MemoryAdapterError` with `adapterId: "postgres"`. Bad connection options are
+  not: no `connectionString` and no `pool`, both, a URL that does not start with `postgres://` or
+  `postgresql://`, or a bad `schemaName` throw a plain `ConfigurationError` with no `adapterId`,
+  such as `PostgresMemory needs exactly one of connectionString and pool (got neither)`. The
+  adapter is built on the first `agent.memory` call or mirrored save, so that is where these
+  errors surface. The constructor checks were run for this page; the database calls need a
+  Postgres server and were not run.
+- **PostgreSQL `importFacts(facts, ctx)`** takes a list of `{ sourceId: string; text: string;
+  modified?: string }` and resolves to `{ imported, skipped }`. Each fact is stored with the ids of
+  `ctx` under the id `import:<sourceId>`, with `modified` (ISO 8601) as its creation time. Text is
+  trimmed, and empty text is skipped. A fact whose id is already stored is skipped, so you can run
+  an interrupted import again. That id holds no `userId` or `tenantId`: importing `sourceId: "1"`
+  for a second user or tenant skips it and keeps the first one. Make `sourceId` unique across all
+  users, for example `acme--user-42--1`.
+- **Supermemory** ignores `sessionId`. Identifiers must match `[a-zA-Z0-9_-]+`, so a `userId` such
+  as `user:123` or an email address fails the first call with code `invalid_input`. `delete`
+  removes the whole document that `write` created.
+
+## `agent.memory`
+
+`agent.memory` is defined on every local agent. `write`, `recall` and `delete` throw until an
+adapter is registered; `adapter()` and `reviewsIdle()` work without one.
+
+| Method | Returns | What it does |
+| --- | --- | --- |
+| `write(content, ctx?)` | `Promise<MemoryId>` | Writes to every adapter. Returns the id from the first adapter that succeeded; when all fail, throws the first adapter's error |
+| `recall(query, ctx?, k?)` | `Promise<MemoryFact[]>` | Asks every adapter for up to `k` facts, and merges them, dropping repeated text. An adapter that fails is skipped |
+| `delete(id)` | `Promise<void>` | Sends the delete to the adapter whose `id` is the prefix of the `MemoryId` |
+| `adapter()` | `MemoryAdapter \| null` | The first adapter once the adapters are set up; `null` before that, or when none is registered |
+| `reviewsIdle()` | `Promise<void>` | Waits for [`memory.review`](/loopzero/memory/save-automatically#wait-for-reviews). Not related to adapters |
+
+`content` is a string or a list of `{ role, content }` turns; an adapter may extract facts from the
+turns. A `MemoryId` is `<adapter id>:<id in the service>`, such as `mem0:abc123`. A `MemoryFact` has
+`id`, `content`, and optionally `score`, `createdAt` and `metadata`.
+
+Adapters are created and initialized the first time anything needs them, not at `Agent.create`:
+a `write`, `recall` or `delete`, or a [mirrored](#mirror-the-built-in-store) save or recall during
+a send. They are set up once and shared by `agent.memory` and the mirror. A missing key therefore
+shows up on the first such call.
+
+### `MemoryContext`
+
+Every call needs a context. Set a default with `memoryContext` on `Agent.create`, and override
+fields per call with `ctx`:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `userId` | string, required | The person the memory belongs to |
+| `agentId` | string | The agent or persona writing |
+| `sessionId` | string | One conversation |
+| `tenantId` | string | A workspace or customer |
+| `tags` | string[] | Labels for the service |
+| `metadata` | object | Passed through to the service |
+
+`agent.memory` takes `userId` from `ctx` or `memoryContext`, never from `memory.userId`.
+
+Which fields limit recall depends on the adapter. LoopMem with `scope: "agent"` or `"session"`
+sends no `userId` at all:
+
+| Adapter | Recall is limited to | Does not limit recall |
+| --- | --- | --- |
+| Mem0 | `userId` | `agentId`, `sessionId`, `tenantId` |
+| Honcho | `userId` and `sessionId` together; without `sessionId`, one `default` session per user | `tenantId`, `agentId` |
+| Supermemory | `userId` | `agentId`, `tenantId`, `tags` |
+| LoopMem | the id that `scope` names, alone | the other ids |
+| PostgreSQL | `userId` and exactly the same `tenantId`; also `agentId` and `sessionId` when given | |
+
+`tenantId` keeps customers apart only with `postgresMemory`. With Mem0, Honcho, Supermemory and
+LoopMem in the default `user` scope, make `userId` unique across tenants, for example
+`acme--user-42`. With LoopMem in the `agent` or `session` scope, every user who shares that
+`agentId` or `sessionId` shares the same memories; make that id unique per tenant and per user when
+they must stay apart.
+
+## Mirror the built-in store
+
+`memory.mirror` links the built-in store to the adapters, so the facts the agent captures reach your
+service, and the service's facts can reach the prompt:
+
+```ts
+const memory = {
+  enabled: true,
+  userId: "user-42",
+  mirror: { write: true, recall: "adapters-first" as const },
+};
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `write` | boolean | `true` | Every fact saved to the built-in store (`Remember:`, `memory.review`) is also written to each adapter, after the local save |
+| `recall` | `"local"` or `"adapters-first"` | `"local"` | `"adapters-first"` fills the `<memory>` block from the adapters, and uses the local facts only when the adapters return none |
+
+- The context for mirrored calls is `memoryContext`, with `userId` taken from `memory.userId` when
+  `memoryContext` has none. With neither, mirroring is skipped and the SDK writes
+  `[loopzero-sdk] memory mirror write skipped: no userId` to stderr.
+- With `"adapters-first"`, an adapter that has `list` is read with `list` (up to 10 facts); the
+  others are asked with `recall`, using the message as the query. The results go through the
+  same [selection](/loopzero/memory/recall#which-facts-are-picked) as local facts.
+- A failing adapter never fails the run: the local fact is already saved, and recall falls back to
+  local facts. Each failure goes to stderr with the adapter's id.
+- `addMemoryFact` from your code is not mirrored.
+
+## Write your own adapter
+
+An adapter implements `MemoryAdapter`. Wrap it in `Plugin.create({ kind: "memory", createProvider })`.
+
+| Member | Required | What it is |
+| --- | --- | --- |
+| `id` | yes | The prefix of every `MemoryId` it makes |
+| `capabilities` | yes | Six booleans: `history`, `sessions`, `tenancy`, `reasoning`, `toolSchemas`, `prefetch`. They describe the adapter to your code; the SDK does not read them |
+| `isAvailable()` | yes | `true` when it can work, answered without I/O |
+| `write(content, ctx)` | yes | `content` is a string or a list of `{ role: "user" \| "assistant" \| "system", content }`. Returns a `MemoryId` |
+| `recall(query, ctx, k?)` | yes | Up to `k` `MemoryFact`s |
+| `delete(id)` | yes | Removes one memory |
+| `initialize()` | no | Called once, when the adapters are first set up |
+| `list(ctx, { cursor?, limit? })` | no | An `AsyncIterable<MemoryFact>`. The mirror's `"adapters-first"` recall uses it |
+| `get(id)` | no | One fact, or `null` |
+| `history(id)` | no | `MemoryRevision[]`, each `{ id, content, version, changedAt }` |
+| `getToolSchemas()`, `handleToolCall(name, args, ctx)` | no | Tools for the model. The SDK does not call them (see below) |
+| `shutdown()` | no | For your own cleanup. The SDK never calls it, not even in `agent.dispose()`: call it yourself, for example to end the pool of `postgresMemory` | Use `mkMemoryId(adapterId, rawId)` to
+build ids and `extractRawId(id, adapterId)` to read them back; the second throws
+`MemoryAdapterError` with code `invalid_input` for an id another adapter made.
+
+`isAvailable()` must answer without I/O, usually "do I have a key". An adapter that returns
+`false` is left out, and when every adapter is left out, `write` and `recall` fail with
+`no_memory_adapter`.
+
+The example below keeps facts in a `Map`. It shows the direct API, a `Remember:` fact copied by
+the mirror, routing of `delete`, and two users kept apart. It calls no real model.
+
+<RunInSandbox example="memory-adapter" title="Your own memory adapter" description="A Map-backed MemoryAdapter with agent.memory and mirror" />
+
+<include cwd lang="ts" meta='title="memory-adapter.ts"'>examples/memory-adapter.ts</include>
+
+<include cwd lang="text">components/example-outputs/memory-adapter.txt</include>
+
+The mirrored fact reads `Ada's staging host is st-1` without the final period: a `Remember:`
+message drops it before saving.
+
+`capabilities.toolSchemas`, `getToolSchemas()` and `handleToolCall()` are part of the interface,
+but the SDK does not give an adapter's tools to the model. To let the model call your service, write a
+[tool](/loopzero/tools) that calls `agent.memory`.
+
+## Errors
+
+| Code | Class | Thrown by | Message or cause |
+| --- | --- | --- | --- |
+| `no_memory_adapter` | `ConfigurationError` | `write`, `recall`, `delete` | `No memory adapter registered. Pass a memory plugin in AgentOptions.plugins (e.g. supermemoryMemory({...})).` |
+| `no_memory_adapter` | `ConfigurationError` | `write`, `recall` | `All 1 registered memory adapter(s) reported themselves unavailable — see the warnings naming each one. Check their credentials.` |
+| `no_memory_adapter` | `ConfigurationError` | `delete` | `No adapter found for MemoryId prefix "mem0" (registered: map).` |
+| `memory_context_missing_user_id` | `ConfigurationError` | `write`, `recall` | `agent.memory requires a userId — either set AgentOptions.memoryContext.userId or pass ctx.userId at call time.` |
+| no code | `ConfigurationError` | the first `write`, `recall` or `delete` with `postgresMemory` | Bad connection options or `schemaName`, such as `PostgresMemory needs exactly one of connectionString and pool (got neither)`. No `adapterId`. Bad weights or `efSearch` are `MemoryAdapterError` `invalid_input` instead |
+| `auth_failed`, `rate_limited`, `not_found`, `network`, `invalid_input`, `unknown` | `MemoryAdapterError` | the adapter | A failed call to the service. `adapterId` names the adapter. `rate_limited` and `network` have `isRetryable: true` |
+
+The warning that names an unavailable adapter goes to the diagnostics channel, which prints
+nothing unless you [install a sink](/loopzero/memory/advanced#see-what-memory-did).
+
+## Next
+
+- [Save facts automatically](/loopzero/memory/save-automatically): saved facts are mirrored too.
+- [Advanced](/loopzero/memory/advanced): replace the whole memory layer with a `MemoryProvider`,
+  or feed recalled text through a `pre_user_send` hook.
+- [Plugins](/loopzero/plugins): how plugins are registered.
+
+## Reference
+
+- [`AgentMemory`](/loopzero/reference/AgentMemory) · [`MemoryAdapter`](/loopzero/reference/MemoryAdapter) · [`MemoryContext`](/loopzero/reference/MemoryContext) · [`MemoryFact`](/loopzero/reference/MemoryFact) · [`MemoryAdapterError`](/loopzero/reference/MemoryAdapterError) · [`mkMemoryId`](/loopzero/reference/mkMemoryId) · [`Plugin`](/loopzero/reference/Plugin)

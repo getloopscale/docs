@@ -79,7 +79,9 @@ image is always base64. To shorten a result, handle both shapes of `content` and
 blocks:
 
 ```ts
-import type { RequestMessagePart } from "loopzero-sdk";
+import { Agent, Tool, type RequestMessagePart } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
 
 const MAX = 2_000;
 const cut = (text: string) => (text.length > MAX ? `${text.slice(0, MAX)} [cut]` : text);
@@ -92,9 +94,40 @@ function shortenResult(part: RequestMessagePart): RequestMessagePart {
     content: part.content.map((block) => (block.type === "text" ? { ...block, text: cut(block.text) } : block)),
   };
 }
+
+const readLog = Tool.create({
+  name: "read_log",
+  description: "Read the server log.",
+  inputSchema: z.object({}),
+  handler: () => "x".repeat(10_000),
+});
+
+// A local stand-in for the model: it calls the tool, then answers.
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "read_log", input: {} }] }, { text: "The log is all x." }],
+});
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  tools: [readLog],
+  inputProcessors: [
+    {
+      id: "shorten-results",
+      processRequest: (ctx) => ({
+        messages: ctx.messages.map((m) => ({ ...m, content: m.content.map(shortenResult) })),
+      }),
+    },
+  ],
+});
+
+await (await agent.send("What is in the log?")).wait();
+const toolMessage = model.requests[1]?.messages.find((m) => m.role === "tool");
+console.log("tool result the model got:", String(toolMessage?.content).length, "characters");
+await agent.dispose();
+await model.close();
 ```
 
-Map it over `message.content` of each message, as `keepRecent` maps over messages above.
+It prints `tool result the model got: 2006 characters`: the first 2,000 characters and ` [cut]`.
 
 ## What to return
 
@@ -133,7 +166,8 @@ call cost. An error from the provider rejects the promise; if you do not catch i
 This processor summarizes the older part of a long conversation before each call:
 
 ```ts
-import type { Processor, RequestMessage } from "loopzero-sdk";
+import { Agent, type Processor, type RequestMessage } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const text = (m: RequestMessage) =>
   m.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -163,7 +197,30 @@ const summarizeOld: Processor = {
     return { messages: ctx.messages.slice(saved.cut), system: `Earlier in this conversation:\n${saved.summary}` };
   },
 };
+
+// A local stand-in for the model: 10 replies, then the summary call and the 11th reply.
+const model = await startScriptedModelServer({
+  steps: [
+    ...Array.from({ length: 10 }, (_, i) => ({ text: `reply ${i + 1}` })),
+    { text: "- The user asked ten questions." },
+    { text: "reply 11" },
+  ],
+});
+const agent = await Agent.create({ apiKey: "test", model: model.model, inputProcessors: [summarizeOld] });
+
+for (let i = 1; i <= 11; i++) await (await agent.send(`question ${i}`)).wait();
+
+const last = model.requests.at(-1)?.messages ?? [];
+console.log("model calls:", model.requests.length);
+console.log("last request:", last.filter((m) => m.role !== "system").length, "messages");
+console.log("its system prompt ends with:", JSON.stringify(String(last.find((m) => m.role === "system")?.content).split("\n").slice(-2)));
+model.assertConsumed();
+await agent.dispose();
+await model.close();
 ```
+
+It prints `model calls: 12`, `last request: 11 messages`, and a system prompt that ends with
+`Earlier in this conversation:` and the summary.
 
 In a plain text conversation, the first 10 sends go through unchanged. From the 11th send on, the
 request holds the last 11 messages and the summary, and each send pays for one summary call.
