@@ -1,70 +1,136 @@
 ---
 title: Advanced
-description: Skill discovery from disk, enable lists and auto-inject, bundled reference documents, a custom skills directory, and the model-facing SkillReadTool.
+description: Choose skills per run, format the skill catalog yourself, give the model skill_read and skill_search by hand, and build on the primitives in loopzero-sdk/skills.
 ---
 
 # Advanced skills
 
-Verified against `loopzero-sdk` (`create-skill.ts`, `define-skill-read-tool.ts`, `types/agent.ts`).
+## Choose skills per run
 
-## Skill sources — `SkillsSettings`
-
-```ts
-skills: {
-  inline: [shipSkill],       // code-defined skills
-  enabled: ["ship", "test"],  // allowlist; omit to enable every discovered skill
-  autoInject: true,           // inject the <skills> block into the system prompt (default true)
-  skillsDir: "./my-skills",   // custom directory for file skills (M22)
-}
-```
-
-- **`enabled`** — restrict which discovered skills the agent may use. Omit and *all* discovered skills
-  are enabled.
-- **`autoInject: false`** — stop the SDK from injecting the `<skills>` block, e.g. when a custom
-  `systemPrompt` resolver formats skills itself.
-- **`skillsDir`** — point discovery at a custom directory instead of the default `.loopzero/skills/`.
-
-## Discovery from disk
-
-With `local: { settingSources: ["project"] }`, the SDK discovers file skills at
-`.loopzero/skills/<name>/SKILL.md` — each folder's `SKILL.md` supplies the body, and a `references/`
-directory beside it supplies bundled documents. Inline and file skills coexist; on a name conflict the
-inline skill overrides the file skill.
-
-## Reference documents
-
-Both inline and file skills can bundle supporting documents (`filename → content`):
+`skills` also accepts a function. The SDK calls it before every `send()` with the run's context and
+uses the settings it returns for that run only, so a cached agent picks up a change, such as a new
+role, on its next run. `ctx.agentId` is the ID the agent was created with, so here each user has their own agent:
 
 ```ts
-Skill.create({
-  name: "ship", description: "…", instructions: "…",
-  references: { "checklist.md": "1. tests green\n2. changelog updated" },
-});
-```
+import { Agent, type SkillsResolver } from "loopzero-sdk";
 
-An inline skill's references are surfaced to the app via `(await agent.skills?.get(name))?.references`; for a file
-skill, `get()` returns no references, and only `SkillReadTool` reads its `references/` directory. References
-are **not** part of the `<skills>` block in the system prompt; `SkillReadTool` returns them to the model with the body.
+const roles = new Map([["alice", "admin"]]);
 
-## Let the model pull skill bodies — `SkillReadTool`
-
-By default only name + description reach the model. To let the **model** decide when to load a skill's
-full instructions, give it the read tool:
-
-```ts
-import { Agent, SkillReadTool } from "loopzero-sdk";
+const skillsFor: SkillsResolver = async (ctx) => {
+  const role = roles.get(ctx.agentId) ?? "member";
+  return role === "admin" ? {} : { enabled: ["pdf-report"] };
+};
 
 const agent = await Agent.create({
-  apiKey, model,
-  skills: { inline: [shipSkill, testSkill] },
-  tools: [SkillReadTool.create([shipSkill, testSkill])],
+  agentId: "alice",
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd(), settingSources: ["project"] },
+  skills: skillsFor,
 });
 ```
 
-`SkillReadTool.create(skills)` returns a `CustomTool`; the model calls it with a skill name and gets
-the body back as the tool result. Duplicate skill names throw at construction.
+The context has `agentId`, `cwd`, `model`, `userMessage` (the text of this `send()`) and `memory`
+(the facts recalled for this run when memory is on). It has no `skills` field: the resolver runs
+before the skills are assembled.
 
-## The inspector — `SDKAgentSkills`
+- The SDK sets no timeout. If the resolver reads from a slow source, race it against your own timer.
+- A resolver that throws fails the run. There is no fallback to the previous settings.
+- A cloud agent rejects a function, because it cannot run on the platform. Resolve the settings
+  before `Agent.create` and pass the object; a cloud agent keeps only a non-empty `enabled` list from it.
+
+## Format the catalog yourself
+
+`autoInject: false` removes the `<skills>` block from the system prompt. Pair it with a
+`systemPrompt` function, which receives the skills the model may see in `ctx.skills`, to present them
+your own way:
+
+```ts
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd(), settingSources: ["project"] },
+  skills: { autoInject: false },
+  systemPrompt: (ctx) =>
+    [
+      "You are the release bot.",
+      "Skills you may use:",
+      ...ctx.skills.map((skill) => `* ${skill.name}: ${skill.description}`),
+    ].join("\n"),
+});
+```
+
+`ctx.skills` already leaves out skills with `disable-model-invocation: true` or missing
+`requires-bins`. It is built from the settings given to `Agent.create`, so with a `skills` function it
+does not follow what the function returns for the run. Text you build this way is not escaped for you: if skill descriptions come from
+people you do not trust, escape them, or render them with `buildSkillsBlock`.
+
+## Give the model `skill_read` yourself
+
+Without [`skills.search`](/loopzero/skills/skill-search), the model sees the catalog but has no tool
+to load a body. `SkillReadTool.create` builds that tool:
+
+```ts
+import { Agent, Skill, SkillReadTool } from "loopzero-sdk";
+
+const release = Skill.create({ name: "release", description: "…", instructions: "…" });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  skills: { inline: [release] },
+  tools: [SkillReadTool.create([release])],
+});
+```
+
+It takes inline skills, skills from `discoverSkills`, or a mix. For a skill from disk it reads the
+`SKILL.md` when the model asks, replaces `${CLAUDE_SKILL_DIR}`, and adds the files of `references/`.
+Names are matched exactly and are case sensitive; two skills with the same name throw
+`ConfigurationError` with code `duplicate_skill_name` when the tool is built.
+
+The tool reads only the skills you pass it, which is how you decide what the model may open. To pick
+up skills added after the agent started, pass a function; it is called on every tool call:
+
+```ts
+import { discoverSkills } from "loopzero-sdk/skills";
+
+const readTool = SkillReadTool.create(() => discoverSkills("/srv/agent/skills"));
+```
+
+`SkillSearchTool.create(skills, { maxResults })` builds `skill_search` the same way, with the same
+list-or-function argument. It is what `skills.search` adds for you; build it yourself when you
+assemble the tool list by hand. `maxResults` must be a positive integer (`skill_search_invalid`
+otherwise).
+
+## Building blocks in `loopzero-sdk/skills`
+
+The agent's skill handling is made of functions you can call on their own, to validate skills in CI,
+build a skill picker in your UI, or give skills to a model outside LoopZero.
+
+| Function | What it does |
+| --- | --- |
+| `discoverSkills(dir, { onInvalidSkill? })` | Reads `<dir>/<name>/SKILL.md` and returns each skill's frontmatter and `source`, never the body. Never throws: a missing folder returns `[]`. Invalid skills go to `onInvalidSkill`. The order follows the file system; sort the result if order matters |
+| `loadSkillInstructions(skill)` | The body of a skill from `discoverSkills`, frontmatter removed. Throws if the file cannot be read |
+| `buildSkillsBlock(skills)` | The `<skills>` block for a list of `{ name, description }`, escaped. Returns `undefined` for an empty list |
+| `searchSkills(skills, query, { limit? })` | The ranking `skill_search` uses, best first, default limit 5 |
+| `parseSkillFrontmatter(raw, folderName)` | Parses one `SKILL.md`; throws `ConfigurationError` with `missing_frontmatter` or `schema_invalid` |
+| `explainSkills(input)` / `resolveSkillRoots(input)` | What an agent with these options loads, or only the folders it reads ([details](/loopzero/skills/load-skills#see-what-an-agent-will-load)) |
+| `binaryOnPath(name)` | Whether an executable is on `PATH`, the check behind `requires-bins` |
+
+For example, a skill catalog for a model you call without LoopZero:
+
+```ts
+import { buildSkillsBlock, discoverSkills, loadSkillInstructions } from "loopzero-sdk/skills";
+
+const skills = (await discoverSkills(".loopzero/skills")).sort((a, b) => a.name.localeCompare(b.name));
+const system = `You are a helpful assistant.\n\n${buildSkillsBlock(skills) ?? ""}`;
+
+// later, when the model asks for one:
+const body = await loadSkillInstructions(skills.find((s) => s.name === "release")!);
+```
+
+`discoverSkills` reads one folder. It does not apply the order between folders, `enabled`,
+`disable-model-invocation` or `requires-bins`; the agent does that. Use `explainSkills` when you need
+the agent's view.
+
+## `agent.skills`
 
 ```ts
 interface SDKAgentSkills {
@@ -73,8 +139,23 @@ interface SDKAgentSkills {
 }
 ```
 
-`list()` stays lean; `get()` returns the full body — `undefined` when no enabled skill matches.
+`list()` returns every enabled skill, including skills hidden from the model, with no body. `get()`
+returns the body and, for an inline skill, its references. For a skill from disk, `get()` returns the
+body as written (no `${CLAUDE_SKILL_DIR}` replaced) and no references; `skill_read` is the path that
+reads `references/`.
+
+## Errors
+
+| Code | Thrown by | Cause |
+| --- | --- | --- |
+| `invalid_skill_spec` | `Skill.create` | Empty `name` or `description` |
+| `duplicate_skill_name` | `SkillReadTool.create` | Two skills with the same name |
+| `skill_search_invalid` | `Agent.create`, `SkillSearchTool.create` | A `skills.search` or `maxResults` value outside its rules |
+| `cloud_on_demand_catalog_rejected` | `Agent.create` | `skills.search` on a cloud agent |
+| `missing_frontmatter`, `schema_invalid` | `parseSkillFrontmatter`; reported, not thrown, during discovery | An invalid `SKILL.md` ([details](/loopzero/skills/write-a-skill#when-a-skill-is-invalid)) |
+
+All of them are `ConfigurationError`, from `loopzero-sdk/errors`.
 
 ## Reference
 
-- [`Skill`](/loopzero/reference/Skill) · [`CreateSkillSpec`](/loopzero/reference/CreateSkillSpec) · [`SkillReadTool`](/loopzero/reference/SkillReadTool) · [`SDKAgentSkills`](/loopzero/reference/SDKAgentSkills) · [`SkillsSettings`](/loopzero/reference/SkillsSettings)
+- [`SkillsResolver`](/loopzero/reference/SkillsResolver) · [`SkillsResolverContext`](/loopzero/reference/SkillsResolverContext) · [`SkillReadTool`](/loopzero/reference/SkillReadTool) · [`SDKAgentSkills`](/loopzero/reference/SDKAgentSkills) · [`SDKAgentSkillDetail`](/loopzero/reference/SDKAgentSkillDetail) · [`SystemPromptSkillRef`](/loopzero/reference/SystemPromptSkillRef) · [`buildSkillsBlock`](/loopzero/reference/buildSkillsBlock) · [`discoverSkills`](/loopzero/reference/discoverSkills)
