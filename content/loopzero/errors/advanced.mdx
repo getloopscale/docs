@@ -1,6 +1,6 @@
 ---
 title: Advanced
-description: AgentRunError's structured fields and codes, throwOnError vs the RunResult.error branch, Retry-After hints, and secret-safe raw bodies.
+description: AgentRunError's structured fields and codes, throwOnError vs the RunResult.error branch, Retry-After hints, and secret redaction in provider bodies.
 ---
 
 # Advanced errors
@@ -9,16 +9,17 @@ Verified against `loopzero-sdk` (`src/errors.ts`).
 
 ## `AgentRunError` — a run that ended in error
 
-When a run terminates with `status: "error"`, the failure is an `AgentRunError` carrying everything you
-need to route it or file a support ticket:
+When a run started with `Agent.prompt(..., { throwOnError: true })` ends with `status: "error"`, it throws an `AgentRunError`.
+The class declares these fields, but today `Agent.prompt` sets only `message`, `code` and `cause`, so `provider`, `requestId`, `conversationId`, `raw`, `providerError` and `retryAfterMs` are `undefined` on it. The provider name, status and response body are on `err.cause.metadata`, but the provider's request ID is not available anywhere today:
 
 ```ts
-class AgentRunError extends LoopZeroAgentError {
-  readonly code: AgentRunErrorCode;   // stable machine code (see below)
+declare class AgentRunError extends LoopZeroAgentError {
+  readonly code?: string;             // an AgentRunErrorCode (see below)
   readonly provider?: string;         // which provider failed
-  readonly requestId?: string;        // provider x-request-id — quote in support tickets
+  readonly requestId?: string;        // provider x-request-id (not set today)
   readonly conversationId?: string;   // the SDK conversation it was raised in
-  readonly raw?: string;              // provider response body (secret-redacted at the getter)
+  readonly raw?: string;              // raw provider output, as stored (not redacted)
+  get providerError(): unknown;       // metadata.raw, secret-redacted at the getter
   get retriable(): boolean;           // alias of isRetryable (handoff contract)
   get retryAfterMs(): number | undefined; // provider Retry-After hint, in ms (0 is valid — use === undefined)
 }
@@ -26,7 +27,7 @@ class AgentRunError extends LoopZeroAgentError {
 
 ### `AgentRunErrorCode`
 
-A closed union you can `switch` on:
+A closed union. `err.code` is typed `string`, so you can `switch` on it, but the compiler does not check that the switch is exhaustive:
 
 ```
 rate_limit · auth_failed · invalid_request · timeout · server_error · context_too_long ·
@@ -39,7 +40,10 @@ catch (err) {
   if (err instanceof AgentRunError) {
     switch (err.code) {
       case "auth_failed":   return rotateKey();
-      case "rate_limit":    return backoff(err.retryAfterMs);   // honor the provider hint
+      case "rate_limit": {  // honor the provider hint (seconds) from the cause
+        const s = (err.cause as LoopZeroAgentError | undefined)?.metadata?.retryAfter;
+        return backoff(s === undefined ? undefined : s * 1000);
+      }
       case "context_too_long": return compactAndRetry();
       default:              throw err;
     }
@@ -50,8 +54,8 @@ catch (err) {
 ## Two ways to surface a run error — `throwOnError`
 
 By default (`throwOnError: false`), a failed run is **data**: `RunResult.status === "error"` with a
-structured `RunResult.error`. Set `throwOnError: true` (on `send` / `prompt`) and the same failure is
-**thrown** as an `AgentRunError` — catch once and branch on `code`:
+structured `RunResult.error`. Set `throwOnError: true` (an `Agent.create` / `Agent.prompt` option) and the same failure is
+**thrown**: `Agent.prompt` throws an `AgentRunError`, so you catch once and branch on `code`, while `run.wait()` rejects with the typed error itself (for example `AuthenticationError`):
 
 ```ts
 try {
@@ -68,12 +72,13 @@ Pick the style that fits: inspect `RunResult.error` inline, or `try/catch` at a 
 `retryAfterMs` surfaces the provider's `Retry-After` header (stored in `metadata.retryAfter` as
 seconds) multiplied to **milliseconds**, so it composes directly with `setTimeout` / `Date.now()`.
 `0` is a legitimate value — check `=== undefined`, not truthiness.
+Today the `AgentRunError` that `Agent.prompt` throws carries no `metadata`, so its `retryAfterMs` is `undefined`; read `(err.cause as LoopZeroAgentError).metadata?.retryAfter` (seconds) instead.
 
 ## Secret safety
 
-`raw` (the provider response body) is wrapped in `redactSecrets` **at the getter boundary** —
-secret-shaped substrings (`sk-…`, Bearer JWTs) are stripped before they reach you, and `raw` is
-**never** serialized into `.message` (anti-leak invariant). Error objects are safe to log.
+`providerError` (the provider response body in `metadata.raw`) is wrapped in `redactSecrets` **at the getter boundary**, so
+secret-shaped substrings in known formats (`sk-…`, Bearer JWTs) are masked before they reach you; a credential in another format passes through. The `raw` field is returned as stored.
+`toJSON()` redacts `raw` and leaves `metadata.raw` out, but it copies `message` as is, and that can contain credentials the provider echoed back, so `JSON.stringify(err)` is not guaranteed secret-free.
 
 ## Reference
 
