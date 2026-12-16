@@ -1,0 +1,220 @@
+---
+title: Suspend and resume
+description: Pause a run until a person or another system answers, resume it by run ID with a payload or an approval decision, in the same process or another one, and know what is kept and what is lost.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Suspend and resume
+
+A run can stop at a step and wait, for minutes or for weeks, until something outside the workflow
+answers: a manager approves a refund, a webhook reports a payment, a user fills a form. The SDK
+stores a snapshot of the run and ends it with `status: "suspended"`. Later,
+`Workflow.resume({ runId, workflow, payload })` loads the snapshot and runs the remaining steps.
+
+Nothing waits in memory while the run is suspended. With a `json` or `store`
+[persistence backend](/loopzero/workflows/persistence), the snapshot survives a restart and another
+process can resume it.
+
+## Approve a refund
+
+<RunInSandbox example="workflows-approval" title="Approve a refund" description=".suspend({ decision: 'approved' }) + Workflow.resume, with JSON snapshots" />
+
+<include cwd lang="ts" meta='title="approval.ts"'>examples/workflows-approval.ts</include>
+
+The example calls no model, so its output is always:
+
+<include cwd lang="text">components/example-outputs/workflows-approval.txt</include>
+
+## Two ways to pause
+
+**A `.suspend()` step** pauses between two steps. Use it when the workflow always waits at that
+point:
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+import { z } from "zod";
+
+const publish = Workflow.create({ name: "publish" })
+  .then(fn("draft", (topic: string) => `Draft about ${topic}`))
+  .suspend({ id: "edit", payloadSchema: z.object({ text: z.string().min(1) }) })
+  .then(fn("post", (edited) => `posted: ${(edited as { text: string }).text}`))
+  .commit();
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | `suspend_<n>` | The step ID. The snapshot records it, and resume looks it up. |
+| `payloadSchema` | `ZodType` | none | Checked against the resume `payload`. A mismatch throws the `ZodError` out of `Workflow.resume`. Ignored on an approval step. |
+| `decision` | `"approved"` | none | Makes the step an approval: resume takes `{ approved: boolean }`. See [Approvals](#approvals). |
+
+**`ctx.suspend(payload?)` in an `fn` step** pauses from inside your code, so the step decides
+whether to wait:
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const expenses = Workflow.create({ name: "expenses" })
+  .then(fn("check", async (claim: { amount: number }, ctx) => {
+    if (claim.amount <= 100) return { ...claim, approvedBy: "auto" };
+    return ctx.suspend({ reason: "over limit", amount: claim.amount });
+  }))
+  .then(fn("pay", (claim) => `paid ${JSON.stringify(claim)}`))
+  .commit();
+```
+
+`ctx.suspend()` throws a signal that only the SDK catches, so code after it in the handler never runs,
+and its promise never resolves. Write `return ctx.suspend(...)` or `await ctx.suspend(...)`. Do not
+catch it in a `try`/`catch` of your own, and do not give the step a `retry` policy: today a retried
+step treats the pause as a failure and runs the handler `maxAttempts` times before the run suspends.
+
+## What the snapshot holds
+
+| Field | What it is |
+| --- | --- |
+| `_schemaVersion` | `2` for a pause, `3` for a [`durability: "step"`](/loopzero/workflows/persistence) checkpoint. Resume also reads `1`, an old snapshot without `state`. |
+| `status` | Absent on a pause, which is read as `"suspended"`. `"running"` on a checkpoint, where `currentStepId` is the last completed step, `""` before the first one. |
+| `runId`, `workflowName` | The run, and the `name` of the workflow that suspended it |
+| `currentStepId` | The step that suspended |
+| `accumulatedInput` | The input the suspending step received |
+| `suspendedPayload` | The argument of `ctx.suspend(payload)`; `undefined` for a `.suspend()` step |
+| `stepResults` | The results of the steps completed before the pause |
+| `state` | The shared state at the pause, when there is one |
+| `suspendedAt` | When it was written, in milliseconds since the epoch |
+
+With the `memory` and `json` backends, everything in it must survive `JSON.stringify`. A `BigInt`, a
+circular reference or a value that fails to serialize ends the run with `status: "failed"` and
+`WorkflowNotSerializableError` instead of suspending it. A [store of your own](/loopzero/workflows/persistence#write-your-own-store)
+receives the values as they are, a `BigInt` included, and must check them itself.
+
+`suspendedPayload` is not on the `WorkflowRun` that `run()` returns, nor in `listRuns()` or the stream
+event. To show it to the person who must answer, read it from the snapshot: the file
+`<dir>/<runId>.json` with the `json` backend, or `store.load(runId)` with your own store. With the
+default memory backend there is no public way to read it, so pass what the reviewer needs through
+your own channel (a database row, a message) before you call `ctx.suspend()`.
+
+## Resume
+
+```ts
+import { Workflow } from "loopzero-sdk/workflow";
+
+const run = await Workflow.resume({ runId, workflow: publish, payload: { text: "Final text" } });
+```
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `runId` | `string` | The `id` of the suspended run. |
+| `workflow` | a committed `Workflow` | The workflow to continue with. It must be an instance from `.commit()`, with the same `name` as the one that suspended, and must still have the suspending step. |
+| `payload` | `unknown` | Optional. What the next step receives. See below. |
+| `signal` | `AbortSignal` | Optional. Aborts the resumed run. |
+
+The resumed run keeps the run ID and runs the steps after the suspending one:
+
+- With a `payload`, the next step receives the payload. A `payloadSchema` only checks it: a
+  `.transform()` or coercion in the schema does not change what the step receives.
+- Without a `payload`, the next step receives `accumulatedInput`, the value the suspending step
+  received. A step with a `payloadSchema` that does not accept `undefined` throws on a resume without
+  payload.
+- The suspending `fn` step never completes. Put the code that needs the answer in the next step.
+- The shared state is restored from the snapshot. A state of `null` or `undefined` at the pause comes
+  back as `initialState` today.
+- `run.stepResults` includes the steps from before the pause, so the resumed run covers the whole
+  history. The entry of the suspending step itself is not kept.
+
+`Workflow.resume` reads the steps from the `workflow` you pass, not from the snapshot. A workflow
+rebuilt from changed code runs the new steps after the suspending one. A renamed or removed
+suspending step throws `WorkflowResumeStepNotFoundError`.
+
+## Approvals
+
+`.suspend({ decision: "approved" })` turns the payload into a yes or no:
+
+| Payload | Result |
+| --- | --- |
+| `{ approved: true }` | The run continues with the value held before the approval, not with the payload. |
+| `{ approved: false }` | The remaining steps are skipped, and the run ends with the held value. It is `completed` with that value as `output`, or `failed` with `WorkflowOutputError` when the value does not match the workflow's `outputSchema`. |
+| Anything else | `Workflow.resume` throws `WorkflowResumePayloadError` (code `workflow_resume_payload_invalid`), and the snapshot stays so you can resume again. |
+
+Only `{ approved: boolean }` is checked. A `payloadSchema` on an approval step is ignored, so it cannot
+add requirements; check extra fields in your own code before you call `Workflow.resume`.
+
+Because a refusal also ends the run normally, read `run.approval` to tell the two apart. It is
+`{ stepId, approved }` on a run resumed through an approval step. `stepResults` also gets a completed
+entry for the approval step with `output: { approved }`, so every decision of a run stays on record.
+
+## Where a run can pause
+
+| Where `ctx.suspend()` is called | What happens |
+| --- | --- |
+| A top-level `fn` step | The run suspends. Resume runs the next step. |
+| A step inside `branch` | The run suspends at the branch step. Resume runs the step after the branch; the rest of the branch's steps are skipped. |
+| A step inside `dowhile` | The run suspends at the block. Resume runs the step after the block; the remaining iterations are skipped. |
+| A step inside `foreach` | The run suspends at the block at once, and resume runs the step after it. The other items are not stopped: they keep running in the background, the ones after the pausing item included, and can still be running after the resumed run has completed. |
+| A step inside `parallel` | The branch fails. With the default `"fail-fast"` the run fails with `WorkflowParallelError`. |
+| A step of a nested `workflowStep` child | The parent step fails with `WorkflowNestedError`. |
+| An `fn` step with `retry` | The handler runs `maxAttempts` times, then the run suspends. |
+
+Keep pauses at the top level, between the steps they separate.
+
+## Find suspended runs
+
+`workflow.listRuns()` returns the runs its store holds for the workflow's `name`:
+
+```ts
+const waiting = await publish.listRuns();
+// [{ runId: "wfr-1a2b3c4d", status: "suspended", currentStepId: "edit", updatedAt: 1765843200000 }]
+```
+
+`status` is `"running"` for a [`durability: "step"`](/loopzero/workflows/persistence) checkpoint.
+The memory backend is one store for the whole process, shared by every workflow, so `listRuns()` on
+two workflows with the same `name` lists the runs of both.
+
+When a webhook or a UI gives you only a run ID, `WorkflowSet` finds the workflow that owns it:
+
+```ts
+import { WorkflowSet } from "loopzero-sdk/workflow";
+
+// The cast is needed today: the published types of WorkflowSet.of do not accept a committed workflow.
+const workflows = WorkflowSet.of([publish, expenses] as unknown as Parameters<typeof WorkflowSet.of>[0]);
+const { name, run } = await workflows.resume(runId, { text: "Final text" }, { signal: AbortSignal.timeout(30_000) });
+```
+
+`resume(runId, payload?, options?)` passes `payload` and `options.signal` on to `Workflow.resume`.
+
+It tries each member in order, skips the ones that have no snapshot for the ID or whose snapshot
+belongs to another workflow, and rethrows any other error. When no member owns the run it throws
+`WorkflowSnapshotNotFoundError`. Two members with the same `name` throw `ConfigurationError` from
+`WorkflowSet.of`. `workflows.names` lists the member names.
+
+## Resume once
+
+Under the default `durability: "suspend"`, a snapshot is used once. `Workflow.resume` deletes it
+before running the remaining steps, so resuming the same pause twice throws
+`WorkflowSnapshotNotFoundError`, with the message
+`No snapshot found for runId "<id>". Configure persistence to enable resume.` The same error comes for
+an ID that never suspended, and for a run suspended under the memory backend in a process that has
+exited. A later pause of the same run writes a new snapshot, so a workflow with two pauses is resumed
+twice under the same run ID, once per pause, with any durability.
+
+A resume that throws before the steps run (a payload the step refuses, a workflow mismatch) leaves
+the snapshot in place. A resumed run that fails is gone from the store.
+
+Under `durability: "step"` the run ID stays resumable until the run completes. The snapshot is kept
+while the resumed run goes on and is replaced by its checkpoints, so a resumed run that fails can be
+resumed again from its last checkpoint.
+
+Across processes, nothing stops two workers from resuming the same run at the same moment unless the
+workflow uses `durability: "step"` with a store that has leases. Let one component own the resume of
+a run, such as the handler of the approval webhook.
+
+## Next
+
+- [Persistence and recovery](/loopzero/workflows/persistence): where snapshots live, and how to
+  survive crashes, not only pauses.
+- [Workflows as tools](/loopzero/workflows/workflows-as-tools): let an agent start a run and resume it.
+- [Results and streaming](/loopzero/workflows/results-and-streaming): the `workflow_suspended` event
+  and the `suspended` status.
+
+## Reference
+
+- [`WorkflowResumeOptions`](/loopzero/reference/WorkflowResumeOptions) · [`WorkflowSnapshot`](/loopzero/reference/WorkflowSnapshot) · [`StepContext`](/loopzero/reference/StepContext) · [`WorkflowSnapshotNotFoundError`](/loopzero/reference/WorkflowSnapshotNotFoundError) · [`WorkflowResumeStepNotFoundError`](/loopzero/reference/WorkflowResumeStepNotFoundError) · [`WorkflowNotSerializableError`](/loopzero/reference/WorkflowNotSerializableError)

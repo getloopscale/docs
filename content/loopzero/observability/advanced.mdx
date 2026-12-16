@@ -1,78 +1,171 @@
 ---
 title: Advanced
-description: Every RunEvent type, and the full TelemetrySettings, including content capture, service name, and auto-detection of observability libraries.
+description: What telemetry auto-detection does for each vendor library, using your own tracer provider, sending one run's events to several consumers, emitting run events from your own code, and the errors.
 ---
 
 # Advanced observability
 
-Verified against `loopzero-sdk` (`types/run-events.ts`, `types/agent.ts`).
+## Vendor auto-detection
 
-## Every `RunEvent`
-
-`onRunEvent` receives a discriminated union — branch on `.type`:
-
-| Event | Fires when |
-| --- | --- |
-| `tool_progress` | A tool call passed the permission checks and is about to be dispatched (also for an unknown tool name, which then fails). |
-| `tripwire` | An input/output processor aborted (guardrail). |
-| `rate_limit` | The provider returned 429 and the SDK is backing off before a retry. Today it fires only with a multi-key pool (`providers.apiKeys`); a single `apiKey` retries the 429 without the event. |
-| `permission_denied` | A tool call was denied before it ran (permission plugin, file hook, fork tool whitelist, or protected-path floor). |
-| `task_started` / `task_updated` / `task_completed` | A background task's lifecycle, delivered to the `onRunEvent` passed to `Task.submit`. |
-| `completion_check` | A per-send `completionCheck` verdict resolved. |
-| `compact_boundary` | The conversation was auto-compacted after the run. |
-| `compaction_fallback` | The model's context window is unknown, so auto-compaction budgets against a floor. |
-| `mcp_server_failed` / `mcp_server_ready` | An MCP server's tools could not be listed, or were listed. |
-| `memory_degraded` | A memory stage failed and the run continued without it. |
+When an agent is created with `telemetry.enabled: true` and `autoDetect` is not `false`, the SDK looks
+for seven vendor libraries in the project and runs a small adapter for each one it finds. It does this
+each time it builds an agent's telemetry: in `Agent.create` and again in every `send()`. An adapter
+that returns is recorded and not run again by the same loaded SDK module. The ESM and CommonJS builds
+each keep their own record, so a process that loads both can run an adapter twice. An adapter that throws is not recorded, so
+it runs again on the next attempt. Name a vendor in `disable` to skip it:
 
 ```ts
-await agent.send(msg, {
-  onRunEvent: (ev) => {
-    switch (ev.type) {
-      case "rate_limit": backoffUi(); break;
-      case "permission_denied": auditLog(ev); break;
-      // …
-    }
-  },
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  telemetry: { enabled: true, disable: ["posthog", "datadog"] },
 });
 ```
 
-The sink is out-of-band and best-effort: a handler that throws is swallowed, but a promise rejected by an
-async handler is not caught and can crash the process.
+| `disable` name | Package looked for | What the adapter does |
+| --- | --- | --- |
+| `langfuse` | `@langfuse/node` | Adds a `LangfuseSpanProcessor` to the registered tracer provider. No package of that name is on npm today, so this adapter never runs |
+| `sentry` | `@sentry/node` | Adds a Sentry event processor that copies the trace and span id of the active span into Sentry events. The SDK never makes its own spans active, so only spans your code made active are copied |
+| `posthog` | `posthog-node` | With `POSTHOG_API_KEY` or `POSTHOG_PROJECT_API_KEY` set (host: `POSTHOG_HOST`, default `https://us.i.posthog.com`), adds a span processor that sends each ended `agent.*`, `llm.*` and `tool.*` span as the PostHog event `loopzero.<span name>` with its scalar attributes. The distinct id is read from an `agent.id` attribute the spans do not have, so it is `anonymous` |
+| `datadog` | `dd-trace` | Calls `init({ logInjection: true })` on `dd-trace` |
+| `langsmith` | `langsmith` | Loads the module. LangSmith instruments itself from its environment variables |
+| `arize phoenix` | `arize-phoenix-otel` | Adds a `PhoenixSpanProcessor` to the registered tracer provider |
+| `braintrust` | `braintrust` | Loads the module. Braintrust instruments itself from its environment variables |
 
-## Tracing — `TelemetrySettings`
+The Langfuse, PostHog and Arize Phoenix adapters need a provider that accepts span processors after
+it was built, through `addSpanProcessor`. The provider `registerTelemetry` builds, from
+`@opentelemetry/sdk-trace-base` 2.x, takes them only in its constructor. With it, the adapter reports
+`detected but nothing was wired`: that is what happened with `posthog-node` installed and
+`POSTHOG_API_KEY` set. That outcome is final for the loaded SDK module, so a provider registered after the
+first `Agent.create` is never seen by the adapter.
+
+Each adapter reports its outcome to the [diagnostics sink](/loopzero/observability/diagnostics). A
+success or a `nothing was wired` is reported once per loaded SDK module: once for the ESM build and
+once more if the CommonJS build is loaded too. A failure is reported on every
+attempt: with PostHog installed and a provider whose `addSpanProcessor` threw, one `Agent.create`
+and one `send()` produced the same `failed to register` line three times.
+
+| Line | Meaning |
+| --- | --- |
+| `[loopzero-sdk] telemetry: PostHog auto-instrumented.` | The adapter installed its processor or hook |
+| `[loopzero-sdk] telemetry: LangSmith loaded; the vendor instruments itself from its env var.` | The module was loaded, nothing else |
+| `[loopzero-sdk] telemetry: PostHog detected but nothing was wired.` | The package is there, but a key or a usable provider is missing |
+| `[loopzero-sdk] telemetry: Sentry detected but failed to register: <message>` | The adapter threw. The agent is created anyway |
+
+Only the PostHog line was produced in a run. The other adapters were read in the code and not run
+against their vendors. To send spans to a vendor reliably, use the vendor's OTLP endpoint with
+`registerTelemetry`, or register the vendor's own tracer provider before `Agent.create`, and set
+`autoDetect: false`.
+
+## Use your own tracer provider
+
+`registerTelemetry` is a convenience. The SDK records through `@opentelemetry/api` and works with any
+provider registered there, such as one your service already sets up for HTTP and database spans.
+Register it before the first `Agent.create`, then create agents with `telemetry: { enabled: true }`.
+Do not call `registerTelemetry` as well: it rejects with `telemetry_provider_registered`.
+
+Where `agent.send` lands in a trace depends on the context manager. `registerTelemetry` registers
+none, so `agent.send` is a root span. With a context manager registered, such as
+`AsyncLocalStorageContextManager` from `@opentelemetry/context-async-hooks`, `agent.send` becomes a
+child of the span active in your code when you call `send()`. In a run inside a span named
+`http.request`, the trace was `http.request` > `agent.send` > `llm.call`. `agent.create` follows the
+same rule.
+
+## Fan out to several consumers
+
+`onRunEvent` takes one function. To feed a UI, an audit log and a metrics counter from the same run,
+publish into an `EventBus` and let each consumer subscribe:
 
 ```ts
-telemetry: {
-  enabled: true,               // master switch (default false)
-  includeContent: false,        // include prompts/responses/tool args as span events (default false)
-  exporter: "console",          // not read by the SDK; it exports nothing
-  serviceName: "loopzero-sdk",   // tracer name for emitted spans (default "loopzero-sdk")
-  autoDetect: true,             // feature-detect installed observability libs (default true)
-  disable: [],                  // opt out per adapter: "langfuse" | "sentry" | "posthog" | "datadog" | "langsmith" | "arize phoenix" | "braintrust"
+import { Agent, EventBus, type RunEvent } from "loopzero-sdk";
+
+const bus = new EventBus<{ run: RunEvent }>();
+
+const stopUi = bus.subscribe("run", (event) => console.log("ui:", event.type));
+bus.subscribe("run", (event) => {
+  if (event.type === "permission_denied") console.log("audit:", event.toolName, event.source);
+});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+const run = await agent.send("Clean up the temp folder.", {
+  onRunEvent: (event) => bus.publish("run", event),
+});
+await run.wait();
+stopUi(); // subscribe returns the unsubscribe function
+```
+
+`publish` calls the handlers synchronously, in the order they subscribed. A handler that throws does
+not stop the others; the error goes to the diagnostics sink and is counted on
+`bus.handlerErrorCount`. Subscribing the same function twice registers it once. `once(event, handler)`
+subscribes for a single event.
+
+## Emit run events from your own code
+
+`emitRunEvent(sink, event)` calls a sink the way the SDK does: it does nothing when `sink` is
+`undefined` and swallows what the sink throws. Use it in code that takes a `RunEventSink` from its
+caller, such as a wrapper that replays a stored run into a UI:
+
+```ts
+import { emitRunEvent, type RunEvent, type RunEventSink } from "loopzero-sdk";
+
+function replay(events: readonly RunEvent[], sink?: RunEventSink): void {
+  for (const event of events) emitRunEvent(sink, event);
 }
 ```
 
-- **Spans** wrap the run, each LLM call, and each tool call, with status + token attributes.
-- **`includeContent`** is **off by default** — prompts, responses, and tool args are NOT put on spans
-  unless you opt in (avoid leaking sensitive content to your tracer).
-- **Auto-detection** — with `autoDetect: true`, the SDK feature-detects installed observability libs
-  (such as **Sentry**, **PostHog**, **Datadog**) via `createRequire`; use `disable` to opt a specific one
-  out. Today this sends them no spans: PostHog is detected but not wired, Sentry only gets trace IDs
-  added to its own events, and Datadog is initialized with log injection. Langfuse is never detected,
-  because the SDK looks for `@langfuse/node`, which is not on npm.
-- **`exporter`** is not read: spans go to the globally registered OpenTelemetry provider. Call
-  `registerTelemetry` from `loopzero-sdk/telemetry-node` to send them to an OTLP collector; it needs the
-  optional peers `@opentelemetry/api`, `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-metrics`,
-  `@opentelemetry/resources`, `@opentelemetry/exporter-trace-otlp-http` and
-  `@opentelemetry/exporter-metrics-otlp-http` installed.
+## Errors
 
-## Which to use
+Run event sinks, diagnostics sinks, the agent's span and metric calls and exporters fail without
+failing the run. What can throw:
 
-- **Reacting to progress in-app** (a UI, custom logs) → `onRunEvent`.
-- **Distributed tracing / an observability platform** → `telemetry` (OTel).
+- `registerTelemetry` rejects with a `ConfigurationError` from `loopzero-sdk/errors` for the three
+  codes below, and with a plain `Error` from the OpenTelemetry metrics SDK for an invalid interval or
+  timeout.
+- `prometheusEndpoint` rejects with the Node.js listen error, such as `EADDRINUSE`, while
+  `registerTelemetry` itself resolves.
+- A failed `completionCheck` judge call never throws. `wait()` resolves, and an HTTP error
+  (also 401, 403 and 404) gives `complete: false` with reason `judge response malformed: ""`. If the
+  connection drops mid-reply, the partial text is parsed as the verdict, so a cut-off `DONE: yes`
+  counts as complete. `completionCheck.parseFailed` on the `wait()` result is `true` when the judge
+  gave no usable verdict. `JudgeCredentialError` (code `judge_credential`) is exported but not raised
+  for these in 0.9.1.
+- `Task.submit` rejects with `InvalidTaskIdError` for a bad id, and with your tracer's own error when
+  its `startSpan` throws for `task.submit`.
 
-They compose — run events for your own UX, spans for your tracing backend.
+| Code | Message | Cause |
+| --- | --- | --- |
+| `telemetry_endpoint_invalid` | ``registerTelemetry: `endpoint` must be an http(s) URL`` | `endpoint` does not parse as a URL, or its scheme is not `http:` or `https:` |
+| `telemetry_peer_missing` | `registerTelemetry needs the optional peer dependency "<package>"; install it to register telemetry providers` | A required OpenTelemetry package is not installed. The original import error is `cause` |
+| `telemetry_provider_registered` | `registerTelemetry: a tracer or meter provider is already registered in this process` | A second call, or a provider registered by other code. Only what this call built is torn down |
+| none (plain `Error`) | `exportIntervalMillis must be greater than or equal to exportTimeoutMillis` | `metricIntervalMs` is below `exportTimeoutMs`, for example `1000` with the default `5000` |
+| none (plain `Error`) | `exportIntervalMillis must be greater than 0` | `metricIntervalMs` is `0` or negative |
+| none (plain `Error`) | `exportTimeoutMillis must be greater than 0` | `exportTimeoutMs` is `0` or negative |
+| `EADDRINUSE` (on `prometheusEndpoint`) | `listen EADDRINUSE: address already in use 127.0.0.1:<port>` | `prometheusPort` is taken |
+| `invalid_task_id` (`InvalidTaskIdError`) | `invalid task id: <id>` | A `Task.submit` id that does not match `^[a-z0-9][a-z0-9_-]*$` or starts with `wf-`, `b-` or `cron-` |
+
+```ts
+import { ConfigurationError } from "loopzero-sdk/errors";
+import { registerTelemetry } from "loopzero-sdk/telemetry-node";
+
+try {
+  await registerTelemetry({ endpoint: process.env.OTEL_ENDPOINT ?? "http://localhost:4318", serviceName: "checkout-bot" });
+} catch (error) {
+  if (error instanceof ConfigurationError && error.code === "telemetry_peer_missing") {
+    console.warn("Tracing is off:", error.message);
+  } else {
+    throw error;
+  }
+}
+```
+
+## Next
+
+- [Traces and metrics](/loopzero/observability/tracing): every span, attribute and metric.
+- [Run events](/loopzero/observability/run-events): the events you fan out.
+- [Catch typed errors](/loopzero/errors/catch-typed-errors): `ConfigurationError` and the rest of the
+  SDK's errors.
 
 ## Reference
 
-- [`RunEvent`](/loopzero/reference/RunEvent) · [`RunEventSink`](/loopzero/reference/RunEventSink) · [`TelemetrySettings`](/loopzero/reference/TelemetrySettings) · [`RunRateLimitEvent`](/loopzero/reference/RunRateLimitEvent) · [`RunPermissionDeniedEvent`](/loopzero/reference/RunPermissionDeniedEvent)
+- [`EventBus`](/loopzero/reference/EventBus) · [`emitRunEvent`](/loopzero/reference/emitRunEvent) · [`RunEventSink`](/loopzero/reference/RunEventSink) · [`TelemetrySettings`](/loopzero/reference/TelemetrySettings) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)

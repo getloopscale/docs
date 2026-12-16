@@ -1,100 +1,499 @@
 ---
 title: Advanced
-description: The MemorySettings, the agent.memory API, third-party adapters, embedding providers, vector backends, active recall, and dreaming.
+description: Open the memory index from your own code, keep it in Postgres, consolidate a store with a dreaming sweep, replace the memory layer with a MemoryProvider, the loopzero-sdk-memory building blocks, recall through a plugin hook, see what memory did, and every error code.
 ---
 
 # Advanced memory
 
-The main memory settings and APIs.
+## All `memory` settings
 
-## `MemorySettings` — `AgentOptions.memory`
+| Option | Type | Default | What it does | Page |
+| --- | --- | --- | --- | --- |
+| `enabled` | boolean | required | Turns memory on. `false` also stops run transcripts | [Overview](/loopzero/memory) |
+| `userId` | string | none | One store per user, under `users/<userId>/` | [Where memory lives](/loopzero/memory/where-memory-lives#one-store-per-user) |
+| `directory` | string | `<cwd>/.loopzero/memory` | Where the store is. Absolute or `~/` | [Where memory lives](/loopzero/memory/where-memory-lives#move-the-store) |
+| `maxFacts` | number | no ceiling | The most facts the store may hold | [Where memory lives](/loopzero/memory/where-memory-lives#cap-the-number-of-facts) |
+| `autoInject` | boolean | `true` | Adds the `<memory>` block to the system prompt | [How recall works](/loopzero/memory/recall#format-the-facts-yourself) |
+| `index.tools` | boolean | `true` | Gives the model `memory_search` and `memory_get`. `false` also turns off active recall | [How recall works](/loopzero/memory/recall#the-memory-tools) |
+| `index.embedding` | `{ provider, model? }` | none | Search by meaning | [How recall works](/loopzero/memory/recall#search-by-meaning) |
+| `index.backend` | `"sqlite-vec"` or `"lance"` | `"sqlite-vec"` | Where vectors are kept | [LanceDB guide](/loopzero/guides/memory-lance) |
+| `index.store` | `MemoryIndexStore` | none | Keeps the index in another store | [below](#keep-the-index-in-postgres) |
+| `activeRecall` | object | off | Searches before each run. Needs `index.tools` left on | [How recall works](/loopzero/memory/recall#active-recall) |
+| `review` | object | off | Saves facts from each turn | [Save facts automatically](/loopzero/memory/save-automatically) |
+| `mirror` | object | off | Links the store to memory adapters | [Memory adapters](/loopzero/memory/adapters#mirror-the-built-in-store) |
+| `namespace`, `storePath` | string | none | Do not change where memory is stored. `Agent.create` still refuses a `storePath` that contains `..` or is absolute | |
+| `scope` | `"agent"`, `"user"` or `"team"` | none | Does not change where memory is stored | |
 
-```text
-memory: {
-  enabled: true,
-  userId,                    // per-user isolation
-  directory,                 // where the store lives (absolute or ~/, default <cwd>/.loopzero/memory)
-  autoInject: true,          // prepend recalled facts as a <memory> block (default true)
+Three `Agent.create` options sit next to `memory`: `memoryContext` and `plugins` for
+[adapters](/loopzero/memory/adapters), `memoryProvider` [below](#replace-the-memory-layer), and
+`maxRecallContextBytes` for [hooks](#recall-through-a-plugin-hook).
 
-  index: {
-    tools: true,             // register memory_search + memory_get for the model (default true)
-    backend: "sqlite-vec",   // or "lance" (@lancedb/lancedb, optional peer; requires an embedding)
-    embedding: {             // omit → FTS-only (lexical) recall with sqlite-vec
-      provider: "openai" | "mistral" | "openrouter" | "voyage" | "deepinfra",
-      model,
-    },
-  },
+## Open the index yourself
 
-  activeRecall: {            // opt-in blocking pass before each send()
-    enabled: true,
-    queryMode: "message" | "recent" | "full",  // what to search on
-    timeoutMs,
-    maxSummaryChars,
-  },
-}
-```
-
-Without an `embedding` provider the sqlite-vec index runs **FTS-only** (keyword). Add one and install the optional
-`sqlite-vec` package, and recall becomes **hybrid**, keyword plus vector (without `sqlite-vec` the agent gets no memory search). `backend: "lance"` requires one (without it the agent gets no memory search),
-and today the agent does not index its stored memories into Lance.
-
-## The direct API — `agent.memory`
-
-Works when a memory adapter plugin is registered (via `plugins`) and a `userId` is set (`memoryContext.userId` or `ctx.userId`). Merges + dedupes across adapters:
-
-```ts
-const id = await agent.memory!.write("The deploy command is 'make ship'.");   // → MemoryId
-const facts = await agent.memory!.recall("deploy command", undefined, 5);  // up to k facts per adapter
-await agent.memory!.delete(id);                                    // routes to the owning adapter
-agent.memory!.adapter();                                          // the first adapter, or null before the first write or recall
-```
-
-`write` fans out to all adapters; `recall` merges + dedupes; `delete` routes by the id's prefix. The Honcho adapter does not support `delete` and throws.
-
-## Adapters
-
-| Adapter | Package |
-| --- | --- |
-| In-memory markdown (dependency-free) | `createInMemoryMarkdownProvider()` — `loopzero-sdk-memory` |
-| Honcho | `loopzero-memory-honcho` |
-| Mem0 | `loopzero-memory-mem0` |
-| Supermemory | `loopzero-memory-supermemory` |
-| Your own | implement the `MemoryProvider` port and register it |
-
-Register an adapter plugin (`honchoMemory(...)`, `mem0Memory(...)`, `supermemoryMemory(...)`) via `Agent.create({ plugins: [...] })`, and a `MemoryProvider` via `Agent.create({ memoryProvider })`.
-
-## Embedding providers
-
-`loopzero-sdk-memory` ships embedding adapters for **OpenAI, Mistral, OpenRouter, Voyage, DeepInfra,
-Ollama** (and more). Configure the first five via `memory.index.embedding.provider`; the same provider keys drive
-recall vectors.
-
-## Dreaming — consolidation sweep
-
-Over time, raw memories accumulate. `Memory.runDreamingSweep(options)` runs an **offline**
-consolidation: it drops duplicates (near ones among `project` facts, exact ones among facts without a kind), clusters related facts and writes them to a
-consolidated note (a "dreaming" phase) without deleting any stored fact, returning a `DreamingSweepResult`. Run it on a schedule (see [Schedules](/loopzero/schedules))
-rather than in the hot path.
+`Memory.openIndex` opens the same index the agent searches, without an agent. Use it in a script
+that checks what the agent will find, or to rebuild the index after you edit files by hand.
 
 ```ts
 import { Memory } from "loopzero-sdk";
 
-const result = await Memory.runDreamingSweep({
-  cwd: process.cwd(),
-  embedding: { provider: "openai", model: "text-embedding-3-small" },
+const index = await Memory.openIndex({ cwd: process.cwd() });
+const stats = await index.sync(); // index new and changed files
+console.log(stats, index.status());
+
+for (const hit of await index.search("deploy command", { maxResults: 5, sources: ["memory"] })) {
+  console.log(hit.citation, hit.score.toFixed(3), hit.snippet.trim());
+}
+await index.close();
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `cwd` | string | required | The project folder holding `.loopzero/memory/` |
+| `embedding` | `{ provider, model? }` | none | As `index.embedding`, plus `"ollama"`. Required for `"lance"` |
+| `backend` | `"sqlite-vec"` or `"lance"` | `"sqlite-vec"` | Where vectors are kept |
+| `filePath` | string | `<memory root>/.index/memory.sqlite` | Another SQLite file, or another folder for Lance |
+| `store` | `MemoryIndexStore` | none | Keeps the index in this store. Not with `filePath` or `"lance"` |
+
+`openIndex` takes no `directory` or `userId`: it opens the store under `cwd`.
+
+The handle has four methods:
+
+| Method | Returns |
+| --- | --- |
+| `sync()` | `{ filesScanned, filesUpdated, chunksWritten, chunksEmbedded, supported }`. `supported` is `false` on Lance, which has no files to scan |
+| `search(query, { maxResults?, minScore?, sources? })` | Hits as in [`memory_search`](/loopzero/memory/recall#memory_search). `sources` takes `"memory"`, `"sessions"`, `"wiki"` |
+| `status()` | `{ backend: "fts-only" \| "hybrid", filesIndexed, chunksIndexed, lastSyncMs?, countsExact }`. On Lance the counts are placeholders and `countsExact` is `false` |
+| `close()` | Releases the database |
+
+A search does not sync: call `sync()` first, or the handle searches what was indexed before.
+
+| Error code | When | Message |
+| --- | --- | --- |
+| `invalid_memory_backend` | `backend` is neither value | `Invalid memory backend "lancedb". Valid values: sqlite-vec, lance.` |
+| `lance_requires_embedding` | `"lance"` without `embedding` | ``Lance backend requires an embedding runtime. Pass `embedding: { provider, model, apiKey }` in Memory.create options (or omit `backend` to use SQLite default).`` |
+| `lance_backend_unavailable` | `"lance"` without `@lancedb/lancedb` installed | ``Lance backend selected but `@lancedb/lancedb` is not installed. Install with: `pnpm add @lancedb/lancedb`. SQLite remains available as the default (omit `backend: "lance"`).`` |
+| `memory_index_store_conflict` | `store` with `filePath` or `"lance"` | `A memory index store was given together with filePath. Both say where the index lives; pass one of them.` (or `backend: "lance"` in place of `filePath`) |
+| `sqlite_vec_unavailable` | `embedding` set and `sqlite-vec` not loadable | ``sqlite-vec extension unavailable. Install `sqlite-vec` and ensure the native binary matches your Node + OS. Cause: ...`` |
+| `embedding_unknown_model` | `embedding.model` not in the provider's [table](/loopzero/memory/recall#search-by-meaning) | `<provider> adapter: model "<model>" is not in the dimension table. Use one of: ...` |
+| `embedding_missing_api_key` (`AuthenticationError`) | The provider's key variable is unset | `OPENAI_API_KEY missing` |
+
+An unknown `embedding.provider` throws a plain `Error`:
+`Unknown embedding provider "nope". Supported: openai, mistral, openrouter, voyage, deepinfra, ollama, azure-openai, cohere, jina, gemini, omlx.`
+
+## Keep the index in Postgres
+
+`index.store` moves the search index out of the SQLite file into any `MemoryIndexStore`. The fact
+files stay on disk; only the index moves. `loopzero-storage-postgres` ships one, backed by
+pgvector:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { PostgresMemoryIndexStore } from "loopzero-storage-postgres";
+
+const store = new PostgresMemoryIndexStore({ connectionString: process.env.DATABASE_URL });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+  memory: { enabled: true, index: { store } },
 });
 ```
 
-## Active recall query modes
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `connectionString` | string | | A `postgres://` or `postgresql://` URL. The store opens its own pool |
+| `pool` | `pg.Pool` or compatible | | A pool you own. The store never ends it. Give exactly one of `connectionString` and `pool` |
+| `schemaName` | string | `"loopzero"` | The schema for the tables, created when missing. Must match `[a-z_][a-z0-9_]{0,62}` and not start with `pg_`, or the constructor throws `ConfigurationError` `invalid PostgreSQL schema name "Bad": use 1 to 63 lowercase letters, digits or underscores, starting with a letter or underscore, and not starting with pg_` |
+| `vectorIndex` | `"hnsw"` or `"exact"` | `"hnsw"` | An HNSW index per vector size (up to 2,000 dimensions as `vector`, 4,000 as `halfvec`, exact above), or an exact scan |
+| `efSearch` | integer, 1 to 1000 | `100` | HNSW candidates per search. Ignored with `"exact"` |
 
-`activeRecall.queryMode` controls what the pre-send pass searches on:
+The constructor checks these without connecting and throws `ConfigurationError`:
+`PostgresMemoryIndexStore needs exactly one of connectionString and pool (got neither)`,
+`PostgresMemoryIndexStore connectionString must start with postgres:// or postgresql://`, or
+`PostgresMemoryIndexStore efSearch must be an integer from 1 to 1000, got 0`. pgvector is
+created only when an index opens with an embedding; without one, search is keyword only.
 
-| Mode | Searches on |
+- It is refused with `backend: "lance"`.
+- The agent never closes the store. Call `await store.dispose()` when your service stops; it ends
+  the pool the store opened from `connectionString`.
+- `Agent.resume` does not restore it. Pass it again, as you pass `local.sessionStore` again.
+- `addMemoryFact` and `removeMemoryFact` update the store when you pass them the same `memory`
+  settings.
+
+Rows are kept per memory folder path: the absolute path of the store on the machine that opens
+it. Several agents and users can share one schema this way. It also means the index does not
+share facts between machines. A machine whose memory folder has another path sees none of the
+other's rows. A machine with the same path but different files removes, on its next sync, the
+rows of files it does not have, so two machines with the same path and different facts keep
+deleting each other's index. To share facts across machines, share the fact files, or store the
+facts themselves in a database with the [`postgresMemory` adapter](/loopzero/memory/adapters).
+
+This path needs a Postgres server and was not run for this page; only the constructor checks
+were run.
+
+## Consolidate with a dreaming sweep
+
+A store that grows for months collects near repeats. `Memory.runDreamingSweep` groups related facts
+into a consolidated note. Run it from a [schedule](/loopzero/schedules), not inside a turn. The
+example under [failures](#when-a-sweep-fails) shows a call.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `cwd` | string | required | The project folder |
+| `directory` | string | `<cwd>/.loopzero/memory` | Where the note is written, and the first folder read, when the agent set `memory.directory`. Absolute or `~/` |
+| `embedding` | `{ provider, model? }` | required | Embeddings to compare facts. `ollama` works here, with a local server |
+| `dedupThreshold` | number, 0 to 1 | `0.95` | Cosine similarity at or above which two facts count as one |
+| `clusterThreshold` | number, 0 to 1 | `0.75` | Similarity at or above which facts join a cluster |
+
+What the sweep does:
+
+1. Reads the facts of every folder recall reads: `directory`, `<cwd>/.loopzero/memory` and the
+   Claude Code CLI folder for the project (see
+   [Which folders are read](/loopzero/memory/where-memory-lives#which-folders-are-read)). Setting
+   `directory` does not limit the sweep to it. The fact files of every folder are read first,
+   folder by folder; within a folder, undated files come first in file name order, then dated
+   files, oldest `metadata.modified` first. After all fact files come the `## Facts` bullets of
+   each folder's `MEMORY.md`, so a bullet comes after every fact file, dated or not. There is no
+   `userId` option.
+2. Leaves out repeats: near repeats among `project` facts, exact repeats among facts without a
+   kind (ignoring case, spaces and a final `.`, `!` or `?`). `user`, `feedback` and `reference`
+   facts are never merged. When there are two or more `project` facts, all of them are embedded
+   for this step, before any cap.
+3. Reorders what is left: `user`, `feedback` and `reference` facts first, then facts without a
+   kind, then the `project` facts, each group in read order. Only the first 500 of that list are
+   embedded and clustered. `project` facts come last, so they are the first
+   left out: with 500 `user` facts and one `project` fact, the `project` fact is skipped and
+   `factsLeftOut` is `1`. The next sweep of an unchanged store skips the same ones: there is no
+   rotation.
+   With a built-in embedding provider, "embedded" does not always mean a request: a fact text
+   already in the shared 5,000-entry cache (the one active recall and search use) is not sent
+   again. A second sweep of unchanged facts in the same process makes no request only while
+   every vector it needs is still in that cache. The deduplication step embeds every `project`
+   fact before the 500 cap, so with more than about 5,000 distinct fact texts the cache evicts
+   some and later sweeps send requests again.
+4. Writes one note, `notes/dreamed-<time>.md`, in the write folder, and adds an entry to
+   `dream-diary.md`.
+
+It **deletes and edits nothing**. `duplicatesRemoved` counts facts left out of the clusters; the
+files are still there and still recalled. The note is searchable with `memory_search`, and is not
+a fact, so it is never in the `<memory>` block. To shrink the store, remove facts with
+`removeMemoryFact`.
+
+The result:
+
+| Field | What it is |
 | --- | --- |
-| `"message"` | Just the current user message (cheapest). |
-| `"recent"` | The current message and the two user messages before it. |
-| `"full"` | Every user message of the conversation (most thorough). |
+| `status` | `"ok"`, `"skipped"` (no facts) or `"error"` |
+| `factsBefore`, `factsAfter` | Facts read, and facts left after repeats |
+| `duplicatesRemoved` | Repeats left out |
+| `clustersCreated`, `notesWritten` | Clusters found, and notes written (0 or 1) |
+| `factsLeftOut` | Facts past the 500 cap, not clustered. Absent on `"error"` |
+
+### When a sweep fails
+
+Two kinds of failure behave differently:
+
+- **Before the sweep starts**, the promise rejects. A missing key rejects with
+  `AuthenticationError` code `embedding_missing_api_key` (`OPENAI_API_KEY missing`), a model not in
+  the table with `embedding_unknown_model`, and a relative `directory` with `ConfigurationError`
+  code `invalid_memory_directory`. Wrap the call in `try`.
+- **During the sweep**, for example a failed embedding request, it resolves with
+  `status: "error"` and every count at 0. The reason goes only to the diagnostics channel. Check
+  `status` before you trust a zero.
+
+```ts
+import { Memory } from "loopzero-sdk";
+
+try {
+  const result = await Memory.runDreamingSweep({
+    cwd: process.cwd(),
+    embedding: { provider: "openai", model: "text-embedding-3-small" },
+  });
+  if (result.status === "error") console.warn("dreaming sweep failed; see diagnostics");
+} catch (error) {
+  console.error("dreaming sweep could not start:", error);
+}
+```
+
+The startup failures were run for this page. A full sweep calls the embedding provider and was
+not run.
+
+## Replace the memory layer
+
+`memoryProvider` on `Agent.create` replaces the part of memory that runs inside each run: the
+tools the model gets, the active recall pass, and the run transcript when the provider has
+`recordSessionSummary`. The `Remember:` capture and the `<memory>` block still come from the
+built-in store when `memory.enabled` is `true`.
+
+```ts
+import { Agent, NoopMemoryProvider } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+  memory: { enabled: true },
+  memoryProvider: NoopMemoryProvider.create(), // the <memory> block stays; tools and transcripts go
+});
+```
+
+| Provider | From | The model gets | Transcripts |
+| --- | --- | --- | --- |
+| none | | `memory_search`, `memory_get` | Built in, under the user's folder |
+| `NoopMemoryProvider.create()` | `loopzero-sdk` | No memory tools | None: its `recordSessionSummary` does nothing |
+| `createInMemoryMarkdownProvider({ maxFacts? })` | `loopzero-sdk-memory` | `memory_remember`, which keeps a fact in memory for one run, and `memory_search`, which searches only the transcripts in `<cwd>/.loopzero/memory/sessions/` | `<cwd>/.loopzero/memory/sessions/`, ignoring `userId` |
+
+The in-memory provider starts empty on every `send()`: `init` runs at the start of each run and
+`dispose` clears the facts at its end. A fact saved with `memory_remember` is gone on the next send
+of the same agent, so this provider suits tests, not storage.
+
+Its `memory_search` never reads the facts that `memory_remember` saved. A search right after a
+save finds that fact only if some transcript already contains the query text, and then the hit is
+that transcript, possibly another agent's. It matches the query as one substring of each transcript file, of
+every agent and user that wrote to `<cwd>/.loopzero/memory/sessions/`, and returns up to 5 hits of
+200 characters each. Only the handle's `adapter` and the provider's `runActivePass` read the saved facts.
+
+A provider implements `MemoryProvider`:
+
+| Method | Required | Called | Receives and returns |
+| --- | --- | --- | --- |
+| `init({ cwd, embeddingProviderId? })` | yes | At the start of each run | `cwd` is `process.cwd()`, not `local.cwd`. Returns a handle with an `adapter` and your own state |
+| `buildTools(handle, { agentId, model })` | yes | At the start of each run | The tools to give the model |
+| `runActivePass(handle, { userMessage, history, agentId })` | yes | Before the model runs | `{ facts, systemPromptAdditions?, breakerTripped? }`. Only `systemPromptAdditions` reaches the model, in the system prompt. `facts` is not injected: put the text you want the model to see in `systemPromptAdditions` |
+| `dispose(handle)` | yes | At the end of each run | |
+| `sync?(handle)` | no | At the end of each run | |
+| `recordSessionSummary?(args)` | no | After a finished run, when memory is not disabled | Replaces the built-in transcript writer. `args` has `cwd` (the agent's `local.cwd`), `memoryRoot` (the resolved write folder, with `userId`), `runId`, `agentId`, `userText`, `assistantText`, `status` (always `"finished"`, since only finished runs get here) and `at` (epoch ms). Leave it out to keep the built-in transcripts |
+
+Read the workspace from `recordSessionSummary`'s `cwd` or from your own options, since `init`
+gets the process directory.
+
+When `init`, `buildTools` or `runActivePass` throws, the run goes on without it and emits a
+`memory_degraded` event ([below](#see-what-memory-did)).
+
+## Recall through a plugin hook
+
+A general plugin can add recalled text to each message without a `MemoryProvider`. Return
+`{ recalledContext }` from a `pre_user_send` hook, and the SDK puts it before the user's text in a
+`<memory-context>` block:
+
+```ts
+import { Agent, Plugin } from "loopzero-sdk";
+
+const crmRecall = Plugin.create({
+  name: "crm-recall",
+  version: "1.0.0",
+  kind: "general",
+  register(ctx) {
+    ctx.on("pre_user_send", async ({ memoryContext }) => ({
+      recalledContext: `Customer ${memoryContext?.userId} is on the Pro plan.`,
+    }));
+  },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  plugins: [crmRecall],
+  memoryContext: { userId: "c-17" },
+});
+```
+
+The model then receives this user message:
+
+```text
+<memory-context>
+Customer c-17 is on the Pro plan.
+</memory-context>
+
+What plan am I on?
+```
+
+- The text of all such hooks is joined and cut at `maxRecallContextBytes` characters (default
+  16000), followed by `…[truncated]`.
+- A hook that throws is skipped; its error goes to the diagnostics channel.
+- The block is part of the user message, not the system prompt.
+
+## Building blocks in `loopzero-sdk-memory`
+
+`loopzero-sdk-memory` ships three more pieces you can use on their own.
+
+### Pick a backend from the environment
+
+`memoryBackendFromEnv(env, options?)` reads a backend name from an environment variable and returns
+the `Agent.create` options that wire it, so a deployment can switch backends without a code change:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { memoryBackendFromEnv } from "loopzero-sdk-memory";
+
+const backend = memoryBackendFromEnv(process.env); // reads LOOPZERO_MEMORY_BACKEND
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+  memoryContext: { userId: "user-42" },
+  memory: { enabled: true, ...(backend?.mirrored ? { mirror: { write: true } } : {}) },
+  ...(backend ? await backend.agentOptions() : {}),
+});
+```
+
+| Value | Returns | Key variable |
+| --- | --- | --- |
+| unset, empty or `builtin` | `undefined`: use the built-in store | |
+| `mem0`, `honcho`, `supermemory` | `{ name, mirrored: true, agentOptions }`; `agentOptions()` resolves to `{ plugins: [adapter] }` | `MEM0_API_KEY`, `HONCHO_API_KEY`, `SUPERMEMORY_API_KEY` |
+| `sdk-memory` | `{ name, mirrored: false, agentOptions }`; `agentOptions()` resolves to `{ memoryProvider: createInMemoryMarkdownProvider() }` | |
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `variable` | string | `"LOOPZERO_MEMORY_BACKEND"` | The variable that holds the name |
+| `importer` | `(specifier) => Promise<unknown>` | dynamic `import()` | Loads the adapter package; replace it in tests or bundlers |
+
+All three errors are `ConfigurationError`. An unknown name or a missing key throws at once, from
+`memoryBackendFromEnv`. The adapter package is imported only when you call `agentOptions()`, so
+`memory_backend_unavailable` arrives later, as a rejection of that promise during agent setup. A
+`try` around the selection alone does not catch it:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `memory_backend_unknown` | Another name | `LOOPZERO_MEMORY_BACKEND="redis" is not a memory backend; accepted: builtin, mem0, honcho, supermemory, sdk-memory.` |
+| `memory_backend_missing_key` | The key variable is unset | `LOOPZERO_MEMORY_BACKEND=mem0 needs MEM0_API_KEY, which is not set.` |
+| `memory_backend_unavailable` | `agentOptions()` cannot load the package or its peer | ``Could not load loopzero-memory-honcho (needs the peer dependency @honcho-ai/sdk): install both with `pnpm add loopzero-memory-honcho @honcho-ai/sdk`.`` |
+
+`sdk-memory` gives the [in-memory provider](#replace-the-memory-layer), whose facts last one run.
+
+### Facts in fixed categories
+
+`createCategorizedMemory({ root, categories })` keeps facts in one Markdown file per category,
+`<root>/<category>.md`, as bullets under `## Facts`. It is separate from the built-in store: the
+agent does not recall these files as facts.
+
+```ts
+import { createCategorizedMemory } from "loopzero-sdk-memory";
+
+const notes = createCategorizedMemory({ root: "/srv/app/notes", categories: ["preferences", "people"] });
+await notes.add("people", "Ada leads infra");
+console.log(await notes.list("people")); // [ { text: "Ada leads infra", category: "people" } ]
+```
+
+`add` masks secrets as the built-in store does and keeps a multi-line fact as one bullet. `list()`
+without a category returns every category in declared order. A category not in the list fails with
+`ConfigurationError` code `unknown_category`:
+`createCategorizedMemory: unknown category "misc" (declared: preferences, people)`. An empty,
+repeated or clashing category list fails at creation with code `invalid_categories`, for example
+`createCategorizedMemory: categories must be non-empty`.
+
+A category name must be 1 to 64 characters, start with a letter or digit, and hold only letters,
+digits, `-` and `_`. `"Team Notes"` fails at creation with
+`createCategorizedMemory: category "Team Notes" is not a valid identifier`; use `team-notes`. The
+file name is the lowercased category: `People` is stored in `people.md`, while `list` reports
+`category: "People"`. `People` and `people` together fail with
+`createCategorizedMemory: categories must map to distinct filenames after sanitization`.
+
+### Search earlier sessions of one user
+
+`sessionSearchTool({ transcriptsDir, partition, excludeSessionId?, maxResults? })` searches the
+`.jsonl` session transcripts a local agent writes under `~/.loopzero/projects/` (or
+`$LOOPZERO_HOME/projects/`). It returns only turns stamped with `partition`, which is the
+`memory.userId` of the agent that wrote them, so one user never sees another's turns. Turns
+written without `userId` are never returned.
+
+```ts
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { sessionSearchTool } from "loopzero-sdk-memory";
+
+const search = sessionSearchTool({
+  transcriptsDir: join(homedir(), ".loopzero", "projects"),
+  partition: "ada",
+  maxResults: 5,
+});
+for (const hit of await search.search("zebra rollout")) {
+  console.log(hit.at, hit.role, hit.text, hit.score);
+}
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `transcriptsDir` | string | required | Folder searched, with subfolders, for `.jsonl` files |
+| `partition` | string | required | The `userId` whose turns may be returned |
+| `excludeSessionId` | string | none | A session to leave out, usually the current one |
+| `maxResults` | number | `5` | The default number of hits per call. `search(query, maxResults)` and a tool call with `maxResults` in its input override it, so it is no ceiling on what the model asks for |
+
+A hit has `sessionKey`, `at`, `role`, `text` and `score`, the number of distinct query words found
+in the turn. The score counts the whole turn, but `text` is only its first 1,000 characters, so the
+word that matched can be missing from `text`. The returned object is also a tool, `session_search`, with `name`, `description`,
+`inputSchema` and `execute`. In a test with two users, `partition: "ada"` returned only Ada's turns.
+
+## See what memory did
+
+Memory problems never fail a run. Each one is reported in one of three places:
+
+| Where | What arrives there | How to read it |
+| --- | --- | --- |
+| stderr, or your sink | A capture that stored nothing, a refused `userId` or `directory` (once per process for each `cwd` and `directory`, then once per failed `Remember:`), a full store, a failed review or mirror call | Lines starting with `[loopzero-sdk]` |
+| Diagnostics channel only | A missing embedding key, missing `sqlite-vec`, an unavailable adapter, a failed dreaming sweep, a failed hook | Install a sink; without one these are dropped |
+| `memory_degraded` run event | A `MemoryProvider` stage that threw: `stage` is `init`, `buildTools` or `activePass` | `onRunEvent` on `send()` |
+
+`setDiagnosticsSink` receives both kinds of diagnostics. Once a sink is set, stderr gets no copy:
+
+```ts
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => console.log("sdk:", message.trim()));
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+  memory: { enabled: true, index: { embedding: { provider: "openai" } } },
+});
+
+const run = await agent.send("What is the deploy command?", {
+  onRunEvent: (event) => {
+    if (event.type === "memory_degraded") console.log("memory degraded:", event.stage, event.message);
+  },
+});
+await run.wait();
+```
+
+With `OPENAI_API_KEY` unset, this prints
+`sdk: [loopzero-sdk] memory embedding openai unavailable: OPENAI_API_KEY missing`, and the run
+uses keyword search.
+
+## Cloud agents
+
+A cloud agent sends only `memory.enabled`, `index.backend` and `index.embedding` to the platform.
+The other settings, including `userId`, `directory`, `review`, `mirror` and `activeRecall`, are not
+sent. What the platform does with memory was not checked for this page.
+
+## Errors
+
+| Code | Class | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `invalid_memory_ceiling` | `ConfigurationError` | `Agent.create`, `Agent.resume` | `maxFacts` is not a positive integer |
+| `memory_ceiling_reached` | `ConfigurationError` | `addMemoryFact`; reported, not thrown, for `Remember:` and reviews | The store holds `maxFacts` facts |
+| `memory_threat_rejected` | `ConfigurationError` | same | The text looks like an attempt to steer the model |
+| `invalid_memory_directory` | `ConfigurationError` | `listMemoryFacts`, `addMemoryFact`, `removeMemoryFact`, `runDreamingSweep`; reported once on sends | `directory` is blank or relative: `memory.directory must be an absolute path or start with "~/". Received: "rel"` |
+| `invalid_identifier` | `ConfigurationError` | the same functions except the sweep; reported once on sends | `userId` does not match `[a-z0-9][a-z0-9-_]*` (`Identifier contains invalid characters: "../x"`) or is not 1 to 64 characters (`Identifier length out of range (1-64): "..."`) |
+| `memory_path_traversal` | `ConfigurationError` | `Agent.create` | `storePath` contains `..` or is absolute: `Memory storePath must stay inside the workspace; got "/x"` |
+| `memory_fact_not_removable` | `MemoryFactNotRemovableError` | `removeMemoryFact` | `Memory fact "<id>" is in <folder>, outside the write root, so it is not removed.` |
+| `memory_fact_ambiguous` | `MemoryFactAmbiguousError` | `removeMemoryFact` | `Memory fact id "<id>" is in more than one root (<folders>); nothing removed.` |
+| `memory_path_escapes_root` | `ConfigurationError` | the `memory_get` tool | The path leaves the memory folder. The model gets the error as the tool result |
+| `memory_tool_bad_args` | `ConfigurationError` | the `memory_search` and `memory_get` tools | `query is required` or `path is required`. The model gets the error as the tool result |
+| `invalid_memory_backend`, `lance_requires_embedding`, `lance_backend_unavailable`, `memory_index_store_conflict`, `sqlite_vec_unavailable`, `embedding_unknown_model` | `ConfigurationError` | `Memory.openIndex`. `embedding_unknown_model` also `runDreamingSweep`. On an agent, the last two go to the diagnostics channel | Messages [above](#open-the-index-yourself) |
+| `embedding_missing_api_key` | `AuthenticationError` | `Memory.openIndex`, `runDreamingSweep`; on an agent, the diagnostics channel | `<KEY VARIABLE> missing` |
+| `memory_backend_unknown`, `memory_backend_missing_key` | `ConfigurationError` | `memoryBackendFromEnv`, thrown at once | [Above](#pick-a-backend-from-the-environment) |
+| `memory_backend_unavailable` | `ConfigurationError` | `agentOptions()` of the backend `memoryBackendFromEnv` returned, as a rejected promise | [Above](#pick-a-backend-from-the-environment) |
+| `unknown_category`, `invalid_categories` | `ConfigurationError` | `createCategorizedMemory` | [Above](#facts-in-fixed-categories) |
+| `no_memory_adapter`, `memory_context_missing_user_id` | `ConfigurationError` | `agent.memory` | [Memory adapters](/loopzero/memory/adapters#errors) |
+| `auth_failed`, `rate_limited`, `not_found`, `network`, `invalid_input`, `unknown` | `MemoryAdapterError` | adapters | [Memory adapters](/loopzero/memory/adapters#errors) |
+
+The error classes come from `loopzero-sdk` and `loopzero-sdk/errors`.
+
+## Next
+
+- [Overview](/loopzero/memory): what memory is and when to use it.
+- [How recall works](/loopzero/memory/recall): the block, the tools and active recall.
+- [LanceDB guide](/loopzero/guides/memory-lance): vectors for large stores.
+- [Schedules](/loopzero/schedules): run a dreaming sweep every night.
 
 ## Reference
 
-- [`MemorySettings`](/loopzero/reference/MemorySettings) · [`AgentMemory`](/loopzero/reference/AgentMemory) · [`MemoryProvider`](/loopzero/reference/MemoryProvider) · [`DreamingSweepOptions`](/loopzero/reference/DreamingSweepOptions)
+- [`Memory`](/loopzero/reference/Memory) · [`DreamingSweepOptions`](/loopzero/reference/DreamingSweepOptions) · [`DreamingSweepResult`](/loopzero/reference/DreamingSweepResult) · [`MemoryProvider`](/loopzero/reference/MemoryProvider) · [`NoopMemoryProvider`](/loopzero/reference/NoopMemoryProvider) · [`MemorySettings`](/loopzero/reference/MemorySettings) · [`RunEvent`](/loopzero/reference/RunEvent)

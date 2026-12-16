@@ -1,0 +1,119 @@
+---
+title: Results
+description: Every field of the EvalRun that run() resolves to, of each row, of the aggregate and of scoreFailures, how each number is computed, and how to find the rows that failed.
+---
+
+# Results
+
+`run()` resolves to an `EvalRun`. It is plain data: `JSON.stringify(run)` gives you a file you can
+keep, diff against the last run, or load in a notebook. Rows carry your `expected` and `metadata`
+as they are, so this holds only when those are JSON-compatible: an `expected` of `1n` makes
+`JSON.stringify(run)` throw `Do not know how to serialize a BigInt`.
+
+```ts
+import { writeFileSync } from "node:fs";
+import type { EvalRun } from "loopzero-sdk/eval";
+
+declare const run: EvalRun;
+
+writeFileSync(`./eval-out/${run.name}-${run.startedAt}.json`, JSON.stringify(run, null, 2));
+
+const worst = [...run.rows].sort((a, b) => a.meanScore - b.meanScore).slice(0, 5);
+for (const row of worst) {
+  console.log(row.meanScore.toFixed(2), row.input);
+  for (const s of row.scores) if (s.score < 1) console.log(`  ${s.name}: ${s.reason ?? s.score}`);
+  if (row.error) console.log(`  error: ${row.error}`);
+}
+```
+
+## `EvalRun`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | A new UUID for each run, or the experiment's id for [experiments](/loopzero/evals/experiments). |
+| `name` | `string` | The eval's `name`. |
+| `startedAt`, `endedAt` | `number` | Epoch milliseconds. |
+| `durationMs` | `number` | `endedAt - startedAt`. |
+| `aggregate` | `EvalAggregate` | The numbers below, over `rows`. |
+| `rows` | `ReadonlyArray<EvalRowResult>` | One row per dataset entry that ran, in dataset order. |
+| `scoreFailures` | `readonly EvalScoreFailure[] \| undefined` | Every time a scorer threw. The runner always sets it, often empty, but the type marks it optional: write `run.scoreFailures ?? []`. |
+| `metadata` | `Record<string, unknown> \| undefined` | The `metadata` you gave `Eval.create`. |
+
+`rows` can be shorter than the dataset: a run resumed with `persist` holds only the rows it ran,
+and a cancelled run can leave out rows that never started (see
+[Cancel a run](/loopzero/evals/run-options#cancel-a-run)).
+
+Every field of `EvalRun`, of its rows and of the aggregate is `readonly`, and the arrays are
+readonly arrays. Copy before you sort or change them, as the example above does with `[...run.rows]`.
+
+## Each row
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `index` | `number` | The row's position in the dataset, from 0. |
+| `input` | `string` | The row's `input`. |
+| `output` | `string` | The agent's final reply. `""` when the row failed. |
+| `expected` | `unknown` | The row's `expected`, when it has one. |
+| `followUps` | `readonly string[] \| undefined` | The row's follow-up messages, when it has any. |
+| `conversation` | `readonly { role, text }[] \| undefined` | Every message of a row with `followUps`. On an error it ends with the message that got no reply. |
+| `scores` | `ReadonlyArray<{ name, score, reason?, error? }>` | One entry per scorer, in the order of `scorers`. Empty when the row failed. `error` is set when the scorer threw. |
+| `meanScore` | `number` | The mean of `scores`. 0 when the row failed. |
+| `durationMs` | `number` | How long the row took, retries included. |
+| `tokensIn`, `tokensOut` | `number \| undefined` | Tokens the agent used on this row, every attempt included. Absent when the provider reports no usage. |
+| `error` | `string \| undefined` | Why the row failed: the run's error message, `item timed out after <ms>ms`, or the exception. |
+| `metadata` | `Record<string, unknown> \| undefined` | The row's `metadata`. |
+| `outcome` | `string \| undefined` | The tag from `classify`. |
+| `trialCount` | `number \| undefined` | Set when `trials` is above 1, always to `trials`, also when fewer trials ran. |
+| `artifact` | `{ diff, applies } \| undefined` | Never set by the runner. A field for code evals that attach [`captureArtifact`](/loopzero/evals/advanced#captureartifact) output themselves. |
+
+A row fails when the agent's run does not finish: a provider error, a cancelled run, a timeout, or
+an exception from your agent function. A low score is not a failure; the row has scores and no
+`error`.
+
+## `aggregate`
+
+| Field | How it is computed |
+| --- | --- |
+| `meanScore` | The mean of every row's `meanScore`. Failed rows count as 0. |
+| `medianScore` | The median of the rows' `meanScore`; with an even count, the mean of the two middle values. |
+| `passRatio` | The share of rows with `meanScore >= 0.5`. The 0.5 is fixed. |
+| `perScorer` | For each scorer name: `mean`, `median`, `min` and `max` of its scores, over the rows that were scored. Failed rows have no scores, so they do not lower these numbers. |
+| `totalRows` | The number of rows in `rows`. |
+| `errorRows` | The rows with an `error`. |
+| `durationMsP50`, `durationMsP95` | The 50th and 95th percentile of row durations, nearest-rank method. |
+| `tokensInTotal`, `tokensOutTotal` | The sum of the rows' tokens. Judge and embedding calls are not included. |
+
+A run with no rows has every field at 0 and `perScorer` empty.
+
+<Callout type="warn" title="meanScore and perScorer disagree when rows fail">
+  A failed row pulls `meanScore` and `passRatio` down, but adds nothing to `perScorer`. A run where
+  half the rows failed and the other half were perfect has `meanScore` 0.5 and every
+  `perScorer[name].mean` at 1. Always look at `errorRows`, or gate on `maxErrorRatio`.
+</Callout>
+
+## `scoreFailures`
+
+```ts
+interface EvalScoreFailure {
+  readonly index: number;  // the dataset row
+  readonly scorer: string; // the scorer's name
+  readonly error: string;  // the message it threw
+}
+```
+
+A scorer that throws scores 0, so a broken scorer looks like a bad answer in the numbers.
+`scoreFailures` lists those cases. When it is not empty, fix the scorer before you read the scores.
+`llmJudge` given an `expected` that JSON cannot encode, such as a `BigInt`, is one such case: it
+throws `Do not know how to serialize a BigInt` before it calls the judge.
+Judge scorers do not throw when the judge fails; see
+[When the judge fails](/loopzero/evals/model-graded-scorers#when-the-judge-fails).
+
+## Next
+
+- [Evals in CI](/loopzero/evals/ci): turn these numbers into a pass or a fail.
+- [Experiments](/loopzero/evals/experiments): keep every run in a store and list them later.
+- [Run options](/loopzero/evals/run-options): what changes how rows run and fail.
+
+## Reference
+
+- [`EvalRun`](/loopzero/reference/EvalRun) · [`EvalRowResult`](/loopzero/reference/EvalRowResult) · [`EvalAggregate`](/loopzero/reference/EvalAggregate) · [`PerScorerStats`](/loopzero/reference/PerScorerStats)

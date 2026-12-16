@@ -1,0 +1,169 @@
+---
+title: Results and streaming
+description: The WorkflowRun record and its statuses, step results, run options, step-level stream events, cancellation with an AbortSignal, and concurrent runs.
+---
+
+# Results and streaming
+
+`workflow.run(input, options?)` resolves with a `WorkflowRun` once the run stops: completed, failed,
+cancelled or suspended. `workflow.stream(input, options?)` runs the same way and also yields an
+event as each top-level step starts and ends.
+
+## The run record
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | The run ID, `wfr-` plus 8 hex characters unless you passed `runId`. |
+| `name` | `string` | The workflow's `name`. |
+| `status` | `"completed" \| "failed" \| "cancelled" \| "suspended"` | How the run stopped. The type also lists `"running"`, which a returned run never has. |
+| `output` | `TOutput` | The last step's output. Only on `completed`, and absent there too when that output is `undefined` (the type marks it optional). |
+| `error` | `{ name: string; message: string }` | Why it stopped. On `failed` and `cancelled`. |
+| `startedAt`, `endedAt` | `number` | Milliseconds since the epoch. |
+| `stepResults` | `StepResult[]` | One entry per top-level step that ran, in order. |
+| `compensation` | `CompensationResult[]` | The `compensate` calls of a failed run, in call order. Absent when none ran. |
+| `approval` | `{ stepId, approved }` | The decision of a resume through a `decision: "approved"` step. |
+| `rerunOf` | `{ runId, stepId }` | Set on a run started by `rerunFrom()`. |
+
+| Status | Meaning | `output` | `error` |
+| --- | --- | --- | --- |
+| `completed` | Every step ran, or an approval was refused | yes, unless it is `undefined` | no |
+| `failed` | A step failed after its retries, or a schema check failed (a refused approval included), or a snapshot could not be written | no | yes |
+| `cancelled` | The `signal` aborted, seen between two steps or by an agent step | no | `AbortError` |
+| `suspended` | A step paused; resume with the run `id` | no | no |
+
+`error` is a plain object, copied from the thrown error. Compare `error.name` with the class name,
+such as `"WorkflowInputError"`; `instanceof` cannot work on it. For a plain `throw new Error()` in a
+step, `name` is `"Error"`.
+
+## Step results
+
+```ts
+interface StepResult {
+  stepId: string;
+  kind: "fn" | "agent" | "parallel" | "branch" | "foreach" | "dowhile" | "sleep" | "suspend";
+  status: "completed" | "failed" | "skipped" | "suspended" | "cancelled";
+  attempts: number;
+  durationMs: number;
+  output?: unknown;
+  error?: { name: string; message: string };
+}
+```
+
+- A block (`parallel`, `branch`, `foreach`, `dowhile`) has one entry. The steps inside it have none.
+- `"skipped"` comes only from a `branch` with no match and no `fallback`; its `output` is its input.
+- `"suspended"` marks the step that paused. It is always the last entry and has no `output`.
+- `attempts` is `1` for most steps. With a `retry` policy it is the number of attempts used by a step
+  that succeeded; a step that fails after all its attempts reports `1` today. It is `0` when the step
+  failed before its body ran: an `inputSchema` mismatch, a prompt function that threw, a nested
+  `compensate`, a cloud agent. For `dowhile` it is the number of iterations.
+- After a resume, `stepResults` starts with the steps that ran before the pause.
+
+## Run options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `signal` | `AbortSignal` | none | Cancels the run. See [Cancel a run](#cancel-a-run). |
+| `runId` | `string` | a new `wfr-…` ID | Use your own ID, for example an order ID, so you can resume or look up the run by it. |
+| `task` | `true \| { id?, meta? }` | none | Record the run as a [task](/loopzero/tasks) of kind `workflow` once it has ended. Default task ID `wf-<runId>`. |
+
+Most failures end the run with `status: "failed"`. These reject `run()` instead:
+
+| Error | When |
+| --- | --- |
+| `WorkflowAlreadyRunningError` (code `workflow_already_running`) | A run with this `runId` is still running on the same committed workflow, before any step runs. Message `Workflow "<name>" run "<runId>" already in-flight.` |
+| `InvalidTaskIdError` (code `invalid_task_id`) | With `task`, the task ID does not match `^[a-z0-9][a-z0-9_-]*$`: lowercase letters, digits, `_` and `-`, starting with a letter or digit. The steps have already run. The message is `invalid task id: <id>`, so `runId: "A-1001"` gives `invalid task id: wf-A-1001` and `task: { id: "_valid" }` gives `invalid task id: _valid`. |
+| An error from your store | A [store of your own](/loopzero/workflows/persistence#write-your-own-store) whose `delete` rejects when the run ends. The steps have already run. |
+
+So `await run()` inside a `try`, and keep custom run IDs and task IDs lowercase when you pass `task`.
+
+A generated ID is `wfr-` plus 8 random hex characters, 32 random bits. The SDK does not check it
+against stored runs or pick another on a clash: in the rare case that it matches a run still in
+flight, `run()` throws `WorkflowAlreadyRunningError`. Pass your own unique `runId` when the run must
+be found again later. The in-flight check is per process, and per committed instance: the same
+`runId` on two separately committed workflows is not refused, except through a store with leases
+under `durability: "step"`.
+
+## Stream events
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const wf = Workflow.create({ name: "etl" })
+  .then(fn("extract", () => [1, 2, 3]))
+  .then(fn("load", (rows: number[]) => rows.length))
+  .commit();
+
+const stream = wf.stream(undefined);
+for await (const event of stream) {
+  if (event.type === "step_completed") console.log(`${event.stepId} done`, event.output);
+  if (event.type === "step_failed") console.log(`${event.stepId} failed: ${event.error.message}`);
+}
+const run = await stream.result; // the same WorkflowRun that run() returns
+console.log(run.status);
+```
+
+| Event | Fields | When |
+| --- | --- | --- |
+| `step_started` | `stepId` | Before a top-level step runs |
+| `step_completed` | `stepId`, `output` | After it completes, or is skipped |
+| `step_failed` | `stepId`, `error` | After it fails, retries included |
+| `step_compensated` | `stepId` | After a `compensate` call succeeds |
+| `step_compensation_failed` | `stepId`, `error` | After a `compensate` call throws |
+| `workflow_suspended` | `stepId` | The run paused at that step |
+| `workflow_completed` | none | The run completed |
+
+- Events cover top-level steps only. A block reports as one step.
+- Not every ending has an event. A cancelled run, a run that fails `outputSchema` or `inputSchema`,
+  and a run whose snapshot could not be written end the stream without a closing event. Always read
+  `await stream.result` for the outcome.
+- You may await `result` without reading the events, or read the events without awaiting `result`.
+  Breaking out of the `for await` loop stops collecting events; the run goes on.
+- This is a stream of steps, not of tokens. An `agentStep` does not forward the agent's text deltas.
+  For those, subscribe to the agent's own [events](/loopzero/streaming).
+
+## Cancel a run
+
+```ts
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const controller = new AbortController();
+const wf = Workflow.create({ name: "crawl" })
+  .then(fn("fetch", async (url: string, ctx) => (await fetch(url, { signal: ctx.signal })).text()))
+  .then(fn("parse", (html: string) => html.length))
+  .commit();
+
+setTimeout(() => controller.abort("user cancelled"), 5_000);
+const run = await wf.run("https://example.com", { signal: controller.signal });
+// Aborted between steps: run.status "cancelled", run.error { name: "AbortError", message: "user cancelled" }
+// Aborted during fetch: run.status "failed", run.error { name: "Error", message: "user cancelled" }
+```
+
+The SDK checks the signal before each top-level step. What happens to the step that is running when
+you abort depends on its kind:
+
+| Running step | Result |
+| --- | --- |
+| `fn` that ignores `ctx.signal` | It runs to the end, then the run ends `cancelled` before the next step. |
+| `fn` that passes `ctx.signal` to I/O | Its I/O rejects, so the step and the run end `failed` with whatever that API rejects with. `fetch` rejects with the abort reason, so `abort("user cancelled")` arrives as `{ name: "Error", message: "user cancelled" }`. `setTimeout` from `node:timers/promises` rejects with its own `{ name: "AbortError", message: "The operation was aborted" }`, whatever the reason. |
+| `agentStep` | The agent run is cancelled; the step and the run end `cancelled`. |
+| `sleep`, or the retry wait of an `fn` | The wait ends at once; the step and the run end `failed` with `AbortError`. |
+| The retry wait of an `agentStep` | The wait ends at once; the step and the run end `cancelled`. |
+| `parallel`, `foreach` | The inner steps see the aborted signal. The block waits for them, then the block and the run end `cancelled`. |
+
+A cancelled run is not compensated, and neither is a run that ends `failed` while its signal is
+aborted. Neither `signal.aborted` nor the error tells a stop from a real failure on its own. An
+`fn` that ignores the signal and throws `Error("database down")` after you abort ends `failed` with
+that error while `signal.aborted` is `true`. The error of an aborted API may or may not carry your
+reason; a `sleep` or a retry wait ends with `AbortError` and your reason as the message. When the
+difference matters, have your `fn` check `ctx.signal.aborted` where it catches errors, and rethrow
+the real failure or return a value of your own that marks the stop.
+
+## Next
+
+- [Persistence and recovery](/loopzero/workflows/persistence): continue a failed or crashed run.
+- [Steps](/loopzero/workflows/steps): retries and compensation.
+- [Advanced](/loopzero/workflows/advanced): the errors table.
+
+## Reference
+
+- [`WorkflowRun`](/loopzero/reference/WorkflowRun) · [`StepResult`](/loopzero/reference/StepResult) · [`WorkflowRunOptions`](/loopzero/reference/WorkflowRunOptions) · [`WorkflowEvent`](/loopzero/reference/WorkflowEvent) · [`WorkflowStream`](/loopzero/reference/WorkflowStream) · [`WorkflowAlreadyRunningError`](/loopzero/reference/WorkflowAlreadyRunningError)

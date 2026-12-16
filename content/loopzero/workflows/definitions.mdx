@@ -1,0 +1,164 @@
+---
+title: Workflows from JSON
+description: Describe a linear workflow of prompt and approval steps as JSON, compile it with Workflow.fromDefinition or load a whole folder with loadWorkflowDir, and add your own rules.
+---
+
+# Workflows from JSON
+
+Some workflows are written by people who do not write TypeScript, or are stored in a database and
+edited from a UI. For those, a workflow can be data: a JSON object with a name and a list of steps.
+`Workflow.fromDefinition()` compiles it into an ordinary `Workflow`, and `loadWorkflowDir()` compiles
+every `.json` file of a folder.
+
+A definition is linear and has two kinds of step:
+
+| Step | Shape | What it does |
+| --- | --- | --- |
+| Prompt | `{ "id": "draft", "prompt": "Draft the release notes" }` | Calls your `generate(prompt, input, ctx)` callback. Its return value is the step output. |
+| Approval | `{ "id": "ok", "approve": true, "decision": "payload" }` | Suspends the run until `Workflow.resume`. `decision` is optional. |
+
+```json title="workflows/release.json"
+{
+  "name": "release",
+  "description": "Draft release notes, wait for an editor, then post them.",
+  "steps": [
+    { "id": "draft", "prompt": "Draft release notes from these commits." },
+    { "id": "review", "approve": true },
+    { "id": "post", "prompt": "Turn these notes into a short announcement." }
+  ]
+}
+```
+
+## Compile a definition
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Workflow, parseWorkflowDefinition } from "loopzero-sdk/workflow";
+import { readFile } from "node:fs/promises";
+
+const writer = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+
+const release = Workflow.fromDefinition(
+  parseWorkflowDefinition(JSON.parse(await readFile("workflows/release.json", "utf8")), "release.json"),
+  {
+    generate: async (prompt, input) => {
+      const run = await (await writer.send(`${prompt}\n\n${String(input)}`)).wait();
+      return run.result;
+    },
+    persistence: { backend: "json", dir: ".loopzero/workflows" },
+  },
+);
+
+const started = await release.run("feat: dark mode\nfix: login loop");
+// started.status: "suspended" at "review"
+const done = await Workflow.resume({ runId: started.id, workflow: release, payload: "Edited notes ..." });
+```
+
+The SDK does not call a model for you: `generate` decides what a prompt step does. It receives the
+step's `prompt`, the previous step's value (the run input for the first step) and the step context.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `generate` | `(prompt, input, ctx) => unknown` | required | Runs each prompt step. |
+| `persistence` | `WorkflowPersistenceOptions` | memory | As on `Workflow.create()`. |
+| `approvalDecision` | `"payload" \| "approved"` | `"payload"` | The decision mode of approval steps that do not set `decision`. |
+| `rules` | `WorkflowDefinitionRules` | none | Extra checks, see [Rules](#rules). |
+| `onInvalid` | `(file, error) => void` | none | `loadWorkflowDir` only: report and skip a bad file instead of throwing. |
+
+Approval steps resume like the `.suspend()` steps they compile to:
+
+- `"payload"`: the resume `payload` becomes the next step's input. Without a payload, the next step
+  gets the value held before the approval.
+- `"approved"`: the payload must be `{ approved: boolean }`. `true` continues with the held value;
+  `false` skips the remaining steps and ends the run with it (`completed`, or `failed` when it does
+  not match an `outputSchema`), and `run.approval` records the
+  decision. See [Approvals](/loopzero/workflows/suspend-and-resume#approvals).
+
+The compiled workflow has exactly one step per definition step, with the same IDs. It has no
+`initialState` or `stateSchema`, but its steps share one state like any workflow: a `generate` callback
+can call `ctx.setState()`, and a later callback reads it from `ctx.state`. A run suspended by one compilation resumes on any later compilation of a definition with the
+same `name` that still has the approval step, so you can reload the file between suspend and resume.
+Renaming, removing or reordering steps in between is not supported.
+
+## The format
+
+| Field | Rule |
+| --- | --- |
+| `name` | 1 to 128 characters. |
+| `description` | Optional, 1 to 500 characters. Returned by `describe()`. |
+| `steps` | At least one step. |
+| `steps[].id` | Matches `^[a-z0-9][a-z0-9_-]*$` (lowercase only here), at most 64 characters, unique in the definition. |
+| `steps[].prompt` | A non-empty string. |
+| `steps[].approve` | The literal `true`. |
+| `steps[].decision` | `"payload"` or `"approved"`. Only on an approval step. |
+
+Any other key fails validation, unless the rules say `unknownKeys: "ignore"`.
+
+`parseWorkflowDefinition(input, file?)` checks an object and returns it typed as a
+`WorkflowDefinition`. `fromDefinition` checks again, so parsing first is optional; it is useful to
+report errors with a file name. A bad definition throws `WorkflowDefinitionError` (code
+`workflow_definition_invalid`, a `ConfigurationError`), with:
+
+| Field | What it holds |
+| --- | --- |
+| `file` | The file name you passed, or the one `loadWorkflowDir` read |
+| `field` | The dotted path of the first bad field, such as `steps.0.id`, or `""` for the whole document |
+| `detail` | What is wrong |
+
+The message puts them together:
+`Invalid workflow definition at "steps.0.id": must match ^[a-z0-9][a-z0-9_-]*$`.
+
+## Rules
+
+`validateWorkflowDefinition(input, rules, file?)`, and the `rules` option, add checks of your own,
+for example when a workflow name becomes a tool name:
+
+```ts
+import { validateWorkflowDefinition } from "loopzero-sdk/workflow";
+
+const definition = validateWorkflowDefinition(
+  { $schema: "./workflow.schema.json", name: "wf-release", steps: [{ id: "draft", prompt: "Draft notes" }] },
+  { namePattern: /^wf-[a-z-]+$/, maxSteps: 10, maxPromptLength: 4000, reservedNames: ["wf-admin"], unknownKeys: "ignore" },
+);
+```
+
+| Rule | Type | What it checks |
+| --- | --- | --- |
+| `namePattern` | `RegExp` | The name must match. Anchor it with `^...$` to match the whole name. |
+| `stepIdPattern` | `RegExp` | Each step ID must match, on top of the ID grammar. |
+| `maxSteps` | positive integer | The most steps a definition may have. |
+| `maxPromptLength` | positive integer | The longest prompt, in UTF-16 code units. |
+| `reservedNames` | `string[]` | Names a definition may not take. |
+| `unknownKeys` | `"reject" \| "ignore"` | `"reject"` (default) fails on unknown keys; `"ignore"` drops them first, at the top level and in steps, such as a `$schema` key. |
+
+No rule applies by default. A violation throws `WorkflowDefinitionError` naming the field, such as
+`Invalid workflow definition at "name": must match /^wf-/`. A `maxSteps` or `maxPromptLength` that is
+not a positive integer throws `ConfigurationError` with code `workflow_definition_rules_invalid`.
+
+## Load a folder
+
+```ts
+import { loadWorkflowDir } from "loopzero-sdk/workflow";
+
+const workflows = await loadWorkflowDir("workflows", {
+  generate: (prompt, input) => `${prompt}: ${String(input)}`,
+  onInvalid: (file, error) => console.warn(`skipped ${file}: ${error.detail}`),
+});
+console.log(workflows.map((wf) => wf.describe().name));
+```
+
+- It reads every `*.json` file directly in the folder, not in subfolders, in file name order.
+- A file that is not valid JSON, not a valid definition, or that uses a `name` an earlier file already
+  took throws `WorkflowDefinitionError` naming the file, for example
+  `Invalid workflow definition in b.json at "name": "release" is already defined in a.json`.
+- With `onInvalid`, such files are reported and skipped, and the earlier file keeps the name.
+- A folder that does not exist rejects with the file system's `ENOENT` error, even with `onInvalid`.
+
+To resume a run ID without knowing which loaded workflow it belongs to, put them in a
+[`WorkflowSet`](/loopzero/workflows/suspend-and-resume#find-suspended-runs).
+
+## Next
+
+- [Suspend and resume](/loopzero/workflows/suspend-and-resume): how approval steps pause and resume.
+- [Workflows as tools](/loopzero/workflows/workflows-as-tools): expose loaded workflows to an agent.
+- [Persistence and recovery](/loopzero/workflows/persistence): keep paused runs across restarts.

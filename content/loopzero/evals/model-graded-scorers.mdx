@@ -1,0 +1,277 @@
+---
+title: Model-graded scorers
+description: Use a model as the judge with llmJudge, rubric, faithfulness, contextRecall, contextPrecision, summarization, judgedConversation and judgedTrajectory, and compare meanings with embeddingSimilarity. What each sends, how replies are parsed, and what each costs.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Model-graded scorers
+
+Some answers cannot be checked with a rule. "Is this reply polite?", "Does the answer stick to the
+documents?", "Did the summary leave out anything important?" For those, a scorer can ask a model.
+
+Each judge scorer sends a fixed prompt to the model you name, reads a JSON reply and turns it into a
+score. A judge that fails or replies in the wrong shape scores 0 with a reason that says so; the
+scorer does not throw for that. It does throw when the prompt cannot be built: `llmJudge` puts
+`expected` in the prompt with `JSON.stringify`, so an `expected` that JSON cannot encode, such as a
+`BigInt` (`Do not know how to serialize a BigInt`) or an object with a cycle, throws and the runner
+records a scorer failure. Keep `expected` and `metadata` JSON-compatible.
+
+```ts
+import { Scorers } from "loopzero-sdk/eval";
+
+const polite = Scorers.llmJudge({
+  criteria: "The reply is polite and answers the question asked.",
+  model: { id: "openai/gpt-4o-mini" },
+  apiKey: process.env.JUDGE_API_KEY!,
+});
+```
+
+## Judge settings
+
+Every judge scorer takes these, next to its own options:
+
+| Option | Type | Required | What it does |
+| --- | --- | --- | --- |
+| `model` | `ModelSelection` | Yes | The judge model, in the same form as an agent's `model`, such as `{ id: "openai/gpt-4o-mini" }`. |
+| `apiKey` | `string` | Yes | The judge's key. It is separate from the agent's key on purpose, so you choose which account and model grade the answers. |
+| `providers` | `ProviderRoutingSettings` | No | Provider routing for the judge, as on an agent. |
+
+The judge is a one-shot local agent run in `process.cwd()`, created without the `shell` tool. Use a
+different, preferably stronger, model than the one under test: a model grading its own answers
+tends to like them.
+
+## Try it
+
+A scripted server plays the judge here. The second reply puts `reason` before `score`, which
+`llmJudge` does not accept.
+
+<RunInSandbox example="evals-judge" title="Model-graded scorers" description="llmJudge and rubric against a scripted judge" />
+
+<include cwd lang="ts" meta='title="evals-judge.ts"'>examples/evals-judge.ts</include>
+
+<include cwd lang="text">components/example-outputs/evals-judge.txt</include>
+
+## The scorers
+
+| Factory | Name in results | Grades | Reads | Judge calls per row |
+| --- | --- | --- | --- | --- |
+| `llmJudge({ criteria, rubric? })` | `llm-judge` | The output against your criteria | output, `expected` if set | 1 |
+| `rubric({ items })` | `rubric` | The output against a weighted checklist | output | 1 |
+| `faithfulness({ contextKey? })` | `faithfulness` | Whether the output's claims are supported by the retrieved passages | output, `metadata.context` | 2 |
+| `contextRecall({ contextKey? })` | `context-recall` | Whether the passages hold what the reference answer says | `expected`, `metadata.context` | 2 |
+| `contextPrecision({ contextKey? })` | `context-precision` | Whether the useful passages come first | `input`, `expected`, `metadata.context` | 1 |
+| `summarization({ sourceKey? })` | `summarization` | Faithfulness and coverage of a summary | output, `metadata.source` or `input` | 4 |
+| `judgedConversation({ criteria })` | `judged-conversation` | The assistant across a whole conversation | `context.conversation` | 1 |
+| `judgedTrajectory({ goal? })` | `judged-trajectory` | Whether the tool calls were a reasonable path | `input`, tool calls, output | 1 |
+| `embeddingSimilarity(opts)` | `embedding-similarity` | Cosine similarity of output and `expected` | output, `expected` | At most 1 embeddings request, 0 when both texts are cached or blank, up to 3 with retries |
+
+### Cost
+
+The calls above are per row, per trial, on top of the agent's own calls. `aggregate.tokensInTotal`
+and `tokensOutTotal` count only the agent under test, never the judge. A dataset of 500 rows with
+`summarization` and `trials: 3` makes 6,000 judge calls. Some scorers stop early and make fewer:
+a missing context makes no call, and `faithfulness` stops after one call when the answer has no
+claims.
+
+## `llmJudge`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `criteria` | `string` | required | What a good answer is. It is put in the prompt as `CRITERIA:`. |
+| `rubric` | `"continuous" \| "discrete"` | `"continuous"` | `"continuous"`: the judge's number, held to 0..1. `"discrete"`: 1 when the number is at least 0.5, else 0. |
+
+The prompt contains the criteria, `EXPECTED (reference): <expected as JSON>` when the row has an
+`expected`, and the output between triple quotes. The example output above shows the whole prompt.
+
+The reply is searched for `{"score": <number>, "reason": "<text>"}`, anywhere in the text, so prose
+or a code fence around it is fine. The score becomes the score and the judge's text becomes the
+`reason`. A number that matches but is too large to be finite, such as one with 320 digits, scores
+0 with `judge_score_not_finite`. Anything else scores 0 with `judge_parse_failed`, including:
+
+- `reason` before `score`, or no `reason`;
+- a negative number or a number in exponent form;
+- a `reason` that contains a double quote, even escaped as `\"`.
+
+## `rubric`
+
+```ts
+import { Scorers } from "loopzero-sdk/eval";
+
+const support = Scorers.rubric({
+  model: { id: "openai/gpt-4o" },
+  apiKey: process.env.JUDGE_API_KEY!,
+  items: [
+    { id: "answers", description: "Answers the customer's actual question.", weight: 3 },
+    { id: "next-step", description: "Ends with one clear next step." },
+    { id: "no-promises", description: "Promises no refund or date it cannot guarantee.", weight: 2 },
+  ],
+});
+```
+
+| Item field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | required | Names the item in the judge's reply and in the reason. Must be unique. |
+| `description` | `string` | required | What the item checks. |
+| `weight` | `number` | `1` | How much the item counts. Must be a positive finite number. |
+
+The judge returns a pass or fail per item, and the score is the passed weight over the total
+weight. The reason names the failed items: `failed: next-step`. A reply that misses an item, has an
+unknown or repeated id, or is not JSON scores 0 with `judge_unparseable`.
+
+`rubric` checks its items when you create it and throws a `TypeError`:
+`Scorers.rubric: items must not be empty`, `Scorers.rubric: duplicate item id "answers"` or
+`Scorers.rubric: item "answers" weight must be a positive number`.
+
+## Retrieval: `faithfulness`, `contextRecall`, `contextPrecision`
+
+These three grade a retrieval step. Put the passages your retriever returned in the row's metadata,
+as a string or a list of strings, under `context` (or the key you pass as `contextKey`):
+
+```ts
+const row = {
+  input: "When was the Eiffel Tower finished?",
+  expected: "It was finished in 1889.",
+  metadata: {
+    context: [
+      "The Eiffel Tower was completed in March 1889 for the World's Fair.",
+      "The tower is 330 metres tall.",
+    ],
+  },
+};
+```
+
+| Scorer | Question | Score | Reason on a miss |
+| --- | --- | --- | --- |
+| `faithfulness` | Is every claim in the answer supported by the passages? | Supported claims / claims | `unsupported: <claims>` |
+| `contextRecall` | Do the passages contain every claim of `expected`? The output is not read. | Supported claims / claims | `not_retrieved: <claims>` |
+| `contextPrecision` | Are the passages that help reach `expected` ranked first? | Average precision of the ranking; 1 when every useful passage comes before every other | `not_relevant: passages 1` (0-based) |
+
+- Claims are extracted by the judge in a first call and checked in a second. A reason lists at most
+  five claims, each cut at 120 characters, then `(+N more)`.
+- With no passages, or only empty strings, they score 0 with `context_missing` and make no call.
+- `faithfulness` scores 1 with reason `no_claims` when the answer makes no factual claim.
+- `contextRecall` and `contextPrecision` need `expected` as a non-empty string:
+  `expected_not_string`, `expected_empty`. `contextRecall` scores 0 with `expected_has_no_claims`
+  when the judge finds no claim in it. `contextPrecision` scores 0 with `no_relevant_passage` when no passage helps.
+- A reply that does not cover each claim or passage exactly once scores 0 with `judge_unparseable`.
+
+## `summarization`
+
+Grades a summary two ways and keeps the lower: faithfulness (the summary's claims the source
+supports) and coverage (the source's key points that the summary keeps). The prompt asks the judge
+for at most 10 key points, but the scorer does not cut the list: a judge that returned 11 points,
+10 of them kept, gave coverage 10/11 (`coverage=0.91`). The source is
+`metadata.source` (or `sourceKey`), or the row's `input` when that is missing.
+
+The reason gives both: `faithfulness=1.00; coverage=0.50; left out: <points>`. Early zeros:
+`summary_empty`, `source_missing`, `no_claims` (the summary states nothing), and
+`source_has_no_key_points`.
+
+## `judgedConversation`
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `criteria` | `string`, required | What the assistant must do across the conversation, such as "never contradicts itself". |
+
+The judge sees every message of the row in order and scores the assistant's messages, each in the
+light of what came before. Write the row with [`followUps`](/loopzero/evals/datasets#conversations);
+a row without them is judged as one exchange.
+
+## `judgedTrajectory`
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `goal` | `string`, optional | What the run should achieve. Without it, the judge has only the row's input to go by. |
+
+The judge sees the input, each tool call with its name, input and `isError`, and the final output,
+and returns a score from 0 to 1 for whether the calls were a reasonable, efficient path. Use it
+where [`trajectory`](/loopzero/evals/grade-tool-use#trajectory) is too rigid because several paths
+are fine.
+
+`judgedConversation` and `judgedTrajectory` ask for `{"score": <number>, "reason": "<text>"}` and
+hold the score to 0..1. Unlike `llmJudge`, they parse the reply as JSON: they take the text from the
+first `{` to the last `}`, so prose around the object is fine, and field order and escaped quotes do
+not matter. `reason` is optional: the reply `text {"score":0.7} prose` scores 0.7 with no reason.
+A reply with no such object, a `score` that is missing or not a finite number, or a `reason` that is
+present but not a string scores 0 with `judge_unparseable`: `{"score":0.7,"reason":null}` is
+discarded this way.
+
+## `embeddingSimilarity`
+
+Compares meaning without a judge prompt: it embeds the output and `expected` and scores their cosine
+similarity, with negative values raised to 0.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `embed` | `(texts: readonly string[]) => Promise<number[][]>` | OpenRouter embeddings | Your own embedding function. When set, no OpenRouter client is built. |
+| `apiKey` | `string` | `OPENROUTER_API_KEY` | Key for the default OpenRouter embeddings. |
+| `model` | `string` | `openai/text-embedding-3-small` | Embedding model for the default client. Only four work: `openai/text-embedding-3-small`, `openai/text-embedding-3-large`, `openai/text-embedding-ada-002` and `mistralai/mistral-embed`. |
+| `baseUrl` | `string` | `OPENROUTER_API_BASE_URL`, else `https://openrouter.ai/api` | Another OpenAI-compatible endpoint for the default client. `/v1/embeddings` is appended, so give the base without `/v1`: `https://my.example/v1` sends to `https://my.example/v1/v1/embeddings`. |
+| `threshold` | `number` | none | Turns the score into 1 at or above `threshold`, else 0 with `cos=<value>`. The name becomes `embedding-similarity(>=<threshold>)`. |
+
+```ts
+import { Scorers } from "loopzero-sdk/eval";
+
+const similar = Scorers.embeddingSimilarity({
+  threshold: 0.85,
+  embed: async (texts) => texts.map((t) => myEmbeddingModel(t)), // your own vectors
+});
+
+declare function myEmbeddingModel(text: string): number[];
+```
+
+`expected` must be a string (`expected_not_string`); this is checked before anything is embedded.
+When `embed` returns fewer than two vectors,
+the score is 0 with `embed_failed`; when it throws, the runner records a scorer failure.
+
+The default client is built on the first embedding call, and its errors are thrown then, so each
+row that reaches it records a scorer failure. A row without a string `expected` stops first with
+`expected_not_string` and records no failure, so it can hide a broken configuration:
+
+- Another `model` throws `ConfigurationError` (code `embedding_unknown_model`):
+  `openrouter adapter: model "<model>" is not in the dimension table. Use one of: …`.
+- No `apiKey` and no `OPENROUTER_API_KEY` throws `AuthenticationError` (code
+  `embedding_missing_api_key`): `OPENROUTER_API_KEY missing`.
+
+What the default client sends:
+
+- Vectors are cached for the whole process, keyed by model and text, not by endpoint. A text still
+  in the cache makes no request, even from another scorer with another `baseUrl`: two scorers on
+  two endpoints scoring the same texts made one request in total. Restart the process to compare
+  endpoints.
+- The cache holds 5,000 vectors and drops the least recently used one when full, so a large eval
+  can embed the same text again and pay for it.
+- A text that is empty or only whitespace is not sent; it gets an all-zero vector and a similarity
+  of 0. With `threshold: 0` that still passes: `score(" ", " ")` returned `{ score: 1 }`.
+- A 429 or 5xx answer is retried up to twice, with backoff.
+
+## When the judge fails
+
+| Reason | Cause |
+| --- | --- |
+| `judge_run_failed: <message>` | The judge's run ended in error, for example the provider refused the key. |
+| `judge_threw: <message>` | Creating or calling the judge threw, for example a malformed key. |
+| `judge_parse_failed` | `llmJudge` found no `{"score", "reason"}` object in the reply. |
+| `judge_score_not_finite` | `llmJudge` found the object, but its number is not finite, for example 320 digits long. |
+| `judge_unparseable` | Another judge scorer got a reply that is not the JSON it asked for. |
+
+None of these throw, so they are not in `run.scoreFailures`. A run where the judge was down looks
+like a run with bad answers. Check the reasons before you trust a low score, or set a floor on the
+judge scorer with `perScorer` in [`assertEval`](/loopzero/evals/ci).
+
+With `trials` above 1, each scorer's reason on the result row is replaced by `mean of <n> trials`.
+Run with one trial to read the judge's reasons.
+
+The model-graded scorers were checked against a scripted judge. Their prompts and parsing are
+the package's; how well a given model follows them was not tested here.
+
+## Next
+
+- [Grade tool use](/loopzero/evals/grade-tool-use): deterministic checks of the tool calls.
+- [Results](/loopzero/evals/results): where reasons and scorer failures show up.
+- [Evals in CI](/loopzero/evals/ci): set a floor per scorer.
+
+## Reference
+
+- [`Scorers`](/loopzero/reference/Scorers) · [`NamedScorer`](/loopzero/reference/NamedScorer) · [`Score`](/loopzero/reference/Score)

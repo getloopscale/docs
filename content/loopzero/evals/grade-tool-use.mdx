@@ -1,0 +1,139 @@
+---
+title: Grade tool use
+description: Score which tools an agent called, with which input, in which order and how often, with toolCallAccuracy, trajectory, didCall, didNotCall, maxToolCalls and noToolErrors.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Grade tool use
+
+An agent can give the right answer for the wrong reason: it guessed instead of looking the order
+up, or it called the refund tool when it was only asked for a status. The tool-use scorers grade
+what the agent did as well as what it said.
+
+During a run, the eval records every tool call of the row and gives the list to scorers as
+`context.toolCalls`. Each entry is a `ScoredToolCall`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `name` | `string` | The tool's name. |
+| `input` | `Record<string, unknown>` | The arguments the model sent. |
+| `output` | `string \| undefined` | The tool's result as text. Absent when the call never completed. |
+| `isError` | `boolean` | `true` when the tool threw or its input failed validation. |
+
+Calls are in the order they started, across every message of the row, follow-ups included. All the
+scorers on this page are deterministic and call no model.
+
+## Example
+
+The scripted model below first calls `lookup_order` with a wrong id, which throws, then with the
+right one, then answers. Each scorer sees the same two calls.
+
+<RunInSandbox example="evals-tool-calls" title="Grade tool use" description="Tool-use scorers against a scripted model that calls a tool twice" />
+
+<include cwd lang="ts" meta='title="evals-tool-calls.ts"'>examples/evals-tool-calls.ts</include>
+
+<include cwd lang="text">components/example-outputs/evals-tool-calls.txt</include>
+
+The answer is right and the expected call happened, so `toolCallAccuracy` and the default
+`trajectory` pass. The stricter scorers fail on the extra, failed call. Pick the strictness your
+agent needs.
+
+## The scorers
+
+| Factory | Name in results | Reads | Scores |
+| --- | --- | --- | --- |
+| `toolCallAccuracy(opts?)` | `tool-call-accuracy` | `expected.toolCalls`, or `metadata.expectedToolCalls` | The share of expected calls that happened, 0 to 1 |
+| `trajectory(opts?)` | `trajectory` | `expected.trajectory`, a list of tool names | 1 or 0 |
+| `didCall(name)` | `did-call(<name>)` | nothing | 1 when `name` was called at least once |
+| `didNotCall(name)` | `did-not-call(<name>)` | nothing | 1 when `name` was never called |
+| `maxToolCalls(max)` | `max-tool-calls(<max>)` | nothing | 1 when there were at most `max` calls |
+| `noToolErrors()` | `no-tool-errors` | nothing | 1 when no call has `isError` |
+
+`maxToolCalls` throws `RangeError: Scorers.maxToolCalls: max must be a non-negative integer (got -1)`
+when you create it with a bad `max`.
+
+## `toolCallAccuracy`
+
+```ts
+const row = {
+  input: "Refund order 42 and email the customer.",
+  expected: {
+    toolCalls: [
+      { name: "refund_order", input: { id: 42 } },
+      { name: "send_email" }, // no input: any input matches
+    ],
+  },
+};
+```
+
+Each expected call is matched to a different actual call with the same name and a matching input.
+The score is matched / expected: one of two found scores 0.5 with reason
+`missing_tool_call:<first missing name>`. The scorer does not check order (use `trajectory` for
+that), but its matching is greedy, so order can still change the score. Expected calls are taken in
+list order, and each takes the first unused actual call it matches. With expected
+`[{ name: "f" }, { name: "f", input: { id: 1 } }]`, actual calls with ids `[1, 2]` score 0.5
+(the bare `f` takes id 1, and nothing is left for the narrower one) while `[2, 1]` score 1. List
+the narrower expectations first.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `matchInput` | `"subset" \| "exact" \| "ignore"` | `"subset"` | `"subset"`: every key of the expected input must be in the actual input with a matching value, and extra keys are fine. Nested objects are compared the same way; arrays must be equal. A string and a number or boolean with the same text match here: expected `{ id: "1" }` accepts `{ id: 1 }`. `"exact"`: the inputs must be equal as JSON, key order aside, so `"1"` and `1` differ. `"ignore"`: only names are compared. |
+| `allowExtra` | `boolean` | `true` | `false`: any actual call left unmatched scores 0 with `unexpected_tool_call:<name>`, whatever else matched. |
+
+- When `expected` is an object with a `toolCalls` key, that list is used. Otherwise the scorer
+  reads `metadata.expectedToolCalls`, which lets a row keep a string `expected` for the text
+  scorers and its tool calls in metadata.
+- An empty list scores 1: the row expects no particular call. With `allowExtra: false` it scores 0
+  as soon as any tool is called.
+- A missing list, or one whose entries lack a string `name` or have an `input` that is not an
+  object, scores 0 with `expected_tool_calls_missing`.
+
+## `trajectory`
+
+```ts
+const row = {
+  input: "Find the cheapest flight to Lisbon and book it.",
+  expected: { trajectory: ["search_flights", "book_flight"] },
+};
+```
+
+| `order` | Passes when | Example: expected `[a, b]` |
+| --- | --- | --- |
+| `"subsequence"` (default) | The expected names appear in that order; other calls may come between | `[a, x, b]` passes, `[b, a]` fails |
+| `"strict"` | The calls are exactly the expected list | `[a, b]` passes, `[a, b, b]` fails |
+| `"any"` | Each expected name appears, as many times as listed, in any order | `[b, a]` passes, `[a]` fails |
+
+A failure names where the sequences part: `trajectory_mismatch_at_position:2 (expected <end>, got lookup_order)`
+in strict mode, `trajectory_mismatch_at_position:2 (missing book_flight)` in the other two. Position
+numbers start at 1. A missing or non-string list scores 0 with `expected_trajectory_missing`.
+
+## The checks with no `expected`
+
+`didCall`, `didNotCall`, `maxToolCalls` and `noToolErrors` read only the calls, so they work on
+rows with any `expected`. Their reasons say what went wrong: `never called lookup_order`,
+`called refund_order 2 time(s)`, `3 tool calls, more than 1`, `tool calls failed: lookup_order`.
+
+Use them as guards next to a scorer of the answer: the answer is right *and* the agent did not
+touch the refund tool *and* it did not loop.
+
+<Callout type="warn" title="Called outside a run, there are no tool calls">
+  When you call these scorers yourself, without a `context`, the list of calls is empty:
+  `didNotCall`, `maxToolCalls` and `noToolErrors` pass and `didCall` fails. In a vitest test, pass
+  the calls in the `toolCalls` detail of [`toScoreAtLeast`](/loopzero/evals/ci#score-one-output).
+</Callout>
+
+## Judging the path with a model
+
+When there is no single right sequence, `Scorers.judgedTrajectory` asks a model whether the calls
+were a reasonable path to the result. See [Model-graded scorers](/loopzero/evals/model-graded-scorers#judgedtrajectory).
+
+## Next
+
+- [Model-graded scorers](/loopzero/evals/model-graded-scorers): judge the path and the answer with a model.
+- [Run options](/loopzero/evals/run-options): give the agent its tools through `agent`.
+- [Tools](/loopzero/tools): define the tools the agent calls.
+
+## Reference
+
+- [`Scorers`](/loopzero/reference/Scorers) · [`Scorer`](/loopzero/reference/Scorer) · [`DatasetEntry`](/loopzero/reference/DatasetEntry)

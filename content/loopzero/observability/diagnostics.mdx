@@ -1,0 +1,133 @@
+---
+title: Diagnostics
+description: Route the SDK's own warnings with setDiagnosticsSink, know what is dropped and what reaches stderr by default, and send your library's messages through the same channel with diag and diagFailure.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Diagnostics
+
+The SDK has things to say that are not part of any run: an optional package is missing, a provider
+ignores the key you passed, a memory stage failed, a telemetry exporter is down. It says them through
+one channel, the diagnostics sink. A message is a string. Most of the SDK's own messages start with
+`[loopzero-sdk]` and end with `"\n"`, but not all: see [Message format](#message-format).
+
+By default there is no sink, and the SDK stays quiet. It does not own your terminal: in a terminal UI,
+a stray write to stderr would break the screen. Install a sink to get the messages:
+
+```ts
+import { setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => {
+  logger.warn(message.trimEnd()); // your logger; trimEnd drops the trailing "\n" when there is one
+});
+```
+
+## Message format
+
+The sink gets each message as one string, exactly as it was passed. Do not filter on the prefix or
+split on newlines:
+
+| Source | Prefix | Ends with `"\n"` |
+| --- | --- | --- |
+| Most `diag` and `diagFailure` calls inside the SDK | `[loopzero-sdk]` | Yes |
+| Some internal `diagFailure` calls | `[loopzero-sdk]` | No |
+| OpenTelemetry warnings and export errors after `registerTelemetry` without `onExportError` | None: the OpenTelemetry text, redacted | No. A warning `collector offline` arrived as exactly `collector offline` |
+| `diag` and `diagFailure` calls from other libraries | Theirs | As they wrote it |
+
+Trim each message and treat it as one entry. Only messages written to stderr, when no sink is
+installed, get a `"\n"` added.
+
+## Two kinds of message
+
+| Sent with | Meant for | With no sink | With a sink |
+| --- | --- | --- | --- |
+| `diag(message)` | Progress and degraded-mode notes, such as `proper-lockfile not installed` | Dropped | The sink |
+| `diagFailure(message)` | Failures someone must see, such as a telemetry export error | Written to stderr | The sink. If the sink throws, stderr |
+
+The SDK calls `diag` from about 150 places in its code and `diagFailure` from 17. So with no sink you
+miss nearly all of its messages, including the one that says `telemetry.enabled` is on while
+`@opentelemetry/api` is not installed.
+
+## Try it
+
+The example installs a sink, runs an agent against a local scripted model, and prints what the SDK
+reported. It calls no real model.
+
+<RunInSandbox example="observability-diagnostics" title="Diagnostics" description="setDiagnosticsSink captures SDK warnings" />
+
+<include cwd lang="ts" meta='title="diagnostics.ts"'>examples/observability-diagnostics.ts</include>
+
+<include cwd lang="text">components/example-outputs/observability-diagnostics.txt</include>
+
+The first `diag` call, made before the sink was installed, appears nowhere. Which lines you get
+depends on your setup: the `proper-lockfile` line, for example, is gone once that optional package is
+installed.
+
+## Rules of the sink
+
+- There is one sink per process. `setDiagnosticsSink` replaces the previous one, and
+  `setDiagnosticsSink(undefined)` removes it. It is kept on `globalThis`, so every copy of
+  `loopzero-sdk` loaded in the process, ESM or CommonJS, uses the same sink.
+- With a sink installed, stderr gets nothing, not even a copy of failures.
+- The sink is called synchronously. An error it throws is swallowed, except for a `diagFailure`
+  message, which then falls back to stderr.
+- Messages are not redacted by the channel. The SDK redacts what it sends where it knows the text
+  may hold secrets, such as export errors.
+
+## Send your own messages
+
+`diag` and `diagFailure` are exported, so a library or plugin built on the SDK can report through
+the sink the host application chose:
+
+```ts
+import { diag, diagFailure } from "loopzero-sdk";
+
+diag("[my-plugin] cache warmed in 120 ms\n");
+diagFailure("[my-plugin] could not reach the billing API; usage will not be recorded\n");
+```
+
+Prefix your messages so they can be told apart, and end them with `"\n"` as most SDK messages do. Redact
+provider or user text before you pass it, for example with `Security.redact`.
+
+## OpenTelemetry logs
+
+Diagnostics are not OpenTelemetry log records. To send your own logs to the collector that receives
+your traces, pass a `logExporter` to [`registerTelemetry`](/loopzero/observability/tracing#registertelemetry)
+and call `log()` on its handle:
+
+```ts
+import { registerTelemetry } from "loopzero-sdk/telemetry-node";
+
+const telemetry = await registerTelemetry({
+  endpoint: "http://localhost:4318",
+  serviceName: "checkout-bot",
+  logExporter: myLogExporter, // a LogRecordExporter, for example an OTLP log exporter
+});
+telemetry.log({ body: "deploy started", severityText: "INFO", severityNumber: 9, attributes: { release: "1.4.0" } });
+```
+
+`log()` takes a `TelemetryLogRecord`. Every field is optional:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `body` | `unknown` | none | The log body: a string or a structured value |
+| `severityNumber` | `number` | none | The OpenTelemetry severity, `1` to `24`. `9` is INFO, `13` WARN, `17` ERROR |
+| `severityText` | `string` | none | The severity label, such as `"INFO"` |
+| `attributes` | `Record<string, unknown>` | none | Attributes of the record |
+| `timestamp` | `number \| Date \| [number, number]` | now | When the event happened: epoch milliseconds, a `Date`, or OpenTelemetry high-resolution time `[seconds, nanoseconds]` |
+
+The record is passed to the OpenTelemetry logger as it is. It is not redacted, so redact secrets
+before you log them.
+
+With an in-memory exporter, the record above arrived with its body, severity and attributes, under
+the instrumentation scope `loopzero-sdk`. `log()` does nothing without `logExporter` and never throws.
+The SDK does not write its own diagnostics as log records; to forward them, call `telemetry.log` from
+your diagnostics sink.
+
+## Next
+
+- [Traces and metrics](/loopzero/observability/tracing): spans and histograms for every run.
+- [Run events](/loopzero/observability/run-events): `memory_degraded` and `mcp_server_failed` report
+  the same failures as some diagnostics, to the code that started the run.
+- [Advanced](/loopzero/observability/advanced): building blocks and errors.

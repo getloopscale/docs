@@ -1,0 +1,267 @@
+---
+title: Run options
+description: Every option of Eval.create and eval.run. The three agent shapes, concurrency, trials, per-row timeouts and retries, hooks, cancelling a run, saving rows to resume after a crash, and tagging rows.
+---
+
+# Run options
+
+`Eval.create(options)` defines the eval. `eval.run(runOptions?)` runs it and can be called again;
+each call is a new run with a new `id`.
+
+```ts
+import { Eval, Scorers } from "loopzero-sdk/eval";
+
+const evaluation = Eval.create({
+  name: "support-answers",
+  dataset: [{ input: "How do I reset my password?", expected: "reset link" }],
+  scorers: [Scorers.containsExpected()],
+  agent: { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" } },
+  concurrency: 8,
+  trials: 3,
+  itemTimeoutMs: 60_000,
+  maxRetries: 1,
+  metadata: { commit: process.env.GIT_SHA },
+});
+
+const run = await evaluation.run({
+  persist: { path: "./eval-out/support.jsonl", key: (row) => row.input, resume: true },
+});
+```
+
+## `Eval.create` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | Names the run in results, errors and reports. Must not be empty. Only one run per name may be in flight in a process. |
+| `dataset` | `DatasetEntry[]` or `() => Iterable \| AsyncIterable` | required | The rows. See [Datasets](/loopzero/evals/datasets). |
+| `scorers` | `(Scorer \| NamedScorer)[]` | required | At least one. A bare function is named `scorer-<index>`. |
+| `agent` | `EvalAgentOptions`, `SDKAgent` or `(entry) => SDKAgent \| Promise<SDKAgent>` | required | The agent under test. See [The agent](#the-agent). |
+| `concurrency` | `number` | `4` | How many rows run at once. An integer from 1 to 64. |
+| `trials` | `number` | `1` | Runs every row this many times and averages. An integer from 1 to 100. |
+| `itemTimeoutMs` | `number` | none | Longest an attempt may wait for the agent's replies, its whole conversation included. A positive number. See [Timeouts and retries](#timeouts-and-retries) for what it does not cover. |
+| `maxRetries` | `number` | `0` | How many times a failed or timed-out row is sent again. An integer from 0 to 10. |
+| `metadata` | `Record<string, unknown>` | none | Copied to `run.metadata`, for your own tags: commit, model, prompt version. |
+| `hooks` | `{ beforeRun?, afterRow?, afterRun? }` | none | Callbacks during the run. See [Hooks](#hooks). |
+
+`Eval.create` throws a `ZodError` when an option breaks these rules. The message names the rule,
+for example `concurrency must be >= 1`, `trials must be <= 100`, `maxRetries must be <= 10`,
+`itemTimeoutMs must be > 0`, `Eval.name must be non-empty` or
+`scorers must be an array with at least one scorer`. `concurrency`, `trials` and `maxRetries` must
+be integers; they are refused, not rounded. `itemTimeoutMs` only has to be finite and above 0, so
+`1.5` is accepted.
+
+The other checks are loose. `agent` must only be something other than `null` or `undefined`, and
+`scorers` a non-empty array: `agent: 1` and `scorers: [null]` pass `Eval.create` and fail later,
+when the run uses them.
+
+## `eval.run` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `signal` | `AbortSignal` | none | Cancels the rows that have not started. Rows already running finish. |
+| `persist` | `{ path, key, resume? }` | none | Appends each row to a JSONL file as it finishes, and can skip rows a previous run finished. See [Save rows and resume](#save-rows-and-resume). |
+| `classify` | `(row) => string` | none | Tags each finished row; the tag is stored on `row.outcome` and in the persisted line. |
+
+## The agent
+
+| `agent` is | Each row gets | Use it when |
+| --- | --- | --- |
+| Options for `Agent.create` | A new agent, disposed when the row ends | Almost always. No state leaks between rows. Leave out `agentId`. |
+| An agent you created | The same agent | You want to measure an agent with state, and you accept that rows see each other's messages. |
+| A function `(entry) => agent` | Whatever the function returns for that row | The agent depends on the row, for example a system prompt from `entry.metadata`. |
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Eval, Scorers } from "loopzero-sdk/eval";
+
+const evaluation = Eval.create({
+  name: "tiers",
+  dataset: [
+    { input: "Can I export to PDF?", expected: "yes", metadata: { plan: "pro" } },
+    { input: "Can I export to PDF?", expected: "upgrade", metadata: { plan: "free" } },
+  ],
+  scorers: [Scorers.containsExpected()],
+  agent: (entry) =>
+    Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+      systemPrompt: `The customer is on the ${String(entry.metadata?.plan)} plan.`,
+    }),
+});
+```
+
+- With options, do not set `agentId`. Every row creates an agent with the options you gave, and
+  a row whose agent is created after that id is already registered fails: the row records
+  `Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.`
+  (code `agent_id_already_exists`). With `concurrency: 1` and a fixed `agentId`, row 0 passed and
+  every later row failed this way. With concurrency above 1 the id check runs before creation
+  finishes, so rows that start together can all succeed: five rows at `concurrency: 4` gave four
+  answers and one failure.
+- With a shared agent, every row continues the same conversation: the second row's request carries
+  the first row's messages. Set `concurrency: 1` so rows reach it one at a time, and dispose it
+  yourself after the run.
+- The function is called again for each retry. The runner does not dispose the agents it returns;
+  dispose them yourself when they hold resources.
+
+## Concurrency
+
+Rows run in parallel up to `concurrency`, 4 by default. Raise it to finish sooner, and lower it
+when the provider answers with rate-limit errors. Results come back in dataset order whatever the
+order of completion.
+
+## Trials
+
+A model can answer the same question differently twice. `trials: 3` runs every row three times
+and folds the three results into one row:
+
+- Each scorer's score on the row is the sum of its scores over the trials, divided by `trials`. A
+  trial that failed counts as 0, so a row that works two times out of three scores about 0.67: the
+  score shows reliability as well as accuracy.
+- Scores are grouped by scorer name. Two scorers with the same name are added together before the
+  division, so the entry can go above 1: two `Scorers.exactMatch()` with `trials: 2` gave one
+  `exact-match` score of 2 and a `meanScore` of 2. Give every scorer its own name
+  ([how](/loopzero/evals/scorers#two-scorers-with-the-same-name)).
+- The division is always by `trials`, also when fewer trials ran. A run cancelled after one
+  successful trial of three reported `meanScore` 0.33 and `trialCount: 3`. A resumed `persist` run
+  folds only the trials it ran this time, with the same division.
+- The row's `error` is set only when every trial failed. `output` comes from the successful trial
+  with the lowest trial index, not from the one that finished first.
+- `durationMs`, `tokensIn` and `tokensOut` are summed over the trials. `trialCount` is set.
+- Each scorer's `reason` becomes `mean of 3 trials`, and the row has no `outcome` from `classify`.
+  To read reasons, run with one trial.
+- `afterRow` is called once per trial, with the trial's own index, and `persist` writes one line per
+  trial. The scorers see `__evalRowIndex` and `__evalTrial` in `context.metadata`.
+
+## Timeouts and retries
+
+```ts
+Eval.create({
+  name: "slow-tools",
+  dataset,
+  scorers,
+  agent,
+  itemTimeoutMs: 30_000, // cancel a row after 30 s
+  maxRetries: 2,         // then send it again, up to twice
+});
+```
+
+- An attempt that waits past `itemTimeoutMs` for the agent's replies is cancelled and recorded with
+  `error: "item timed out after 30000ms"` and a mean score of 0. If cancelling fails, the reason is
+  appended: `(cancel failed: <message>)`.
+- The deadline starts after the agent exists, so a slow agent function is not timed: with a 40 ms
+  agent function and `itemTimeoutMs: 1`, the row's `durationMs` was over 40. Scoring runs after
+  the deadline and is not timed either, and each retry gets a fresh deadline. The setting bounds
+  one wait for the agent, not the row's total time.
+- A row that ended in error or timed out is sent again while retries remain, from the start of its
+  conversation, on a new agent when `agent` is options. The last attempt is the row's result.
+  Tokens of every attempt are added up.
+- A scorer that scores 0 is not a failure. Retries do not run for low scores.
+
+## Hooks
+
+| Hook | Called with | When |
+| --- | --- | --- |
+| `beforeRun` | `{ name, totalEstimate }` | Once, after the dataset is read. `totalEstimate` is the number of dataset rows. |
+| `afterRow` | `(row, index)` | For each finished row, error rows included. |
+| `afterRun` | `(run)` | Once, with the finished `EvalRun`, before `run()` resolves. |
+
+A hook that throws is ignored and the run goes on. The SDK reports it as
+`[eval] hook threw (ignored): <message>` on its diagnostics channel, which prints nothing unless you
+install a sink with `setDiagnosticsSink` from `loopzero-sdk`.
+
+Hooks are typed to return `void` and are not awaited. An `async` hook that rejects is not caught:
+`run()` still resolves, and Node reports an unhandled rejection, which ends the process by default.
+Wrap the body of an async hook in `try`/`catch`.
+
+<Callout type="warn" title="afterRow can arrive all at once">
+  With `agent` as options and none of `persist`, `itemTimeoutMs`, `maxRetries` above 0 or a row
+  with a non-empty `followUps`, the rows run as one batch and every `afterRow` fires after the last
+  row has finished. `maxRetries: 0` and `followUps: []` count as unset. Any of those four makes `afterRow` fire as each row ends. Use `persist` if you need
+  progress you can see.
+</Callout>
+
+## Cancel a run
+
+```ts
+const stop = new AbortController();
+process.once("SIGINT", () => stop.abort());
+
+const run = await evaluation.run({ signal: stop.signal });
+```
+
+Rows already running finish and are scored. What happens to the others depends on how the rows run:
+
+- In the batch mode described above, each row that had not started is returned as an error row,
+  and counts in `errorRows`. Its `error` is the message of the signal's reason: `stop.abort()` with no
+  argument gives `This operation was aborted`, `stop.abort(new Error("stop"))` gives `stop`, and a
+  reason that is not an `Error` gives `Batch aborted via AbortSignal`.
+- Otherwise (an agent instance or function, `persist`, a timeout, retries or follow-ups), rows that
+  had not started are left out of `run.rows` and of the aggregate.
+
+`run()` resolves in both cases. Pair the signal with `persist` to continue later from where it stopped.
+
+## Save rows and resume
+
+`persist` appends each row to a JSONL file the moment it finishes, so a run that crashes after
+two hours keeps what it paid for:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `path` | `string` | required | The JSONL file. Missing folders are created. |
+| `key` | `(row) => string` | required | A stable identity for a row. It gets only `index`, `input`, `followUps`, `expected` and `metadata`, because it is computed before the row runs. |
+| `resume` | `boolean` | `false` | Skips the rows whose key is in the file with no `error`. Rows that failed run again. |
+
+```ts
+const persist = {
+  path: "./eval-out/support.jsonl",
+  key: (row: { input: string; metadata?: Record<string, unknown> }) =>
+    String(row.metadata?.caseId ?? row.input),
+  resume: true,
+};
+
+await evaluation.run({ persist }); // crashes after 300 of 500 rows
+await evaluation.run({ persist }); // runs the other 200, and the failed ones
+```
+
+- `run.rows` and the aggregate of a resumed run hold only the rows it ran this time. To score the
+  whole dataset, read the file back, or use [experiments](/loopzero/evals/experiments), which
+  return every stored row.
+- The file is never truncated. Each run appends, so a row that failed and then passed has two
+  lines. Without `resume`, a second run appends a full second copy.
+- An append that fails, such as a full disk, is reported on the diagnostics channel and skipped; the
+  run goes on.
+- One process per file. Two processes writing the same file can interleave their lines.
+- New files are created with mode `0600` and new folders with `0700`.
+- Lines that are not JSON objects are skipped, a `key` that returns `""` is ignored, and a file
+  that cannot be read counts as empty. A damaged or unreadable file therefore runs (and pays for)
+  the rows again without a warning. Back up the file if its rows were expensive.
+- A `key` that throws is not caught. A line that is a JSON object without `input`, read with
+  `key: (row) => row.input.trim()`, made `run()` reject with
+  `Cannot read properties of undefined (reading 'trim')` before any row ran. Write `key` so it
+  handles missing fields.
+- With `trials`, every trial is its own line. The key gets each trial's own `index`, so a key built
+  only from `input` treats a row as done as soon as one of its trials succeeded.
+
+## Tag rows with `classify`
+
+```ts
+const run = await evaluation.run({
+  classify: (row) =>
+    row.error?.includes("timed out") ? "timeout" :
+    row.error ? "error" :
+    row.meanScore >= 0.5 ? "pass" : "wrong-answer",
+});
+```
+
+The tag lands on `row.outcome` and in the persisted line, so you can count failure kinds without
+reading every row. `classify` runs on error rows too. If it throws, `run()` rejects with its error.
+
+## Next
+
+- [Results](/loopzero/evals/results): every field of the run, its rows and its aggregate.
+- [Evals in CI](/loopzero/evals/ci): fail the build on low scores.
+- [Experiments](/loopzero/evals/experiments): resumable runs that keep every row in a store.
+
+## Reference
+
+- [`EvalOptions`](/loopzero/reference/EvalOptions) · [`EvalRunOptions`](/loopzero/reference/EvalRunOptions) · [`EvalPersistOptions`](/loopzero/reference/EvalPersistOptions) · [`EvalHooks`](/loopzero/reference/EvalHooks) · [`EvalAgentOptions`](/loopzero/reference/EvalAgentOptions)
