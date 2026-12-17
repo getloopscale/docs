@@ -14,15 +14,44 @@ the model pick the wrong tool more often.
 from its next step on.
 
 ```ts
-import { Agent } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+// A catalog of tools; in a real app these often come from MCP servers.
+const make = (name: string, description: string) =>
+  Tool.create({
+    name,
+    description,
+    inputSchema: z.object({ city: z.string() }),
+    handler: ({ city }) => `${name}(${city}): 42`,
+  });
+const tools = [
+  make("get_weather", "Current weather in a city."),
+  make("get_air_quality", "Air quality index in a city."),
+  make("get_time", "Local time in a city."),
+  make("find_hotels", "Hotels in a city."),
+  make("find_restaurants", "Restaurants in a city."),
+];
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  mcpServers: {
-    /* servers with many tools */
-  },
-  toolSearch: { alwaysLoaded: ["get_weather"] },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools,
+  toolSearch: { mode: "always", alwaysLoaded: ["get_time"] },
+  onToolStart: (e) => console.log("call:", e.toolName),
 });
+await (await agent.send("What is the air quality in Lima?")).wait();
+await agent.dispose();
+```
+
+The model starts with `get_time` and `tool_search`. It searches, then calls the tool it found:
+
+```text
+call: tool_search
+call: get_air_quality
 ```
 
 ## When it turns on
@@ -92,14 +121,69 @@ other: same hooks, permissions and MCP calls. A call to a tool still held back g
 
 ## Try it
 
-Six tools, one always loaded. The model searches, then calls the tool it found.
+Six tools, one always loaded. The model searches, then calls the tool it found. The program reads
+the conversation back with `run.conversation()` and prints each call and what the search loaded.
 
-<include cwd lang="ts" meta='title="tools-search.ts"'>examples/tools-search.ts</include>
+```ts title="search-tools.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-<include cwd lang="text">components/example-outputs/tools-search.txt</include>
+// Six tools. With tool search on, the model starts with only one of them.
+const names = ["create_invoice", "refund_payment", "list_customers", "send_email", "get_weather", "translate_text"];
+const tools = names.map((name) =>
+  Tool.create({
+    name,
+    description: `${name.replace("_", " ")} for the current account.`,
+    inputSchema: z.object({}),
+    handler: () => `${name}: done`,
+  }),
+);
 
-The search loaded two tools because `maxResults` is 2, even though only one was needed.
-`create_invoice` matched on the query word "a", which occurs inside its name.
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  systemPrompt: "Search for a tool at most once, then call it.",
+  tools,
+  toolSearch: { mode: "always", alwaysLoaded: ["get_weather"], maxResults: 2 },
+});
+const run = await agent.send("Refund the last payment.");
+const result = await run.wait();
+
+// Read the conversation back: every call the model made, and whether the search loaded the refund tool.
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolCall") console.log(`call: ${step.message.name}`);
+    if (step.type === "toolResult" && step.message.name === "tool_search") {
+      const loaded = [...step.message.result.matchAll(/^- (\w+):/gm)].map((m) => m[1]);
+      console.log(`  search loaded refund_payment: ${loaded.includes("refund_payment")}`);
+    }
+    if (step.type === "toolResult" && step.message.name !== "tool_search") console.log(`  result: ${step.message.result}`);
+  }
+}
+console.log("status:", result.status);
+await agent.dispose();
+```
+
+A run against a real model printed:
+
+```text
+call: tool_search
+  search loaded refund_payment: true
+call: refund_payment
+  result: refund_payment: done
+status: finished
+```
+
+Five tools were held back. `maxResults: 2` is not a limit on what one search can load: it caps
+only a search in words. The model chooses the query form, and a `select:` query loads every name
+it lists, so this model could load all five in one call. The query is the model's own words, so
+how many tools it loads, and which ones, can change from run to run. The program prints only what stays the same: the search found `refund_payment`
+and the model called it. For the query `refund a payment` the second tool loaded is
+`create_invoice`, which matches on the word "a" inside its name.
 
 The ranking works like this, so you can predict it:
 
@@ -142,6 +226,62 @@ descriptions with the words a user would use for the task, since they are all th
 | `tool_search_query_invalid` | A `tool_search` call with an empty query (an error result for the model, and `onToolError`) | ``tool_search: `query` must be a non-empty string`` |
 | `tool_search_name_taken` | A run where search turns on (the run's error cause) | ``toolSearch: a tool named "tool_search" is already in the catalog; rename it or turn tool search off`` |
 | `cloud_on_demand_catalog_rejected` | `Agent.create` with `cloud` | `toolSearch is local-only: a cloud agent's tool catalog and skills are assembled on the platform, which does not search them on demand. Remove the option or run the agent locally.` |
+
+`Agent.create` checks the settings before any model request, so a malformed setting throws even
+without a key. This program passes four malformed settings and prints each error. It calls no model.
+
+<include cwd lang="ts" meta='title="tools-search.ts"'>examples/tools-search.ts</include>
+
+It printed:
+
+<include cwd lang="text">components/example-outputs/tools-search.txt</include>
+
+## See the threshold at work
+
+In `"auto"` mode, search turns on only when more than `threshold` tools can be held back. This
+program gives a real model the same five tools with two thresholds and prints the tools it called.
+With `threshold: 3` the five tools are more than the threshold, so only `tool_search` is declared:
+the model searches first, and the search loads `send_email` for the next step. With `threshold: 10`
+search stays off, all five are declared, and the model calls `send_email` directly.
+
+```ts title="search-threshold.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const names = ["create_invoice", "refund_payment", "list_customers", "send_email", "convert_currency"];
+const tools = names.map((name) =>
+  Tool.create({
+    name,
+    description: `${name.replace("_", " ")} for the current account.`,
+    inputSchema: z.object({}),
+    handler: () => `${name}: done`,
+  }),
+);
+for (const threshold of [3, 10]) {
+  const called: string[] = [];
+  const agent = await Agent.create({
+    model: { id: "openai/gpt-4o-mini" },
+    systemPrompt: "Do what the user asks with the tools you have. Do not ask questions.",
+    tools,
+    toolSearch: { mode: "auto", threshold },
+    local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+    onToolStart: (e) => { if (!called.includes(e.toolName)) called.push(e.toolName); },
+  });
+  const result = await (await agent.send("Send an email to the account owner.")).wait();
+  console.log(`threshold ${String(threshold).padEnd(2)}  status: ${result.status}  tools called: ${called.join(", ")}`);
+  await agent.dispose();
+}
+```
+
+A run against a real model printed:
+
+```text
+threshold 3   status: finished  tools called: tool_search, send_email
+threshold 10  status: finished  tools called: send_email
+```
 
 ## Next
 

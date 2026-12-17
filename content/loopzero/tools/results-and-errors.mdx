@@ -80,18 +80,116 @@ The `activeTools` message speaks of a fork because `activeTools` reuses the tool
 
 ## See it run
 
-The model in this example calls seven tools in one step, and each call ends a different way. It
-runs offline.
+The model in this program calls three tools in one step, and each call fails a different way. The
+program then reads the conversation back with `run.conversation()` and prints the first result the
+model received from each tool. The model's reply is in its own words, so the program only checks
+that there is one.
+
+```ts title="refund-failures.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool, ToolError } from "loopzero-sdk";
+import { z } from "zod";
+
+// Three tools that each fail in a different way.
+const refund = Tool.create({
+  name: "refund",
+  description: "Refund an order.",
+  inputSchema: z.object({ orderId: z.number().int() }),
+  handler: ({ orderId }) => {
+    if (orderId === 7) throw new ToolError("Order 7 was already refunded.");
+    return `Refunded order ${orderId}.`;
+  },
+});
+const lookup = Tool.create({
+  name: "lookup",
+  description: "Look up a customer by email.",
+  inputSchema: z.object({ email: z.string() }),
+  handler: () => {
+    throw new Error("connect ECONNREFUSED 10.0.0.5:5432");
+  },
+});
+const report = Tool.create({
+  name: "report",
+  description: "Build the daily sales report.",
+  inputSchema: z.object({}),
+  handler: () => new Promise<string>((resolve) => setTimeout(() => resolve("report ready"), 1_000)),
+});
+
+const errors = new Set<string>();
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  systemPrompt: "Make each call the user asks for exactly once. Never retry a failed call.",
+  tools: [refund, lookup, report],
+  onToolError: (e) => {
+    errors.add(`onToolError  ${e.toolName}: ${e.error.name}`);
+  },
+});
+
+const run = await agent.send(
+  "In one step, call refund for order 7, lookup for ana@example.com, and report. Then tell me what happened.",
+  { perToolTimeoutMs: 200 },
+);
+const result = await run.wait();
+
+// Read the conversation back: the first result the model received from each tool.
+const firstResult = new Map<string, string>();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type !== "toolResult" || firstResult.has(step.message.name)) continue;
+    const text = step.message.result.replace(/\s+/g, " ");
+    firstResult.set(step.message.name, `isError=${step.message.isError}  ${text}`);
+  }
+}
+
+for (const line of [...errors].sort()) console.log(line);
+console.log(`\nstatus: ${result.status}`);
+console.log("What the model received for each tool:");
+for (const name of [...firstResult.keys()].sort()) console.log(`  ${name.padEnd(7)} ${firstResult.get(name)}`);
+console.log("reply written:", typeof result.result === "string" && result.result.length > 0);
+await agent.dispose();
+```
+
+A run against a real model printed:
+
+```text
+onToolError  lookup: Error
+onToolError  refund: ToolError
+onToolError  report: Error
+
+status: finished
+What the model received for each tool:
+  lookup  isError=true  [stderr] connect ECONNREFUSED 10.0.0.5:5432
+  refund  isError=true  Order 7 was already refunded.
+  report  isError=true  [stderr] tool execution timed out
+reply written: true
+```
+
+- `ToolError` reaches the model as written. Any other error gets the `[stderr]` prefix.
+- All three results are marked as error, yet the run finished: only three error steps in a row
+  end it, and the model answered after the first.
+- The `report` handler kept running after its timeout; see [timeouts](#bound-each-call-with-a-timeout).
+- A string where the schema wants a number is [repaired](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs)
+  before the parse. A value that cannot be repaired fails the parse, and the model gets the Zod
+  issues as shown in the table above.
+
+### Check failures without a model
+
+You can test a tool's failures the way a unit test would: call its `handler` directly and ask the
+floor about a call with `permissionFloorReason`. Neither calls a model, so the program prints the
+same lines every time. A direct call skips the agent loop, so a bad argument throws the `ZodError`
+itself, and a `ToolError` reaches your `catch` with its `code`. In a run, the SDK turns both into
+error results. The program above shows that only for the `ToolError` of order 7; for a `ZodError`,
+the model gets `[stderr]` and the Zod issues, as [the table](#what-the-model-receives) says.
 
 <include cwd lang="ts" meta='title="tools-failures.ts"'>examples/tools-failures.ts</include>
 
-<include cwd lang="text">components/example-outputs/tools-failures.txt</include>
+It printed:
 
-- `orderId: "12"` was a string; the SDK [repaired it](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs)
-  to `12` before the parse, so the call succeeded.
-- `cancel_order` does not exist, but `activeTools` is checked first, so the model gets the
-  `activeTools` message. Without `activeTools` it gets `Unknown tool cancel_order`.
-- The `report` handler kept running after its timeout; see [timeouts](#bound-each-call-with-a-timeout).
+<include cwd lang="text">components/example-outputs/tools-failures.txt</include>
 
 ## Report a failure with `ToolError`
 
@@ -100,23 +198,56 @@ Any error your handler throws reaches the model, prefixed with `[stderr]`. Throw
 the failure, such as a screenshot of the broken page.
 
 ```ts
-import { Tool, ToolError } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool, ToolError } from "loopzero-sdk";
 import { z } from "zod";
+
+// A map stands in for a site with one page.
+const pages = new Map([["https://docs.example.com/start", "Install with: npm install acme"]]);
 
 const fetchPage = Tool.create({
   name: "fetch_page",
-  description: "Fetch a web page as text.",
+  description: "Fetch a page of docs.example.com as text.",
   inputSchema: z.object({ url: z.string() }),
-  async handler({ url }, ctx) {
-    const res = await fetch(url, { signal: ctx?.signal });
-    if (!res.ok) {
-      throw new ToolError(`The page answered ${res.status}. Check the URL or try another page.`, {
-        code: "fetch_failed",
+  async handler({ url }) {
+    const page = pages.get(url);
+    if (page === undefined) {
+      throw new ToolError(`No page at ${url}. The start page is https://docs.example.com/start.`, {
+        code: "page_not_found",
       });
     }
-    return await res.text();
+    return page;
   },
 });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [fetchPage],
+  onToolError: (e) => console.log("onToolError code:", (e.error as ToolError).code),
+});
+const run = await agent.send("Read https://docs.example.com/install and tell me the install command.");
+await run.wait();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolResult") console.log(`isError=${step.message.isError}: ${step.message.result}`);
+  }
+}
+await agent.dispose();
+```
+
+A run prints the hook and the error result the model read for the first call, without a
+`[stderr]` prefix. In this run the model followed the hint and made a second call for the start
+page, which printed the third line; in other runs it answers without that second call and only
+the first two lines appear:
+
+```text
+onToolError code: page_not_found
+isError=true: No page at https://docs.example.com/install. The start page is https://docs.example.com/start.
+isError=false: Install with: npm install acme
 ```
 
 | `new ToolError(content, options?)` | Type | What it does |
@@ -154,11 +285,47 @@ plugin hook instead; see [Hooks](/loopzero/hooks).
 answers the model with `tool execution timed out`, and the run moves on.
 
 ```ts
-import { Agent } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
-const run = await agent.send("Build the monthly report.", { perToolTimeoutMs: 10_000 });
+const report = Tool.create({
+  name: "build_report",
+  description: "Build the monthly report.",
+  inputSchema: z.object({ month: z.string().describe("Month as YYYY-MM.") }),
+  async handler({ month }) {
+    await sleep(3_000); // slow work
+    console.log(`handler finished for ${month}`);
+    return "Report ready.";
+  },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [report],
+  onToolError: (e) => console.log("onToolError:", e.error.message),
+});
+const run = await agent.send("Build the report for 2026-11. If it fails, do not retry.", {
+  perToolTimeoutMs: 1_000,
+});
+console.log("run:", (await run.wait()).status);
+await sleep(3_000); // the handler is still running; wait to see it end
+await agent.dispose();
 ```
+
+```text
+onToolError: tool execution timed out
+run: finished
+handler finished for 2026-11
+```
+
+In this run the model answered before the handler finished, so the run ended first. The handler
+finishes about two seconds after the timeout fires. Whether the model's answer comes before or
+after that depends on how fast the model replies.
 
 The timeout does not stop your handler. `ctx.signal` is not aborted when the deadline passes, so
 the handler keeps running in the background and its side effects still happen, after the model was
@@ -166,20 +333,41 @@ told the call timed out. If a tool must stop at a deadline, give it its own time
 `ctx.signal` are optional in the types, so narrow them first:
 
 ```ts
-import { Tool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
 const report = Tool.create({
   name: "build_report",
   description: "Build the monthly report.",
-  inputSchema: z.object({ month: z.string() }),
+  inputSchema: z.object({ month: z.string().describe("Month as YYYY-MM.") }),
   async handler({ month }, ctx) {
-    const deadline = AbortSignal.timeout(10_000);
+    const deadline = AbortSignal.timeout(1_000);
     const signal = ctx?.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
-    const res = await fetch(`https://reports.example.com/${month}`, { signal });
-    return await res.text();
+    await sleep(3_000, undefined, { signal }); // slow work that honours the signal
+    return `Report for ${month} ready.`;
   },
 });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [report],
+  onToolError: (e) => console.log("onToolError:", e.error.message),
+});
+const run = await agent.send("Build the report for 2026-11. If it fails, do not retry.");
+console.log("run:", (await run.wait()).status);
+await agent.dispose();
+```
+
+The work stops at one second, and the model gets the abort as an error result:
+
+```text
+onToolError: The operation was aborted
+run: finished
 ```
 
 To apply a timeout to every send of an agent, set it once in `sendDefaults`:
@@ -193,6 +381,10 @@ whatever your handler waits on, `fetch`, a child process, a database driver, so 
 too. A handler that ignores the signal runs to its end, and its result is discarded.
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -201,16 +393,32 @@ const download = Tool.create({
   description: "Download a file and return its size in bytes.",
   inputSchema: z.object({ url: z.string() }),
   async handler({ url }, ctx) {
-    const res = await fetch(url, { signal: ctx?.signal });
-    return String((await res.arrayBuffer()).byteLength);
+    await sleep(60_000, undefined, { signal: ctx?.signal }); // a slow download
+    return `${url}: 4700000000 bytes`;
   },
 });
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, tools: [download] });
+let cancel = () => {};
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [download],
+  onToolStart: () => void setTimeout(() => cancel(), 500), // cancel half a second into the call
+  onToolError: (e) => console.log("onToolError:", e.error.message),
+});
 const run = await agent.send("How big is https://example.com/big.iso?");
-setTimeout(() => void run.cancel(), 5_000);
-console.log((await run.wait()).status); // "cancelled" when the download took longer
+cancel = () => void run.cancel();
+console.log("run:", (await run.wait()).status);
+await agent.dispose();
 ```
+
+```text
+run: cancelled
+onToolError: tool execution aborted
+```
+
+Here `wait()` resolved before the hook fired, so do not count on `onToolError` having run when you
+read the status.
 
 ## The tool context
 
@@ -229,6 +437,9 @@ them before use.
 `context` lets one tool factory serve many users or projects. Pass the per-request values once:
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -242,9 +453,18 @@ const listFiles = Tool.create({
   },
 });
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, tools: [listFiles] });
-await agent.send("What is in this project?", { context: { projectRoot: "/srv/projects/42" } });
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [listFiles],
+  onToolEnd: (e) => console.log(e.toolName, "->", e.result),
+});
+const run = await agent.send("What is in this project?", { context: { projectRoot: "/srv/projects/42" } });
+await run.wait();
+await agent.dispose();
 ```
+
+It prints `list_files -> files under /srv/projects/42`.
 
 `context` is not checked or typed by the SDK; cast it in the handler. Use `threadId` to keep state
 per conversation when one tool object is shared by many sessions.

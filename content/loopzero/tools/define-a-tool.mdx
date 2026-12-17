@@ -10,8 +10,18 @@ schema to the JSON Schema the model reads, and wraps your handler so the input i
 the handler runs.
 
 ```ts
-import { Tool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// A small in-memory table stands in for your database.
+const orders = [
+  { id: 3, email: "ana@example.com", status: "open" },
+  { id: 2, email: "ana@example.com", status: "shipped" },
+  { id: 1, email: "bo@example.com", status: "open" },
+];
 
 const searchOrders = Tool.create({
   name: "search_orders",
@@ -21,11 +31,25 @@ const searchOrders = Tool.create({
     status: z.enum(["open", "shipped", "refunded"]).optional(),
   }),
   async handler({ email, status }) {
-    return JSON.stringify(await db.orders.find({ email, status, limit: 20 }));
+    const found = orders.filter((o) => o.email === email && (!status || o.status === status));
+    return JSON.stringify(found.slice(0, 20));
   },
 });
 
-declare const db: { orders: { find(q: object): Promise<unknown[]> } };
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [searchOrders],
+  onToolStart: (e) => console.log(e.toolName, JSON.stringify(e.args)),
+});
+await (await agent.send("Which open orders does ana@example.com have?")).wait();
+await agent.dispose();
+```
+
+A run prints the call the model wrote:
+
+```text
+search_orders {"email":"ana@example.com","status":"open"}
 ```
 
 ## The fields of `Tool.create`
@@ -117,10 +141,15 @@ const readFile = Tool.create({
   name: "read_project_file",
   description: "Read a file of the project.",
   inputSchema: z.object({ path: z.string(), limit: z.number().optional() }),
-  sanitize: { coerce: true }, // "\npackage.json\n" -> "package.json", "200" -> 200
+  sanitize: { coerce: true },
   handler: ({ path, limit }) => `${path}:${limit ?? "all"}`,
 });
+
+// Call the handler directly, with a padded path and a number written as text.
+console.log(await readFile.handler({ path: "\npackage.json\n", limit: "200" }));
 ```
+
+It prints `package.json:200`: the path was trimmed and `"200"` became `200` before the parse.
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -153,7 +182,10 @@ results as text only.
 ### `outputSchema`
 
 ```ts
-import { Tool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
 const getStock = Tool.create({
@@ -163,9 +195,24 @@ const getStock = Tool.create({
   outputSchema: z.object({ sku: z.string(), units: z.number().int() }),
   handler: ({ sku }) => ({ sku, units: 12 }), // typed by outputSchema
 });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [getStock],
+});
+const run = await agent.send("How many units of SKU ABC are in stock?");
+await run.wait();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolResult") console.log(step.message.result);
+  }
+}
+await agent.dispose();
 ```
 
-The model receives `{"sku":"ABC","units":12}`. If the handler returns something the schema
+It prints the tool result the model received, `{"sku":"ABC","units":12}`. If the handler returns something the schema
 refuses, the model gets the Zod issues as an error result, as for bad input.
 
 ### `toModelOutput`
@@ -174,6 +221,9 @@ refuses, the model gets the Zod issues as an error result, as for bad input.
 blocks. Use it to keep a large result out of the context while your code keeps all of it.
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -188,9 +238,26 @@ const queryRows = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
   tools: [queryRows],
-  onToolEnd: (e) => console.log(e.result), // the full output, as JSON
+  onToolEnd: (e) => console.log("hook:", e.result), // the full output, as JSON text
 });
+const run = await agent.send("Run the saved sales query.");
+await run.wait();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolResult") console.log("model:", step.message.result);
+  }
+}
+await agent.dispose();
+```
+
+It prints what each side got:
+
+```text
+hook: {"rows":[{"region":"EU","sales":1200}],"total":1}
+model: Found 1 rows. First: {"region":"EU","sales":1200}
 ```
 
 The handler runs once; both values come from that run. A tool with `toModelOutput` does not
@@ -215,7 +282,10 @@ model wrote and looks only at the error flag:
 Check `RunResult.result` against what your terminal handler returns if either case matters.
 
 ```ts
-import { Tool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
 const submitAnswer = {
@@ -227,7 +297,20 @@ const submitAnswer = {
   }),
   endsRun: true,
 };
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [submitAnswer],
+  systemPrompt: "Always give your answer by calling submit_answer.",
+});
+const result = await (await agent.send("What is 6 times 7? Answer with the number only.")).wait();
+console.log(result.status, JSON.stringify(result.result));
+await agent.dispose();
 ```
+
+It prints `finished "42"`: the run ended on the tool call, and the handler's return value is the
+result.
 
 ## A tool without Zod
 
@@ -236,7 +319,10 @@ A `CustomTool` written by hand takes a JSON Schema object. The SDK applies the
 your schema, so the handler gets `Record<string, unknown>` and must check it.
 
 ```ts
-import type { CustomTool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type CustomTool } from "loopzero-sdk";
 
 const ping: CustomTool = {
   name: "ping",
@@ -251,7 +337,18 @@ const ping: CustomTool = {
     return `${input.host} is up`;
   },
 };
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [ping],
+  onToolEnd: (e) => console.log(e.toolName, JSON.stringify(e.args), "->", e.result),
+});
+await (await agent.send("Is db.internal up?")).wait();
+await agent.dispose();
 ```
+
+It prints `ping {"host":"db.internal"} -> db.internal is up`.
 
 A hand-written handler may also return content blocks itself (with `Tool.create`, return them from
 `toModelOutput`), and its `ctx` type includes `messages` (see

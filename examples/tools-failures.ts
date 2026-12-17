@@ -1,79 +1,46 @@
-import { Agent, Tool, ToolError } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Tool, ToolError, permissionFloorReason } from "loopzero-sdk";
 import { z } from "zod";
 
-// Four tools that each fail in a different way.
+// What a tool's failures look like when you call the handler directly, and which calls the
+// built-in floor refuses before any handler runs. Nothing here calls a model.
+
 const refund = Tool.create({
   name: "refund",
   description: "Refund an order.",
   inputSchema: z.object({ orderId: z.number().int() }),
   handler: ({ orderId }) => {
-    if (orderId === 7) throw new ToolError("Order 7 was already refunded.");
+    if (orderId === 7) throw new ToolError("Order 7 was already refunded.", { code: "already_refunded" });
     return `Refunded order ${orderId}.`;
   },
 });
-const lookup = Tool.create({
-  name: "lookup",
-  description: "Look up a customer.",
-  inputSchema: z.object({ email: z.string() }),
-  handler: () => {
-    throw new Error("connect ECONNREFUSED 10.0.0.5:5432");
-  },
-});
-const report = Tool.create({
-  name: "report",
-  description: "Build a slow report.",
-  inputSchema: z.object({}),
-  handler: () => new Promise<string>((resolve) => setTimeout(() => resolve("report ready"), 1_000)),
-});
-const deleteOrder = Tool.create({
-  name: "delete_order",
-  description: "Delete an order.",
-  inputSchema: z.object({ orderId: z.number() }),
-  handler: ({ orderId }) => `Deleted order ${orderId}.`,
-});
 
-// The model calls them all in one step, then answers.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "refund", input: { orderId: "12" } }, // a numeric string: repaired to 12
-        { name: "refund", input: { orderId: "twelve" } }, // cannot be repaired: fails validation
-        { name: "refund", input: { orderId: 7 } }, // the handler throws ToolError
-        { name: "lookup", input: { email: "ana@example.com" } }, // the handler throws an Error
-        { name: "report", input: {} }, // slower than perToolTimeoutMs
-        { name: "delete_order", input: { orderId: 3 } }, // left out of activeTools
-        { name: "cancel_order", input: { orderId: 3 } }, // no such tool
-      ],
-    },
-    { text: "Order 12 is refunded. The rest needs a person." },
-  ],
-});
+async function call(label: string, args: unknown) {
+  try {
+    console.log(`${label.padEnd(16)} ok      ${JSON.stringify(await refund.handler(args as { orderId: number }))}`);
+  } catch (error) {
+    const e = error as Error & { code?: string; isRetryable?: boolean };
+    const issues = (error as { issues?: Array<{ path: string[]; message: string }> }).issues;
+    const detail = issues ? `${issues[0]?.path.join(".")}: ${issues[0]?.message}` : e.message;
+    const extra = e instanceof ToolError ? ` code=${e.code} isRetryable=${e.isRetryable}` : "";
+    console.log(`${label.padEnd(16)} throws  ${e.name}${extra}: ${detail}`);
+  }
+}
 
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [refund, lookup, report, deleteOrder],
-  onToolError: (e) => console.log(`onToolError  ${e.toolName}: ${e.error.name}`),
-});
+// 1. The handler with good input, a ToolError, and input that fails the schema.
+console.log("Direct calls:");
+await call("orderId 12", { orderId: 12 });
+await call("orderId 7", { orderId: 7 });
+await call("orderId 'twelve'", { orderId: "twelve" });
 
-const result = await (
-  await agent.send("Sort out the open orders.", {
-    perToolTimeoutMs: 200,
-    activeTools: ["refund", "lookup", "report"],
-  })
-).wait();
-
-console.log(`\nstatus: ${result.status}`);
-console.log("What the model received for each call:");
-const calls = ["refund 12", "refund twelve", "refund 7", "lookup", "report", "delete_order", "cancel_order"];
-const toolMessages = model.requests[1]?.messages.filter((m) => m.role === "tool") ?? [];
-toolMessages.forEach((m, i) => {
-  const text = String(m.content).replace(/\s+/g, " ");
-  console.log(`  ${calls[i]?.padEnd(14)} ${text.length > 90 ? `${text.slice(0, 90)}…` : text}`);
-});
-
-model.assertConsumed();
-await agent.dispose();
-await model.close();
+// 2. The built-in floor refuses some calls before any handler runs. Test a call in advance.
+console.log("\nFloor checks:");
+const probes: Array<[string, Record<string, unknown>]> = [
+  ["write_note", { path: "notes/today.md" }],
+  ["write_note", { path: ".loopzero/config.json" }],
+  ["run_shell", { command: "rm -rf /" }],
+  ["run_shell", { command: "rm -rf ./build" }],
+];
+for (const [tool, args] of probes) {
+  const reason = permissionFloorReason(tool, args, { cwd: "/work/app" });
+  console.log(`${tool} ${JSON.stringify(args)} -> ${reason === undefined ? "allowed" : reason.slice(0, 60) + "..."}`);
+}

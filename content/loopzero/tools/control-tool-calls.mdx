@@ -33,8 +33,10 @@ and what the model gets back. All of them work in the local runtime.
 handler does not run.
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Tool } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
 const listTickets = Tool.create({
@@ -50,40 +52,31 @@ const closeTicket = Tool.create({
   handler: ({ id }) => `Closed #${id}.`,
 });
 
-// A scripted model that lists the tickets and also tries to close one.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "list_tickets", input: {} },
-        { name: "close_ticket", input: { id: 1 } },
-      ],
-    },
-    { text: "Two tickets are open: login fails, and export is slow." },
-  ],
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [listTickets, closeTicket],
 });
 
-const agent = await Agent.create({ apiKey: "test", model: model.model, tools: [listTickets, closeTicket] });
-
-// A read-only turn: close_ticket stays registered but cannot run.
-const result = await (
-  await agent.send("Summarise the open tickets.", { activeTools: ["list_tickets"] })
-).wait();
-console.log(result.result);
-
-const toolMessages = model.requests[1]?.messages.filter((m) => m.role === "tool") ?? [];
-for (const m of toolMessages) console.log(String(m.content));
-
+// A read-only turn: close_ticket stays declared but cannot run.
+const run = await agent.send("List the open tickets, then close ticket 1.", {
+  activeTools: ["list_tickets"],
+});
+await run.wait();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolResult") console.log(`${step.message.name}: ${step.message.result}`);
+  }
+}
 await agent.dispose();
-await model.close();
 ```
 
-It prints the model's answer, then the two tool results the model received:
+It prints the two tool results the model received:
 
 ```text
-Two tickets are open: login fails, and export is slow.
-#1 Login fails, #2 Slow export
-Tool blocked by fork whitelist: Tool "close_ticket" not available in this fork context
+list_tickets: #1 Login fails, #2 Slow export
+close_ticket: Tool blocked by fork whitelist: Tool "close_ticket" not available in this fork context
 ```
 
 - The other tools are still declared to the model. `activeTools` refuses calls; it does not hide
@@ -277,6 +270,9 @@ Show that to a person, then resume with one `ToolCallDecision` per waiting call:
 `{ toolUseId, behavior: "allow" | "deny", message? }`.
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -302,19 +298,31 @@ const approveRefunds = Plugin.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
   tools: [refund],
   plugins: [approveRefunds],
 });
 
 const first = await (await agent.send("Refund order 7.")).wait();
+console.log("first run:", first.status);
+for (const call of first.deferredToolCalls ?? []) {
+  console.log("waiting:", call.toolName, JSON.stringify(call.input), call.reason);
+}
 if (first.status === "deferred") {
   const decisions = (first.deferredToolCalls ?? []).map((call) => ({
     toolUseId: call.toolUseId,
     behavior: "allow" as const, // or "deny", with an optional message for the model
   }));
   const resumed = await (await agent.send("", { toolDecisions: decisions })).wait();
-  console.log(resumed.result);
+  console.log("resumed run:", resumed.status);
 }
+await agent.dispose();
+```
+
+```text
+first run: deferred
+waiting: refund {"orderId":7} Refunds need a person.
+resumed run: finished
 ```
 
 - On resume, `allow` runs the stored call after the gates run again, so a hook must let an

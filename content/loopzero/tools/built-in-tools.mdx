@@ -38,6 +38,9 @@ wrap the tool with `withName(tool, name)` and `withDescription(tool, text)` from
 `loopzero-sdk-tools` ([details](/loopzero/tools/advanced#rename-and-reword-existing-tools)).
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 import {
   createEditFileTool,
@@ -52,6 +55,7 @@ const projectRoot = process.cwd();
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
   tools: [
     createReadFileTool({ projectRoot }),
     createListDirTool({ projectRoot }),
@@ -60,7 +64,18 @@ const agent = await Agent.create({
     createEditFileTool({ projectRoot }),
     createShellTool({ projectRoot }),
   ],
+  onToolStart: (e) => console.log("call:", e.toolName, JSON.stringify(e.args)),
 });
+const result = await (await agent.send("Which files are in the project root? Use list_dir.")).wait();
+console.log(result.status);
+await agent.dispose();
+```
+
+Run from a folder that holds only `package.json`, it prints:
+
+```text
+call: list_dir {"path":"."}
+finished
 ```
 
 The package README shows `createReadFileTool({ cwd })`. The option is `projectRoot`.
@@ -146,15 +161,27 @@ With `requireReadBeforeWrite: true`, `write_file` refuses to overwrite a file th
 read, or one that changed since it read it. Both tools must share one `ReadTracker`:
 
 ```ts
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createReadFileTool, createWriteFileTool, ReadTracker } from "loopzero-sdk-tools";
 
-const projectRoot = process.cwd();
+const projectRoot = mkdtempSync(join(tmpdir(), "rbw-"));
+writeFileSync(join(projectRoot, "notes.txt"), "old\n");
 const readTracker = new ReadTracker();
 
-const tools = [
-  createReadFileTool({ projectRoot, readTracker }),
-  createWriteFileTool({ projectRoot, requireReadBeforeWrite: true, readTracker }),
-];
+const readFile = createReadFileTool({ projectRoot, readTracker });
+const writeFile = createWriteFileTool({ projectRoot, requireReadBeforeWrite: true, readTracker });
+
+// Call the handlers in the order a model might: write blind, then read, then write.
+console.log(await writeFile.handler({ path: "notes.txt", content: "new\n" }));
+await readFile.handler({ path: "notes.txt" });
+console.log(await writeFile.handler({ path: "notes.txt", content: "new\n" }));
+```
+
+```text
+{"ok":false,"error":"read_required","path":"notes.txt"}
+{"ok":true,"path":"notes.txt","bytes":4}
 ```
 
 | Situation | `write_file` result |
@@ -236,6 +263,11 @@ The raw body is capped at 1 MB. `createReadableContentExtractor()` from
 asks for `extract_mode: "markdown"`, so set `defaultExtractMode` to get readable text by default:
 
 ```ts
+// Needs: the optional peers linkedom, @mozilla/readability and turndown, and network access
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
 import { createWebFetchTool } from "loopzero-sdk-tools";
 import { createReadableContentExtractor } from "loopzero-sdk-tools/web-fetch-readable";
 
@@ -244,6 +276,21 @@ const webFetch = createWebFetchTool({
   defaultExtractMode: "markdown",
   maxExtractedChars: 8_000,
 });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [webFetch],
+  onToolEnd: (e) => console.log(String(e.result).slice(0, 300)),
+});
+await (await agent.send("Fetch https://example.com and say what the page is for.")).wait();
+await agent.dispose();
+```
+
+Run with the peers installed, it prints the start of the tool result:
+
+```text
+{"ok":true,"extract_mode":"markdown","extractor":"readability","status_code":200,"content_type":"text/html; charset=utf-8","final_url":"https://example.com/","title":"Example Domain","excerpt":"This domain is for use in documentation examples without needing permission. This is not a service; avoid
 ```
 
 Cut content ends with a note telling the model to call again with a larger `max_chars`. Bad
@@ -300,12 +347,27 @@ An error your asker throws for another reason becomes an error result.
 `tools: [createGoalTool()]` fails to compile with TS2322. Cast it until the type is fixed:
 
 ```ts
-import type { CustomTool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type CustomTool } from "loopzero-sdk";
 import { createGoalTool } from "loopzero-sdk-tools/goal";
 
 const goal = createGoalTool({ maxGoalChars: 500 });
 const tools: CustomTool[] = [goal as unknown as CustomTool];
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools,
+});
+await (await agent.send('Set your goal to "ship the release notes" with the goal tool.')).wait();
+const state = goal.getGoal(agent.agentId);
+console.log(state?.text, state?.status);
+await agent.dispose();
 ```
+
+It prints `ship the release notes active`, read from the agent's own session.
 
 **`createStructuredOutputTool({ schema, maxIssues? })`** checks the model's object against your Zod
 schema and answers `{"ok":true,"output":{...}}` with defaults and transforms applied, or:
@@ -341,7 +403,10 @@ input, at any depth, is replaced by the value, and every used value in a string 
 back by its reference.
 
 ```ts
-import { Tool } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
 import { createSecretsTool } from "loopzero-sdk-tools/secrets";
 import { z } from "zod";
 
@@ -352,12 +417,39 @@ const callApi = secrets.withSecrets(
     name: "call_api",
     description: "Call the API with an Authorization header.",
     inputSchema: z.object({ authorization: z.string() }),
-    handler: async ({ authorization }) => `sent ${authorization}`,
+    handler: async ({ authorization }) => {
+      console.log("handler got:", authorization); // the real value
+      return `sent ${authorization}`;
+    },
   }),
 );
-// tools: [secrets, callApi]
-// call_api({ authorization: "Bearer {{secret:API_KEY}}" }) runs with the real key,
-// and the model reads "sent Bearer {{secret:API_KEY}}".
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  tools: [secrets, callApi],
+});
+const run = await agent.send("Call the API once with the API_KEY secret as a Bearer token.");
+await run.wait();
+for (const turn of await run.conversation()) {
+  if (turn.type !== "agentConversationTurn") continue;
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolCall") console.log("model sent:", step.message.name, JSON.stringify(step.message.args));
+    if (step.type === "toolResult") console.log("model read:", step.message.result);
+  }
+}
+await agent.dispose();
+```
+
+A run prints the handler's line first, because the conversation is read after the run. The model
+never sees the key:
+
+```text
+handler got: Bearer sk-demo-123
+model sent: secrets {"action":"reference","name":"API_KEY"}
+model read: {"ok":true,"name":"API_KEY","reference":"{{secret:API_KEY}}"}
+model sent: call_api {"authorization":"Bearer {{secret:API_KEY}}"}
+model read: sent Bearer {{secret:API_KEY}}
 ```
 
 An unknown reference is left as written. A secret whose value is the empty string is never masked
