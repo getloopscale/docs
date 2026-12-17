@@ -1,0 +1,230 @@
+---
+title: Project instructions
+description: Keep instructions in LOOPZERO.md files next to the code, load them into an agent's prompt, and read or write them with loopzero-sdk/project.
+---
+
+# Project instructions
+
+Some instructions belong to a repository rather than to your code: which package manager to use,
+which folder holds the API, what never to commit. Keep them in a `LOOPZERO.md` file in the
+repository. People edit it like any other file, and agents that work in the repository read it.
+
+There are two ways to get the file to the model:
+
+| | The agent's context manager | `readProjectInstructions` |
+| --- | --- | --- |
+| How | `local: { cwd, settingSources: ["project"] }` and `context: {}`, or `context: { manager: "file" }` alone | Read the file yourself and put it in `systemPrompt` |
+| What the model gets | A `<context>` block, one `<source>` per file, escaped | Whatever text your prompt builds |
+| Which files | `LOOPZERO.md` from `cwd` up to the git root and `.loopzero/LOOPZERO.md` in `cwd`. `AGENTS.md`, `CLAUDE.md` and other formats only when granted by `local.compatSources` or, if that option is absent, by `compat.adapters` in `.loopzero/config.json` | One file name you choose, from `cwd` up to the file system root or `stopDir` |
+| `@path` imports in the file | Followed for a root `LOOPZERO.md` | Not followed; you get the text as written |
+| Use it when | The agent works inside the repository | You need another file name, your own format, or no context manager |
+
+## Load LOOPZERO.md into an agent
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { writeProjectInstructions } from "loopzero-sdk/project";
+
+// A throwaway project with a LOOPZERO.md at its root.
+const project = await mkdtemp(join(tmpdir(), "acme-api-"));
+await writeProjectInstructions(project, "Use pnpm, never npm or yarn.\nThe HTTP handlers live in src/routes/.");
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: project, settingSources: ["project"] },
+  context: {},
+  systemPrompt: "You help developers work in this repository. Answer in one sentence.",
+});
+
+const result = await (await agent.send("How do I add the zod package, and where do HTTP handlers go?")).wait();
+console.log(result.result);
+await agent.dispose();
+```
+
+The reply says to run `pnpm add zod` and to put handlers in `src/routes/`. Nothing in the agent's
+own prompt mentions either.
+
+Project context is on when the agent has a `context` option and either `settingSources` includes
+`"project"` or `"all"`, or `context.manager` is `"file"`. So `context: { manager: "file" }` alone also
+loads the file. These do not load it:
+
+- `settingSources: ["project"]` or `["all"]` with no `context` option;
+- `context: {}` with no `settingSources`. `manager` defaults to `"file"` in the type's
+  documentation, but only an explicit `manager: "file"` turns discovery on.
+
+The model receives the file like this, before your prompt:
+
+```text
+<context>
+  <source name="LOOPZERO.md.root">
+    Use pnpm, never npm or yarn.
+The HTTP handlers live in src/routes/.
+  </source>
+</context>
+
+You help developers work in this repository. Answer in one sentence.
+```
+
+The SDK indents the first line of each file by four spaces and leaves the other lines as they are
+in the file.
+
+In a monorepo, every `LOOPZERO.md` between the working directory and the git root is loaded, each
+as its own source. They are ordered by their absolute path, compared as text, not by depth. With
+`LOOPZERO.md` at the root and `apps/LOOPZERO.md` in the working directory, `apps/LOOPZERO.md` comes
+first, because `apps/` sorts before `LOOPZERO.md`. Do not rely on the nearest file being last; write
+the files so they do not contradict each other.
+
+Files kept for other tools, such as `AGENTS.md`, are loaded only when their format is granted.
+`local.compatSources: ["agents"]` adds `AGENTS.md` as its own source next to the `LOOPZERO.md` files.
+When `local.compatSources` is absent, the SDK reads the grants from `compat.adapters` in
+`.loopzero/config.json` under `cwd`, so a repository can turn on `AGENTS.md` with no change to your
+code. To audit what enters the prompt, check that file, or pass `local.compatSources: []` to ignore it.
+Sizes, budgets, other file formats and `agent.context.snapshot()`
+are covered in [Context](/loopzero/context).
+
+## Read the files yourself
+
+`readProjectInstructions(cwd, options?)` from `loopzero-sdk/project` walks up from `cwd` and reads
+every instruction file it finds. It calls no model and needs no agent:
+
+```ts
+import { mkdir, mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readProjectInstructions, writeProjectInstructions } from "loopzero-sdk/project";
+
+const root = await mkdtemp(join(tmpdir(), "monorepo-"));
+const api = join(root, "packages", "api");
+await mkdir(api, { recursive: true });
+await writeProjectInstructions(root, "Use pnpm.");
+await writeProjectInstructions(api, "This package is the HTTP API.");
+
+const nearest = await readProjectInstructions(api);
+console.log("files:  ", nearest.files.map((file) => file.path.replace(root, ".")));
+console.log("nearest:", JSON.stringify(nearest.content));
+
+const merged = await readProjectInstructions(api, { scope: "merged" });
+console.log("merged: ", JSON.stringify(merged.content));
+
+const stopped = await readProjectInstructions(api, { stopDir: api });
+console.log("stopDir:", stopped.files.length, "file");
+
+const none = await readProjectInstructions(api, { filename: "TEAM.md" });
+console.log("missing:", none.files.length, none.content);
+```
+
+```text
+files:   [ './packages/api/LOOPZERO.md', './LOOPZERO.md' ]
+nearest: "This package is the HTTP API."
+merged:  "Use pnpm.\n\nThis package is the HTTP API."
+stopDir: 1 file
+missing: 0 undefined
+```
+
+`files` is nearest first. `content` is the nearest file alone by default, or all of them root first
+with `scope: "merged"`.
+
+### `readProjectInstructions(cwd, options?)`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `filename` | `string` | `"LOOPZERO.md"` | The file name to look for in each directory |
+| `scope` | `"nearest" \| "merged"` | `"nearest"` | How `content` is built: the innermost file, or every file root first, joined by a blank line |
+| `stopDir` | `string` | the file system root | The last directory to look in (inclusive) |
+
+It returns `{ files, content }`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `files` | `{ path: string; content: string }[]` | Every file found, nearest first. `path` is absolute, with symbolic links resolved. `content` is the whole file |
+| `content` | `string \| undefined` | The `scope` result, or `undefined` when no file was found |
+
+It never throws. A missing directory, an unreadable file or a directory named like the file is
+skipped. A `filename` that is empty, absolute, has a `..` path segment, or uses a character other
+than letters, digits, `_`, `.`, `-`, `/` and `*` (a space, for example) finds nothing. The walk stops after
+64 directories. Unlike the agent, it does not stop at the git root: pass `stopDir` to keep it
+inside the repository.
+
+### `writeProjectInstructions(cwd, content, options?)`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `filename` | `string` | `"LOOPZERO.md"` | The file to write in `cwd` |
+
+It writes `<cwd>/<filename>` atomically: a temporary file, then a rename, so a reader never sees half
+a file. Unlike the reader it fails loudly:
+
+- A `filename` the reader would refuse (empty, absolute, a `..` segment, or another character than
+  letters, digits, `_`, `.`, `-`, `/` and `*`) throws `ConfigurationError` with code
+  `unsafe_filename`.
+- A missing `cwd` rejects with the file system error (`ENOENT`). The function does not create
+  directories.
+
+```ts
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { writeProjectInstructions } from "loopzero-sdk/project";
+
+const dir = await mkdtemp(join(tmpdir(), "instructions-"));
+try {
+  await writeProjectInstructions(dir, "Use pnpm.", { filename: "../LOOPZERO.md" });
+} catch (error) {
+  const { name, code, message } = error as { name: string; code: string; message: string };
+  console.log(name, code);
+  console.log(message);
+}
+```
+
+```text
+ConfigurationError unsafe_filename
+writeProjectInstructions: unsafe filename "../LOOPZERO.md" (no path traversal, separators, or absolute paths)
+```
+
+The message mentions separators, but a `filename` with a `/` inside it, such as `docs/LOOPZERO.md`,
+is accepted today and written into that subfolder when it exists.
+
+## Use the file in your own prompt
+
+To load a file the context manager does not know, or to word the prompt yourself, read it in a
+[resolver](/loopzero/prompts/dynamic-instructions). The resolver runs on every send, so an edit to
+the file applies from the next send:
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { readProjectInstructions } from "loopzero-sdk/project";
+
+const project = await mkdtemp(join(tmpdir(), "team-"));
+await writeFile(join(project, "TEAM.md"), "Code reviews need two approvals. Deploys happen on Tuesdays only.");
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: project },
+  systemPrompt: async (ctx) => {
+    const team = await readProjectInstructions(ctx.cwd ?? project, { filename: "TEAM.md", stopDir: project });
+    return ["You answer questions about how this team works, in one sentence.", "Team rules:", team.content ?? "(none)"].join("\n");
+  },
+});
+
+const result = await (await agent.send("Can I deploy on Friday?")).wait();
+console.log(result.result);
+await agent.dispose();
+```
+
+The reply says no, deploys happen on Tuesdays only. This text is your prompt, so the SDK does not
+escape it. Read files only from repositories you trust.
+
+## Next
+
+- [Context](/loopzero/context): every context file the agent loads, budgets and snapshots.
+- [See and test the final prompt](/loopzero/prompts/test-the-final-prompt): the `<context>` block
+  next to the other blocks.
+- [Dynamic instructions](/loopzero/prompts/dynamic-instructions): the resolver used above.

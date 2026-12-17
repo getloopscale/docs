@@ -1,91 +1,304 @@
 ---
 title: Advanced
-description: Compact a transcript with a summary checkpoint, keep-recent vs keep-tokens windows, fail-safe summarization, and checkpoint filtering.
+description: The default summarizer's prompt and model, the records compaction writes, repeated compactions, the token-budget strategy and pre-compaction handler in loopzero-agents, the constants, and the errors.
 ---
 
 # Advanced compaction
 
-Verified against `loopzero-sdk/compaction`. Everything here operates on a transcript
-(`CompressibleMessage[]`) and never mutates the input.
+## The default summarizer
 
-## Compact a transcript — `compactTranscript`
+`Agent.compact` without `summarize`, and every automatic compaction, use the SDK's summarizer. It
+makes one model call:
 
-```ts
-import { compactTranscript, SUMMARY_TEMPLATE } from "loopzero-sdk/compaction";
+- **System prompt:** `You are a conversation summarizer. Produce a concise factual summary.
+  Preserve all decisions, preferences, code snippets, and action items. Do not add commentary or
+  opinions. Output ONLY the summary text.`
+- **User message:** a request to summarize the `N` messages while keeping every fact, decision and
+  preference, followed by the messages as `[role]: content` blocks.
+- **Result:** the reply, trimmed, with `[Compressed conversation summary]: ` in front. The SDK then
+  adds `[[loopzero:compact-summary]]` and a newline before storing it.
 
-const compacted = await compactTranscript(messages, {
-  keepRecent: 6,                       // trailing turns kept verbatim by COUNT (default 6)
-  summarize: async (older, template) => {
-    // older = the window being compressed; template = SUMMARY_TEMPLATE by default
-    const summary = await myLlm(template, older);
-    return { role: "assistant", content: summary };
+It does not use `SUMMARY_TEMPLATE`. Pass your own `summarize` to `Agent.compact` for a summary with
+fixed sections.
+
+### Which model it calls
+
+The summarizer looks up a cheaper model of the same family in a fixed table. When the agent's model
+is not in the table, it uses the agent's own model. Some entries:
+
+| Agent model | Summarizer model |
+| --- | --- |
+| `openai/gpt-4o`, `openai/gpt-4-turbo`, `openai/gpt-4`, `openai/o1`, `openai/o3`, `openai/o3-mini` | `openai/gpt-4o-mini` |
+| `anthropic/claude-opus-4`, `anthropic/claude-sonnet-4`, `anthropic/claude-3-5-sonnet` | `anthropic/claude-3-5-haiku-latest` |
+| `anthropic/claude-3-opus`, `anthropic/claude-3-sonnet` | `anthropic/claude-3-haiku` |
+| `vertex/gemini-1.5-pro`, `vertex/gemini-2.0-pro` | `vertex/gemini-1.5-flash` |
+| `vertex/claude-3-5-sonnet` | `vertex/claude-3-5-haiku` |
+| `openrouter/openai/gpt-4o`, `openrouter/openai/gpt-4-turbo` | `openrouter/openai/gpt-4o-mini` |
+| `openrouter/anthropic/claude-3-5-sonnet`, `openrouter/anthropic/claude-opus-4` | `openrouter/anthropic/claude-3-5-haiku` |
+| `bedrock/anthropic.claude-sonnet...`, `bedrock/anthropic.claude-opus...` | `bedrock/anthropic.claude-3-haiku...`, same suffix |
+| `ollama/...` and other local servers | The agent's model |
+| Anything else, such as `openai/gpt-4o-mini` | The agent's model |
+
+The table matches whole IDs: `anthropic/claude-sonnet-4-5` is not in it and is summarized with
+itself. The call goes to the same provider as the agent's runs, with the agent's `apiKey` when it
+has one. Without an explicit `apiKey`, the summarizer reads the provider's own variable, such as
+`OPENAI_API_KEY`, and never `LOOPZERO_API_KEY`: with only `LOOPZERO_API_KEY` set, turns run but the
+summary call fails with `Compression LLM call failed: No provider client could be resolved
+(primary=openai). Set OPENAI_API_KEY.` The table is skipped only when that provider differs from the model ID's prefix, for
+example an OpenRouter key (`sk-or-...`) with `openai/gpt-4o`: then the full ID `openai/gpt-4o` is
+sent to OpenRouter. A model ID that starts with `openrouter/` goes through the table, and the
+prefix is removed on the wire: `openrouter/openai/gpt-4o` is summarized with `openai/gpt-4o-mini`
+on OpenRouter. Agent options have no setting for the summarizer model; to choose
+it, pass `summarize` to `Agent.compact`.
+
+### When it fails
+
+| Cause | Error |
+| --- | --- |
+| The model call throws | `CompressionFailedError`: `Compression LLM call failed: <cause>` |
+| The reply is empty or only whitespace | `CompressionFailedError`: `Compression LLM returned empty summary — reduction ineffective.` |
+
+`CompressionFailedError` (code `compression_failed`) is exported from `loopzero-sdk/errors`. `Agent.compact` rejects with it.
+Automatic compaction writes it to the diagnostics channel and leaves the transcript as it was.
+
+## What is written to the session
+
+Compaction only appends. For each compaction the transcript file gets:
+
+1. A `system` record with `subtype: "compact_boundary"`, `parentUuid: null` and
+   `compactMetadata: { preTokens, trigger }`. Having no parent makes it a new root.
+2. One `user` record for each kept user message, in their original order.
+3. One `user` record with the summary.
+
+A resume follows the chain of parents back from the newest record and stops at the boundary, so it
+replays steps 2 and 3 and what came after. The records before the boundary stay in the file.
+
+| Read with | What you get |
+| --- | --- |
+| `Agent.transcript(agentId)` | The active chain, from the latest boundary on |
+| `readSessionMessages({ sessionId, cwd, sessionDir })` | The same, without a live agent |
+| `readSessionMessages({ ..., scope: "all" })` | Every message in the file, on both sides of every boundary |
+
+The [compaction example](/loopzero/compaction/compact-a-conversation#bring-your-own-summarizer-and-run-work-first)
+shows both reads. [Sessions](/loopzero/sessions/advanced) describes the record format.
+
+## Compacting more than once
+
+Each compaction summarizes the active history, and that history starts with the kept user messages
+and the previous summary. The previous summary is summarized again with everything after it. It is
+never kept word for word: a user message that starts with `[[loopzero:compact-summary]]` is skipped
+when choosing what to keep, and so is the text the goal loop adds, which starts with
+`[[loopzero:goal-continuation]]`.
+
+Details from the first turns thin out with every compaction. When something must survive for the
+whole session, put it in the system prompt or in [memory](/loopzero/memory) instead.
+
+## A named strategy in `loopzero-agents`
+
+`loopzero-agents` wraps `compactTranscript` in a strategy object. It is for code that compacts its
+own transcripts and wants one configured object instead of options at every call.
+
+| Export | What it is |
+| --- | --- |
+| `tokenBudgetCompactionStrategy` | A strategy named `"token-budget"` with `keepTokens: 8000` |
+| `DEFAULT_KEEP_TOKENS` | `8000` |
+| `resolveCompactionStrategy(name, { keepTokens })` | Builds a strategy. `name` must be `"token-budget"`, the only strategy, and `keepTokens` a positive whole number. Anything else, including `0` or `1.5`, throws a `ZodError` |
+| `strategy.compact(messages, options?)` | Calls `compactTranscript` with `keepTokens` mode. `options` takes `keepTokens`, `summarize`, `marker`, `summaryTemplate` and `failSafe` |
+| `withPreCompaction(strategy, handler, { timeoutMs?, onError? })` | Returns a strategy that awaits `handler(messages, signal)` before each `compact`. `timeoutMs` must be a finite number above 0, or it throws `TypeError` at once |
+| `PreCompactionHandlerError` | What `onError` receives. `code` is `PRE_COMPACTION_HANDLER_FAILED`, `reason` is `"timeout"` or `"threw"` |
+| `DEFAULT_HANDLER_TIMEOUT_MS` | `30000` |
+
+Two defaults differ from `compactTranscript`: the strategy always uses `keepTokens`, and `failSafe`
+is `true` unless you pass `false`.
+
+```ts title="strategy.ts"
+import { DEFAULT_KEEP_TOKENS, resolveCompactionStrategy, tokenBudgetCompactionStrategy, withPreCompaction } from "loopzero-agents";
+import type { CompressibleMessage } from "loopzero-sdk/compaction";
+
+const messages: CompressibleMessage[] = Array.from({ length: 8 }, (_, i) => ({
+  role: i % 2 === 0 ? "user" : "assistant",
+  content: `Message ${i}: ${"details ".repeat(30)}`,
+}));
+
+console.log(`default strategy: ${tokenBudgetCompactionStrategy.name}, keepTokens ${DEFAULT_KEEP_TOKENS}`);
+
+// A token-budget strategy with a smaller budget, and a handler that runs before every compact().
+const archived: number[] = [];
+const strategy = withPreCompaction(
+  resolveCompactionStrategy("token-budget", { keepTokens: 200 }),
+  async (before) => {
+    archived.push(before.length); // save the full history somewhere before it is summarized
+  },
+  { timeoutMs: 5_000, onError: (error) => console.log(`handler failed (${error.reason}): ${error.message}`) },
+);
+
+const summarize = async (older: CompressibleMessage[]) => ({
+  role: "assistant" as const,
+  content: `Summary of ${older.length} messages.`,
+});
+
+const compacted = await strategy.compact(messages, { summarize });
+console.log(`archived ${archived[0]} messages, kept ${compacted.length}:`);
+for (const m of compacted) console.log(`  ${m.role}: ${m.content.slice(0, 30)}`);
+
+// failSafe is on by default here: a failing summarizer returns the input unchanged.
+const unchanged = await strategy.compact(messages, {
+  summarize: async () => {
+    throw new Error("model down");
   },
 });
+console.log(`with a failing summarizer: ${unchanged.length} messages back`);
 ```
 
-- **Older window** is summarized via `summarize` (which receives the 7-section `SUMMARY_TEMPLATE`) and
-  collapsed into one summary turn. **Omit `summarize`** and the older window is simply *dropped*.
-- **Recent window** is preserved verbatim, plus leading system prompts (in `keepRecent` mode).
-- The result is `[...systemPrompts, summaryTurn, ...recent]` — a shorter transcript that keeps the thread.
+It calls no model and prints:
 
-## Two windowing modes
-
-| Option | Mode | Behavior |
-| --- | --- | --- |
-| `keepRecent` (default `6`) | by COUNT | Keep the last N turns verbatim; preserve leading system prompts. |
-| `keepTokens` | by TOKEN BUDGET | Keep trailing turns within a token budget, but always keep the newest turn even if it alone exceeds the budget; **takes precedence** over `keepRecent` and disables system-prompt special-casing. |
-
-## Fail-safe summarization — `failSafe`
-
-By default a thrown `summarize` **propagates** — the caller decides the fallback. Set `failSafe: true`
-and a summarizer that throws returns the **original transcript unchanged** (with a redacted
-`[compaction] summarizer failed` diagnostic, delivered only to a sink set with `setDiagnosticsSink`). Compaction becomes a pure optimization that can never lose
-data:
-
-```ts
-await compactTranscript(messages, { summarize, failSafe: true });
-// summarize threw ⇒ you get `messages` back, not an exception
+```text
+default strategy: token-budget, keepTokens 8000
+archived 8 messages, kept 4:
+  assistant: Summary of 5 messages.
+  assistant: Message 5: details details det
+  user: Message 6: details details det
+  assistant: Message 7: details details det
+with a failing summarizer: 8 messages back
 ```
 
-## Checkpoints — `buildCheckpoint` / `filterFromLatestCheckpoint`
+The handler receives a new array, but the message objects in it are yours. Assigning
+`messages[0].content` inside the handler changes your original array and what the summarizer
+receives. Copy a message before you redact it. The same holds for `failSafe`: the array it returns
+holds the input objects, with any change a failing summarizer made to them.
 
-```ts
-import {
-  buildCheckpoint, filterFromLatestCheckpoint, CHECKPOINT_MARKER,
-} from "loopzero-sdk/compaction";
+A handler that throws, and in most cases one that times out, is reported to `onError` as a
+`PreCompactionHandlerError`. The compaction runs anyway:
 
-const turn = buildCheckpoint(summaryText);          // prefixes CHECKPOINT_MARKER (custom marker optional)
-const trimmed = filterFromLatestCheckpoint(messages); // keep only the turns after the last checkpoint
-```
+| `reason` | `message` |
+| --- | --- |
+| `"threw"` | `pre-compaction handler failed: <the handler's error message>`, with the original error as `cause` |
+| `"timeout"` | `pre-compaction handler exceeded its <timeoutMs>ms bound; compaction proceeded without it` |
 
-- **`CHECKPOINT_MARKER`** (`"[[loopzero:checkpoint]] "`) tags a summary turn so it can be found later.
-  Only `buildCheckpoint` should produce content starting with it.
-- **`filterFromLatestCheckpoint`** scans for the marker and returns only the turns after the most recent
-  one — useful to resume a session from its last checkpoint. A custom `marker` is honored on both.
+At the timeout the handler's `signal` is aborted first and the timeout error is raised after.
+Abort listeners run at once, so `onError` is not guaranteed a report. A handler that returns a
+promise its abort listener resolves reports nothing. One that returns a promise its abort listener
+rejects with `Error("cancelled")` reports `reason: "threw"` and `pre-compaction handler failed: cancelled`.
+An `async` handler adds a step, so the same rejection usually arrives too late and `onError` gets
+`reason: "timeout"`. To know whether the limit was hit, keep the `signal` and check `signal.aborted`
+after `compact` returns. An `onError` that throws is not caught: `compact`
+rejects with that error and nothing is compacted. A `timeoutMs` of `0`, a negative number,
+`Infinity` or `NaN` throws
+`TypeError: withPreCompaction: timeoutMs must be a finite number greater than 0, received <value>`
+when you call `withPreCompaction`. Wrapping a strategy twice runs both handlers, the outer one first.
 
-## Detect provider overflow — `isContextOverflowError`
+### On an `AgentRunner`
 
-```ts
-import { isContextOverflowError } from "loopzero-sdk/compaction";
+An `AgentRunner` carries a strategy as `runner.compaction`. Declare it in the spec passed to
+`AgentRunner.fromSpec`, as `compaction: { name, keepTokens }`, or on the builder with
+`.compaction(name, { keepTokens })`. The builder call wins over the spec. Both are validated by
+`build()`, with the same `ZodError` rules as `resolveCompactionStrategy`; a declaration without
+`keepTokens` fails there. With neither, `runner.compaction` is `undefined`.
+
+The runner never calls the strategy. Your code calls `runner.compaction?.compact(messages, options)`
+when it decides to compact.
+
+```ts title="runner-compaction.ts"
+import { AgentRunner, ModelCapability, applyCapabilities } from "loopzero-agents";
+import type { CompressibleMessage } from "loopzero-sdk/compaction";
+
+const compiled = applyCapabilities([new ModelCapability("openai/gpt-4o-mini")]);
+
+const plain = AgentRunner.fromSpec({ name: "notes", compiled }).build();
+console.log(`no declaration: ${plain.compaction}`);
+
+// The spec declares 4000 tokens; the builder call wins.
+const runner = AgentRunner.fromSpec({ name: "notes", compiled, compaction: { name: "token-budget", keepTokens: 4000 } })
+  .compaction("token-budget", { keepTokens: 30 })
+  .build();
+console.log(`declared: ${runner.compaction?.name}, keepTokens ${runner.compaction?.keepTokens}`);
 
 try {
-  await (await agent.send(hugePrompt)).wait(); // agent created with throwOnError: true
-} catch (err) {
-  if (isContextOverflowError(err)) await compactAndRetry();
-  else throw err;
+  AgentRunner.fromSpec({ name: "notes", compiled }).compaction("token-budget", { keepTokens: 0 }).build();
+} catch (error) {
+  console.log(`keepTokens 0: ${(error as Error).name}`);
 }
+
+// Nothing runs on its own: call compact yourself.
+const messages: CompressibleMessage[] = Array.from({ length: 6 }, (_, i) => ({
+  role: i % 2 === 0 ? "user" : "assistant",
+  content: `Message ${i}: ${"details ".repeat(10)}`,
+}));
+const compacted = await runner.compaction?.compact(messages, {
+  summarize: async (older) => ({ role: "assistant", content: `Summary of ${older.length} messages.` }),
+});
+console.log(`compacted ${messages.length} -> ${compacted?.length} messages`);
 ```
 
-Turns a provider's context-length error into a boolean so you can trigger compaction reactively
-instead of pre-estimating every turn.
+It calls no model and prints:
 
-## The summary template — `SUMMARY_TEMPLATE`
+```text
+no declaration: undefined
+declared: token-budget, keepTokens 30
+keepTokens 0: ZodError
+compacted 6 -> 2 messages
+```
 
-`SUMMARY_TEMPLATE` is a 7-section shape (Goal / Constraints / Progress / Decisions / Next / Critical /
-Files) that asks the summarizer to keep every header. What `summarize` returns is used as is, so check the headers yourself if you rely on them. Pass your
-own via `summaryTemplate` to change the shape.
+The strategy does not touch a LoopZero agent's session. The automatic compaction of a local agent
+calls no handler; for a handler on a session, use `onPreCompact` on
+[`Agent.compact`](/loopzero/compaction/compact-a-conversation#options).
+
+## Constants
+
+All from `loopzero-sdk/compaction`.
+
+| Constant | Value | Used for |
+| --- | --- | --- |
+| `CHARS_PER_TOKEN` | `4` | The ratio behind `estimateTokens` |
+| `CONTEXT_WINDOW_MARGIN` | `0.95` | The margin automatic compaction passes to `resolveEffectiveContextWindow` |
+| `CONTEXT_WINDOW_FLOOR` | `128000` | The window when neither the model nor the catalog gives one |
+| `ABSOLUTE_CONTEXT_WINDOW_CAP` | `10000000` | The highest declared window accepted for a model with no catalog entry |
+| `CHECKPOINT_MARKER` | `"[[loopzero:checkpoint]] "` | The prefix of a checkpoint message |
+| `SUMMARY_TEMPLATE` | A seven-section prompt | The default `template` given to `compactTranscript`'s `summarize` |
+
+The session summary prefix `[[loopzero:compact-summary]]` and the 20,000-token budget for kept user
+messages are fixed and not exported.
+
+### Exported, but with no effect today
+
+- `CompressionConfig` is an exported type with `model`, `apiKey`, `baseUrl`, `maxAttempts` and
+  `grace`. No option of `Agent.create` accepts it: `compression` is not a field of `AgentOptions`,
+  and when it is passed anyway it is ignored.
+- `CompressionModelUnresolvedError` (code `compression_model_unresolved`) is exported. The default
+  summarizer catches it and falls back to the agent's model, so your code does not receive it. Its
+  message suggests `Agent.create({compression: ...})`, which does not exist.
+
+## Errors
+
+| Error | Code | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `UnknownAgentError` | none | `Agent.compact` | No local agent with this ID: `No local agent "<id>" registered — compact targets local sessions.` |
+| `CompressionFailedError` | `compression_failed` | `Agent.compact` with the default summarizer | The summary call failed or returned nothing (see above) |
+| Your `summarize` error | yours | `Agent.compact`, `compactTranscript` without `failSafe` | `summarize` threw. The transcript is unchanged |
+| `LoopZeroAgentError` | `invalid_argument` | `compactTranscript`, `buildCheckpoint` | Empty `marker`: `compaction marker must be non-empty` |
+| `ContextWindowMarginError` | `invalid_context_window_margin` | `resolveEffectiveContextWindow` | `margin` not in `(0, 1]` |
+| `PreCompactionHandlerError` | `PRE_COMPACTION_HANDLER_FAILED` | Passed to `onError` of `withPreCompaction`, never thrown | The handler threw (`reason: "threw"`) or timed out (`"timeout"`). At the timeout, a handler that settles when its signal aborts can report `"threw"` or nothing |
+| `TypeError` | none | `withPreCompaction` | `timeoutMs` not a finite number above 0 |
+| `ZodError` | none | `resolveCompactionStrategy`, `AgentRunnerBuilder.build` | A name other than `"token-budget"`, or `keepTokens` missing or not a positive whole number |
+| `ConfigurationError` | `no_deferred_tool_calls` | Resuming a deferred run | `Agent.compact` ran while the run was deferred: `There is no deferred tool call to resume.` |
+
+A run refused for size ends with status `"error"`. On OpenAI-compatible and Anthropic providers
+`result.error.code` is `"context_too_long"`; on `openai-chatgpt` models it has no code and only the
+message names `context_length_exceeded`. See
+[Recognize an overflow](/loopzero/compaction/decide-when-to-compact#recognize-an-overflow-iscontextoverflowerror).
+Errors that compaction catches itself (automatic compaction, `failSafe`) go to the diagnostics
+channel, which prints nothing until you call `setDiagnosticsSink`.
 
 ## Reference
 
-- [`compaction`](/loopzero/reference): `compactTranscript`, `estimateTokens`, `shouldCompact`,
-  `buildCheckpoint`, `filterFromLatestCheckpoint`, `isContextOverflowError`, `SUMMARY_TEMPLATE`, `CHECKPOINT_MARKER`
+- [`compactTranscript`](/loopzero/reference/compactTranscript) · [`CompactTranscriptOptions`](/loopzero/reference/CompactTranscriptOptions) · [`shouldCompact`](/loopzero/reference/shouldCompact) · [`estimateTokens`](/loopzero/reference/estimateTokens) · [`buildCheckpoint`](/loopzero/reference/buildCheckpoint) · [`filterFromLatestCheckpoint`](/loopzero/reference/filterFromLatestCheckpoint) · [`isContextOverflowError`](/loopzero/reference/isContextOverflowError) · [`SUMMARY_TEMPLATE`](/loopzero/reference/SUMMARY_TEMPLATE) · [`CHECKPOINT_MARKER`](/loopzero/reference/CHECKPOINT_MARKER) · [`RunCompactBoundaryEvent`](/loopzero/reference/RunCompactBoundaryEvent) · [`UnknownAgentError`](/loopzero/reference/UnknownAgentError)
+
+## Next
+
+- [Compact a conversation](/loopzero/compaction/compact-a-conversation#options): your own
+  `summarize` and an `onPreCompact` handler for a session.
+- [Compact a transcript](/loopzero/compaction/compact-a-transcript): the function behind the
+  strategy, with every option.
+- [Decide when to compact](/loopzero/compaction/decide-when-to-compact): the check to run before
+  you call a strategy.
+- [Errors](/loopzero/errors): every error code and class.

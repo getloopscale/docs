@@ -1,41 +1,146 @@
 ---
 title: Overview
-description: Give an agent structured file context from its working directory, and inspect what it loaded with a snapshot.
+description: What context files are, how an agent finds them in its working directory and puts them in the system prompt, and when to use them instead of a system prompt, a skill or memory.
 ---
 
 # Context
 
-Beyond the system prompt, an agent can carry **structured context** — files on disk that every run
-sees without baking them into each message. Point an agent at a working directory and it discovers
-context files (`LOOPZERO.md`, `.loopzero/rules/*.md`, and the files that `.loopzero/context/*.md` entries point to), loads them under a budget, and folds them into the system prompt.
+Context files are Markdown files in a project that an agent reads and puts in front of the model on
+every call: the commands that build and deploy the project, the conventions of the code base, the
+things a newcomer gets wrong. You write them once, next to the code, and every agent that works in
+that folder sees them.
 
-```ts
-const agent = await Agent.create({
-  apiKey, model,
-  local: { cwd, settingSources: ["project"] }, // opt in to reading project files
-  context: {},                                  // enable the file context manager
-});
+```md title="LOOPZERO.md"
+# Project notes
 
-const snap = await agent.context?.snapshot();    // inspect what actually loaded
+- Deploy with `make ship`. Never run `make deploy`, it is the old script.
+- The staging URL is https://staging.example.test.
 ```
 
-- **`AgentOptions.context`** (`ContextSettings`) — enable context; tune `maxTokens`, `maxBytesPerFile`,
-  `maxBytesTotal`. Both byte caps count UTF-16 code units, not bytes.
-- **`local.settingSources: ["project"]`** — the opt-in that lets the manager read project files.
-  Without it, discovery finds nothing unless `context.manager` is set to `"file"`.
-- **`local.compatSources`**: the second opt-in, for files written for other tools, such as `CLAUDE.md`.
-  See [Files from other tools](/loopzero/context/advanced#files-from-other-tools).
-- **`agent.context`** (`SDKContextManager`): the inspector; `snapshot()` returns a
-  `ContextSnapshot` of the sources it resolved and their budget status.
-- **Per-tool context** — a *different* thing: a shared value (e.g. `projectRoot`) passed once on
-  `send()` reaches every tool as `ctx.context` on the handler's 2nd argument (see
-  [Tools › Advanced](/loopzero/tools/advanced)).
+An agent reads these files when two options are set: `context`, which turns the feature on, and
+`local.settingSources: ["project"]`, which allows the agent to read files from the project.
+
+```ts title="agent.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-overview-"));
+await writeFile(join(cwd, "LOOPZERO.md"), "Deploy with `make ship`. Never run `make deploy`.");
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"] },
+  context: {},
+});
+
+const run = await agent.send("Which command deploys this project?");
+const result = await run.wait();
+console.log(result.status, result.result);
+
+await agent.dispose();
+```
+
+It prints `finished` and a one-line answer naming `make ship`. The question does not mention the
+file; the agent put its text in the system prompt.
+
+## What the model receives
+
+The agent wraps the files it loaded in a `<context>` block, one `<source>` per file. The block goes
+before the skills catalog, recalled memory and your own `systemPrompt`. Two blocks can come before
+it: the reasoning preamble when `reasoning: true`, and the active-memory summary when active memory
+produced one. Without those, the system prompt starts with the block:
+
+```text
+<context>
+  <source name="LOOPZERO.md.root">
+    Deploy with `make ship`. Never run `make deploy`.
+  </source>
+</context>
+
+You are the release assistant.
+```
+
+`<`, `>` and `&` in a file are escaped, so a file cannot close the block or open a tag of its own.
+The `name` is the kind of file plus, for a file in a subfolder of the git root, the folder it came
+from ([source names](/loopzero/context/inspect-loaded-context#source-names)). The
+block is part of the system prompt, so it is sent with every model call of every run and costs its
+tokens each time.
+
+## Context files and the alternatives
+
+Several features put text in front of the model. They differ in who writes the text and when the
+model gets it.
+
+| | Context files | [`systemPrompt`](/loopzero/prompts) | [Skills](/loopzero/skills) | [Memory](/loopzero/memory) | Tool context (`send(..., { context })`) |
+| --- | --- | --- | --- | --- | --- |
+| Where it lives | Markdown files in the project | Your code | `SKILL.md` folders or code | A memory store | Your code, per run |
+| Who writes it | The people who work on the project | You, the app developer | Skill authors | The agent and your code, over time | You |
+| When the model gets it | Every call, in full | Every call | A one-line catalog every call; the body only when the model reads it | The facts recalled for this run | Never: only your tool handlers see it |
+| Good for | Project rules, commands, conventions | The agent's role and behaviour | Procedures needed on some tasks | Facts about a user or past runs | Shared values your tools need, such as a project root |
+
+Use context files when the instructions belong to a folder of code and should apply to any agent
+working there. Move long procedures that only some tasks need into a skill: a context file is paid
+for on every call, a skill body only when it is read.
+
+## How it works
+
+At `Agent.create`:
+
+1. The agent finds the context files in `local.cwd`: `LOOPZERO.md`, `.loopzero/LOOPZERO.md`, the
+   rule files in `.loopzero/rules/`, private `*.local.md` files, and the files written for other
+   tools (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules/`, `.claude/rules/`) when you grant
+   them in `compatSources`. Some kinds are also looked for in parent folders, up to the git root.
+   See [Context files](/loopzero/context/context-files).
+2. Each file is cut to `maxBytesPerFile` characters as it is read.
+3. In `CLAUDE.md`, `GEMINI.md`, `LOOPZERO.md` and the `*.local.md` files that follow imports, a line
+   that is only `@path` is replaced by that file's text ([Import files](/loopzero/context/import-files)).
+   This runs on the cut text, so an `@path` line in a cut middle is not followed, and the expanded
+   file can be longer than `maxBytesPerFile`.
+4. The files together, imports included, are cut to `maxBytesTotal`. The files that come last in
+   the order are cut or dropped first ([Size limits](/loopzero/context/size-limits)).
+
+On every `send()`:
+
+5. If `contextPaths` changed since the last send, the agent reads the files again and turns on the
+   rule files whose `paths` match ([Scope rules by path](/loopzero/context/scope-rules-by-path)).
+6. If `maxTokens` is set and the files are larger, each file is cut to its share.
+7. The `<context>` block is written into the system prompt, after the reasoning preamble and the
+   active-memory summary when there are any, and before everything else.
+
+Files edited after `Agent.create` are read again only on `agent.reload()` or on a send whose
+`contextPaths` differ from the previous one. `agent.context.snapshot()` lists what the agent loaded
+([Inspect loaded context](/loopzero/context/inspect-loaded-context)).
+
+<Callout type="warn" title="Two switches, and nothing loads without them">
+  Without `context`, `agent.context` is `undefined` and no file is read. With `context` but without
+  `"project"` or `"all"` in `local.settingSources`, the agent reads no file either, unless you set
+  `context: { manager: "file" }`, which turns on reading by itself. No error or warning reports an
+  empty context: check `snapshot()`.
+</Callout>
+
+## Limits
+
+- Local agents only. A cloud agent does not build `agent.context` and the SDK does not send these
+  files to the platform. This is read from the SDK code and was not tested against the platform.
+- The agent decides which files to read from fixed names and folders. To add a file kind of your
+  own, run discovery yourself with `runDiscovery` ([Advanced](/loopzero/context/advanced)) and put the
+  text in your `systemPrompt`.
+- The token counts are estimates at four characters per token, not a tokenizer.
 
 ## Next
 
-- [Inspect loaded context](/loopzero/context/inspect-loaded-context) — a runnable `snapshot()` example.
-- [Advanced](/loopzero/context/advanced) — discovery formats, the token budget, truncation, and refresh.
+- [Give an agent project context](/loopzero/context/give-an-agent-project-context): a project file and an agent that uses it, end to end.
+- [Context files](/loopzero/context/context-files): every file the agent reads, the order, and the grants for files of other tools.
+- [Scope rules by path](/loopzero/context/scope-rules-by-path): rules that load only for the files a send is about.
+- [Import files](/loopzero/context/import-files): `@path` lines and the project boundary.
+- [Size limits](/loopzero/context/size-limits): `maxBytesPerFile`, `maxBytesTotal` and `maxTokens`.
+- [Inspect loaded context](/loopzero/context/inspect-loaded-context): `snapshot()`, `reload()` and the source names.
+- [Test your context](/loopzero/context/test-context): assert the exact system prompt without a real model.
+- [Advanced](/loopzero/context/advanced): the functions in `loopzero-sdk/context` and the errors.
 
 ## Reference
 
-- [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSettings`](/loopzero/reference/ContextSettings) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`AgentOptions`](/loopzero/reference/AgentOptions)
+- [`ContextSettings`](/loopzero/reference/ContextSettings) · [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`LocalOptions`](/loopzero/reference/LocalOptions)

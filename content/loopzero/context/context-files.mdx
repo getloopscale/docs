@@ -1,0 +1,300 @@
+---
+title: Context files
+description: Every file an agent reads as context, the folders it searches, the order of the files in the prompt, the grants for files written for other tools, private files, and the older .loopzero/context entries.
+---
+
+# Context files
+
+An agent with `context` set and project files allowed looks for a fixed list of file names in its
+working directory (`local.cwd`). Some are also looked for in each parent folder up to the git root.
+The search picks up files written for other agent tools only when you grant them. An `@path` import
+in a context file reads its target without a grant; see [Import files](/loopzero/context/import-files).
+
+## The files, in order
+
+The agent puts the files in the `<context>` block in this order, lowest number first. The number is
+also the order in which [`maxBytesTotal`](/loopzero/context/size-limits) drops files: the highest
+numbers go first.
+
+| Order | File | Where it is looked for | Grant needed | `@path` imports |
+| --- | --- | --- | --- | --- |
+| 10 | `AGENTS.md` | `cwd` and its parents up to the git root | `"agents"` | No |
+| 20 | `GEMINI.md` | `cwd` and parents | `"gemini"` | Yes |
+| 30 | `CLAUDE.md` | `cwd` and parents | `"claude-code"` | Yes |
+| 40 | `.cursor/rules/*.mdc` | `cwd` only | `"cursor"` | No |
+| 45 | `.loopzero/rules/*.md` | `cwd` only | none | No |
+| 47 | `.claude/rules/*.md` | `cwd` only | `"claude-code"` | No |
+| 50 | Files named by `.loopzero/context/*.md` entries | `cwd` only | none | No |
+| 55 | `LOOPZERO.md` | `cwd` and parents | none | Yes |
+| 60 | `.loopzero/LOOPZERO.md` | `cwd` only | none | No |
+| 70 | `AGENTS.local.md` | `cwd` and parents | none | No |
+| 75 | `CLAUDE.local.md` | `cwd` and parents | none | Yes |
+| 80 | `LOOPZERO.local.md` | `cwd` and parents | none | Yes |
+
+- Within one number, files are ordered by their absolute path.
+- A later file comes closer to your `systemPrompt`, so a project's `LOOPZERO.md` follows an
+  `AGENTS.md` written for every tool, and a private `*.local.md` file follows both.
+- The rule folders are read one level deep: `.loopzero/rules/api/http.md` is not read.
+- A file found under two of the names in the table, for example a `CLAUDE.md` that is a symbolic
+  link to `LOOPZERO.md`, is loaded once, under the first kind in the order. Rule files are compared
+  by their path, not by the file a link points to.
+- `.loopzero/context/` entries are not compared with the other files. An entry whose `path` is
+  `LOOPZERO.md` loads that file a second time under the entry's name, and the text counts twice
+  toward the size limits.
+
+### Parent folders and the git root
+
+"`cwd` and parents" means the agent walks up from `cwd` to the nearest folder that contains a
+`.git` entry (a folder, or a file in a git worktree) and reads the file in every folder on the way.
+With no git repository above `cwd`, it reads `cwd` only. In a monorepo, an agent started in
+`packages/api` reads `packages/api/LOOPZERO.md` and the `LOOPZERO.md` at the repository root.
+
+The search for the git root looks at 64 folders at most, `cwd` included. When `cwd` is 64 or more
+levels below the git root, the root is not found, and the agent reads `cwd` only, as if there were no
+repository.
+
+A file found in a parent folder appears in the snapshot without a `path`, because the snapshot only
+shows paths inside `cwd`.
+
+## Files written for other tools
+
+A cloned repository can carry instructions written for another agent tool. The agent's file search
+picks those files up only when you name the tool in `local.compatSources`. The grant does not cover
+imports: an `@AGENTS.md` line in a `LOOPZERO.md` inlines that file without the grant
+([Import files](/loopzero/context/import-files#what-an-import-can-read)).
+
+| Grant | Admits |
+| --- | --- |
+| `"agents"` | `AGENTS.md` |
+| `"gemini"` | `GEMINI.md` |
+| `"cursor"` | `.cursor/rules/*.mdc` |
+| `"claude-code"` | `CLAUDE.md` and `.claude/rules/*.md`, plus the skills, hooks, subagents and plugins in `.claude/` |
+| `{ kind: "claude-code", import: ["context"] }` | `CLAUDE.md` and `.claude/rules/*.md` only |
+
+`"claude-code"` as a bare string admits every kind of configuration in `.claude/`, and hooks there run
+commands. To take only its context files, use the object form with `import: ["context"]`:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-grants-"));
+await mkdir(join(cwd, ".claude", "rules"), { recursive: true });
+await writeFile(join(cwd, "AGENTS.md"), "Run the linter before you commit.");
+await writeFile(join(cwd, "CLAUDE.md"), "Prefer small pull requests.");
+await writeFile(join(cwd, ".claude", "rules", "sql.md"), "Never write raw SQL in handlers.");
+await writeFile(join(cwd, "GEMINI.md"), "Not granted, so not loaded.");
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: {
+    cwd,
+    settingSources: ["project"],
+    compatSources: ["agents", { kind: "claude-code", import: ["context"] }],
+  },
+  context: {},
+});
+
+for (const source of (await agent.context!.snapshot()).sources) {
+  console.log(source.name, "->", source.path);
+}
+await agent.dispose();
+```
+
+It prints `AGENTS.md`, `CLAUDE.md` and `claude-rules@.claude/rules`, and no `GEMINI.md`.
+
+The object form accepts `kind: "claude-code"` or `"loopzero"` only. `"agents"`, `"gemini"` and
+`"cursor"` are bare strings; they name single files, so there is nothing else to import. A string the
+SDK does not know admits nothing.
+
+### Declare grants in the project
+
+Instead of code, the project can declare its grants in `.loopzero/config.json`:
+
+```json title=".loopzero/config.json"
+{ "compat": { "adapters": ["agents", "claude-code"] } }
+```
+
+`compatSources` in code replaces this file; the two lists are not merged. The file is read at
+`Agent.create`.
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-config-"));
+await mkdir(join(cwd, ".loopzero"));
+await writeFile(join(cwd, ".loopzero", "config.json"), JSON.stringify({ compat: { adapters: ["agents"] } }));
+await writeFile(join(cwd, "AGENTS.md"), "Run the linter before you commit.");
+
+const fromFile = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"] },
+  context: {},
+});
+console.log("from config.json:", (await fromFile.context!.snapshot()).sources.map((s) => s.name));
+
+const fromCode = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"], compatSources: ["gemini"] },
+  context: {},
+});
+console.log("code replaces it:", (await fromCode.context!.snapshot()).sources.map((s) => s.name));
+
+await fromFile.dispose();
+await fromCode.dispose();
+```
+
+```text
+from config.json: [ 'AGENTS.md' ]
+code replaces it: []
+```
+
+### See what was left out
+
+The agent reports the files it did not load for want of a grant on the SDK's diagnostics channel,
+which is silent until you install a sink with `setDiagnosticsSink`. The message names each pattern
+and the grant that would admit it:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+const messages: string[] = [];
+setDiagnosticsSink((message) => messages.push(message.trim()));
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-withheld-"));
+await writeFile(join(cwd, "CLAUDE.md"), "Prefer small pull requests.");
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"], compatSources: ["agents"] },
+  context: {},
+});
+console.log(messages.find((m) => m.includes("no grant declared")));
+await agent.dispose();
+```
+
+```text
+[loopzero-sdk] not loaded, no grant declared: GEMINI.md (declare 'gemini' in compatSources); CLAUDE.md (declare 'claude-code' in compatSources); .cursor/rules/*.mdc (declare 'cursor' in compatSources); .claude/rules/*.md (declare 'claude-code' in compatSources)
+```
+
+The message lists every kind that lacks a grant, whether or not such a file exists. It is written
+once per process for the same list.
+
+## Private files
+
+`AGENTS.local.md`, `CLAUDE.local.md` and `LOOPZERO.local.md` hold notes one person keeps out of git:
+"I work on the billing service", "my test database is on port 5433". They need no grant, even
+`CLAUDE.local.md`, and they come last in the order, so they can refine what the shared files say.
+Add them to `.gitignore`.
+
+Coming last also means they are the first files `maxBytesTotal` drops when the files together are
+too large.
+
+## Entries in `.loopzero/context/`
+
+A file in `.loopzero/context/` points at another file of the project to load as context. Use it for a
+document that lives elsewhere in the tree, such as `docs/architecture.md`:
+
+```md title=".loopzero/context/architecture.md"
+---
+path: docs/architecture.md
+---
+Why this is in context: every change has to respect the service boundaries.
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `path` | non-empty string | required | The file to load, relative to `cwd` |
+| `name` | non-empty string | the entry's file name without `.md` | The source name in the snapshot and in `<source name="">` |
+| `enabled` | boolean | `true` | `false` skips the entry |
+| `maxTokens` | positive integer | none | Accepted and ignored today |
+
+The agent loads the file at `path`; the body of the entry is a note for people and is not sent. A
+`path` that leads outside `cwd`, or a file that cannot be read, is skipped without a message.
+
+Write the values without quotes. The entry reader keeps quote characters as part of the value, so
+`path: "docs/architecture.md"` names a file whose name starts with `"`, and the entry is skipped
+without a message. If an entry is missing from the snapshot, check its `path` for quotes first. The
+entries are read from `cwd` only, at order 50.
+
+Unlike the other files, a broken entry stops the agent: an entry without frontmatter, without
+`path`, or over 1 MB makes `Agent.create` throw `ConfigurationError`
+([errors](/loopzero/context/advanced#errors)).
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-entries-"));
+await mkdir(join(cwd, ".loopzero", "context"), { recursive: true });
+await mkdir(join(cwd, "docs"));
+await writeFile(join(cwd, "docs", "architecture.md"), "Billing never calls the user service directly.");
+await writeFile(
+  join(cwd, ".loopzero", "context", "architecture.md"),
+  "---\npath: docs/architecture.md\n---\nEvery change has to respect the service boundaries.",
+);
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"] },
+  context: {},
+});
+console.log((await agent.context!.snapshot()).sources);
+await agent.dispose();
+```
+
+```text
+[
+  {
+    name: 'architecture',
+    path: 'docs/architecture.md',
+    status: 'included'
+  }
+]
+```
+
+### `.loopzero/context.json`
+
+Older projects list the same entries in one JSON file. The agent still reads it when
+`.loopzero/context/` has no entries, and ignores it when it has some.
+
+```json title=".loopzero/context.json"
+{
+  "sources": [{ "name": "architecture", "path": "docs/architecture.md" }],
+  "exclude": ["**/.env"],
+  "maxTokens": 8000
+}
+```
+
+- `sources` is required and must be an array; entries without a `name` or a `path` are skipped.
+- `exclude` skips entries whose `path` matches one of four forms: an exact path, `**/<end>` (the path
+  ends with `<end>`), `<start>/**` (the path starts with `<start>`), or `**/<part>/**` (the path
+  contains `<part>`).
+- `maxTokens` is used when `context.maxTokens` is not set in code.
+- Invalid JSON or a wrong shape makes `Agent.create` throw ([errors](/loopzero/context/advanced#errors)).
+
+Move each entry to its own file in `.loopzero/context/`.
+
+## Next
+
+- [Scope rules by path](/loopzero/context/scope-rules-by-path): the frontmatter of rule files and `contextPaths`.
+- [Import files](/loopzero/context/import-files): `@path` lines in `CLAUDE.md`, `GEMINI.md` and `LOOPZERO.md`.
+- [Size limits](/loopzero/context/size-limits): what is cut and dropped when the files are large.
+
+## Reference
+
+- [`LocalOptions`](/loopzero/reference/LocalOptions) · [`SettingSource`](/loopzero/reference/SettingSource) · [`ContextSettings`](/loopzero/reference/ContextSettings)

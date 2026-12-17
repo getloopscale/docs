@@ -1,64 +1,237 @@
 ---
 title: Advanced
-description: Argument matchers, the full mode semantics, the canUseTool gate, and the fail-closed guarantees.
+description: The order of every check on a tool call and the event each refusal emits, PermissionPlugin options, combining it with your own plugins, gating tools you call yourself with guardTools and runPreToolCall, the approval and blast-radius helpers, and every error code.
 ---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Advanced permissions
 
-Verified against the SDK.
+## Every check, in order
 
-## `PermissionEngine`
+For each tool call of a local agent, the runtime runs these steps. The first refusal ends the
+checks and the handler does not run.
+
+| Step | Refuses when | `permission_denied` `source` | Tool result the model reads |
+| --- | --- | --- | --- |
+| 1. Name repair | (never refuses) the model's tool name and arguments are matched to the registered tool | | |
+| 2. Tool subset | the tool is outside `activeTools` of the send, or `allowedTools` of a fork | `fork_whitelist` | `Tool blocked by fork whitelist: <reason>` |
+| 3. Floors | a [floor](/loopzero/permissions/floors) objects | `floor` | the floor's reason |
+| 4. Plugins | a `pre_tool_call` hook returns `{ block: true, message }`, `PermissionPlugin` included | `plugin` | `Plugin blocked this tool call: <message>` |
+| 5. File hooks | a `PreToolUse` command in `.loopzero/hooks.json` blocks | `file_hook` | `Hook denied this tool call: <reason>` |
+
+A `defer` from a plugin at step 4 emits no `permission_denied` event; the call shows up in
+`result.deferredToolCalls`. Each refusal also appears as a `toolResult` step for `onStep`. With telemetry on, a call refused at
+steps 3 to 5 gets the `tool.vetoed` and `tool.veto_source` attributes on its tool span.
 
 ```text
-const engine = new PermissionEngine(rules, { defaultAction? }); // defaultAction default "ask"
-engine.evaluate(toolName, args?, mode?): PermissionAction;   // "allow" | "deny" | "ask"
+interface RunPermissionDeniedEvent {
+  type: "permission_denied";
+  toolName: string;
+  toolCallId: string;
+  source: "plugin" | "file_hook" | "fork_whitelist" | "floor";
+  message: string; // the reason, without the "Plugin blocked this tool call: " prefix
+}
 ```
 
-`evaluate` walks the rules in order; the **first** whose `tool` (string or `RegExp`) — and, if
-present, whose `args` matchers — match the call wins. No match ⇒ `defaultAction` (fail-closed `ask`).
+Receive it with `agent.send(message, { onRunEvent })`.
 
-## Argument matchers
+## `PermissionPlugin.create`
 
-A rule can gate on the call's arguments, so the same tool resolves differently by *what* it's asked
-to do:
+```text
+PermissionPlugin.create(engine: PermissionEngine, options?: PermissionPluginOptions): Plugin
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | `"permission-engine"` | The plugin's name |
+| `mode` | `PermissionMode` | `"default"` | The mode for runs that set none on `send` or `Agent.create` |
+| `canUseTool` | `PermissionGate` | none | Decides `ask` verdicts. Without it (and without `onAsk`) an `ask` blocks |
+| `onAsk` | `(toolName) => PreToolCallDecision \| undefined` | none | Deprecated. Used only when `canUseTool` is absent. `undefined` allows, `{ block: true, message }` blocks, `{ defer: true, reason }` defers |
+
+On each call the plugin checks the floors, then evaluates the engine with the run's mode, then
+acts: `deny` blocks with `denied by permission engine: <tool>`, `ask` goes to the gate, `allow`
+passes. A call approved through `toolDecisions` skips the gate, but not the floors or `deny` rules.
+
+## Combine with your own plugins
+
+`plugins` run in the order of the array. The first plugin that blocks a call wins, and the plugins
+after it are not called. A `defer` does not stop the chain: a later plugin can still block the call,
+and a block wins over a defer.
+
+Put cheap, certain checks first. A plugin that logs every call goes before `PermissionPlugin`, so it
+sees calls the engine denies. A plugin that blocks on its own logic goes before it, so a person is
+not asked about a call that will be refused anyway.
+
+You can install several `PermissionPlugin`s, for example one for the operator's policy and one for
+the application's. Each evaluates its own engine; the first to block wins. Give them different
+`name`s.
+
+## Gate calls outside the agent loop
+
+Code mode scripts, an MCP endpoint or a job runner call tool handlers without the agent loop, so
+the loop's checks do not run. Two functions run the same plugin chain for those calls.
+
+`guardTools(tools, plugins, ctx)` wraps each tool so its handler runs the `pre_tool_call` chain
+first. A refusal or a defer rejects with `ToolCallBlockedError`, and the handler is not called.
+Name, description and schema are unchanged.
+
+<RunInSandbox example="permissions-guard" title="guardTools" description="A permission plugin around handlers you call yourself" />
+
+<include cwd lang="ts" meta='title="guard.ts"'>examples/permissions-guard.ts</include>
+
+No model is called, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/permissions-guard.txt</include>
+
+| `GuardToolsContext` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agentId` | `string` | required | Passed to every plugin as `agentId` |
+| `runId` | `() => string` | a new id per call | Called once per call |
+| `permissionMode` | `PermissionMode` | none, so the plugin's `mode` | The mode for every call |
+
+`ToolCallBlockedError` has `toolName` and `pluginMessage` (the reason, or the defer `reason`, or
+`deferred`). Its `message` is `Plugin blocked this tool call: <pluginMessage>`. The guarded handler
+passes no `cwd`, so the floors use `process.cwd()`. A plugin that throws makes the handler reject
+with that error, as in the agent loop.
+
+`runPreToolCall(plugins, ctx)` runs the chain once and returns the decision, so you choose what to
+do with it:
 
 ```ts
-{ tool: "write_file", args: { path: (p) => !String(p).startsWith("/etc") }, action: "allow" }
+import { PermissionEngine, PermissionPlugin, runPreToolCall } from "loopzero-sdk";
+
+// A tool call your own code dispatches, outside the agent loop (an MCP endpoint, a job runner).
+const permissions = PermissionPlugin.create(
+  new PermissionEngine([{ tool: "shell", args: { command: /^git status$/ }, action: "allow" }]),
+);
+
+for (const command of ["git status", "git push"]) {
+  const decision = await runPreToolCall([permissions], {
+    name: "shell",
+    args: { command },
+    agentId: "ops",
+    runId: "job-1",
+    cwd: process.cwd(),
+  });
+  console.log(command, "->", decision === undefined ? "run it" : JSON.stringify(decision));
+}
 ```
 
-A missing/undefined argument **fails** its predicate (the rule doesn't match) — never throws.
+It prints `git status -> run it` and `git push -> {"block":true,"message":"requires approval: shell"}`.
+The context also takes `permissionMode`, `toolUseId`, `conversation` and `approvedOnResume`. The
+decision is `undefined` (run it), `{ block: true, message }` or `{ defer: true, reason? }`.
 
-## Mode semantics (`applyMode`)
+## Approval and blast-radius helpers
 
-The per-run `PermissionMode` is threaded into `evaluate`. An **explicit** rule verdict and the
-**default** (unmatched) verdict are treated differently:
+Two pure functions answer approval questions for products that build their own approval flow. The
+agent runtime does not call them; a `canUseTool` gate or your own plugin can.
 
-| Mode | Explicit rule verdict | Unmatched (`defaultAction` `"ask"`) |
+`decideApproval({ tool, mode, allowed?, denied? })` answers "who said yes". `denied` is checked
+first, then `allowed`, then the mode: `ask` gives `ask`, `never-ask` gives `allow`, `refuse-all`
+gives `deny`. Names are compared exactly; there are no patterns. A tool in both lists is denied.
+
+`evaluateBlastRadius({ action, granted, irreversibleAllowed? })` answers "what does this reach".
+The action declares a `scope` and whether it is `reversible`. An empty scope or a scope not in
+`granted` gives `refuse`; an irreversible action whose scope is not in `irreversibleAllowed` gives
+`require-approval`; anything else gives `allow`. `withBlastRadius(tool, action)` attaches a declared
+action to a tool and `describeAction(tool)` reads it back, `undefined` when none was declared.
+
+The declaration is a hidden property of the tool object, and copies do not keep it. `guardTools`
+returns new tool objects, so `describeAction` on a guarded tool returns `undefined`. Read the
+declaration from the original tool, or call `withBlastRadius` again on the guarded one.
+
+```ts
+import { decideApproval, describeAction, evaluateBlastRadius, Tool, withBlastRadius } from "loopzero-sdk";
+import { z } from "zod";
+
+console.log(JSON.stringify(decideApproval({ tool: "deploy", mode: "ask", allowed: ["deploy"], denied: ["deploy"] })));
+console.log(JSON.stringify(decideApproval({ tool: "search", mode: "never-ask" })));
+
+const charge = withBlastRadius(
+  Tool.create({
+    name: "charge_card",
+    description: "Charge the customer's card.",
+    inputSchema: z.object({ amount: z.number() }),
+    handler: async ({ amount }) => `charged ${amount}`,
+  }),
+  { scope: "billing:charge", reversible: false },
+);
+const action = describeAction(charge)!;
+const granted = ["billing:charge", "orders:read"];
+
+console.log(JSON.stringify(evaluateBlastRadius({ action, granted })));
+console.log(JSON.stringify(evaluateBlastRadius({ action, granted, irreversibleAllowed: ["billing:charge"] })));
+console.log(JSON.stringify(evaluateBlastRadius({ action, granted: ["orders:read"] })));
+```
+
+It prints:
+
+```text
+{"outcome":"deny","reason":"explicitly-denied","tool":"deploy"}
+{"outcome":"allow","reason":"mode-never-ask","tool":"search"}
+{"outcome":"require-approval","reason":"irreversible","scope":"billing:charge"}
+{"outcome":"allow","reason":"within-granted-scope","scope":"billing:charge"}
+{"outcome":"refuse","reason":"scope-not-granted","scope":"billing:charge"}
+```
+
+The inputs and answers, from `approval-policy.d.ts` and `blast-radius.d.ts`:
+
+| `ApprovalInput` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `tool` | `string` | required | The tool to decide on. Compared exactly with the lists |
+| `mode` | `"ask" \| "never-ask" \| "refuse-all"` | required | Decides every tool neither list names |
+| `allowed` | `readonly string[]` | `[]` | Tools allowed outright |
+| `denied` | `readonly string[]` | `[]` | Tools refused. Checked before `allowed` |
+
+`ApprovalDecision` is `{ outcome, reason, tool }`. `outcome` is `"allow"`, `"ask"` or `"deny"`.
+`reason` is one of five: `explicitly-denied`, `explicitly-allowed`, `mode-ask`, `mode-never-ask` and
+`mode-refuse-all`. The `explicitly-` pair means a list decided; the `mode-` three mean the mode did.
+
+| `BlastRadiusInput` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `action` | `DeclaredAction` | required | `{ scope: string; reversible: boolean }`. An empty `scope` counts as undeclared |
+| `granted` | `readonly string[]` | required | Scopes the action may reach. Compared exactly, no wildcards or prefixes |
+| `irreversibleAllowed` | `readonly string[]` | `[]` | Scopes where an irreversible action may run without approval |
+
+`BlastRadiusDecision` is `{ outcome, reason, scope }`. `outcome` is `"allow"`, `"require-approval"`
+or `"refuse"`, and `reason` is checked in this order: `scope-undeclared` (empty scope, `refuse`,
+and `scope` is `""`), `scope-not-granted` (`refuse`), `irreversible` (`require-approval`) and
+`within-granted-scope` (`allow`).
+
+The two helpers do not consult each other. A product that wants both runs both and combines them,
+for example denying when either refuses and asking when either asks.
+
+## Errors
+
+| Code | Thrown by | Cause |
 | --- | --- | --- |
-| `default` | as-is | `ask` (fail-closed) |
-| `plan` | only `allow` passes; else `deny` | `deny` |
-| `acceptEdits` | honors explicit `ask` | auto-`allow` |
-| `bypass` | `allow` — **except** an explicit `deny`, which always wins | `allow` |
+| `permission_rules_not_array` | `new PermissionEngine` | `rules` is not an array |
+| `permission_rule_invalid` | `new PermissionEngine`, `parsePermissionRules` | A rule object with a bad `tool` or `action`, or a rule string that cannot be read ([messages](/loopzero/permissions/rule-strings#errors)) |
+| `no_deferred_tool_calls` | `agent.send` with `toolDecisions` | Nothing is waiting for a decision |
+| `tool_decision_unknown`, `tool_decision_duplicate`, `tool_decision_invalid`, `tool_decision_missing` | `agent.send` with `toolDecisions` | The decisions do not match the pending calls one to one ([messages](/loopzero/permissions/ask-a-person#errors)) |
+| `deferred_schema_unsupported` | `agent.send` with `toolDecisions` | A stored call from a newer format |
+| `tool_decision_unsupported` | `agent.send` with `toolDecisions` | The agent has no session store |
+| `cloud_tool_decisions_rejected` | `agent.send` on a cloud agent | `toolDecisions` is local only |
 
-With `defaultAction` `"allow"` or `"deny"`, an unmatched call gets that verdict in every mode.
+All of them are `ConfigurationError` from `loopzero-sdk/errors`. A blocked call is not an error: in
+the agent loop it is a tool result, and only `guardTools` turns it into a thrown
+`ToolCallBlockedError`.
 
-The one invariant across all modes: an **explicit `deny` rule is never overridden**.
+## Known gaps
 
-## Wiring — `PermissionPlugin.create`
+- The mode is not validated. A misspelt mode lets every call that is not denied run, `ask` rules
+  included ([Modes](/loopzero/permissions/modes#a-misspelt-mode-fails-open)).
+- `defaultAction` is not validated either, but it is used only when no rule matches. With
+  `defaultAction: "Deny"`, unmatched calls run, while a call an `ask` rule names is still asked about
+  (or blocked with `requires approval: <tool>`) ([Rules](/loopzero/permissions/rules#the-default-verdict)).
+- `PermissionGateContext` has only `toolName` and `mode`. For the agent or run id, write a
+  `pre_tool_call` plugin.
+- A gate decision cannot change the call's arguments. To run a call with different input, deny it
+  with a message that tells the model what to send instead.
 
-```ts
-PermissionPlugin.create(engine, {
-  name: "permissions",  // default "permission-engine"
-  mode,                 // the PermissionMode when the run sets none (default "default")
-  canUseTool,           // the ask gate — (toolName, input, ctx) => decision
-});
-```
+## Next
 
-- **`canUseTool(toolName, input, ctx)`** is invoked **only** on an `ask` verdict and returns a typed
-  allow, deny or defer decision. Bridge it to a CLI prompt, a UI approval, or a policy service.
-- **Fail-closed** — an `ask` verdict with **no** `canUseTool` gate blocks the call. The deprecated
-  `onAsk` (veto-shaped) is honored only when `canUseTool` is absent.
-
-## Reference
-
-- [`PermissionEngine`](/loopzero/reference/PermissionEngine) · [`PermissionRule`](/loopzero/reference/PermissionRule) · [`PermissionMode`](/loopzero/reference/PermissionMode) · [`PermissionPlugin`](/loopzero/reference/PermissionPlugin) · [`PermissionGate`](/loopzero/reference/PermissionGate)
+- [Overview](/loopzero/permissions): how the pieces fit.
+- [Hooks](/loopzero/hooks/plugin-hooks): write a `pre_tool_call` plugin of your own.
+- [Ask a person](/loopzero/permissions/ask-a-person): deferred calls and `toolDecisions`.

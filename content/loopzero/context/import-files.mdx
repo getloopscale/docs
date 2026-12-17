@@ -1,0 +1,157 @@
+---
+title: Import files
+description: Pull other files into a context file with @path lines, which files follow them, the project boundary an import cannot cross, and the placeholders for missing, refused and repeated imports.
+---
+
+# Import files
+
+A context file can pull in another file with a line that holds only `@` and a path. The agent
+replaces the line with that file's text before it builds the prompt. Use it to keep one source of
+truth: a `LOOPZERO.md` that imports `docs/style.md` stays in step with the style guide people read.
+
+```md title="LOOPZERO.md"
+# Project notes
+
+Deploy with `make ship`.
+@docs/style.md
+```
+
+## Which files follow imports
+
+| File | Follows `@path` |
+| --- | --- |
+| `LOOPZERO.md` (in `cwd` or a parent folder) | Yes |
+| `CLAUDE.md`, `GEMINI.md` | Yes |
+| `CLAUDE.local.md`, `LOOPZERO.local.md` | Yes |
+| `AGENTS.md`, `AGENTS.local.md` | No |
+| `.loopzero/LOOPZERO.md` | No |
+| Rule files, `.loopzero/context/` entries | No |
+
+An imported file follows the imports it contains too, up to five levels deep.
+
+## The syntax
+
+- The line must be `@` followed by the path and nothing else, apart from trailing spaces. An `@path`
+  inside a sentence, such as `see @docs/style.md`, stays as written.
+- A relative path is resolved from the folder of the file that contains the line, not from `cwd`.
+- `@~/notes.md` means the home folder and `@/etc/notes.md` an absolute path. Both are refused unless
+  they lead inside the project, as below.
+- The imported text replaces the line as is. It is not wrapped in a heading or a tag of its own.
+
+## The project boundary
+
+A context file comes with the repository, and a repository can come from anyone. An import may
+therefore only read files inside the project: the git root above `cwd`, or `cwd` when there is no git
+repository. The check runs before the file is read and follows symbolic links, so a link that points
+outside the project is refused too.
+
+When an import cannot be inlined, its line is replaced by a placeholder and the rest of the file
+loads:
+
+| Placeholder | When |
+| --- | --- |
+| `[@import outside the project root, refused: <path>]` | The path leads outside the project |
+| `[@import not found: <path>]` | No readable file at that path |
+| `[@import cycle detected: <path>]` | The path was already tried once while expanding this context file, or is the file doing the importing. The first try may have failed: a second `@a` line gets this placeholder after the first got `not found`, so it does not mean the text is in the prompt. A plain repeat with no loop gets it too |
+| `[@import already loaded: <path>]` | The file search also found that file as a whole-text context file (`LOOPZERO.md`, `AGENTS.md`, `CLAUDE.md`, a `*.local.md` file and so on), so it is not repeated. Rule files and `.loopzero/context/` entries do not count: a file they load is inlined again |
+| `…[@import depth limit 5 reached]` | Added after the text of a file five imports deep; its own imports are not followed |
+
+The placeholder shows the path as written in the file, never the resolved absolute path.
+
+### What an import can read
+
+Inside the project, an import reads any file as plain text. Grants and rule settings apply to the
+agent's file search only, not to imports:
+
+- `@AGENTS.md` or `@CLAUDE.md` inlines that file even when its tool is not in `compatSources`.
+- `@.loopzero/rules/api.md` inlines the rule file whole, frontmatter included, even with
+  `enabled: false` and whatever its `paths`.
+
+Review the `@path` lines of a cloned repository the way you review its other context files.
+
+```ts
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDiscovery } from "loopzero-sdk/context";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-imports-"));
+await mkdir(join(cwd, "docs"));
+await writeFile(join(cwd, "docs", "style.md"), "Name branches team/topic.\n@../LOOPZERO.md");
+await writeFile(join(cwd, "CLAUDE.md"), "Prefer small pull requests.");
+await writeFile(
+  join(cwd, "LOOPZERO.md"),
+  ["Deploy with `make ship`.", "@docs/style.md", "@CLAUDE.md", "@missing.md", "@../outside.md", "@~/.ssh/config"].join("\n"),
+);
+
+// runDiscovery reads the files the way the agent does. Here CLAUDE.md is granted.
+const sources = await runDiscovery({ cwd, maxBytesPerFile: 40_000, declaredCompatKinds: ["claude-code"] });
+console.log(sources.find((s) => s.id === "LOOPZERO.md.root")?.content);
+```
+
+```text
+Deploy with `make ship`.
+Name branches team/topic.
+[@import cycle detected: ../LOOPZERO.md]
+[@import already loaded: CLAUDE.md]
+[@import not found: missing.md]
+[@import outside the project root, refused: ../outside.md]
+[@import outside the project root, refused: ~/.ssh/config]
+```
+
+## Size and the snapshot
+
+- The importing file is cut to `maxBytesPerFile` first, then its `@path` lines are expanded. A line
+  in the part that was cut away is not followed, and the expanded text is not cut again, so it can
+  be longer than `maxBytesPerFile`.
+- Each imported file is cut to `maxBytesPerFile` on its own, before it is inlined. The importing
+  file, with its imports, is then one source for `maxBytesTotal` and `maxTokens`
+  ([Size limits](/loopzero/context/size-limits)).
+- The importing file shows `status: "summarized"` when it or one of its imports was cut. An expanded
+  file longer than `maxBytesPerFile` still shows `"included"` when nothing was cut.
+- Imported files are not listed in `snapshot().sources`. Their text counts toward the importing
+  file's tokens in `budget.usedTokens`.
+- Imported text is escaped like the rest of the `<context>` block.
+
+## Imports outside an agent
+
+`resolveContextImports(content, basePath, options)` from `loopzero-sdk/context` applies the same
+rules to any text, for example to show a user what a file expands to. `projectRoot` is required:
+
+```ts
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolveContextImports } from "loopzero-sdk/context";
+
+const root = await mkdtemp(join(tmpdir(), "loopzero-resolve-"));
+await mkdir(join(root, "docs"));
+await writeFile(join(root, "docs", "style.md"), "Name branches team/topic.");
+
+const text = await resolveContextImports("Read this first:\n@docs/style.md\n@/etc/hostname", join(root, "NOTES.md"), {
+  projectRoot: root,
+  maxBytesPerFile: 40_000,
+});
+console.log(text);
+```
+
+```text
+Read this first:
+Name branches team/topic.
+[@import outside the project root, refused: /etc/hostname]
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `projectRoot` | string | required | The folder no import may leave |
+| `maxBytesPerFile` | number | required | Each imported file is cut to this many characters |
+| `visited` | `Set<string>` | empty | Absolute paths treated as already in the chain, reported as cycles |
+| `depth` | number | `0` | The starting depth; imports stop at 5 |
+
+`basePath` is the path of the file the text came from; relative imports are resolved from its folder.
+
+## Next
+
+- [Context files](/loopzero/context/context-files): the files that can carry imports.
+- [Size limits](/loopzero/context/size-limits): what happens when imports make a file large.
+- [Advanced](/loopzero/context/advanced): `runDiscovery` and its `importRoot` and `wrapImport` options.

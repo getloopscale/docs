@@ -1,0 +1,162 @@
+---
+title: Floors
+description: The two checks that refuse a tool call before any permission rule or mode is read, what each one refuses, what it does not catch, and how to ask the same question from your own code.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Floors
+
+Two checks run before the permission engine, for every tool call of a local agent, whether or not
+a `PermissionPlugin` is installed and in every mode, `bypass` included. No rule can allow what they
+refuse. They exist so that an agent cannot delete the folder it works in or rewrite its own
+configuration, even under a permissive policy.
+
+| Floor | Refuses | Looks at |
+| --- | --- | --- |
+| Critical path | `rm`, `rmdir`, `shred`, `mkfs` (and `mkfs.<type>`) or `dd` aimed at the filesystem root, the home directory, the working directory or a parent of it | A `command` or `cmd` argument of any tool |
+| Protected path | Writing into `.git`, `.claude`, `.loopzero`, `.ssh` or `.gnupg`, or to a file named `.envrc`, `.npmrc`, `.mcp.json`, `.pre-commit-config.yaml` or `.netrc` | A `file_path`, `path` or `notebook_path` argument of a writing tool |
+
+<RunInSandbox example="permissions-floors" title="Floors" description="permissionFloorReason on nine calls" />
+
+<include cwd lang="ts" meta='title="floors.ts"'>examples/permissions-floors.ts</include>
+
+The floors are plain functions of the call, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/permissions-floors.txt</include>
+
+## In an agent
+
+When a floor refuses a call, the handler does not run, a `permission_denied` event with
+`source: "floor"` is emitted, and the model gets the floor's full reason as the tool result. The
+run continues. This agent has no permission plugin at all:
+
+```ts title="floor-in-agent.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY.
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+
+// A file-writing tool with no permission plugin at all.
+const writeFile = Tool.create({
+  name: "write_file",
+  description: "Write text to a file, relative to the project folder.",
+  inputSchema: z.object({ path: z.string(), content: z.string() }),
+  handler: async ({ path, content }) => {
+    const target = join(workdir, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+    return `wrote ${path}`;
+  },
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  systemPrompt: "Use the write_file tool for every file the user asks for. Answer in one sentence.",
+  tools: [writeFile],
+});
+
+const run = await agent.send('Write "hello" to notes.txt and "echo hi" to .git/hooks/pre-commit.', {
+  onRunEvent: (event) => {
+    if (event.type === "permission_denied") console.log(`[denied] ${event.toolName} by ${event.source}`);
+  },
+  onStep: ({ step }) => {
+    if (step.type === "toolResult") console.log(`[result] ${step.message.result.split(". ")[0]}`);
+  },
+});
+const result = await run.wait();
+console.log("Status:", result.status);
+await agent.dispose();
+```
+
+A real run printed the lines below. The two calls run in parallel, so the order of the lines can
+change, and the model's own words are not printed:
+
+```text
+[denied] write_file by floor
+[result] wrote notes.txt
+[result] refused by the protected-path floor: writing ".git/hooks/pre-commit" would change the .git directory, which no allow rule can pre-approve
+Status: finished
+```
+
+The full reason the model reads ends with `This tier is above every permission rule; nothing in
+your settings is misconfigured.` for the protected-path floor. For the critical-path floor it ends
+by saying the tier is above every permission rule and every mode, that it is not a rule you can
+reorder, and that nothing in your settings is misconfigured. A person reading a transcript can tell
+a floor refusal from a rule they wrote.
+
+## The critical-path floor
+
+It reads the `command` argument (or `cmd` when there is no `command`) of any tool, not only a tool
+called `shell`.
+
+- The command must start with `rm`, `rmdir`, `shred`, `mkfs` or `dd`, or have one after `;`, `&`
+  or `|`. `ls && rm -rf /home/dev` is refused.
+- Each word of the whole line that is an absolute path, after removing quotes and a trailing `/*`,
+  is compared with the critical directories. It must be equal: `rm -rf /work/app/build` is not
+  refused when the working directory is `/work/app`. A relative path such as `build` or `.` is never
+  one of them.
+- The words are not tied to the destructive command. Any critical path anywhere on a line that has
+  one counts: `ls / && rm notes.txt` is refused because of the `/` given to `ls`.
+- The line is split on whitespace before quotes are removed, so a quoted path with a space is two
+  words. With the working directory `/work/a b`, `rm -rf "/work/a b"` is not refused. If your
+  working directory has a space in its path, this floor does not protect it.
+- The working directory is the agent's `local.cwd`, and the home directory is the one of the user
+  running the process.
+- A command with `$(...)`, backticks or a `$VARIABLE` is refused, because the target cannot be read
+  from the text: `rm -rf $TARGET` is refused whatever `TARGET` holds.
+
+What it does not catch: a command after `sudo`, `env`, `xargs` or `sh -c` (`sudo rm -rf /` passes
+this floor), `dd of=/dev/sda` (the target is not a separate word), `find / -delete`, and anything a
+script does once it runs. It is a last line of defence, not a sandbox. Pair it with
+[rules](/loopzero/permissions/rule-strings) and a [sandbox](/loopzero/sandbox).
+
+Two things it gets wrong today. `rm -rf ~/scratch` is refused as a destructive operation on "the
+home directory": every target that starts with `~/` is read as the home directory itself. And
+`rm -rf /` is reported as an operation on "a parent of the working directory" rather than on the
+filesystem root. Both are refused, so neither lets a call through.
+
+## The protected-path floor
+
+It applies to tools whose name starts with `write`, `edit`, `apply_patch` (or `applypatch`),
+`multi_edit` (or `multiedit`), `notebook_edit` (or `notebookedit`) or `create`, ignoring case.
+`write_file`, `Write`, `edit_file`, `MultiEdit`, `NotebookEdit` and `createDir` are covered;
+`save_file` and `read_file` are not. A tool with another name is not
+checked by this floor, so name the tool, or deny its protected paths with a rule.
+
+It reads the first of `file_path`, `path` and `notebook_path` that is a string, normalizes it (so
+`a/../b` becomes `b`), splits it on `/` and `\`, and refuses when any part is one of the protected
+folders, or the last part is one of the protected files. A segment that normalizing removes is not
+seen: `.git/../notes` is `notes`, and passes. Relative and absolute paths are treated the same: `src/.loopzero/x` is refused.
+`.env` is not on the list; deny it with a rule such as `write_file(path:**/.env)`.
+
+## Ask the floor yourself
+
+`permissionFloorReason(toolName, args, context?)` returns the reason text, or `undefined` when the
+floors have no objection. Use it when your code dispatches tool calls outside the agent loop.
+
+| `context` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `cwd` | `string` | `process.cwd()` | The working directory the critical-path floor protects, with its parents |
+| `home` | `string` | `os.homedir()` | The home directory it protects |
+
+`isInside(parent, child)` returns whether `child` is strictly inside `parent` after resolving both
+paths. A folder is not inside itself, and `/ab` is not inside `/a`. It also returns `false` for a
+child whose first name inside the parent starts with two dots: `isInside("/a", "/a/..notes")` is
+`false`, although `..notes` is an ordinary file name.
+
+`PermissionPlugin` also checks the floors itself, before the engine, so a plugin you run through
+[`guardTools` or `runPreToolCall`](/loopzero/permissions/advanced#gate-calls-outside-the-agent-loop)
+keeps them.
+
+## Next
+
+- [Rule strings](/loopzero/permissions/rule-strings): deny the paths and commands the floors do not cover.
+- [Sandbox](/loopzero/sandbox): limit what a shell command can reach.
+- [Advanced](/loopzero/permissions/advanced): the order of every check and the events they emit.

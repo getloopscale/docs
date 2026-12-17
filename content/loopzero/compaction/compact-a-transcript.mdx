@@ -1,0 +1,232 @@
+---
+title: Compact a transcript
+description: Use compactTranscript on messages your application stores, choose what stays verbatim by count or by token budget, summarize with a model, keep the data when the summarizer fails, and mark checkpoints.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Compact a transcript
+
+`compactTranscript(messages, options)` from `loopzero-sdk/compaction` works on an array of
+`{ role, content }` messages that you hold. It splits the array into an older part and a recent
+part, turns the older part into one message with your `summarize` function, and returns a new,
+shorter array. It does not read or write a session, and it never changes the array you pass.
+
+Use it when your application keeps the conversation itself, for example in its own database, or
+calls a model without a LoopZero agent. For the session of a LoopZero agent, use
+[`Agent.compact`](/loopzero/compaction/compact-a-conversation).
+
+## Summarize with a model
+
+```ts title="compact-transcript.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { type CompressibleMessage, compactTranscript, estimateTokens } from "loopzero-sdk/compaction";
+
+const dir = mkdtempSync(join(tmpdir(), "transcript-"));
+
+// A conversation your application stores itself.
+const messages: CompressibleMessage[] = [
+  { role: "system", content: "You are a coding assistant for the billing service." },
+  { role: "user", content: "The invoice job fails with: TypeError: amount.toFixed is not a function" },
+  { role: "assistant", content: "amount arrives as a string from the CSV import. Parse it with Number() in src/jobs/invoice.ts." },
+  { role: "user", content: "Done. Tests pass. Keep amounts in cents from now on." },
+  { role: "assistant", content: "Noted: amounts are integers in cents. I changed src/lib/money.ts to match." },
+  { role: "user", content: "Next, add a retry to the Stripe webhook handler." },
+  { role: "assistant", content: "I will wrap the handler in src/webhooks/stripe.ts with three retries and backoff." },
+  { role: "user", content: "Use exponential backoff starting at 500 ms." },
+];
+
+const compacted = await compactTranscript(messages, {
+  keepRecent: 2,
+  // Summarize the older messages with a model, following the template.
+  summarize: async (older, template) => {
+    const conversation = older.map((m) => `${m.role}: ${m.content}`).join("\n");
+    // throwOnError: a failed model call rejects here, so compactTranscript rejects too
+    // instead of storing an empty summary.
+    const { result } = await Agent.prompt(`${template}\n\nConversation:\n${conversation}`, {
+      model: { id: "openai/gpt-4o-mini" },
+      local: { cwd: dir, sessionDir: join(dir, "sessions") },
+      throwOnError: true,
+    });
+    if (!result?.trim()) throw new Error("the summarizer returned no text");
+    return { role: "assistant", content: result };
+  },
+});
+
+const size = (list: CompressibleMessage[]) => estimateTokens(list.map((m) => m.content).join("\n"));
+console.log(`${messages.length} messages, ~${size(messages)} tokens -> ${compacted.length} messages, ~${size(compacted)} tokens`);
+for (const m of compacted) console.log(`\n[${m.role}]\n${m.content}`);
+```
+
+A real run returns four messages: the system prompt, the summary, and the last two messages word for
+word. The summary follows the template's seven headings, `## Goal` to `## Files`, and keeps the
+error text and the file paths. Its wording changes from run to run. One run printed:
+
+```text
+8 messages, ~131 tokens -> 4 messages, ~197 tokens
+
+[system]
+You are a coding assistant for the billing service.
+
+[assistant]
+## Goal
+Add a retry to the Stripe webhook handler.
+
+## Constraints
+- Keep monetary amounts as integer cents.
+
+## Progress
+- The invoice job’s `amount.toFixed is not a function` issue was addressed by parsing CSV amounts with `Number()`.
+- Tests passed after that fix.
+- `src/lib/money.ts` was changed to use integer cents.
+
+## Decisions
+- Represent amounts in cents going forward.
+
+## Next
+- Add a retry to the Stripe webhook handler.
+
+## Critical
+- Original error: `TypeError: amount.toFixed is not a function`
+- Amounts must remain integers in cents.
+
+## Files
+- `src/jobs/invoice.ts`
+- `src/lib/money.ts`
+
+[assistant]
+I will wrap the handler in src/webhooks/stripe.ts with three retries and backoff.
+
+[user]
+Use exponential backoff starting at 500 ms.
+```
+
+Check the model call inside `summarize`. `Agent.prompt` resolves with `status: "error"` and no
+`result` when the provider fails, unless you pass `throwOnError: true`. A summarizer that returned
+`result ?? ""` would hand `compactTranscript` an empty message, which it accepts as the summary:
+the older messages would be replaced by nothing, and `failSafe` could not help, because nothing
+threw.
+
+On eight short messages the summary is larger than what it replaced. Compaction pays off once the
+older part is long; check with `shouldCompact` first, as in
+[Decide when to compact](/loopzero/compaction/decide-when-to-compact).
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `keepRecent` | `number` | `6` | How many trailing messages stay word for word. System messages are counted apart, see below. Ignored when `keepTokens` is set |
+| `keepTokens` | `number` | none | Keep trailing messages while their estimated tokens add up to at most this. Wins over `keepRecent` |
+| `summarize` | `(older, template) => Promise<CompressibleMessage>` | none | Turns the older messages into one message. Without it the older messages are dropped |
+| `summaryTemplate` | `string` | `SUMMARY_TEMPLATE` | The second argument passed to `summarize` |
+| `failSafe` | `boolean` | `false` | When `summarize` throws: `false` rejects with that error, `true` returns a new array holding the same message objects as the input |
+| `marker` | `string` | `CHECKPOINT_MARKER` | Which system messages count as checkpoints rather than system prompts. Must not be empty |
+
+`CompressibleMessage` is `{ role: "user" | "assistant" | "system"; content: string }`. A tool call or
+a tool result has to be turned into text, or left out, before you pass it.
+
+What `summarize` returns goes into the result as it is, with the role you give it. Nothing checks
+that the template's headings are there.
+
+## Choose what stays
+
+The two modes split the array differently. This example runs both on the same eleven messages, plus
+the other options. It calls no model: the summarizer is a plain function.
+
+<RunInSandbox example="compaction-transcript" title="Compact a transcript" description="keepRecent, keepTokens, failSafe and checkpoints" />
+
+<include cwd lang="ts" meta='title="compaction-transcript.ts"'>examples/compaction-transcript.ts</include>
+
+<include cwd lang="text">components/example-outputs/compaction-transcript.txt</include>
+
+### `keepRecent`: by count
+
+1. Every `role: "system"` message whose content does not start with the marker is set apart as a
+   system prompt, wherever it is in the array.
+2. Of the other messages, the last `keepRecent` stay. The ones before them are summarized.
+3. The result is the system prompts, then the summary, then the kept messages.
+
+A system message from the middle of the conversation therefore moves to the top. When there are
+`keepRecent` messages or fewer besides the system prompts, nothing is summarized and you get a copy
+of the input.
+
+Use a positive whole number. `keepRecent: 0` keeps everything and summarizes nothing today, and a
+negative number summarizes only the first messages.
+
+### `keepTokens`: by budget
+
+1. Walking back from the newest message, the SDK adds up `estimateTokens` of each message.
+2. It stops before the message that would take the sum over `keepTokens`. The newest message is
+   always kept, even if it alone is over the budget.
+3. Everything before that point is summarized, system prompts included.
+
+The result is the summary, then the kept messages. No system prompt is kept apart, so put yours back
+in front if your model needs it. In the example, `keepTokens: 15` keeps the last two messages (11
+and 4 tokens) and summarizes the other nine.
+
+## When the summarizer fails
+
+By default the error from `summarize` rejects `compactTranscript`, and you decide what to do. With
+`failSafe: true` you get a copy of the original messages instead. The SDK then sends
+`[compaction] summarizer failed — proceeding uncompacted: <message>` to the diagnostics channel,
+with secrets such as API keys in the message masked. Without a sink installed by
+`setDiagnosticsSink` from `loopzero-sdk`, that line goes nowhere.
+
+`failSafe` is the right choice when compaction is an optimization: the request may still fit, and
+losing the transcript would be worse than a large request.
+
+## Checkpoints
+
+A checkpoint is a system message whose content starts with `CHECKPOINT_MARKER`
+(`"[[loopzero:checkpoint]] "`, with a trailing space). It marks a point you can cut the history at
+later, for example after you saved a summary to your database.
+
+| Function | What it does |
+| --- | --- |
+| `buildCheckpoint(label?, marker?)` | Returns `{ role: "system", content: marker + label }`. Throws for an empty `marker` |
+| `filterFromLatestCheckpoint(messages, { marker?, include? })` | Returns the messages after the last checkpoint. With no checkpoint, returns a copy of all messages |
+
+`FilterCheckpointOptions`, the second argument of `filterFromLatestCheckpoint`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `marker` | `string` | `CHECKPOINT_MARKER` | The prefix that makes a message a checkpoint |
+| `include` | `"after" \| "from"` | `"after"` | `"after"` returns the messages after the checkpoint, `"from"` returns the checkpoint and the messages after it |
+
+`compactTranscript` does not create checkpoints. It treats one like any other message: a checkpoint
+in the older part is summarized with it. The `marker` option only keeps checkpoints from being set
+apart as system prompts.
+
+`filterFromLatestCheckpoint` matches any message, of any role, that starts with the marker. Only
+`buildCheckpoint` should produce such text.
+
+An empty `marker` passed to `compactTranscript` or `buildCheckpoint` throws `LoopZeroAgentError`
+with code `invalid_argument` and the message `compaction marker must be non-empty`.
+`filterFromLatestCheckpoint` does not check: every string starts with `""`, so the last message
+counts as a checkpoint and it returns `[]` (with `include: "after"`) or only the last message. Check
+a configured marker yourself before you pass it.
+
+## The summary template
+
+`SUMMARY_TEMPLATE` asks for seven sections and to keep every heading even when it is empty: Goal,
+Constraints, Progress, Decisions, Next, Critical (error messages and exact values, word for word)
+and Files (paths, word for word). It is a prompt for your model; pass your own text in
+`summaryTemplate` to ask for another shape.
+
+The SDK's own session summarizer does not use this template. See
+[the default summarizer](/loopzero/compaction/advanced#the-default-summarizer).
+
+## Reference
+
+- [`compactTranscript`](/loopzero/reference/compactTranscript) · [`CompactTranscriptOptions`](/loopzero/reference/CompactTranscriptOptions) · [`SUMMARY_TEMPLATE`](/loopzero/reference/SUMMARY_TEMPLATE) · [`CHECKPOINT_MARKER`](/loopzero/reference/CHECKPOINT_MARKER) · [`buildCheckpoint`](/loopzero/reference/buildCheckpoint) · [`filterFromLatestCheckpoint`](/loopzero/reference/filterFromLatestCheckpoint) · [`FilterCheckpointOptions`](/loopzero/reference/FilterCheckpointOptions)
+
+## Next
+
+- [Decide when to compact](/loopzero/compaction/decide-when-to-compact): the check to run before
+  calling `compactTranscript`.
+- [Advanced](/loopzero/compaction/advanced#a-named-strategy-in-loopzero-agents): the same function
+  behind a strategy object, with a pre-compaction handler.

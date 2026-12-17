@@ -1,0 +1,253 @@
+---
+title: Ask a person
+description: Route ask verdicts to canUseTool, answer with allow, deny or defer, end a run while a call waits for approval and resume it later with toolDecisions, even from another process. Every fail-closed case and every error.
+---
+
+# Ask a person
+
+An `ask` verdict means "someone has to decide". `PermissionPlugin` hands that decision to your
+`canUseTool` function. It can answer at once, from a terminal prompt, a policy service or a rule
+in code, or it can **defer**: the run stops at that call, your application collects a decision,
+possibly hours later, and a second `send` resumes the run.
+
+## `canUseTool`
+
+```text
+type PermissionGate = (
+  toolName: string,
+  input: Record<string, unknown>,
+  ctx: { toolName: string; mode: PermissionMode },
+) => PermissionGateDecision | Promise<PermissionGateDecision>;
+
+type PermissionGateDecision =
+  | { behavior: "allow" }
+  | { behavior: "deny"; message?: string }
+  | { behavior: "defer"; reason?: string };
+```
+
+| Argument | What it holds |
+| --- | --- |
+| `toolName` | The tool's registered name, after the SDK repaired the model's spelling |
+| `input` | The arguments as the model sent them, after repair (a `"5"` for a number field arrives as `5`). The tool's Zod schema has not run yet: a field with `.default("west")` that the model left out is missing here, while the handler receives `"west"`. Transforms and defaults are applied after the gate |
+| `ctx.mode` | The run's [permission mode](/loopzero/permissions/modes) |
+
+The context has no agent or run id. When the gate needs them, for an audit log for example, close
+over them where you build the plugin, or write your own `pre_tool_call` plugin, whose context has
+`agentId`, `runId` and `toolUseId` ([Hooks](/loopzero/hooks/plugin-hooks)).
+
+| Decision | What happens |
+| --- | --- |
+| `{ behavior: "allow" }` | The call runs. Other plugins and file hooks can still refuse it. |
+| `{ behavior: "deny", message }` | The call is blocked. The model reads `Plugin blocked this tool call: <message>`, or `denied: <tool>` without a message. |
+| `{ behavior: "defer", reason }` | The call is not run and gets no result. The run ends with `status: "deferred"` once the current step's other calls finish. |
+
+`canUseTool` is called only for `ask` verdicts, after the mode was applied. A call a rule allows or
+denies never reaches it, and in `bypass` or `plan` mode it is not called at all.
+
+### It fails closed
+
+| The gate | Result |
+| --- | --- |
+| is missing, there is no `onAsk`, and the verdict is `ask` | Blocked: `requires approval: <tool>` |
+| throws or rejects | Blocked: `permission gate error (fail-closed): <tool>` |
+| returns `undefined`, `{ behavior: "ALLOW" }` or anything else that is not one of the three decisions | Blocked: the value's `message` when it has one (`{ behavior: "ALLOW", message: "wrong" }` blocks with `wrong`), otherwise `denied: <tool>` |
+
+The SDK sets no timeout on the gate. The tool call waits as long as your promise does; race it
+against a timer if a person may never answer. The runtime dispatches up to four calls of one model
+step at once, so the gate can be called again before an earlier call returned. A terminal prompt
+has to queue its questions. `AgentOptions` and `SendOptions` have no option to change the four;
+calls to an MCP server whose config sets `sequential: true` run one after another.
+
+`onAsk` is the older form of the gate, `(toolName) => PreToolCallDecision | undefined`. It is
+deprecated and used only when `canUseTool` is absent. Its return value is used as the plugin's
+decision: `undefined` allows, `{ block: true, message }` blocks, and `{ defer: true, reason }`
+defers the call like a `defer` from `canUseTool`.
+
+## Ask at the terminal
+
+```ts
+// Needs: a person at the terminal to answer y or n, and the model key in OPENROUTER_API_KEY.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { Agent, PermissionEngine, type PermissionGate, PermissionPlugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const refundOrder = Tool.create({
+  name: "refund_order",
+  description: "Refund an order. Sends money back to the customer.",
+  inputSchema: z.object({ orderId: z.string(), amount: z.number() }),
+  handler: async ({ orderId, amount }) => `Refunded ${amount} USD for ${orderId}.`,
+});
+
+// One question at a time, even when the model asks for several calls in one step.
+let queue: Promise<unknown> = Promise.resolve();
+const askAtTerminal: PermissionGate = (toolName, input) => {
+  const answer = queue.then(async () => {
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const reply = await rl.question(`Allow ${toolName} ${JSON.stringify(input)}? [y/N] `);
+    rl.close();
+    return reply.trim().toLowerCase() === "y"
+      ? ({ behavior: "allow" } as const)
+      : ({ behavior: "deny", message: "The user declined this call." } as const);
+  });
+  queue = answer;
+  return answer;
+};
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  tools: [refundOrder],
+  plugins: [
+    PermissionPlugin.create(new PermissionEngine([{ tool: "refund_order", action: "ask" }]), {
+      canUseTool: askAtTerminal,
+    }),
+  ],
+});
+
+const result = await (await agent.send("Refund order A-100, 30 USD.")).wait();
+console.log(result.result);
+await agent.dispose();
+```
+
+## Defer a call and resume later
+
+A web app or a chat bot cannot hold a request open while someone decides. Return
+`{ behavior: "defer" }` instead: the run ends, your app stores the pending call and shows it to an
+approver, and a later `send` with `toolDecisions` answers it.
+
+```ts title="defer.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type AgentOptions, PermissionEngine, PermissionPlugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const refundOrder = Tool.create({
+  name: "refund_order",
+  description: "Refund an order. Sends money back to the customer.",
+  inputSchema: z.object({ orderId: z.string(), amount: z.number() }),
+  handler: async ({ orderId, amount }) => `Refunded ${amount} USD for ${orderId}.`,
+});
+
+// Every refund waits for a person: the gate defers instead of answering now.
+const permissions = PermissionPlugin.create(
+  new PermissionEngine([{ tool: "refund_order", action: "ask" }]),
+  { canUseTool: () => ({ behavior: "defer", reason: "Refunds need a person's approval." }) },
+);
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+const options: AgentOptions = {
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  systemPrompt: "You are a support agent. Use the tools. Answer in one sentence.",
+  tools: [refundOrder],
+  plugins: [permissions],
+};
+
+// 1. The run stops at the refund and reports it.
+const agent = await Agent.create({ ...options, agentId: "support-desk" });
+const first = await (await agent.send("Refund order A-100, 30 USD.")).wait();
+console.log("Status:", first.status);
+for (const call of first.deferredToolCalls ?? []) {
+  console.log("Waiting:", call.toolName, JSON.stringify(call.input), "-", call.reason);
+}
+await agent.dispose();
+
+// 2. Later, maybe in another process: reattach and answer each deferred call.
+const resumed = await Agent.resume("support-desk", options);
+const decisions = (first.deferredToolCalls ?? []).map((call) => ({
+  toolUseId: call.toolUseId,
+  behavior: "allow" as const,
+}));
+const second = await (await resumed.send("", { toolDecisions: decisions })).wait();
+console.log("Status:", second.status);
+console.log("Reply: ", second.result);
+await resumed.dispose();
+```
+
+A real run printed:
+
+```text
+Status: deferred
+Waiting: refund_order {"orderId":"A-100","amount":30} - Refunds need a person's approval.
+Status: finished
+Reply:  Order A-100 has been refunded for 30 USD.
+```
+
+With `behavior: "deny", message: "Refund refused by finance."` in the decision, the second run also
+finished, and the model replied that it could not refund the order because finance refused.
+
+### The deferred run
+
+`result.status` is `"deferred"`, `result.result` is `undefined`, and `result.deferredToolCalls` lists
+each call that waits:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `toolUseId` | `string` | The id to answer in `toolDecisions` |
+| `toolName` | `string` | The tool, as the gate saw it |
+| `input` | `Record<string, unknown>` | The arguments, as the gate saw them |
+| `reason` | `string \| undefined` | The `reason` the gate returned |
+| `deferredAt` | `number` | Epoch milliseconds |
+| `schemaVersion` | `1` | The format of the stored call |
+
+Other calls of the same model step are not held back: they run and their results are kept. The
+pending calls are stored in the agent's session transcript, under `local.sessionDir`
+(`~/.loopzero` by default), so the resume can happen in another process. Store `agentId` and the
+`toolUseId`s with your approval request.
+
+While a call waits, send nothing else to that agent. The resume looks for unanswered calls only in
+the newest turn of the transcript. An ordinary `send` adds a new user turn, the model answers it,
+and the pending calls are no longer found: a later `send` with `toolDecisions` rejects with
+`no_deferred_tool_calls`. A chat app should hold new messages, or answer them from another agent id,
+until the approval is in.
+
+### Resume with `toolDecisions`
+
+```text
+agent.send(message, { toolDecisions: Array<{ toolUseId: string; behavior: "allow" | "deny"; message?: string }> })
+```
+
+- Give exactly one decision for every pending call.
+- The `message` argument of `send` is not added to the conversation, but it still passes through
+  the send's input processors, pre-send hooks, memory and skill resolution like any message. An
+  input processor that blocks it ends the send before the calls are resumed. Pass `""`.
+- `allow` runs the stored call. The floors, the engine's `deny` rules and every other plugin and
+  file hook check it again; the approval only answers the `ask`, so `canUseTool` is not called
+  again. A gate that defers the same call again turns it into an error result:
+  `<tool> was deferred again; a resumed call cannot be deferred`.
+- `deny` does not run the call. The model gets an error result with the decision's `message`, or
+  `denied: <tool>`.
+- After the results are in place the model takes its next turn, and the run finishes as usual.
+
+Re-create the agent with `Agent.resume(agentId, options)` in a new process, passing `tools` and
+`plugins` again: handlers are not stored.
+
+### Errors
+
+A bad resume rejects the `send` with `ConfigurationError` before anything is written, and the
+session stays as it was:
+
+| Code | Message |
+| --- | --- |
+| `no_deferred_tool_calls` | `There is no deferred tool call to resume.` |
+| `tool_decision_unknown` | `No deferred tool call has toolUseId "<id>".` |
+| `tool_decision_duplicate` | `Two decisions for toolUseId "<id>".` |
+| `tool_decision_invalid` | `Decision for "<id>" must be "allow" or "deny".` |
+| `tool_decision_missing` | `Missing decision for deferred tool call(s): <ids>.` |
+| `deferred_schema_unsupported` | `Deferred tool call <id> was stored with schema version <n>; this SDK resumes version 1 only.` |
+| `tool_decision_unsupported` | `toolDecisions needs a session store to read the deferred calls.` |
+| `cloud_tool_decisions_rejected` | `toolDecisions resumes local deferred tool calls only` (a cloud agent) |
+
+## Next
+
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): a gate that decides in code, end to end.
+- [Modes](/loopzero/permissions/modes): which verdicts still reach the gate in each mode.
+- [Advanced](/loopzero/permissions/advanced): the same gate around tools you call yourself.

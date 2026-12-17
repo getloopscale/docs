@@ -1,0 +1,169 @@
+---
+title: Modes
+description: The four permission modes, how each one changes an allow, ask or deny verdict, where to set the mode for an agent or a single send, and which verdicts no mode can change.
+---
+
+# Modes
+
+A permission mode adjusts every verdict of a run at once, without touching the rules. The same
+agent can explore a repository in `plan` mode and then make changes in `default` mode.
+
+```text
+type PermissionMode = "default" | "plan" | "acceptEdits" | "bypass" | "bypassPermissions";
+```
+
+## What each mode does
+
+A mode looks at the verdict the rules produced, and at whether a rule produced it (an explicit
+verdict) or no rule matched (the engine's `defaultAction`).
+
+| Mode | Explicit `allow` | Explicit `ask` | Unmatched call (default `ask`) | Explicit `deny` |
+| --- | --- | --- | --- | --- |
+| `default` | `allow` | `ask` | `ask` | `deny` |
+| `plan` | `allow` | `deny` | `deny` | `deny` |
+| `acceptEdits` | `allow` | `ask` | `allow` | `deny` |
+| `bypass` | `allow` | `allow` | `allow` | `deny` |
+
+- **`default`** keeps the verdicts as the rules give them.
+- **`plan`** lets through only what a rule allows. Use it for a read-only pass: allow only the tools
+  that read, and everything else is refused without asking anyone. The gate is not called. `plan`
+  does not know what a tool does: an `allow` rule for a tool that writes still lets it write.
+- **`acceptEdits`** runs every unmatched call without asking, and still asks for the calls an
+  explicit `ask` rule names. Despite the name, it does not know which tools edit files: it approves
+  any unmatched call, a `send_email` as much as a `write_file`. Name the risky tools in `ask` rules.
+- **`bypass`** never asks. Every call runs unless a `deny` rule or a floor refuses it. Meant for
+  unattended runs, such as CI, where nobody could answer. `bypassPermissions` is another name for it.
+
+Two things no mode changes:
+
+- **An explicit `deny` stays `deny`.** Neither `bypass` nor `acceptEdits` can undo a deny rule.
+  A `defaultAction: "deny"` stays `deny` for unmatched calls in every mode too.
+- **The floors.** They run before the engine, in every mode. See [Floors](/loopzero/permissions/floors).
+
+`plan` keeps every `allow`, wherever it comes from. With `defaultAction: "allow"`, unmatched calls
+are allowed under `plan` as well, so `plan` is read-only only with the default `ask` (or `deny`).
+
+## A mode needs a permission plugin
+
+The mode is a value the runtime hands to every plugin's `pre_tool_call` hook. `PermissionPlugin`
+reads it and applies it through `engine.evaluate`; nothing else in the runtime does. An agent with
+no permission plugin runs every call in `plan` as in `default`, and a plugin of your own sees the
+mode as `permissionMode` in its context and decides what to do with it.
+
+## Where to set the mode
+
+| Where | Applies to | Wins over |
+| --- | --- | --- |
+| `agent.send(message, { permissionMode })` | This run | everything below |
+| `Agent.create({ permissionMode })` | Every run of the agent | the plugin's `mode` |
+| `PermissionPlugin.create(engine, { mode })` | Every run that sets no mode | the built-in `"default"` |
+
+The mode reaches your `canUseTool` gate as `ctx.mode`, so an approval prompt can show it.
+
+## Example: the same request in `plan` and `default`
+
+`read_note` is allowed by a rule; `save_note` matches no rule, so it resolves to `ask` and the gate
+approves it. The program sends the same request twice, first in `plan`, then in `default`.
+
+```ts title="modes.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, PermissionEngine, PermissionPlugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const notes = new Map<string, string>([["todo", "buy milk"]]);
+const readNote = Tool.create({
+  name: "read_note",
+  description: "Read a note by name.",
+  inputSchema: z.object({ name: z.string() }),
+  handler: async ({ name }) => notes.get(name) ?? "no such note",
+});
+const saveNote = Tool.create({
+  name: "save_note",
+  description: "Create or replace a note.",
+  inputSchema: z.object({ name: z.string(), text: z.string() }),
+  handler: async ({ name, text }) => {
+    notes.set(name, text);
+    return `saved ${name}`;
+  },
+});
+
+// read_note is allowed. save_note matches no rule, so it resolves to "ask".
+const engine = new PermissionEngine([{ tool: "read_note", action: "allow" }]);
+const permissions = PermissionPlugin.create(engine, {
+  canUseTool: (toolName) => {
+    console.log(`  [ask] ${toolName}: approved`);
+    return { behavior: "allow" };
+  },
+});
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  systemPrompt: "Use the tools. Answer in one sentence.",
+  tools: [readNote, saveNote],
+  plugins: [permissions],
+});
+
+for (const mode of ["plan", "default"] as const) {
+  console.log(`permissionMode: ${mode}`);
+  const run = await agent.send('Read the note "todo", then save a note "done" with the same text.', {
+    permissionMode: mode,
+    onRunEvent: (event) => {
+      if (event.type === "permission_denied") console.log(`  [denied] ${event.toolName}: ${event.message}`);
+    },
+  });
+  await run.wait();
+  console.log(`  note "done": ${notes.get("done") ?? "(not saved)"}`);
+}
+
+await agent.dispose();
+```
+
+A real run printed:
+
+```text
+permissionMode: plan
+  [denied] save_note: denied by permission engine: save_note
+  note "done": (not saved)
+permissionMode: default
+  [ask] save_note: approved
+  note "done": buy milk
+```
+
+In `plan`, the unmatched `save_note` became `deny` before the gate was consulted, and the note was
+not written. In `default`, the same call reached the gate. Reads ran in both. The model's replies
+vary; the program does not print them.
+
+## Check a mode without an agent
+
+`engine.evaluate(toolName, args, mode)` applies the mode, and `applyMode(verdict, mode, explicit)`
+is the table above as a function:
+
+```ts
+import { applyMode, PermissionEngine } from "loopzero-sdk";
+
+const engine = new PermissionEngine([{ tool: "deploy", action: "ask" }]);
+
+console.log(engine.evaluate("deploy", {}, "acceptEdits")); // ask: an explicit ask rule
+console.log(engine.evaluate("send_email", {}, "acceptEdits")); // allow: unmatched
+console.log(applyMode("ask", "plan", true)); // deny
+console.log(applyMode("deny", "bypass", true)); // deny
+```
+
+## A misspelt mode fails open
+
+The mode is not validated. A value outside the five names, for example `"Plan"` read from a config
+file, makes `evaluate` return `undefined`, and `PermissionPlugin` then lets the call run, even one an
+`ask` rule names. Only `deny` rules and the floors still refuse. Type the value as `PermissionMode`,
+or check it against the list before you pass it.
+
+## Next
+
+- [Ask a person](/loopzero/permissions/ask-a-person): what happens to the `ask` verdicts a mode leaves.
+- [Rules](/loopzero/permissions/rules): explicit verdicts and the default verdict.
+- [Floors](/loopzero/permissions/floors): the refusals below every mode.

@@ -1,31 +1,101 @@
 ---
 title: Overview
-description: Drive an agent toward a goal until an auxiliary judge says it's done — an ephemeral, per-call loop.
+description: What a goal loop is, how runUntil sends, judges and continues, when to use it instead of a single send, a completion check or runToCompletion, and where to go next.
 ---
 
 # Goals
 
-A normal `send()` runs one turn. A **goal loop** keeps the agent working — `send → judge →
-continue` until an auxiliary judge model returns `done`, `skipped` (both end as `completed`) or `blocked`, the judge fails too often, max turns or
-the token budget are exhausted, or you abort.
+A goal loop keeps an agent working on one objective across several turns. You give
+`agent.runUntil()` a goal. The SDK sends it to the agent, asks a second model, the judge, whether
+the reply meets the goal, and sends a continuation prompt when it does not. It stops when the judge
+says the goal is met or cannot be met, or when a limit you set is reached.
 
 ```ts
-for await (const event of agent.runUntil!("Ship a green test suite", { maxTurns: 10 })) {
-  console.log(event.type); // GoalEvent per state transition
-}
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent } from "loopzero-sdk";
+
+const model = "openai/gpt-4o-mini";
+// An OpenRouter key for the agent and the judge. With a login-based provider (openai-chatgpt/...)
+// the agent needs no key, but the judge still wants a string: "local" passes its check.
+const apiKey = process.env.OPENROUTER_API_KEY;
+
+const agent = await Agent.create({ apiKey, model });
+
+const loop = agent.runUntil!("Name the three primary colors of light, one per line.", {
+  maxTurns: 3,
+  agentModel: model,
+  judgeApiKey: apiKey ?? "local",
+});
+
+let step = await loop.next();
+while (!step.done) step = await loop.next();
+
+console.log(`${step.value.status} after ${step.value.turnsUsed} turn(s)`);
+console.log(step.value.finalResponse);
+await agent.dispose();
 ```
 
-- **`agent.runUntil(goal, options?)`** — the loop. It is **ephemeral and per-call**: pass the goal to
-  each call. Yields a `GoalEvent` per transition and returns a `GoalResult`. Local runtime only.
-- A **no-goal `runUntil()` pauses** — there is no durable objective to resolve.
-- **The per-send `completionCheck`** send option scores a finished reply against criteria and
-  surfaces the verdict on the run — a lightweight goal check without the full loop.
+A run prints the status and the agent's last reply. For a task this small the judge accepts the
+first reply, so the first line is `completed after 1 turn(s)`.
+
+The loop is ephemeral. The goal lives only in the call: nothing is stored, a second call starts
+from turn 1, and there is no objective to read back or resume later. The conversation itself stays
+in the agent's session, so a later `send()` or `runUntil()` on the same agent still sees the
+earlier turns.
+
+## When to use a goal loop
+
+Use `runUntil` when one reply is often not enough and a model can tell from the reply whether the
+work is done: a list that must be complete, a draft that must meet stated criteria, a task the
+agent tends to stop half way. Each turn costs one agent run and one judge run.
+
+| You want | Use | What it does |
+| --- | --- | --- |
+| Keep going until the work is judged done | `agent.runUntil(goal)` | Sends, judges the reply, sends a continuation, repeats |
+| One reply, and a verdict on it | [`completionCheck`](/loopzero/goals/completion-check) on `send()` | Judges the reply once; never sends again |
+| Finish a reply that hit the tool-iteration cap | [`agent.runToCompletion()`](/loopzero/agents/runs#long-tasks-the-iteration-budget) | Re-sends "continue" while the run stops at `maxIterations`; no judge |
+| A done check written in code, or reported by the agent | [`runGoalLoop` with your own judge](/loopzero/goals/judges) | The same loop, with your function in place of the judge model |
+| A fixed sequence of steps | [Workflows](/loopzero/workflows) | Runs the steps you wrote, in order |
+
+## How it works
+
+1. `runUntil(goal, options)` returns an async generator. Nothing runs until you call `next()` or
+   iterate it.
+2. It yields `status_change: active`, then `turn_start`, and sends the goal text itself as the first
+   prompt. A loop whose signal is already aborted, or that got no goal, yields only
+   `status_change: paused` instead.
+3. When the run finishes, it yields `agent_response` with the reply text and adds the run's
+   `usage.totalTokens` to the token count.
+4. The judge gets the goal, the subgoals and the reply, and answers `DONE:`, `CONTINUE:`,
+   `BLOCKED:` or `SKIPPED:` with a reason. The loop yields `judge_verdict`.
+5. `done` and `skipped` end the loop as `completed`; `blocked` ends it as `blocked`.
+6. On `continue`, the loop checks `tokenBudget`, yields `continuation`, and starts the next turn with
+   a continuation prompt that restates the goal and quotes the end of the last reply.
+7. After `maxTurns` turns without an end, the status is `failed`. The last turn still yields
+   `continuation` before that final `status_change`, though no turn follows. The generator's return value is a
+   `GoalResult`: `status`, `turnsUsed`, `tokensUsed` and `finalResponse`.
+
+The judge sees only the goal, the subgoals and the last reply text. It does not see the conversation,
+the files the agent wrote or the tool results. A goal such as "the tests pass" is judged on what the
+agent says about the tests. When you can check the result in code, [use a code judge](/loopzero/goals/judges#judge-in-code).
+
+## Where it runs
+
+`runUntil` runs on a local agent. On a cloud agent it throws `UnsupportedRunOperationError`
+synchronously, before any generator exists, and `agent.supports("runUntil")` returns `false`. The
+loop needs a goal: `runUntil()` with no goal yields one `status_change: paused` and returns
+`{ status: "paused", turnsUsed: 0 }` without calling a model.
 
 ## Next
 
-- [Run until a goal is met](/loopzero/goals/set-a-durable-objective) — a runnable `runUntil` example.
-- [Advanced](/loopzero/goals/advanced) — the `runUntil` judge loop, event stream, and completion checks.
+- [Run until a goal is met](/loopzero/goals/run-until-a-goal): a complete loop, end to end, with its output.
+- [Decide when a goal is done](/loopzero/goals/judges): the judge model, its key, subgoals, a judge in code and a goal the agent reports itself.
+- [Follow a goal loop](/loopzero/goals/events-and-results): every event and result field.
+- [Stop a goal loop](/loopzero/goals/limits): turns, tokens, abort, judge failures and failed turns.
+- [Check one reply](/loopzero/goals/completion-check): `completionCheck` on a single `send()`.
+- [Test a goal loop](/loopzero/goals/test-a-goal-loop): run the loop with no model.
+- [Advanced](/loopzero/goals/advanced): `runGoalLoop` on any surface, the continuation prompt and the errors.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`GoalOptions`](/loopzero/reference/GoalOptions) · [`GoalResult`](/loopzero/reference/GoalResult) · [`GoalEvent`](/loopzero/reference/GoalEvent)
+- [`Agent`](/loopzero/reference/Agent) · [`GoalOptions`](/loopzero/reference/GoalOptions) · [`GoalResult`](/loopzero/reference/GoalResult) · [`GoalEvent`](/loopzero/reference/GoalEvent) · [`RunUntilIterator`](/loopzero/reference/RunUntilIterator)
