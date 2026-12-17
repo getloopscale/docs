@@ -1,8 +1,8 @@
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, listMemoryFacts, setDiagnosticsSink } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const messages = [
   "Remember: the deploy command is 'make ship'.",
@@ -14,26 +14,26 @@ const messages = [
   "Remember (team): standups are at 9",
 ];
 
-// Scripted model: one fixed reply per message, so the example runs offline. Which messages store a fact
-// does not depend on the model: the SDK decides it from the message before the model runs.
-const model = await startScriptedModelServer({ steps: messages.map(() => ({ text: "OK." })) });
-
 // Without a sink, the NOTHING WAS STORED warnings go to stderr. Collect them here to print below.
 const diagnostics: string[] = [];
 setDiagnosticsSink((line) => diagnostics.push(line.trim()));
 
 const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store goes to <cwd>/.loopzero/memory
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
-  memory: { enabled: true },
-});
+const createAgent = () =>
+  Agent.create({
+    apiKey: process.env.OPENAI_API_KEY,
+    model: "openai/gpt-4o-mini",
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    memory: { enabled: true },
+  });
 
+// Agent 1: the SDK decides from each message, before the model runs, whether it stores a fact.
+const first = await createAgent();
+const statuses = new Set<string>();
 for (const message of messages) {
   const before = (await listMemoryFacts(cwd)).length;
   diagnostics.length = 0;
-  await (await agent.send(message)).wait();
+  statuses.add((await (await first.send(message)).wait()).status);
   const facts = await listMemoryFacts(cwd);
   const stored = facts.length > before ? facts[facts.length - 1]! : undefined;
   if (stored) {
@@ -44,8 +44,13 @@ for (const message of messages) {
     console.log(`${JSON.stringify(message)}\n  nothing stored${warned ? ", NOTHING WAS STORED diagnostic" : ""}`);
   }
 }
-
-await agent.dispose();
-model.assertConsumed();
-await model.close();
+console.log("Agent 1:", [...statuses].join(", "));
+await first.dispose();
 setDiagnosticsSink(undefined);
+
+// Agent 2: a new agent with an empty conversation. The stored facts are recalled into its prompt.
+const second = await createAgent();
+const t2 = await (await second.send("What is the deploy command? Answer with just the command.")).wait();
+console.log("Agent 2:", t2.status);
+console.log("Recalled:", t2.result);
+await second.dispose();
