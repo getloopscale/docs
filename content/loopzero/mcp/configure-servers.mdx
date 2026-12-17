@@ -59,56 +59,64 @@ the server's own tool names. A filtered tool is not offered to the model, and a 
 refused before anything reaches the server.
 
 ```ts title="names.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 if (process.argv[2] === "serve") {
-  // A minimal MCP server with three tools. It only lists them.
+  // A minimal MCP server with three tools. Each one answers with its own name.
   const tools = ["read_file", "write_file", "delete_file"].map((name) => ({
     name,
-    description: `The ${name} tool.`,
-    inputSchema: { type: "object" },
+    description: `The ${name} tool. Takes no arguments.`,
+    inputSchema: { type: "object", properties: {} },
   }));
   for await (const line of createInterface({ input: process.stdin })) {
-    const { id, method } = JSON.parse(line);
+    const { id, method, params } = JSON.parse(line);
     if (id === undefined) continue;
     const result =
       method === "initialize"
         ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "files", version: "1.0.0" } }
         : method === "tools/list"
           ? { tools }
-          : undefined;
+          : method === "tools/call"
+            ? { content: [{ type: "text", text: `${params.name} ran` }] }
+            : undefined;
     const answer = result ? { result } : { error: { code: -32601, message: "Method not found" } };
     process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
   }
 } else {
   const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
-  const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
+  const called = new Set<string>();
   const agent = await Agent.create({
-    apiKey: "test",
-    model: model.model,
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    systemPrompt: "Call every tool you have exactly once, all in one step, then answer OK.",
     mcpServers: {
       files: { ...server, tools: { exclude: ["delete_file"] } },
       my_files: { ...server, tools: { include: ["read_file"] } },
     },
+    onToolStart: (event) => {
+      called.add(event.toolName);
+    },
   });
 
-  await (await agent.send("hello")).wait();
-  const offered = (model.requests[0]?.tools ?? []) as { function: { name: string } }[];
-  for (const tool of offered) console.log(tool.function.name);
+  await (await agent.send("Go.")).wait();
+  for (const name of [...called].sort()) console.log(name);
 
   await agent.dispose();
-  await model.close();
 }
 ```
 
+The program prints the names the model called, sorted:
+
 ```text
+mcp__my_files_read_file_d67589a248b353147917cd4ae097a4ad
 mcp_files_read_file
 mcp_files_write_file
-mcp__my_files_read_file_d67589a248b353147917cd4ae097a4ad
 ```
+
+`onToolStart` receives the name the model used, so it is also the place to log MCP calls.
 
 - `Agent.create` checks the filter: `tools` must be an object and each list an array of non-empty
   strings, or it throws `ConfigurationError` with code `invalid_mcp_tool_filter`.
@@ -193,10 +201,11 @@ with `PathTraversalError` (code `path_traversal`). Inside an agent run that fail
 ## Timeouts and restarts
 
 Each request to a server, including a tool call, has `requestTimeoutMs` to get its answer, 30
-seconds by default. When it runs out:
+seconds by default. The first handshake with the server must also finish within it, so a server
+that takes a few seconds to start needs a larger value. When it runs out:
 
 - In an agent run, the model gets the message as the tool result after a `[stderr]` line, such as
-  `[stderr]` then `MCP jobs request timed out after 1000ms`, and the run goes on.
+  `[stderr]` then `MCP jobs request timed out after 5000ms`, and the run goes on.
 - From [`connectMcpServer`](/loopzero/mcp/call-a-server-from-code), the call rejects with
   `NetworkError` code `mcp_timeout`.
 
@@ -218,7 +227,7 @@ if (process.argv[2] === "serve") {
     if (method === "initialize") {
       reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "jobs", version: "1.0.0" } });
     } else if (method === "tools/call" && params.name === "slow_report") {
-      setTimeout(() => reply(id, { content: [{ type: "text", text: "report ready" }] }), 5_000);
+      setTimeout(() => reply(id, { content: [{ type: "text", text: "report ready" }] }), 30_000);
     } else if (method === "tools/call") {
       reply(id, { content: [{ type: "text", text: "pong" }] });
     } else if (id !== undefined) {
@@ -229,7 +238,7 @@ if (process.argv[2] === "serve") {
   const jobs = await connectMcpServer("jobs", {
     command: process.execPath,
     args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
-    requestTimeoutMs: 1_000,
+    requestTimeoutMs: 5_000,
   });
 
   try {
@@ -247,7 +256,7 @@ if (process.argv[2] === "serve") {
 ```
 
 ```text
-mcp_timeout: MCP jobs request timed out after 1000ms
+mcp_timeout: MCP jobs request timed out after 5000ms
 after the restart: pong
 ```
 
@@ -279,10 +288,10 @@ process start and a handshake on each turn, and a stateful server forgets everyt
 `mcpLifecycle: "session"` keeps a stdio server's process up across the turns of one agent:
 
 ```ts title="lifecycle.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 if (process.argv[2] === "serve") {
   // A minimal MCP server whose one tool answers with the id of its own process.
@@ -293,7 +302,7 @@ if (process.argv[2] === "serve") {
     if (method === "initialize") {
       reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "proc", version: "1.0.0" } });
     } else if (method === "tools/list") {
-      reply(id, { tools: [{ name: "pid", description: "The server's process id.", inputSchema: { type: "object" } }] });
+      reply(id, { tools: [{ name: "pid", description: "The server's process id.", inputSchema: { type: "object", properties: {} } }] });
     } else if (method === "tools/call") {
       reply(id, { content: [{ type: "text", text: String(process.pid) }] });
     } else if (id !== undefined) {
@@ -304,30 +313,29 @@ if (process.argv[2] === "serve") {
   const server = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
 
   for (const mcpLifecycle of ["run", "session"] as const) {
-    // Two turns; in each the model calls the tool once.
-    const model = await startScriptedModelServer({
-      steps: [
-        { toolCalls: [{ name: "mcp_proc_pid", input: {} }] },
-        { text: "first" },
-        { toolCalls: [{ name: "mcp_proc_pid", input: {} }] },
-        { text: "second" },
-      ],
+    // Two turns; in each the model calls the tool, which answers with its process id.
+    const pids: string[] = [];
+    const agent = await Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+      systemPrompt: "Always call the pid tool once, then reply with the number it returned.",
+      mcpServers: { proc: server },
+      mcpLifecycle,
+      onToolEnd: (event) => {
+        pids.push(String(event.result));
+      },
     });
-    const agent = await Agent.create({ apiKey: "test", model: model.model, mcpServers: { proc: server }, mcpLifecycle });
     await (await agent.send("turn 1")).wait();
     await (await agent.send("turn 2")).wait();
-    // The last request to the model holds both tool results: the pid seen in each turn.
-    const pids = (model.requests.at(-1)?.messages ?? []).filter((m) => m.role === "tool").map((m) => String(m.content));
-    console.log(`${mcpLifecycle}: ${pids[0] === pids[1] ? "same server process in both turns" : "a new server process each turn"}`);
+    console.log(`${mcpLifecycle}: ${pids.length} calls, ${pids[0] === pids[1] ? "same server process in both turns" : "a new server process each turn"}`);
     await agent.dispose();
-    await model.close();
   }
 }
 ```
 
 ```text
-run: a new server process each turn
-session: same server process in both turns
+run: 2 calls, a new server process each turn
+session: 2 calls, same server process in both turns
 ```
 
 - This holds for stdio servers only. An HTTP or `sse` server is connected again at the start of
@@ -372,13 +380,13 @@ files are read again on every `send()`, so an edit applies to the next run witho
 missing file declares nothing. A file that is not valid makes `send()` reject:
 
 ```ts title="file.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Agent, ConfigurationError } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 if (process.argv[2] === "serve") {
   // A minimal MCP server with one tool. It only lists it.
@@ -402,16 +410,19 @@ if (process.argv[2] === "serve") {
   const notes = { command: process.execPath, args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"] };
   writeFileSync(configFile, JSON.stringify({ servers: { notes } }, null, 2));
 
-  const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
   const agent = await Agent.create({
-    apiKey: "test",
-    model: model.model,
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
     local: { cwd: project, settingSources: ["project"] },
   });
 
-  await (await agent.send("hello")).wait();
-  const offered = (model.requests[0]?.tools ?? []) as { function: { name: string } }[];
-  console.log("tools from the file:", offered.map((tool) => tool.function.name));
+  await (
+    await agent.send("Reply with one word.", {
+      onRunEvent: (event) => {
+        if (event.type === "mcp_server_ready") console.log(`server from the file: ${event.serverName}, tools: ${event.tools.join(", ")}`);
+      },
+    })
+  ).wait();
 
   // The file is read again on every send, so a broken file fails the next one.
   writeFileSync(configFile, JSON.stringify({ servers: { notes: { args: ["--port", "3000"] } } }));
@@ -423,12 +434,11 @@ if (process.argv[2] === "serve") {
   }
 
   await agent.dispose();
-  await model.close();
 }
 ```
 
 ```text
-tools from the file: [ 'mcp_notes_search_notes' ]
+server from the file: notes, tools: search_notes
 mcp_config_invalid: Invalid <project>/.loopzero/mcp.json: server "notes" needs a "command" or a "url"
 ```
 

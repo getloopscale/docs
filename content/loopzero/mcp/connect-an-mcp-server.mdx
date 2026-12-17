@@ -9,8 +9,13 @@ import { RunInSandbox } from '@/components/run-in-sandbox';
 
 This program is an agent and an MCP server in one file. Started with `serve`, it is a small server
 with one tool, `order_status`. Started without it, it creates an agent whose `mcpServers` spawns the
-same file as its server. A local scripted model stands in for the real one, so the output is the
-same on every run and no key is needed.
+same file as its server. A local scripted model stands in for the real one, so the example runs
+offline, needs no key and prints the same lines on every run. It also prints what the SDK sent to
+the model, which a real provider does not show you. To use a real model, delete the
+`startScriptedModelServer` import and call, set `apiKey` and `model` to your provider's, as the
+other blocks on this page do with `OPENROUTER_API_KEY`, and delete everything that uses `model`
+afterwards: the `offered` and `toolMessage` lines and the two `console.log` lines that print them,
+`model.assertConsumed()` and `model.close()`.
 
 <RunInSandbox example="mcp-stdio-agent" title="Connect an MCP server" description="An agent spawns a stdio MCP server and calls its tool" />
 
@@ -31,8 +36,85 @@ same on every run and no key is needed.
   answered, before the model is called.
 - The server's answer, `shipped on 2 May`, is the tool result the model reads on its next step.
 
-With a real model, drop the scripted server and pass `apiKey` and a model id such as
-`{ id: "openai/gpt-4o-mini" }`. Everything else stays the same.
+## Check the server without a model
+
+Before you hand a server to an agent, you can start it and call its tool from code. This program
+spawns the server with
+[`connectMcpServer`](/loopzero/mcp/call-a-server-from-code), lists its tools and calls one twice.
+It needs no model and no key, so its output is the same on every run.
+
+```ts title="orders-check.ts"
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { connectMcpServer } from "loopzero-sdk/mcp";
+
+// This file is two programs. Started with the argument "serve", it is a small MCP server that
+// speaks JSON-RPC on stdin and stdout. Started without it, it spawns the server, lists its tools
+// and calls one, the way an agent would. No model is involved.
+if (process.argv[2] === "serve") {
+  const orders: Record<string, string> = { "A-17": "shipped on 2 May", "B-02": "waiting for stock" };
+  const reply = (id: unknown, answer: object) =>
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...answer })}\n`);
+
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) continue; // a notification: nothing to answer
+    if (method === "initialize") {
+      reply(id, {
+        result: {
+          protocolVersion: "2025-06-18",
+          capabilities: { tools: {} },
+          serverInfo: { name: "orders", version: "1.0.0" },
+        },
+      });
+    } else if (method === "tools/list") {
+      reply(id, {
+        result: {
+          tools: [
+            {
+              name: "order_status",
+              description: "Look up the status of an order by its id.",
+              inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+            },
+          ],
+        },
+      });
+    } else if (method === "tools/call") {
+      const status = orders[params.arguments.id] ?? "no such order";
+      reply(id, { result: { content: [{ type: "text", text: status }] } });
+    } else {
+      reply(id, { error: { code: -32601, message: `Method not found: ${method}` } });
+    }
+  }
+} else {
+  const orders = await connectMcpServer("orders", {
+    // Run this same file again, with "serve".
+    command: process.execPath,
+    args: [...process.execArgv, fileURLToPath(import.meta.url), "serve"],
+  });
+  console.log(`connected to ${orders.serverInfo?.name} ${orders.serverInfo?.version}, protocol ${orders.protocolVersion}`);
+  for (const tool of await orders.listTools()) console.log(`tool ${tool.name}: ${tool.description}`);
+
+  for (const id of ["A-17", "Z-99"]) {
+    const answer = await orders.callTool("order_status", { id });
+    const text = answer.content.map((part) => (part.type === "text" ? part.text : `[${part.type}]`)).join("");
+    console.log(`order_status ${id}: ${text}`);
+  }
+
+  // Stops the server's process.
+  await orders.close();
+}
+```
+
+```text
+connected to orders 1.0.0, protocol 2025-06-18
+tool order_status: Look up the status of an order by its id.
+order_status A-17: shipped on 2 May
+order_status Z-99: no such order
+```
+
+`callTool` takes the server's own name, `order_status`, without the `mcp_orders_` prefix the
+model sees. An answer the server sends as a normal result, such as `no such order`, is not an error.
 
 ## Use a server someone published
 
@@ -40,8 +122,17 @@ Most servers are started the same way, with `npx` for one written in JavaScript 
 Python. The SDK runs the command you give, so it must be on `PATH`:
 
 ```ts title="files.ts"
-// Needs: OPENROUTER_API_KEY, and network access so npx can download the file system server
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
+
+// A folder with two Markdown files and one other file.
+const folder = mkdtempSync(join(tmpdir(), "mcp-files-"));
+writeFileSync(join(folder, "README.md"), "# Demo\n");
+writeFileSync(join(folder, "CHANGELOG.md"), "## 1.0.0\n");
+writeFileSync(join(folder, "data.json"), "{}\n");
 
 const agent = await Agent.create({
   apiKey: process.env.OPENROUTER_API_KEY,
@@ -49,16 +140,21 @@ const agent = await Agent.create({
   mcpServers: {
     files: {
       command: "npx",
-      args: ["-y", "@modelcontextprotocol/server-filesystem", process.cwd()],
+      args: ["-y", "@modelcontextprotocol/server-filesystem", folder],
     },
   },
+  onToolStart: (event) => console.log(`called ${event.toolName}`),
 });
 
-const result = await (await agent.send("List the Markdown files in this folder.")).wait();
+const result = await (await agent.send(`List the Markdown files in ${folder}.`)).wait();
 console.log(result.result);
 
 await agent.dispose();
 ```
+
+On one run it printed `called mcp_files_list_directory`, then a list of `CHANGELOG.md` and
+`README.md`. The model picks the tools, so another run may call `mcp_files_list_allowed_directories`
+first, and the wording of the list varies.
 
 The server's process gets your environment minus every variable whose name looks secret, such as
 `OPENROUTER_API_KEY`. Pass what it needs in `env`
@@ -70,7 +166,7 @@ A server on the network takes a `url`. `type` defaults to `"http"` (Streamable H
 token goes in `headers`:
 
 ```ts title="remote.ts"
-// Needs: OPENROUTER_API_KEY, an MCP server at MCP_URL, and its token in MCP_TOKEN
+// Needs: an MCP server at MCP_URL, its token in MCP_TOKEN, and your model provider's key
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({
@@ -100,18 +196,17 @@ its tools, and today `result.error` stays `undefined`. The one place the failure
 `mcp_server_failed` event:
 
 ```ts title="check.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const model = await startScriptedModelServer({ steps: [{ text: "I have no tools for that." }] });
 const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
   mcpServers: { tracker: { command: "a-command-that-does-not-exist" } },
 });
 
 const failed: string[] = [];
-const run = await agent.send("What are my open issues?", {
+const run = await agent.send("What are my open issues? Answer in one sentence.", {
   onRunEvent: (event) => {
     if (event.type === "mcp_server_failed") failed.push(`${event.serverName}: ${event.message}`);
   },
@@ -123,7 +218,6 @@ console.log("error:", result.error);
 console.log("failed servers:", failed);
 
 await agent.dispose();
-await model.close();
 ```
 
 ```text

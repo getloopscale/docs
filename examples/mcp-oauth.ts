@@ -1,8 +1,10 @@
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { mkdtempSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
 import { connectMcpServer } from "loopzero-sdk/mcp";
 import { getTokens, setTokens } from "loopzero-sdk/mcp-auth";
 
@@ -118,4 +120,31 @@ const again = await connectMcpServer(NAME, {
 });
 console.log(`  tools: ${(await again.listTools()).map((tool) => tool.name).join(", ")}`);
 await again.close();
+
+// An agent takes the same auth in mcpServers and uses the stored token too. A real model decides
+// to call the tool.
+console.log("agent:");
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  mcpServers: {
+    [NAME]: {
+      url: `${origin}/mcp`,
+      auth: {
+        CLIENT_ID: "my-app",
+        oauth: {
+          redirectMode: "localhost",
+          onAuthorizationUrl: () => {
+            throw new Error("not called: the stored token is still valid");
+          },
+        },
+      },
+    },
+  },
+  onToolEnd: (event) => console.log(`  agent called ${event.toolName}: ${String(event.result)}`),
+});
+const run = await (await agent.send("When is my next meeting? Use your tools.")).wait();
+console.log(`  status: ${run.status}`);
+console.log(`  reply mentions 14:00: ${(run.result ?? "").includes("14:00")}`);
+await agent.dispose();
 server.close();

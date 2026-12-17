@@ -42,7 +42,8 @@ if (process.argv[2] === "serve") {
     }
   }
 } else {
-  // A local stand-in for the model: it calls the MCP tool once, then answers.
+  // Scripted model: this example runs offline, so a local stand-in plays the model. It calls the
+  // MCP tool once, then answers, and records what the SDK sent so the example can print it.
   const model = await startScriptedModelServer({
     steps: [
       { toolCalls: [{ name: "mcp_orders_order_status", input: { id: "A-17" } }] },

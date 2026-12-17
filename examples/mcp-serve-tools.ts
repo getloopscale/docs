@@ -1,6 +1,7 @@
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Tool } from "loopzero-sdk";
+import { Agent, Tool } from "loopzero-sdk";
 import { connectMcpServer } from "loopzero-sdk/mcp";
 import { handleMcpToolsHttp } from "loopzero/server/agent";
 import { z } from "zod";
@@ -41,7 +42,7 @@ const server = createServer(async (req, res) => {
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
 
-// Any MCP client can now use the tools. Here it is LoopZero's own.
+// Any MCP client can now use the tools. Here it is LoopZero's own, first called from code.
 const units = await connectMcpServer("units", { url });
 console.log(`connected to ${units.serverInfo?.name} ${units.serverInfo?.version}, protocol ${units.protocolVersion}`);
 for (const tool of await units.listTools()) {
@@ -59,5 +60,17 @@ await units.close();
 const older = await connectMcpServer("units", { url, protocolVersion: "2025-03-26" });
 console.log(`older client: protocol ${older.protocolVersion}`);
 await older.close();
+
+// Then an agent: the same URL in mcpServers, and a real model decides to call the tool.
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  mcpServers: { units: { url } },
+  onToolEnd: (event) => console.log(`agent called ${event.toolName}: ${String(event.result)}`),
+});
+const run = await (await agent.send("What is 21 degrees Celsius in Fahrenheit? Use your tools.")).wait();
+console.log(`agent status: ${run.status}`);
+console.log(`reply mentions 69.8: ${(run.result ?? "").includes("69.8")}`);
+await agent.dispose();
 
 server.close();
