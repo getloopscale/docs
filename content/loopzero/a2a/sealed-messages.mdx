@@ -18,9 +18,95 @@ minor release.
 
 Two agents, `billing` and `shipping`, share one HTTP mailbox. Each knows the other's public key. The
 example sends one sealed message, shows that the mailbox cannot read it, delivers it, then puts the
-same envelope back to show that a replay is dropped. Nothing calls a model.
+same envelope back to show that a replay is dropped. The shipping side hands the opened message to
+its own agent, which answers in one sentence.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/a2a-sealed.ts</include>
+This program calls a model, so set `LOOPZERO_API_KEY` (or pass `apiKey` to `Agent.create()`) before you run it.
+
+```ts title="run.ts"
+// Needs: a key for the model: set LOOPZERO_API_KEY, or pass apiKey to Agent.create()
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+import {
+  type A2AMessage,
+  createHttpMailboxHandler,
+  generateA2AIdentity,
+  httpMailboxTransport,
+  MessageBus,
+  sealedTransport,
+} from "loopzero-sdk/a2a";
+
+// One HTTP mailbox both agents share. In production it runs behind a server; here `fetchImpl`
+// hands each request straight to the handler, so the example needs no port.
+const mailbox = createHttpMailboxHandler({ token: "shared-mailbox-token" });
+const stored: A2AMessage[] = [];
+const fetchImpl: typeof fetch = async (input, init) => {
+  const request = new Request(input, init);
+  if (request.url.endsWith("/put")) stored.push((await request.clone().json()).message);
+  return mailbox(request);
+};
+const wire = httpMailboxTransport({ baseUrl: "http://localhost:8787/a2a", token: "shared-mailbox-token", fetchImpl });
+
+// Each agent has a key pair and knows the other's public key under a name it chose.
+const billing = generateA2AIdentity();
+const shipping = generateA2AIdentity();
+
+const billingBus = new MessageBus({
+  transport: sealedTransport(wire, { identity: billing, trustedPeers: new Map([["shipping", shipping.publicKey]]) }),
+});
+const shippingBus = new MessageBus({
+  transport: sealedTransport(wire, { identity: shipping, trustedPeers: new Map([["billing", billing.publicKey]]) }),
+});
+
+// The shipping side hands each opened message to its own agent.
+const shippingAgent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are the shipping desk. Answer in one short sentence that names the order id.",
+});
+shippingBus.register("shipping", async (msg) => {
+  console.log(`shipping received ${msg.type} from ${msg.from}:`, JSON.stringify(msg.payload));
+  const result = await (await shippingAgent.send(`Event ${msg.type}: ${JSON.stringify(msg.payload)}. Confirm you will ship it.`)).wait();
+  console.log("shipping agent:", result.status, "-", result.result);
+});
+
+// "shipping" has no handler on billingBus, so the bus seals the message and puts it in the mailbox.
+await billingBus.send("billing", "shipping", { type: "order.paid", payload: { order: "A-1001", total: 42 } });
+
+const envelope = stored[0];
+console.log("mailbox holds type:", envelope?.type);
+console.log("plaintext visible to the mailbox:", JSON.stringify(envelope).includes("A-1001"));
+
+// The receiving side polls the mailbox and opens what it finds.
+console.log("delivered:", await shippingBus.pump());
+
+// Put the same envelope back: the sequence number was already used, so it is dropped.
+const drops: string[] = [];
+setDiagnosticsSink((line) => drops.push(line.trim()));
+await wire.send(envelope as A2AMessage);
+console.log("delivered after replay:", await shippingBus.pump());
+console.log("dropped:", drops.map((line) => line.replace(/^\[loopzero-sdk\] /, "")));
+setDiagnosticsSink(undefined);
+await shippingAgent.dispose();
+```
+
+A run against a real model printed:
+
+```text
+mailbox holds type: loopzero-a2a-sealed
+plaintext visible to the mailbox: false
+shipping received order.paid from billing: {"order":"A-1001","total":42}
+shipping agent: finished - Order A-1001 is confirmed for shipping.
+delivered: 1
+delivered after replay: 0
+dropped: [ 'a2a: sealed message dropped (replay)' ]
+```
+
+The `shipping agent` line is the model's sentence, so its wording varies. `pump()` awaits each
+handler, so the agent's line comes before `delivered: 1`. Every other line is the same on every run.
+
+With a plain handler in place of the agent, the same flow calls no model, which suits a test of your
+keys and mailbox setup:
+
+<include cwd lang="ts" meta='title="sealed-no-model.ts"'>examples/a2a-sealed.ts</include>
 
 <include cwd lang="text">components/example-outputs/a2a-sealed.txt</include>
 
@@ -212,12 +298,14 @@ still clears it, so the running turn can then call `mailbox_send` after reading.
 `wait()` before the next `send` when you rely on the guard.
 
 A `to` outside `trusted` fails with `Unknown peer: <name>`. Both failures reach the model as tool
-errors: the tool result is the error message after a `[stderr]` line, as the output below shows.
+errors: the tool result the model reads is the error message after a `[stderr]` line.
+
+This program calls a model, so set `LOOPZERO_API_KEY` (or pass `apiKey` to `Agent.create()`) before you run it.
 
 ```ts title="mailbox-tools.ts"
+// Needs: a key for the model: set LOOPZERO_API_KEY, or pass apiKey to Agent.create()
 import { Agent } from "loopzero-sdk";
 import { generateA2AIdentity, inMemoryTransport, sealedMailboxTools, sealedTransport } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const me = generateA2AIdentity();
 const peer = generateA2AIdentity();
@@ -228,41 +316,55 @@ const theirs = sealedTransport(wire, { identity: peer, trustedPeers: new Map([["
 // The peer leaves a message for us.
 await theirs.send({ type: "message", payload: "Disk at 91% on db-2.", from: "ops", to: "assistant", timestamp: Date.now() });
 
-// Turn 1: the model reads, then tries to answer in the same turn. Turn 2: it answers.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "mailbox_receive", input: {} }] },
-    { toolCalls: [{ name: "mailbox_send", input: { to: "ops", text: "Ack, looking." } }] },
-    { text: "Read one message from ops." },
-    { toolCalls: [{ name: "mailbox_send", input: { to: "ops", text: "Ack, looking." } }] },
-    { text: "Replied to ops." },
-  ],
-});
-
 const mailbox = sealedMailboxTools({ transport: mine, trusted: new Map([["ops", peer.publicKey]]) });
-const agent = mailbox.wrapAgent(await Agent.create({ apiKey: "test", model: model.model, tools: mailbox.tools }));
 
-console.log((await (await agent.send("Check the mailbox.")).wait()).result);
-console.log((await (await agent.send("Reply to ops that you are on it.")).wait()).result);
+// Log every mailbox tool call and what it returned to the model.
+const tools = mailbox.tools.map((tool) => ({
+  ...tool,
+  handler: async (input: Record<string, unknown>, ctx?: Parameters<typeof tool.handler>[1]) => {
+    try {
+      const out = await tool.handler(input, ctx);
+      console.log(`  ${tool.name} -> ${JSON.stringify(out)}`);
+      return out;
+    } catch (error) {
+      console.log(`  ${tool.name} -> error: ${(error as Error).message}`);
+      throw error;
+    }
+  },
+}));
 
-const toolResults = model.requests.flatMap((r) => r.messages).filter((m) => m.role === "tool").map((m) => m.content);
-console.log([...new Set(toolResults.map(String))]);
+const agent = mailbox.wrapAgent(
+  await Agent.create({
+    model: { id: "openai/gpt-4o-mini" },
+    systemPrompt: "You are the on-call assistant. Use the mailbox tools when asked.",
+    tools,
+  }),
+);
+
+console.log("turn 1");
+await (await agent.send("Check the mailbox, then reply to ops with mailbox_send that you are on it.")).wait();
+console.log("turn 2");
+await (await agent.send("Now reply to ops with mailbox_send: 'Ack, looking.'")).wait();
+
 console.log("ops received:", (await theirs.poll("ops")).map((m) => `${m.from}: ${String(m.payload)}`));
-
 await agent.dispose();
-await model.close();
 ```
+
+A run against a real model printed:
 
 ```text
-Read one message from ops.
-Replied to ops.
-[
-  'From peer ops: Disk at 91% on db-2.',
-  "[stderr]\nThis turn read a peer's message; send in a later turn.",
-  'Sent to ops.'
-]
+turn 1
+  mailbox_receive -> "From peer ops: Disk at 91% on db-2."
+  mailbox_send -> error: This turn read a peer's message; send in a later turn.
+turn 2
+  mailbox_send -> "Sent to ops."
 ops received: [ 'assistant: Ack, looking.' ]
 ```
+
+The first turn reads the message, and its attempt to answer in the same turn fails with the guard's
+message. The second `send` resets the guard, so `mailbox_send` goes through and `ops` receives
+exactly one message. A model may word the reply differently, or skip the send attempt in turn 1, so
+the lines it logs vary from run to run.
 
 The guard state belongs to the object `sealedMailboxTools` returned. Create one per agent.
 

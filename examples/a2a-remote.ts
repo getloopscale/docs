@@ -1,52 +1,47 @@
-import { createA2AJsonRpcHandler, createA2ATool } from "loopzero-agents/a2a";
-import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { A2ATimeoutError, createA2AJsonRpcHandler, createA2ATool } from "loopzero-agents/a2a";
 
-// A scripted model stands in for both agents' models: three model calls, in order.
-const model = await startScriptedModelServer({
-  steps: [
-    // The caller decides to ask the remote translator.
-    { toolCalls: [{ name: "ask_translator", input: { message: "Translate 'good morning' into French." } }] },
-    // The translator's own turn.
-    { text: "Bonjour." },
-    // The caller answers with the translator's reply.
-    { text: "In French, 'good morning' is 'Bonjour'." },
-  ],
-});
-
-// The remote side: an agent behind an A2A JSON-RPC endpoint.
-const translator = await Agent.create({ apiKey: "test", model: model.model, systemPrompt: "You translate." });
+// No model here: this checks the wiring between the tool and the endpoint. `respond` stands in for
+// the agent turn and answers with the text it got, so every line of the output is the same on every run.
 const endpoint = createA2AJsonRpcHandler({
   authorize: (header) => header === "Bearer translator-token",
-  respond: async (text, signal) => {
-    const run = await translator.send(text, { signal });
-    return (await run.wait()).result ?? "";
+  respond: async (text) => {
+    if (text === "slow") return new Promise<string>(() => {}); // never answers
+    return `received: ${text}`;
   },
   maxBodyBytes: 64 * 1024,
   timeoutMs: 30_000,
 });
 
-// The calling side: the remote agent is one tool. `fetchImpl` hands the request to the endpoint
-// directly; without it the tool uses the global fetch against `url`.
-const askTranslator = createA2ATool({
-  url: "https://translator.example.com/a2a",
-  name: "ask_translator",
-  description: "Ask the translation agent to translate a sentence.",
-  protocol: "jsonrpc",
-  auth: { bearer: "translator-token" },
-  timeoutMs: 20_000,
-  fetchImpl: (url, init) => endpoint(new Request(url, init)),
-});
+// `fetchImpl` hands each request straight to the endpoint, so no port is needed.
+const fetchImpl = (url: string, init: RequestInit) => endpoint(new Request(url, init));
+const tool = (bearer: string, timeoutMs?: number) =>
+  createA2ATool({
+    url: "https://translator.example.com/a2a",
+    name: "ask_translator",
+    description: "Ask the translation agent to translate English text into French.",
+    protocol: "jsonrpc",
+    auth: { bearer },
+    timeoutMs,
+    fetchImpl,
+  });
 
-const caller = await Agent.create({ apiKey: "test", model: model.model, tools: [askTranslator] });
-const result = await (await caller.send("How do you say good morning in French?")).wait();
+const askTranslator = tool("translator-token");
+console.log("input schema:", JSON.stringify(askTranslator.inputSchema));
 
-console.log("status:", result.status);
-console.log("answer:", result.result);
-console.log("the translator's model saw:", JSON.stringify(model.requests[1]?.messages.at(-1)));
-console.log("the tool result the caller saw:", JSON.stringify(model.requests[2]?.messages.at(-1)?.content));
+// The handler is what the agent loop calls when the model picks the tool.
+console.log("tool result:", await askTranslator.handler({ message: "Good morning" }));
 
-model.assertConsumed();
-await caller.dispose();
-await translator.dispose();
-await model.close();
+// A wrong token: the endpoint answers 401 and the call rejects.
+try {
+  await tool("wrong").handler({ message: "Good morning" });
+} catch (err) {
+  console.log("wrong token:", (err as Error).message);
+}
+
+// A peer that does not answer within the tool's timeoutMs.
+try {
+  await tool("translator-token", 1_000).handler({ message: "slow" });
+} catch (err) {
+  if (err instanceof A2ATimeoutError) console.log("timeout:", err.name, err.peer, err.timeoutMs);
+  else console.log("error:", (err as Error).message);
+}

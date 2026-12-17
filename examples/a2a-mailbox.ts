@@ -2,14 +2,15 @@ import { A2APeerNotRegisteredError, A2ARequestTimeoutError, AgentMailbox, Messag
 
 const bus = new MessageBus();
 
-// Worker: answers "translate" requests and logs notes. Install the handler right after construction.
+// No model here: the bus moves messages, it never calls one. The worker counts words and logs notes.
+// Install the handler right after construction.
 const worker = new AgentMailbox("worker", bus);
 worker.onMessage((msg) => {
   if (msg.type === "note") {
     console.log(`worker got a note from ${msg.from}:`, msg.payload);
     return;
   }
-  if (msg.type === "translate") return `[fr] ${String(msg.payload)}`;
+  if (msg.type === "count-words") return String(msg.payload).split(/\s+/).filter(Boolean).length;
   if (msg.type === "slow") return new Promise(() => {}); // never answers
 });
 
@@ -19,8 +20,8 @@ const supervisor = new AgentMailbox("supervisor", bus);
 await supervisor.send("worker", { type: "note", payload: "starting" });
 
 // Request/response: resolves with what the handler returned.
-const reply = await supervisor.request("worker", { type: "translate", payload: "good morning" });
-console.log("reply:", reply);
+const count = await supervisor.request("worker", { type: "count-words", payload: "ship order A-1001 today" });
+console.log("reply:", count);
 
 // The bus stamps from, to, timestamp and origin on every message.
 bus.register("echo", (msg) => ({ from: msg.from, to: msg.to, origin: msg.origin }));

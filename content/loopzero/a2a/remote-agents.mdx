@@ -23,23 +23,138 @@ npm install loopzero-agents loopzero-sdk
 
 ## The example
 
-The caller has one tool, `ask_translator`, that calls a translator agent through its JSON-RPC
-endpoint. A scripted model plays both agents' models, and `fetchImpl` hands the request straight to
-the endpoint, so the example needs no key and no port.
+Both sides run a real agent. The endpoint's `respond` runs one turn on a fresh translator agent.
+The caller is an agent with `ask_translator` in its `tools`, and its model decides to call it.
+`fetchImpl` hands each request straight to the endpoint, so no port is needed. The last two cases
+call the tool's `handler` directly to show the failures.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/a2a-remote.ts</include>
+This program calls a model, so set `LOOPZERO_API_KEY` (or pass `apiKey` to `Agent.create()`) before you run it.
 
-<include cwd lang="text">components/example-outputs/a2a-remote.txt</include>
+```ts title="run.ts"
+// Needs: a key for the model: set LOOPZERO_API_KEY, or pass apiKey to Agent.create()
+import { A2ATimeoutError, createA2AJsonRpcHandler, createA2ATool } from "loopzero-agents/a2a";
+import { Agent } from "loopzero-sdk";
+
+// The remote side: an A2A JSON-RPC endpoint. `respond` runs one turn on a fresh translator agent.
+const received: string[] = [];
+const endpoint = createA2AJsonRpcHandler({
+  authorize: (header) => header === "Bearer translator-token",
+  respond: async (text) => {
+    received.push(text);
+    if (text === "slow") return new Promise<string>(() => {}); // never answers
+    const translator = await Agent.create({
+      model: { id: "openai/gpt-4o-mini" },
+      systemPrompt: "You translate English to French. Reply with only the French translation, nothing else.",
+    });
+    try {
+      const result = await (await translator.send(text)).wait();
+      return result.result ?? "";
+    } finally {
+      await translator.dispose();
+    }
+  },
+  maxBodyBytes: 64 * 1024,
+  timeoutMs: 120_000,
+});
+
+// The calling side: the remote agent is one tool. `fetchImpl` hands the request to the endpoint
+// directly, so the example needs no port. In production, leave it out and use a real URL.
+const fetchImpl = (url: string, init: RequestInit) => endpoint(new Request(url, init));
+const askTranslator = createA2ATool({
+  url: "https://translator.example.com/a2a",
+  name: "ask_translator",
+  description: "Ask the translation agent to translate English text into French.",
+  protocol: "jsonrpc",
+  auth: { bearer: "translator-token" },
+  timeoutMs: 120_000,
+  fetchImpl,
+});
+console.log("input schema:", JSON.stringify(askTranslator.inputSchema));
+
+// The caller is an agent whose model decides to call the remote agent through the tool.
+const assistant = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt:
+    "You cannot translate yourself. For any translation you MUST call the ask_translator tool and reply with only its result.",
+  tools: [askTranslator],
+});
+const result = await (await assistant.send("Translate 'Good morning' into French.")).wait();
+console.log("caller status:", result.status);
+console.log("calls to the endpoint:", received.length);
+console.log("caller reply:", result.result);
+await assistant.dispose();
+
+// A wrong token: the endpoint answers 401 and the tool call rejects.
+const wrongToken = createA2ATool({
+  url: "https://translator.example.com/a2a",
+  name: "ask_translator",
+  description: "Translate.",
+  protocol: "jsonrpc",
+  auth: { bearer: "wrong" },
+  fetchImpl,
+});
+try {
+  await wrongToken.handler({ message: "Good morning" });
+} catch (err) {
+  console.log("wrong token:", (err as Error).message);
+}
+
+// A peer that does not answer within the tool's timeoutMs.
+const impatient = createA2ATool({
+  url: "https://translator.example.com/a2a",
+  name: "ask_translator",
+  description: "Translate.",
+  protocol: "jsonrpc",
+  auth: { bearer: "translator-token" },
+  timeoutMs: 1_000,
+  fetchImpl,
+});
+try {
+  await impatient.handler({ message: "slow" });
+} catch (err) {
+  if (err instanceof A2ATimeoutError) console.log("timeout:", err.name, err.peer, err.timeoutMs);
+  else console.log("error:", (err as Error).message);
+}
+```
+
+A run against a real model printed:
+
+```text
+input schema: {"type":"object","properties":{"message":{"type":"string","description":"The message to send to the remote agent."}},"required":["message"]}
+caller status: finished
+calls to the endpoint: 1
+caller reply: Bonjour.
+wrong token: A2A call to "ask_translator" failed: 401 
+timeout: A2ATimeoutError ask_translator 1000
+```
+
+The `caller reply` line is the model's text, so its wording can differ from this run. The
+number of calls to the endpoint is the number of times the caller's model chose the tool, usually 1.
 
 What happened, in order:
 
-1. The caller's model called `ask_translator` with `{ "message": "Translate 'good morning' into French." }`.
+1. The tool's input schema is fixed: one required string, `message`. The caller's model filled it in.
 2. The tool posted a JSON-RPC `message/send` request with that text as one text part and
    `Authorization: Bearer translator-token`.
-3. The endpoint checked the header with `authorize`, read the text parts and called `respond`, which
-   ran one turn of the translator agent.
-4. The endpoint answered with a `message` result holding the reply as one text part.
-5. The tool returned `Bonjour.` as its result, and the caller's model used it in its answer.
+3. The endpoint checked the header with `authorize`, read the text parts and called `respond`.
+4. The endpoint answered with a `message` result holding the reply as one text part, and the tool
+   returned that text to the caller's model as the tool result, which the model used in its reply.
+5. With the wrong token, the endpoint answered `401` and the call rejected. The text after the status
+   is the response's status text, which is empty here.
+6. When `respond` never answered, the `impatient` tool gave up after its own `timeoutMs` of 1000 with
+   `A2ATimeoutError`.
+
+### Check the wiring without a model
+
+To test the connection between tool and endpoint on its own, let `respond` answer without an agent
+and call the tool's `handler` yourself. That is what the agent loop does when the model picks the
+tool. This program calls no model, so it prints the same lines on every run:
+
+<include cwd lang="ts" meta='title="wiring.ts"'>examples/a2a-remote.ts</include>
+
+It printed:
+
+<include cwd lang="text">components/example-outputs/a2a-remote.txt</include>
 
 ## Serve an agent: `createA2AJsonRpcHandler`
 
@@ -98,9 +213,10 @@ Only `message/send` is served. Streaming, task methods and push notifications ar
 
 An agent card is a JSON document that tells other systems what an agent is and where to call it. The
 handler does not serve one: build it with `buildAgentCard` and answer it yourself, usually at
-`wellKnownCardPath(name)`.
+`wellKnownCardPath(name)`. The server's agent calls a model, so set `LOOPZERO_API_KEY` before you start it.
 
 ```ts title="translator-server.ts"
+// Needs: a key for the model: set LOOPZERO_API_KEY, or pass apiKey to Agent.create()
 // Runs until you stop it.
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
@@ -208,12 +324,14 @@ const translate = createA2ATool({
 console.log("reply:", await translate.handler({ message: "Good morning" }, {}));
 ```
 
-With the server's `LOOPZERO_API_KEY` set to a `loopzero_test_` key, this prints:
+With the server running against a real model, this printed:
 
 ```text
 card: translator http://127.0.0.1:8788/a2a/translator
-reply: Done.
+reply: Bonjour.
 ```
+
+The reply is the translator model's text, so it can differ, for example `Bonjour !`.
 
 ## Call a remote agent: `createA2ATool`
 
