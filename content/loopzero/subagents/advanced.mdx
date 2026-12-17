@@ -19,19 +19,20 @@ or log from the tools you give it.
 ## Cancel a delegation
 
 Cancelling the supervisor's run cancels the child: the SDK passes the run's abort signal to the
-child's `send()`, and the child passes it on to its tools.
+child's `send()`, and the child passes it on to its tools. In this example the child's tool cancels
+the supervisor's run half a second after it starts:
 
 ```ts title="cancel.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent, type CustomTool } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 let childToolAborted = false;
+let cancelRun = () => {};
 const slowSearch: CustomTool = {
   name: "slow_search",
-  description: "A search that takes 10 seconds.",
-  inputSchema: { type: "object", properties: {} },
+  description: "Search the archive. Takes 10 seconds.",
+  inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
   handler: (_input, ctx) =>
     new Promise((resolve) => {
       const timer = setTimeout(() => resolve("results"), 10_000);
@@ -40,29 +41,35 @@ const slowSearch: CustomTool = {
         clearTimeout(timer);
         resolve("aborted");
       });
+      setTimeout(cancelRun, 500); // cancel the supervisor's run while the child's tool is busy
     }),
 };
 
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "researcher", input: { input: "Search the archive." } }] },
-    { toolCalls: [{ name: "slow_search", input: {} }] },
-  ],
-});
 const supervisor = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [SubAgent.create({ name: "researcher", description: "Search the archive.", instructions: "You search.", tools: [slowSearch] })],
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Delegate every search to the researcher.",
+  tools: [
+    SubAgent.create({
+      name: "researcher",
+      description: "Search the archive.",
+      instructions: "Always call slow_search first.",
+      tools: [slowSearch],
+    }),
+  ],
 });
 
 const run = await supervisor.send("Find last year's report.");
-setTimeout(() => void run.cancel(), 500);
+cancelRun = () => void run.cancel();
 const result = await run.wait();
-console.log(result.status, "| child tool aborted:", childToolAborted); // cancelled | child tool aborted: true
+console.log("status:", result.status);
+console.log("child tool aborted:", childToolAborted);
 
 await supervisor.dispose();
-await model.close();
 ```
+
+It prints `status: cancelled` and `child tool aborted: true`: the tool's `ctx.signal` fired inside
+the child.
 
 ## Parallel delegations
 
@@ -102,41 +109,58 @@ Use them to run a subagent outside a delegation, for example from a job queue, w
 inheritance rules:
 
 ```ts title="run-a-definition.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, type CustomTool } from "loopzero-sdk";
 import { agentOptionsFromDefinition } from "loopzero-sdk/a2a";
 import { withSubagentToolScope } from "loopzero-sdk/subagents";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const tool = (name: string): CustomTool => ({
   name,
-  description: `${name} in the repository`,
-  inputSchema: { type: "object", properties: { path: { type: "string" } } },
-  handler: async () => `${name}: ok`,
+  description: `${name} in the repository. Takes a path.`,
+  inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  handler: async () => (name === "read_file" ? "export const avg = (s: number, n: number) => s / n;" : "written"),
 });
 
-const reviewer = { description: "Review a change for bugs.", prompt: "You review code.", tools: ["read_file"] };
-const model = await startScriptedModelServer({ steps: [{ text: "No bugs found." }] });
+const reviewer = {
+  description: "Review a change for bugs.",
+  prompt: "You review code. Read the file, then list its bugs in one sentence.",
+  tools: ["read_file"],
+};
 
 // The options this child gets under this parent.
 const options = agentOptionsFromDefinition(reviewer, {
-  apiKey: "test",
-  model: model.model,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
   tools: [tool("read_file"), tool("write_file")],
-  local: { cwd: process.cwd() },
+  local: { cwd: mkdtempSync(join(tmpdir(), "reviewer-")) },
 });
-console.log("tools:", options.tools?.map((t) => t.name).join(", ")); // read_file
-console.log("withheld:", options.withheldBuiltinTools?.join(", ")); // shell, memory_search, memory_get
-console.log("system prompt:", options.systemPrompt); // You review code.
+console.log("tools:", options.tools?.map((t) => t.name).join(", "));
+console.log("withheld:", options.withheldBuiltinTools?.join(", "));
+console.log("system prompt:", options.systemPrompt);
 
 // Run the child yourself, with the whitelist enforced.
 const child = await Agent.create(options);
-const result = await withSubagentToolScope(reviewer, async () => (await child.send("Review src/cart.ts")).wait());
-console.log(result.status, result.result); // finished No bugs found.
+const result = await withSubagentToolScope(reviewer, async () => (await child.send("Review src/avg.ts")).wait());
+console.log("status:", result.status);
+console.log("reply:", result.result);
 
 await child.dispose();
-await model.close();
 ```
+
+One run printed:
+
+```text
+tools: read_file
+withheld: shell, memory_search, memory_get
+system prompt: You review code. Read the file, then list its bugs in one sentence.
+status: finished
+reply: `avg` returns `Infinity` or `NaN` when `n` is zero, and otherwise does not guard against non-finite inputs.
+```
+
+The first three lines come from the options and are the same every time. The reply is the model's.
 
 `agentOptionsFromDefinition` differs from a delegation in two ways. It sets the child's
 `local.cwd` to `parent.local.cwd`, where a delegated child runs in `process.cwd()`. And when the

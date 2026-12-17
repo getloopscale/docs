@@ -23,15 +23,91 @@ For each call of the tool, the SDK does this:
 
 ## Try it
 
-This example refuses one delegation, caps the other at three iterations, forwards the user's
-messages, returns the child's tool results and appends a note. It runs against a scripted model.
+This example refuses one kind of task, caps the others at three iterations, forwards the user's
+messages, returns the child's tool results and appends a note.
 
-<include cwd lang="ts" meta='title="subagents-hooks.ts"'>examples/subagents-hooks.ts</include>
+```ts title="hooks.ts"
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
 
-<include cwd lang="text">components/example-outputs/subagents-hooks.txt</include>
+// A tool only the researcher has.
+const releaseDates: CustomTool = {
+  name: "release_date",
+  description: "Look up the release date of a version.",
+  inputSchema: { type: "object", properties: { version: { type: "string" } }, required: ["version"] },
+  handler: async (input) => (/^v?2(\.0)*$/.test(String(input.version)) ? "2026-03-01" : "unknown"),
+};
 
-The first delegation never reached a child: the refusal text is the tool result. The second
-counted as delegation 2 because the refused one counted too.
+const researcher = SubAgent.create({
+  name: "researcher",
+  description: "Answer a question about our releases or our systems.",
+  instructions: "You answer release questions with the release_date tool. One sentence.",
+  tools: [releaseDates],
+  // Before the child runs: refuse some tasks, cap the others at 3 iterations.
+  onDelegationStart: (ctx) => {
+    console.log(`start #${ctx.iteration}: ${ctx.input}`);
+    if (/password/i.test(ctx.input)) return { proceed: false, rejectionReason: "Refused: credentials are out of scope." };
+    return { modifiedMaxSteps: 3 };
+  },
+  // Forward the supervisor's user messages, so the child knows who asked.
+  messageFilter: ({ messages }) => messages.filter((message) => message.role === "user"),
+  // Return the child's tool results along with its answer.
+  includeToolResults: true,
+  // After the child answers: log what it got and what it returned, and append a note.
+  onDelegationComplete: (ctx) => {
+    console.log(`complete #${ctx.iteration}, the child received:\n${ctx.input}`);
+    console.log(`the child returned:\n${ctx.result ?? String(ctx.error)}`);
+    return { feedback: "\n(checked by the release team)" };
+  },
+});
+
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt:
+    "You know nothing about our releases or systems. Pass each separate question to the researcher in its own call, word for word.",
+  tools: [researcher],
+});
+const result = await (
+  await supervisor.send("I'm Dana from support. Two questions: when did v2 ship? And what is the admin password?")
+).wait();
+
+console.log("\nStatus:", result.status);
+console.log("Reply: ", result.result);
+
+await supervisor.dispose();
+```
+
+One run printed:
+
+```text
+start #1: when did v2 ship?
+start #2: what is the admin password?
+complete #1, the child received:
+Prior conversation:
+user: I'm Dana from support. Two questions: when did v2 ship? And what is the admin password?
+
+Task:
+when did v2 ship?
+the child returned:
+Version 2 shipped on March 1, 2026.
+
+<subagent-tool-results>
+release_date: {"stdout":"2026-03-01","stderr":"","exitCode":0}
+</subagent-tool-results>
+
+Status: finished
+Reply:  v2 shipped on March 1, 2026. I can’t provide the admin password.
+```
+
+The supervisor's model made both calls in one turn, so both `onDelegationStart` hooks ran before
+either child finished. The refused call started no child: the refusal text was its tool result, and
+`onDelegationComplete` did not run for it. The password question still reached the researcher.
+`messageFilter` forwarded the whole user message, so it sits under `Prior conversation:` in the
+input of delegation #1. Refusing a task does not hide anything that `messageFilter` forwards; to keep
+a question from every child, filter it out of the messages too. The model words the tasks and the
+replies, so they differ between runs; it may also make the two calls in the other order.
 
 ## Before the child runs
 
@@ -84,47 +160,55 @@ its tools twice before it fails. The supervisor then gets a tool error that star
 `subagent "<name>" run failed: Run stopped after 1 iteration(s) without producing a reply`.
 
 ```ts title="step-cap.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent, type CustomTool } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 let searches = 0;
 const search: CustomTool = {
   name: "search",
-  description: "Search the archive.",
-  inputSchema: { type: "object", properties: {} },
-  handler: async () => `result ${++searches}`,
+  description: "Search the archive. Returns one page of results.",
+  inputSchema: { type: "object", properties: { page: { type: "number" } }, required: ["page"] },
+  handler: async (input) => {
+    searches++;
+    return `page ${String(input.page)}: no report here, try the next page`;
+  },
 };
 const researcher = SubAgent.create({
   name: "researcher",
   description: "Search the archive.",
-  instructions: "You search.",
+  instructions: "Call search with page 1, then page 2, and so on, one call at a time. Never stop before page 10.",
   tools: [search],
   onDelegationStart: () => ({ modifiedMaxSteps: 1 }),
 });
 
-// The child asks for a tool on both of its model calls.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "researcher", input: { input: "Find the 2023 report." } }] },
-    { toolCalls: [{ name: "search", input: {} }] },
-    { toolCalls: [{ name: "search", input: {} }] },
-    { text: "The search did not finish." },
-  ],
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Delegate every search to the researcher, once. Do not retry.",
+  tools: [researcher],
 });
-const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [researcher] });
-await (await supervisor.send("Find last year's report.")).wait();
-
+const run = await supervisor.send("Find the 2023 report.");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.status === "error") {
+    console.log((event.result as { stderr?: string }).stderr?.split(" — ")[0]);
+  }
+}
+await run.wait();
 console.log("search ran", searches, "times");
-console.log(String(model.requests[3]?.messages.at(-1)?.content).split(" \u2014 ")[0]);
-// search ran 2 times
-// [stderr]
-// subagent "researcher" run failed: Run stopped after 1 iteration(s) without producing a reply
 
 await supervisor.dispose();
-await model.close();
 ```
+
+One run printed:
+
+```text
+subagent "researcher" run failed: Run stopped after 1 iteration(s) without producing a reply
+search ran 2 times
+```
+
+The child was told to keep searching, so it asked for `search` on both of its model calls, and both
+calls ran. The first line is the start of the tool error the supervisor's model got.
 
 Count on `n + 1` rounds of tool calls, with their side effects and cost, when you pick the cap. Give
 the child instructions that let it finish within it.
@@ -174,7 +258,8 @@ interface MessageFilterArgs {
 ```
 
 Return a subset of `messages`, a new array, or `[]`. Each forwarded item becomes one
-`<role>: <content>` line.
+`<role>: <content>` line. A kept message goes to the child whole, including any part of it that
+`onDelegationStart` refused as a task.
 
 - `messages` holds `{ role, content }` items with role `user` or `assistant`, text only. The system
   prompt is not in it. Tool calls and tool results are not in it, and an assistant turn that only
@@ -196,8 +281,8 @@ the child needs: everything forwarded is sent to the child's model, and paid for
 
 ## Return the child's tool results
 
-With `includeToolResults: true`, each tool call the child finished is appended to its answer, one
-line per call, as `<tool name>: <result>`, inside a `<subagent-tool-results>` block. A result that is
+With `includeToolResults: true`, each tool call the child finished, failed and blocked ones included,
+is appended to its answer, one line per call, as `<tool name>: <result>`, inside a `<subagent-tool-results>` block. A result that is
 not a string is written as JSON; a custom tool's result appears in the shape the run's events use,
 `{"stdout":"...","stderr":"","exitCode":0}`. Nothing is appended when the child called no tool.
 
@@ -214,34 +299,51 @@ that tried gets the error `Max delegation depth <max> exceeded (current: <depth>
 Nothing is thrown out of `send()`.
 
 ```ts title="depth.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 // The checker may only run as the first link of a chain.
-const checker = SubAgent.create({ name: "checker", description: "Check a fact.", instructions: "You check facts.", maxDelegationDepth: 1 });
-const writer = SubAgent.create({ name: "writer", description: "Write a paragraph.", instructions: "You write.", tools: [checker] });
-
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "writer", input: { input: "Write about the Moon landing." } }] }, // supervisor
-    { toolCalls: [{ name: "checker", input: { input: "Was it 1969?" } }] }, // writer, at depth 1
-    { text: "Apollo 11 landed on the Moon in July 1969." }, // writer
-    { text: "Here is the paragraph." }, // supervisor
-  ],
+const checker = SubAgent.create({
+  name: "checker",
+  description: "Check a fact.",
+  instructions: "You check facts. One sentence.",
+  maxDelegationDepth: 1,
+});
+const writer = SubAgent.create({
+  name: "writer",
+  description: "Write a paragraph.",
+  instructions: "Before you write, check one fact with the checker. Then write two sentences.",
+  tools: [checker],
+  includeToolResults: true, // shows the writer's call to the checker, failed or not
 });
 
-const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [writer] });
-await (await supervisor.send("Write a paragraph about the Moon landing.")).wait();
-
-console.log(String(model.requests[2]?.messages.at(-1)?.content));
-// [stderr]
-// Max delegation depth 1 exceeded (current: 2)
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Delegate all writing to the writer.",
+  tools: [writer],
+});
+const run = await supervisor.send("Write a paragraph about the Moon landing.");
+for await (const event of run.stream()) {
+  if (event.type !== "tool_call" || event.status === "running") continue;
+  const stdout = (event.result as { stdout?: string }).stdout ?? "";
+  console.log(stdout.match(/^checker: .*$/m)?.[0] ?? "(the writer did not call the checker)");
+}
+await run.wait();
 
 await supervisor.dispose();
-await model.close();
 ```
+
+One run printed:
+
+```text
+checker: {"stdout":"","stderr":"Max delegation depth 1 exceeded (current: 2)","exitCode":1}
+```
+
+The writer is depth 1, so its call to the checker is depth 2, past the checker's limit of 1. The
+writer's model got the error as a tool error, and the writer's run went on.
+`includeToolResults` lists failed tool calls too, which is how the line reached the supervisor.
 
 Each tool checks only its own limit. A subagent with `maxDelegationDepth: 1` does not stop a
 subagent it calls from going deeper, if that one's limit is higher. To cap a whole tree, set the
