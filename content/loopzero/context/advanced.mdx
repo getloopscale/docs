@@ -1,100 +1,306 @@
 ---
 title: Advanced
-description: The context discovery registry and priority, the token/byte budget with truncation, refresh-time snapshots, and reload.
+description: The functions in loopzero-sdk/context, runDiscovery with your own file kinds, import boundaries and wrappers, the frontmatter helpers, and every error the context feature throws.
 ---
 
 # Advanced context
 
-Verified against `loopzero-sdk` (`src/types/context.ts` + the discovery runner).
+The agent's context handling is built from functions that `loopzero-sdk/context` exports on their
+own. Use them to lint context files in CI, to show a user what an agent will read, or to assemble
+context for a model you call without an agent.
 
-## Discovery registry
+| Export | What it does |
+| --- | --- |
+| `runDiscovery(options)` | Finds, reads and parses context files, and returns each with its text. No agent, no network |
+| `DEFAULT_DISCOVERY_SPECS` | The twelve file kinds an agent looks for, as `DiscoverySpec` objects |
+| `withheldSpecs(specs, grants)` | The kinds a list of grants leaves out, each with the grant that would admit it |
+| `parseRules(text)` | Parses a rule file. `undefined` when the agent would drop it |
+| `shouldActivateRule(frontmatter, paths)` | Whether a parsed rule applies to a list of paths |
+| `resolveContextImports(text, basePath, options)` | Expands `@path` lines inside a project root ([Import files](/loopzero/context/import-files#imports-outside-an-agent)) |
+| `splitFrontmatter(text)` | Splits a `---` block from the body |
+| `parseFrontmatterYaml(yaml)` | Parses the small YAML subset of frontmatter |
 
-With `settingSources: ["project"]` and a `context` option (even `context: {}`), the file context manager
-scans for these files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, a root `LOOPZERO.md` and the private files in the working directory and its parents up to the git root, the others in the working directory only), concatenating them in ascending **priority** (a higher number comes later and wins on conflict):
+The agent itself does not take custom specs or a discovery function: `AgentOptions.context` has only
+the four fields on [Size limits](/loopzero/context/size-limits). To use your own file kinds with an
+agent, run `runDiscovery` yourself and put the text in `systemPrompt`.
 
-| Source | Pattern | Priority | Notes |
+## `runDiscovery`
+
+```ts
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDiscovery } from "loopzero-sdk/context";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-discovery-"));
+await writeFile(join(cwd, "LOOPZERO.md"), "Deploy with `make ship`.");
+await writeFile(join(cwd, "AGENTS.md"), "Run the linter before you commit.");
+
+const sources = await runDiscovery({ cwd, maxBytesPerFile: 40_000, declaredCompatKinds: ["agents"] });
+for (const s of sources) {
+  console.log(s.id, s.priority, s.truncated, JSON.stringify(s.content));
+}
+```
+
+```text
+AGENTS.md 10 false "Run the linter before you commit."
+LOOPZERO.md.root 55 false "Deploy with `make ship`."
+```
+
+Each result is an `AggregatorSource`, all fields `readonly`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | string | The source name, as in `<source name="">`, with the `@<folder>` suffix for a file below the git root, except for `cwd-only` specs, which never get one |
+| `source` | string | The absolute path of the file |
+| `content` | string | The text, cut to `maxBytesPerFile`, with `@path` lines expanded. For rule files, the body without frontmatter |
+| `priority` | number | The spec's `priority`, the order in the prompt |
+| `truncated` | boolean | `true` when the file or one of its imports was cut |
+
+| Option | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `AGENTS.md` | `AGENTS.md` | 10 | Needs the `agents` grant. |
-| `GEMINI.md` | `GEMINI.md` | 20 | Needs the `gemini` grant. |
-| `CLAUDE.md` | `CLAUDE.md` | 30 | Needs the `claude-code` grant. Follows `@path` import directives. |
-| Cursor rules | `.cursor/rules/*.mdc` | 40 | Needs the `cursor` grant. |
-| LoopZero rules | `.loopzero/rules/*.md` | 45 | Globbed; path-scoped via `paths:`/`globs:`. |
-| Claude rules | `.claude/rules/*.md` | 47 | Needs the `claude-code` grant. Path-scoped like LoopZero rules. |
-| Legacy LoopZero | `.loopzero/context/*.md` | 50 | Backward-compatible. Each file names a source in its `path:` frontmatter. |
-| `LOOPZERO.md` | `LOOPZERO.md`, `.loopzero/LOOPZERO.md` | 55, 60 | LoopZero-native. |
-| Private files | `AGENTS.local.md`, `CLAUDE.local.md`, `LOOPZERO.local.md` | 70, 75, 80 | No grant needed. |
+| `cwd` | string | required | The folder to search, as `local.cwd` |
+| `maxBytesPerFile` | number | required | Cuts each file and each import to this many characters |
+| `specs` | `ReadonlyArray<DiscoverySpec>` | `DEFAULT_DISCOVERY_SPECS` | The file kinds to look for. Replaces the defaults; spread `DEFAULT_DISCOVERY_SPECS` to extend them |
+| `declaredCompatKinds` | `ReadonlyArray<string>` | none: every kind is read | The grants. `[]` admits no file of another tool, like an agent without `compatSources` |
+| `touchedFiles` | `ReadonlyArray<string>` | `[]` | The paths that activate path-scoped rules, like `contextPaths` |
+| `importRoot` | string | the git root, or `cwd` | The folder no `@path` import may leave. Set it to narrow the boundary |
+| `wrapImport` | `(name: string, content: string) => string` | none | Wraps the text of each inlined import. Placeholders are not wrapped |
+| `skipLegacyLoopZeroContext` | boolean | `false` | Skips every spec whose `id` is `"loopzero-context"`, whatever its parser. With the default specs it changes nothing, because that spec loads nothing in `runDiscovery`; on a custom spec with that `id` it drops the spec's files |
 
-`CLAUDE.md` and a root `LOOPZERO.md` may pull in additional files with `@path` import directives (a line
-holding only `@path`). Those are resolved and folded in too.
+What `runDiscovery` does not do, compared with an agent:
+
+- It does not apply `maxBytesTotal` or `maxTokens`, and does not sort: results come in spec order,
+  and within a spec nearest folder first (for files looked for in parent folders) or in path order
+  (for rule folders). The agent sorts by `priority`, then by `source` with `localeCompare`. Sort the
+  same way to get its order: by `priority` alone, a nested `LOOPZERO.md.root@sub` stays ahead of the
+  root `LOOPZERO.md.root`, where the agent may put them the other way round.
+- It does not read `.loopzero/context/` entries or `.loopzero/context.json`.
+- Without `declaredCompatKinds` it reads `AGENTS.md`, `CLAUDE.md` and the other files of other tools.
+  An agent without grants does not discover them. Grants apply to the file search only: without a grant, an `@AGENTS.md`
+  line in a context file still inlines that file. With the grant, the agent has already loaded
+  `AGENTS.md` as its own entry, so the line becomes `[@import already loaded: AGENTS.md]`. When `declaredCompatKinds` leaves kinds out,
+  `runDiscovery` writes the same "not loaded, no grant declared" diagnostic as the agent.
+- Files that cannot be read and rules that do not parse or do not apply are left out silently.
+
+## Add a file kind
+
+A `DiscoverySpec` describes one kind of file:
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `id` | string | The source name |
+| `priority` | number | The order in the prompt, lowest first. The defaults leave gaps (46, 48, 49, 56 to 59, 61 to 69...) for your own kinds |
+| `pattern` | string, or a list of names | A file name, or a glob for `"globbed"`. A list tries each name in turn per folder and is only allowed on the first two scopes |
+| `scope` | `"cwd-only"`, `"git-root-walk"` or `"globbed"` | `cwd` only; `cwd` and each parent up to the git root; or a glob relative to `cwd` |
+| `parser` | `"plain-markdown"`, `"rules-frontmatter"`, `"mdc"` or `"frontmatter-zod"` | How the file is read: the whole text; rule frontmatter; Cursor frontmatter; or the legacy entry format, which `runDiscovery` skips |
+| `followImports` | boolean | Expand `@path` lines. Only with `"plain-markdown"` |
+| `dialect` | string | The grant the file needs. Absent means no grant |
+
+A pattern with a `..` path segment (`../x.md`, `a/../b.md`), an absolute path, or characters other than letters, digits, `_`, `.`, `-`, `/`
+and `*` finds nothing. A list `pattern` on a `"globbed"` spec throws `ConfigurationError` with code
+`discovery_list_pattern_globbed`. A `..` inside a name, as in `abc..md`, is allowed.
+
+```ts
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_DISCOVERY_SPECS, runDiscovery, type DiscoverySpec } from "loopzero-sdk/context";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-spec-"));
+await writeFile(join(cwd, "LOOPZERO.md"), "Deploy with `make ship`.");
+await writeFile(join(cwd, "ONCALL.md"), "Page the on-call engineer for any data loss.");
+
+const oncall: DiscoverySpec = {
+  id: "ONCALL.md",
+  pattern: "ONCALL.md",
+  scope: "cwd-only",
+  parser: "plain-markdown",
+  followImports: false,
+  priority: 58,
+};
+
+const sources = await runDiscovery({
+  cwd,
+  maxBytesPerFile: 40_000,
+  specs: [...DEFAULT_DISCOVERY_SPECS, oncall],
+  declaredCompatKinds: [],
+});
+// The agent's order: priority, then the absolute path.
+const ordered = sources.sort((a, b) => a.priority - b.priority || a.source.localeCompare(b.source));
+const systemPrompt = ordered.map((s) => `## ${s.id}\n${s.content}`).join("\n\n");
+console.log(systemPrompt);
+```
+
+```text
+## LOOPZERO.md.root
+Deploy with `make ship`.
+
+## ONCALL.md
+Page the on-call engineer for any data loss.
+```
+
+Pass `systemPrompt` to `Agent.create` and leave `context` unset, so the files are not sent twice.
+Unlike the agent's `<context>` block, this text is not escaped; escape it if the files come from people
+you do not trust.
+
+## Narrow the import boundary and mark imports
+
+`importRoot` keeps imports inside a folder smaller than the repository, and `wrapImport` lets the
+model see where imported text starts and ends:
+
+```ts
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDiscovery } from "loopzero-sdk/context";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-wrap-"));
+await mkdir(join(cwd, "docs"));
+await mkdir(join(cwd, "private"));
+await writeFile(join(cwd, "docs", "style.md"), "Name branches team/topic.");
+await writeFile(join(cwd, "private", "keys.md"), "not for the model");
+await writeFile(join(cwd, "docs", "LOOPZERO.md"), "Style:\n@style.md\n@../private/keys.md");
+
+const sources = await runDiscovery({
+  cwd: join(cwd, "docs"),
+  maxBytesPerFile: 40_000,
+  importRoot: join(cwd, "docs"),
+  wrapImport: (path, text) => `<imported path="${path}">\n${text}\n</imported>`,
+});
+console.log(sources[0]?.content);
+```
+
+```text
+Style:
+<imported path="style.md">
+Name branches team/topic.
+</imported>
+[@import outside the project root, refused: ../private/keys.md]
+```
+
+## Grants and `withheldSpecs`
+
+`withheldSpecs(specs, grants)` returns the kinds a list of grants leaves out, as `WithheldSpec`
+objects: `id` (string, the spec's `id`), `pattern` (`string | readonly string[]`, the spec's pattern)
+and `grant` (string, the grant that admits it), all `readonly`. Use it to tell a user
+which grant would bring a file back. `undefined` as the grants means "no gate" and returns `[]`;
+`[]` means "no grant" and returns every gated kind.
+
+```ts
+import { DEFAULT_DISCOVERY_SPECS, withheldSpecs } from "loopzero-sdk/context";
+
+for (const w of withheldSpecs(DEFAULT_DISCOVERY_SPECS, ["claude-code"])) {
+  console.log(`${w.pattern} needs compatSources: ["${w.grant}"]`);
+}
+```
+
+```text
+AGENTS.md needs compatSources: ["agents"]
+GEMINI.md needs compatSources: ["gemini"]
+.cursor/rules/*.mdc needs compatSources: ["cursor"]
+```
+
+## Frontmatter helpers
+
+`splitFrontmatter(text)` returns `{ yaml, body }`. `yaml` is `undefined` when the first line is not
+`---`; an opening `---` without a closing one throws `ConfigurationError` with code
+`frontmatter_unterminated`. `\r\n` line endings work.
+
+`parseFrontmatterYaml(yaml)` reads `key: value` lines (strings, numbers, `true`, `false`), `[a, b]`
+lists and `key:` followed by `- item` lines. It throws `frontmatter_invalid`, naming the line, for a
+line without a key. It is a general helper: rule files are read by `parseRules`, which also strips
+quotes from list items and checks the field types.
+
+```ts
+import { parseFrontmatterYaml, splitFrontmatter } from "loopzero-sdk/context";
+
+const { yaml, body } = splitFrontmatter("---\npaths: [src/**]\nalwaysApply: false\n---\nValidate input.");
+console.log(parseFrontmatterYaml(yaml ?? ""), JSON.stringify(body));
+
+try {
+  splitFrontmatter("---\npaths: [src/**]\nValidate input.");
+} catch (error) {
+  console.log((error as { code?: string }).code);
+}
+```
+
+```text
+{ paths: [ 'src/**' ], alwaysApply: false } "Validate input."
+frontmatter_unterminated
+```
+
+## Errors
+
+Most problems with context files are not errors: a missing file, a file that cannot be read, a rule
+that does not parse and a refused import are all skipped, and the agent starts. The errors below
+are thrown as `ConfigurationError` (exported from `loopzero-sdk` and `loopzero-sdk/errors`) with
+this `code`. The ones about project files are thrown by `Agent.create`, and again by `agent.reload()`
+or a send with new `contextPaths` if the file is still broken.
+
+| Code | Thrown by | Message, or cause |
+| --- | --- | --- |
+| `context_missing_frontmatter` | `Agent.create` | `Missing or malformed frontmatter in <file> (expected \`---\` delimited block at file head)`: a `.loopzero/context/*.md` entry without frontmatter |
+| `context_frontmatter_invalid` | `Agent.create` | `Invalid frontmatter in <file>: ...`: an entry without `path`, or a field of the wrong type |
+| `context_file_too_large` | `Agent.create` | `Config file <file> exceeds 1 MB size limit (<n> bytes). Reduce the file or split into multiple entities.`: an entry file over 1 MB |
+| `context_dir_read_error` | `Agent.create` | `Failed to read <dir>`: `.loopzero/context/` exists and cannot be listed |
+| `context_json_invalid` | `Agent.create` | `Invalid JSON in context config: <file>` |
+| `context_config_shape` | `Agent.create` | `Context config must be an object: <file>` |
+| `context_sources_shape` | `Agent.create` | `Context config sources must be an array: <file>` |
+| `context_read_error` | `Agent.create` | `Failed to read context config: <file>` |
+| `discovery_list_pattern_globbed` | `runDiscovery` | `Discovery spec '<id>' has a list pattern on a 'globbed' scope; a list is only valid for 'cwd-only' and 'git-root-walk'.` |
+| `frontmatter_unterminated` | `splitFrontmatter` | ``Frontmatter opened with `---` on the first line but has no closing `---` line`` |
+| `frontmatter_invalid` | `parseFrontmatterYaml` | `Invalid frontmatter at line <n>: expected \`key: value\`` |
+
+`<file>` in these messages is an absolute path. Do not show them to end users of a hosted service.
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-broken-"));
+await mkdir(join(cwd, ".loopzero"));
+await writeFile(join(cwd, ".loopzero", "context.json"), "{ not json");
+
+try {
+  await Agent.create({
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd, settingSources: ["project"] },
+    context: {},
+  });
+} catch (error) {
+  if (error instanceof ConfigurationError) console.log(error.code);
+  else throw error;
+}
+```
+
+```text
+context_json_invalid
+```
 
 ## Files from other tools
 
-A cloned repository can carry instructions written for another tool, so `settingSources` alone does
-not load them. Name the tool in `compatSources` to admit its files:
+The file search picks up `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.cursor/rules/` and `.claude/rules/` only for
+the tools named in `local.compatSources` or in `.loopzero/config.json`. Grants do not cover imports: an
+`@AGENTS.md` line in a context file inlines it without a grant. The grants and the files each
+one admits are on [Context files](/loopzero/context/context-files#files-written-for-other-tools).
 
-```ts
-context: {}, // without it, no context files load
-local: {
-  cwd,
-  settingSources: ["project"],
-  compatSources: ["claude-code"], // admits CLAUDE.md and .claude/
-}
-```
+## Not the same thing: tool context
 
-`compatSources` also accepts `"agents"`, `"gemini"` and `"cursor"`, which admit `AGENTS.md`,
-`GEMINI.md` and `.cursor/rules/*.mdc`.
+`SendOptions.context` (`agent.send(message, { context })`) has nothing to do with context files. It
+is a value your code passes to every tool handler of that run as `ctx.context`, and the model never
+sees it. See [Tools › Advanced](/loopzero/tools/advanced).
 
-## Path-scoped rules
+## Next
 
-`.loopzero/rules/*.md` carry frontmatter that gates activation:
-`alwaysApply: true` loads every send, while `paths:` / `globs:` load only when a file in the current
-send's scope matches. You declare the scope per send with `SendOptions.contextPaths`. See
-[Scope rules by path](/loopzero/context/scope-rules-by-path) for a runnable walkthrough.
-
-## The budget — `ContextSettings`
-
-```ts
-context: {
-  manager: "file",       // the only backend today (default)
-  maxTokens: 8_000,       // token cap for the system prompt (see below)
-  maxBytesPerFile: 40_000,  // per-file truncation cap in chars (default 40_000, ~10k tokens)
-  maxBytesTotal: 120_000,   // aggregate cap across all files (default 120_000)
-}
-```
-
-- **Per-file truncation**: a file larger than `maxBytesPerFile` is cut to its head and tail, in a
-  **70:20** ratio, with a marker in between. Its snapshot `status` becomes `"summarized"`. An imported file is cut the same way, and the source
-  that imports it becomes `"summarized"`.
-- **Aggregate cap**: when the total exceeds `maxBytesTotal`, the sources with the **highest priority
-  numbers are dropped** first: the source that crosses the cap is cut (`"summarized"`) and the ones
-  after it do not appear in the snapshot.
-- **`maxTokens`** is reported in the snapshot `budget` and caps the context in the system prompt: when
-  the sources exceed it, each one keeps up to 50 tokens and the rest of the cap is shared in proportion to size.
-
-## Snapshots are refresh-time — `snapshot()` and `reload()`
-
-The snapshot reflects the state at the **last refresh** — editing a context file mid-flight does not
-auto-update the agent. Call **`agent.reload()`** to re-read the working directory and pick up changes,
-then `snapshot()` again to confirm.
-
-```ts
-await agent.reload();                    // re-discover + re-read context files
-const fresh = await agent.context?.snapshot();
-```
-
-`snapshot()` is secret-free: each source inside the working directory carries its `path` relative to it, and
-`budget.usedTokens` is an estimated token count, not the text.
-
-## The snapshot shape
-
-```ts
-interface ContextSnapshot {
-  runtime: "local" | "cloud";
-  sources: ContextSource[];      // { name, path?, status, reason? }
-  budget?: { maxTokens?: number; usedTokens?: number | string[] };
-}
-```
+- [Test your context](/loopzero/context/test-context): `runDiscovery` and `parseRules` in a CI check.
+- [Import files](/loopzero/context/import-files): the import rules `importRoot` and `wrapImport` apply to.
+- [Context files](/loopzero/context/context-files): the default file kinds in `DEFAULT_DISCOVERY_SPECS`.
 
 ## Reference
 
-- [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSettings`](/loopzero/reference/ContextSettings) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`ContextSource`](/loopzero/reference/ContextSource)
+- [`ContextSettings`](/loopzero/reference/ContextSettings) · [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`SendOptions`](/loopzero/reference/SendOptions)
