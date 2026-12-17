@@ -1,0 +1,289 @@
+---
+title: Advanced
+description: The building blocks under the gateway (text splitting, secret masking, signature checks, media understanding, broadcast groups, one-turn helpers, reconnect backoff) and the table of every error the gateway packages throw.
+---
+
+# Advanced
+
+The runner and the agent handler are built from functions both packages export. Use them on their
+own when you write an adapter, run turns outside a runner, or need one piece of the behaviour.
+
+## Split text
+
+Adapters split long text with two exported splitters.
+
+`chunkText(text, options)` cuts at the most natural boundary in each window: a blank line, then a
+line break, then a space.
+
+```ts title="split.ts"
+import { chunkByGrapheme, chunkText } from "loopzero-gateway";
+
+const text = "First paragraph is here.\n\nSecond paragraph is a bit longer than the first.\n\nThird.";
+console.log(chunkText(text, { limit: 40 }));
+
+const table = "| a | b |\n| 1 | 2 |\n| 3 | 4 |\n| 5 | 6 |";
+console.log(chunkText(table, { limit: 25, keepTableRows: true }));
+
+console.log(chunkByGrapheme("👍🏽👍🏽👍🏽👍🏽", { limit: 8 }));
+
+try {
+  chunkText(text, { limit: 10, safeLimit: 20 });
+} catch (error) {
+  console.log((error as Error).message);
+}
+```
+
+```text
+[
+  'First paragraph is here.',
+  'Second paragraph is a bit longer than',
+  ' the first.\n\nThird.'
+]
+[ '| a | b |\n| 1 | 2 |', '| 3 | 4 |\n| 5 | 6 |' ]
+[ '👍🏽👍🏽', '👍🏽👍🏽' ]
+chunkText: safeLimit (20) must be <= limit (10)
+```
+
+| `chunkText` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `limit` | `number` | required | Hard cap. Text no longer than it comes back as one chunk |
+| `safeLimit` | `number` | `limit` | The window each cut searches. Must not exceed `limit` |
+| `boundaries` | `string[]` | `["\n\n", "\n", " "]` | Tried in order; a boundary counts when it falls past half the window |
+| `lastResort` | `"last-boundary"` \| `"window"` | `"window"` | With no boundary past half the window: the last boundary found, or the window's edge |
+| `surrogateGuard` | `boolean` | `false` | Never cut between the two halves of an emoji's UTF-16 pair |
+| `stripLeading` | `RegExp` | `/^\n+/` | Removed from the start of each later chunk. The space before "the first." above stays, because the default strips only line breaks |
+| `trimParts` | `boolean` | `false` | Trim every chunk and drop empty ones |
+| `keepTableRows` | `boolean` | `false` | Never cut inside a markdown table row that fits in the window |
+
+`chunkText` throws `RangeError` for a `limit` that is not a positive integer or a `safeLimit` over
+`limit`. `chunkByGrapheme(text, { limit, partLimit? })` cuts only between grapheme clusters
+(`Intl.Segmenter`), so it never splits an emoji, a flag or a combining sequence; LINE and SMS use it.
+`splitFirstChunk(text, options)` returns the first chunk and the rest, or `undefined` when the text
+fits, for text that arrives a piece at a time. `scanFences(text)` lists the fenced code blocks of
+markdown text with their offsets.
+
+Twenty adapter packages also export a splitter with their platform's rules: `splitForBuzz`,
+`splitForClickClack`, `splitForDiscord`, `splitForIrc`, `splitForLine`, `splitForMattermost`,
+`splitForTalk` (Nextcloud Talk), `splitForQQ`, `splitForSlack`, `splitForSMS`, `splitForTeams`,
+`splitForTelegram`, `splitForTwitch`, `splitForWeChat`, `splitForWeCom`, `splitForWhatsApp`,
+`splitForX`, `splitForYuanbao`, `splitForZalo` and `splitForZaloPersonal`. Email, Feishu/Lark,
+Google Chat, iMessage, Matrix, Nostr, Raft, Signal, Synology Chat and Tlon export none.
+
+## Mask secrets
+
+Three functions, used by every log line the gateway writes:
+
+| Function | What it does |
+| --- | --- |
+| `maskSecrets(text, secrets)` | Replaces each exact value with `[redacted]`, longest first |
+| `maskShapes(text)` | Replaces every credential shape the core knows with `***` |
+| `redactSecrets(value)` | `maskShapes`, then the SDK's redactor; accepts any value |
+
+```ts title="mask.ts"
+import { CREDENTIAL_SHAPES, maskSecrets, redactSecrets } from "loopzero-gateway";
+
+console.log(maskSecrets("key sk-abc and sk-abcdef", ["sk-abc", "sk-abcdef"]));
+console.log(redactSecrets("telegram 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw0 slack xoxb-123-456-abcdef"));
+console.log("shapes known:", CREDENTIAL_SHAPES.covered.length, "not known:", CREDENTIAL_SHAPES.uncovered.length);
+```
+
+```text
+key [redacted] and [redacted]
+telegram *** slack xoxb-1...cdef
+shapes known: 7 not known: 23
+```
+
+Only seven credential shapes are known: the Telegram and Discord bot tokens, the Slack app token,
+the Matrix and WhatsApp access tokens, the Teams client secret and Nostr `nsec1` keys. Others, such as the Slack bot token above, are only
+shortened by the SDK's rule, and `CREDENTIAL_SHAPES.uncovered` lists them with the reason. Pass your
+credentials to the runner's `secrets`, the agent handler's `secrets` and the trigger's `secrets` so
+they are masked by value.
+
+## Verify signatures
+
+| Function | What it does |
+| --- | --- |
+| `verifyHmac({ algorithm, secrets, message, signature, encoding, prefix?, caseInsensitive? })` | Checks an HMAC (`sha256` or `sha1`) in constant time. `secrets` may list several, for rotation. A missing signature, or one without `prefix`, fails. An empty secret throws `RangeError` |
+| `verifyDigest({ algorithm, message, ... })` | A plain digest with no key, for platforms that hash a secret with the fields (Zalo, WeChat, WeCom) |
+| `safeEqualString(expected, received)` | Constant-time compare; `false` on a length mismatch or an empty side |
+| `verifyRs256Jwt`, `decodeJwt`, `jwksKeySet` | Check an RS256 token against a JWKS key set, for platforms that sign with tokens (Teams, Google Chat) |
+| `createTokenCache(options)` | Holds one expiring access token and shares one refresh between concurrent callers. Used by Google Chat, QQ, X and Yuanbao |
+
+| `TokenCacheOptions` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `fetchToken` | `(signal?) => Promise<{ value, expiresInS? }>` | required | Fetches a fresh token. Gets the signal of the caller that started the fetch |
+| `marginMs` | `number` | `60000` | Refresh this long before the token expires |
+| `defaultTtlS` | `number` | `7200` | Lifetime used when `expiresInS` is missing or not positive |
+| `now` | `() => number` | `Date.now` | The clock, so a test can move time forward |
+
+The cache has two methods. `get({ force?, signal? })` resolves the cached token, or starts one
+fetch that every concurrent caller shares; `force: true` skips the cache, for example after the
+platform answered 401, but still joins a fetch already running. `clear()` forgets the token, and a
+fetch that started before it cannot put its token back. A failed fetch rejects every waiting caller
+and caches nothing.
+
+[Send without an incoming message](/loopzero/gateways/proactive#run-an-agent-on-a-webhook-createtrigger)
+shows `verifyHmac` checking a webhook.
+
+## Voice notes and images as text
+
+`withMediaUnderstanding(handler, options)` wraps a handler so a voice note arrives as text: it reads
+`event.audio`, calls your `transcribe`, and appends `[Audio transcript: <text>]` to `event.text`.
+The gateway makes no model call itself; you supply the function, for example a speech-to-text API.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `transcribe` | `({ data, mediaType }) => Promise<string>` | none | Turns audio into text. Without it, a voice note becomes `[Attachment of type audio/ogg not understood]` and is not downloaded |
+| `describeImage` | `({ data, mediaType }) => Promise<string>` | none | Accepted, but not called in `loopzero-gateway` 0.7.0 |
+| `maxBytes` | `number` | 20 MiB | Larger audio is not sent to `transcribe` and becomes `[Attachment of type ... could not be understood]` |
+| `write` | `(line) => void` | stderr | Where a failure is reported, with the media type and error name only |
+
+Images reach the model through `createAgentHandler`, which sends them with the prompt
+([Images](/loopzero/gateways/agent-handler#images)).
+
+## One conversation across channels
+
+`createBroadcastGroups(groups)` makes several channels one conversation: every turn sees the same
+transcript, turns of a group run one at a time, and each answer is also posted to the group's other
+channels.
+
+```ts title="broadcast.ts"
+// Runs until you stop it.
+// Needs: Slack and IRC credentials, and @slack/bolt installed
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner } from "loopzero-gateway";
+import { createAgentHandler, createBroadcastGroups } from "loopzero-gateway-agent";
+import { IrcAdapter } from "loopzero-gateway-irc";
+import { SlackAdapter } from "loopzero-gateway-slack";
+
+const slack = new SlackAdapter({ botToken: process.env.SLACK_BOT_TOKEN!, appToken: process.env.SLACK_APP_TOKEN! });
+const irc = new IrcAdapter({ host: "irc.libera.chat", nick: "lz-bot", channels: ["#lz-team"] });
+
+const groups = createBroadcastGroups([
+  {
+    id: "team",
+    members: [
+      { adapter: slack, channelId: "C0123", channelType: "group" },
+      { adapter: irc, channelId: "#lz-team", channelType: "group" },
+    ],
+    maxTurns: 10,
+    maxChars: 4000,
+  },
+]);
+
+const handler = createAgentHandler({
+  agentFor: async (event) => {
+    const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+    return { agent, release: () => agent.dispose() };
+  },
+  prompt: groups.prompt,
+  onTurnEnd: groups.onTurnEnd,
+});
+
+const runner = new GatewayRunner({ adapters: [slack, irc], handler: groups.wrap(handler) });
+await runner.start();
+process.once("SIGINT", () => void runner.stop());
+```
+
+`groups.prompt(event)` puts the transcript in front of the new message:
+`Conversation so far:\nUser: ...\nAssistant: ...\n\nNew message:\n<text>`; outside a group it returns
+`event.text`. The transcript lives in memory (default 10 turns and 4000 characters), and a channel
+belongs to at most one group. Failed turns are not recorded or forwarded; a failed post to one
+member does not stop the others.
+
+## One turn, without a runner
+
+| Function | What it does |
+| --- | --- |
+| `runAgentText(agent, prompt, { sendOptions? })` | Runs one turn and returns `{ ok: true, text }` or `{ ok: false, text, failure }`. `failure` is a code, never a message. Tool results are framed as data |
+| `deliverText(adapter, channelId, text, channelType?, rendering?)` | Renders `text` for the adapter's platform and sends it. Resolves `undefined` on success or a short code: the adapter's refusal code, or the thrown error's name |
+| `frameUntrusted(tag, body, attributes?)` | Wraps untrusted text in `<tag ...>...</tag>`, escaping a forged closing tag and the attribute values. Throws `TypeError` for a tag or attribute name that is not a plain name |
+| `progressFor(capabilities, overrides?)` | The progress function `createAgentHandler` can use, chosen by whether the adapter edits |
+| `inboundMessageId(event)` | The platform's id of an incoming message, which `react` and reply targets take. `event.id` is the gateway's own id |
+
+## Reconnect and deduplicate
+
+- `new ReconnectBackoff(options)` gives the delay before each reconnect of a long-lived
+  connection: `nextDelayMs()` returns 1000, 2000, 4000... capped at `maxDelayMs`, then `undefined`
+  once `maxAttempts` is spent. Call `opened()` when the connection opens; one that stays open
+  `stableAfterMs` resets the count. `reset()` starts over.
+
+  | Option | Type | Default | What it does |
+  | --- | --- | --- | --- |
+  | `initialDelayMs` | `number` | `1000` | First delay |
+  | `maxDelayMs` | `number` | `60000` | Cap on any delay |
+  | `factor` | `number` | `2` | Multiplier per attempt |
+  | `maxAttempts` | `number` | unlimited | Attempts before `nextDelayMs()` returns `undefined` |
+  | `stableAfterMs` | `number` | `60000` | How long a connection must stay open to reset the count |
+  | `now` | `() => number` | `Date.now` | The clock, for tests |
+
+  The constructor throws `RangeError` for a delay that is negative or not finite
+  (`initialDelayMs must be a finite number >= 0, got -1`) and for a `factor` below 1 or not finite
+  (`factor must be a finite number >= 1, got 0.5`). `retryFalse` belongs to the runner's
+  `reconnect` and is not used here.
+- `new SeenIds(limit)` remembers the last `limit` ids, for webhook redeliveries. `add(id)` returns
+  `false` for an id already held.
+- `createMemoryDeliveryLedger({ maxEntries })` is the in-process `DeliveryLedger` `createTrigger`
+  uses by default.
+
+## Stream and checklist options
+
+`ctx.stream()` and `ctx.checklist()` build a `StreamingReply` and a `ProgressChecklist` for you.
+Built directly, with `new StreamingReply(adapter, options)` or `new ProgressChecklist(adapter,
+options)`, they take `channel` and `replyTo` too, and a stream takes the options below.
+`ProgressChecklist`'s other options are in the table on
+[Run the gateway](/loopzero/gateways/runner#ctxchecklistoptions).
+
+| `StreamingReplyOptions` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `channel` | `OutboundMessage["channel"]` | required | Where the reply goes |
+| `format` | `"plain"` \| `"markdown"` \| `"html"` | the adapter's | Format of the final text; previews use it too |
+| `replyTo` | `string` | none | Reply target passed to every `sendMessage` |
+| `minUpdateIntervalMs` | `number` | the adapter's | Least time between two preview requests. A value below the adapter's is ignored |
+| `minInitialChars` | `number` | `30` | Non-blank characters before the first preview is sent. `0` is allowed. A reply that finishes shorter is sent once |
+| `maxRetryAfterMs` | `number` | `10000` | Longest `retryAfterMs` that `finish()` waits for when a final part gets `rate_limit`; it retries once. A longer or missing wait is not retried. Not validated: a negative value turns retries off. A reply sent in one piece, with no preview shown (or on an adapter that cannot edit), is sent with one `sendMessage` call and never retried |
+| `onFinished` | `(outbound, result) => void \| Promise<void>` | none | Called once when `finish()` settles, with the whole text and the result. The runner fires `post_outbound` from it |
+
+`minUpdateIntervalMs` must be a positive integer and `minInitialChars` a non-negative integer;
+anything else throws `GatewayConfigurationError` with code `invalid_streaming_option`.
+
+## Other pieces
+
+- `HookExecutor` runs hooks outside a runner: `firePreInbound`, `firePostOutbound`, `fireOnError`.
+- `createFileCredentialStore(dir)` keeps one credential per file (mode 0600, written atomically), for
+  adapters that rotate a token, such as X's refresh token.
+- `parseFlatXml`, `JsonRpcLineClient`, `listenerLifecycle`, `rawBodyCapture`, `loadPeer` and
+  `WeixinAdapterBase` are shared by the adapter packages for XML webhooks, CLI bridges and Express
+  servers.
+
+## Errors
+
+| Error | `code` | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `GatewayConfigurationError` | `missing_required_config` | `createChannels` (reported in `rejected`) | A required setting is absent |
+| `GatewayConfigurationError` | `duplicate_channel`, `platform_mismatch` | `createChannels` (reported) | A second channel for a platform; an adapter reporting the wrong platform |
+| `GatewayConfigurationError` | `invalid_config` | descriptor `create`, `channelConfigReaders` | A setting of the wrong type or shape |
+| `GatewayConfigurationError` | `unknown_channel_variant`, `platform_mismatch` | `selectVariant` | A variant name that does not exist |
+| `GatewayConfigurationError` | `invalid_session_scope` | `scopedStrategy` | `per-account-channel-peer` without `accountLabel`; an empty name in `peerLinks` |
+| `GatewayConfigurationError` | `unknown_agent`, `empty_binding_rule` | `createAgentBindings` | A rule naming a missing agent; a rule matching nothing |
+| `GatewayConfigurationError` | `pairing_store_required`, `unauthenticated_owner` | `createAccessPolicyHook` | Pairing without a store; an owner on a platform that does not prove the sender |
+| `GatewayConfigurationError` | `invalid_streaming_option`, `invalid_checklist_option` | `StreamingReply`, `ProgressChecklist` | A number option that is not a valid integer |
+| `GatewayConfigurationError` | `invalid_channel_target` | `parseChannelTarget` | Not `<platform>:<channelId>` |
+| `GatewayLifecycleError` | `runner_stopped` | `GatewayRunner.start` | The runner was stopped; build a new one |
+| `GatewayLifecycleError` | `stream_finished`, `checklist_finished` | `append`/`finish`, `add`/`set`/`finish` | A call after `finish()` |
+| `AgentTurnError` | the SDK's code, `unexpected_error`, `turn_start_failed`, `reply_refused`, `no error code` | `createAgentHandler` | A failed turn; see [Failures](/loopzero/gateways/agent-handler#failures) |
+| `PayloadTemplateError` | none | `payloadTemplate` | A template with no placeholder; a body that is not JSON |
+| `InboundAudioReadError` | `reason`: `too_large`, `timeout`, `download_failed`, `download_status_<code>`, or an adapter's own | `event.audio.read()` | The voice note could not be downloaded |
+| `DeliveryRetryLaterError` | `DELIVERY_RETRY_LATER` | `deliverQueued` | A failure a retry may fix |
+| `DeliveryRefusedError` | `DELIVERY_REFUSED` | `deliverQueued` | A failure no retry fixes (`nonRetryable: true`) |
+| `RangeError` | none | `chunkText`, `channelRendering`, `ProgressChecklist.set`, `ReconnectBackoff` | A bad limit; a platform the core does not know; a step id the list did not return; a negative delay or a `factor` below 1 |
+
+Adapter packages extend `GatewayConfigurationError` with their own codes, such as
+`token_required`; their pages list them. Send failures are not thrown: they are `SendResult` codes,
+listed on [Send replies](/loopzero/gateways/replies#the-result-of-a-send).
+
+## Next
+
+- [Write an adapter](/loopzero/gateways/write-an-adapter): where most of these pieces are used.
+- [Send replies](/loopzero/gateways/replies): the send error codes.
+- [Run the gateway](/loopzero/gateways/runner): the runner these pieces make up.

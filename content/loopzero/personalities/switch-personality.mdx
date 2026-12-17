@@ -1,28 +1,186 @@
 ---
 title: Switch personality
-description: Switch an agent to a named personality with usePersonality and inspect the resolved preset — deterministic, no LLM.
+description: Write two personality files, switch a local agent between them while it keeps its conversation, clear the personality, and handle an unknown name.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Switch personality
 
-`agent.usePersonality(name)` resolves the preset whose frontmatter `name` matches from `.loopzero/personalities/*.md` on disk and
-activates it for the next `send`. Resolving and inspecting the preset is a local file read — no LLM.
+This page does the common task from start to finish. It writes two personality files, creates an
+agent, switches it between them and clears the personality again. The agent keeps the same
+conversation throughout.
 
-<RunInSandbox example="personality-switch" title="Switch personality" description="usePersonality resolves a preset from disk" />
+## 1. Write the files
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/personality-switch.ts</include>
+Each personality is one Markdown file in `.loopzero/personalities/` of the agent's working folder.
+The frontmatter needs a `name`, and the body is the instruction. [Write a personality](/loopzero/personalities/write-a-personality)
+lists every field.
 
-## Output
+```md title=".loopzero/personalities/support.md"
+---
+name: support
+description: Friendly first-line support.
+---
+You are first-line support for Acme Cloud. Be friendly and brief. Ask one question at a time.
+```
 
-Deterministic — the preset is resolved from disk:
+```md title=".loopzero/personalities/escalation.md"
+---
+name: escalation
+description: Formal second-line support for unhappy customers.
+---
+You are a senior support engineer at Acme Cloud. Be formal. Apologise once, then give the next concrete step.
+```
 
-<include cwd lang="text">components/example-outputs/personality-switch.txt</include>
+## 2. Switch, send, clear
 
-## What it shows
+The program writes both files into a temporary folder and passes that folder as `local.cwd`, so
+it runs anywhere. In your application you would leave the files in your project and pass its
+folder.
 
-- **`usePersonality(name)`** returns the resolved `PersonalityPreset` — `name`, `description`, `tags`,
-  the `systemPrompt` body, and provenance (`source: "project" | "user"`, `sourcePath`).
-- Passing a reserved name — `"none"`, `"default"`, `"neutral"` — clears the active personality and
-  returns `null`.
+```ts title="switch.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "support-"));
+const folder = join(cwd, ".loopzero", "personalities");
+await mkdir(folder, { recursive: true });
+await writeFile(
+  join(folder, "support.md"),
+  "---\nname: support\ndescription: Friendly first-line support.\n---\n" +
+    "You are first-line support for Acme Cloud. Be friendly and brief. Ask one question at a time.\n",
+);
+await writeFile(
+  join(folder, "escalation.md"),
+  "---\nname: escalation\ndescription: Formal second-line support for unhappy customers.\n---\n" +
+    "You are a senior support engineer at Acme Cloud. Be formal. Apologise once, then give the next concrete step.\n",
+);
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Acme Cloud sells managed Postgres databases.",
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+
+async function ask(text: string) {
+  const result = await (await agent.send(text)).wait();
+  console.log(`> ${text}\n${result.result}\n`);
+}
+
+await agent.usePersonality?.("support");
+await ask("My database is slow since this morning.");
+
+// The customer is unhappy: switch. The conversation so far stays.
+const preset = await agent.usePersonality?.("escalation");
+console.log(`[now: ${preset?.name}, ${preset?.description}]\n`);
+await ask("This is the third time this month. What are you doing about it?");
+
+// Back to the base prompt alone.
+console.log("[cleared:", await agent.usePersonality?.("none"), "]\n");
+await ask("In one sentence: what did I complain about?");
+
+await agent.dispose?.();
+```
+
+The output has three answers. The first is short and friendly and asks one question. The
+second, after the switch, is formal and gives a next step. Between them the program prints
+`[now: escalation, Formal second-line support for unhappy customers.]`. Then it prints
+`[cleared: null ]`, and the last answer sums up the slow database complaint. That shows the
+history survived both switches. The wording changes from run to run.
+
+## What happened
+
+- `usePersonality("support")` read both files, found the one whose `name` is `support`, and
+  returned it as a [`PersonalityPreset`](/loopzero/personalities/advanced#the-preset-object).
+- The `send()` after it got the system prompt
+  `Acme Cloud sells managed Postgres databases.\n\nYou are first-line support…`. The base
+  prompt is kept and the body is added after it.
+- `usePersonality("escalation")` did not clear the conversation. It added a user message
+  `[persona switched to escalation]` to it, so the model can tell that its role changed.
+- `usePersonality("none")` cleared the personality and returned `null`. `"default"` and
+  `"neutral"` do the same.
+
+## Options
+
+```text
+agent.usePersonality?.(name: string, opts?: { save?: boolean; reset?: boolean }): Promise<PersonalityPreset | null>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `save` | `boolean` | `false` | Also writes the choice to `personality.json`, so a new process with the same `agentId` starts with it. Without it the switch lasts until the agent is disposed. See [Save and restore](/loopzero/personalities/save-and-restore) |
+| `reset` | `boolean` | `false` | Clears the conversation history before switching. The new conversation starts with the `[persona switched to …]` message |
+
+Both options apply only when the call changes the personality. Asking for the name that is
+already active returns the preset and does nothing else: it does not save, reset or add a message.
+
+## An unknown name
+
+An unknown name throws `ConfigurationError` with code `personality_not_found`. The message lists
+the names that do exist, so it is safe to show to an operator. The active personality stays as
+it was.
+
+```ts title="unknown.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+const cwd = await mkdtemp(join(tmpdir(), "unknown-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(join(cwd, ".loopzero", "personalities", "support.md"), "---\nname: support\n---\nBe friendly.\n");
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+
+try {
+  await agent.usePersonality?.("Support");
+} catch (error) {
+  if (!(error instanceof ConfigurationError)) throw error;
+  console.log(error.code);
+  console.log(error.message);
+}
+
+await agent.dispose?.();
+```
+
+```text
+personality_not_found
+Personality "Support" not found. Available: support
+```
+
+Names are case sensitive, and a file may only declare a lowercase name, so `"Support"` never
+matches.
+
+## Run it offline
+
+This example writes two files, switches between them and prints the preset fields, the cleared
+result and the error for an unknown name. It sends no message, so no model is called and the
+output is the same on every run.
+
+<RunInSandbox example="personalities-switch" title="Switch personality" description="usePersonality resolves presets from disk" />
+
+<include cwd lang="ts" meta='title="personalities-switch.ts"'>examples/personalities-switch.ts</include>
+
+<include cwd lang="text">components/example-outputs/personalities-switch.txt</include>
+
+The file `code-review.md` declares `name: reviewer`, and the lookup uses that name. `model` is
+`undefined` because the file has none. `teacher` has no `tools` list, so it keeps every tool.
+
+## Next
+
+- [Write a personality](/loopzero/personalities/write-a-personality): every frontmatter field and
+  what makes a file invalid.
+- [What a personality changes](/loopzero/personalities/prompt-and-tools): the request the model
+  receives before and after a switch.
+- [Save and restore](/loopzero/personalities/save-and-restore): keep the choice across restarts.

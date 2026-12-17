@@ -1,105 +1,488 @@
 ---
 icon: discord
 title: "loopzero-gateway-discord"
-description: Discord adapter for LoopZero gateways — wraps discord.js in the BasePlatformAdapter contract over the WebSocket Gateway, with MessageContent intents by default, bot-to-bot filtering, and 2000-char message splitting.
+description: Connect a LoopZero gateway to Discord with discord.js. Setup, every adapter option, how messages come in and go out, personas, threads, the "Add to Discord" flow and the error codes.
 ---
 
-`loopzero-gateway-discord` is the Discord platform adapter for `loopzero-gateway`. It
-wraps [discord.js](https://discord.js.org/) in the `BasePlatformAdapter` contract over the
-**WebSocket Gateway**: `connect()` calls `client.login(token)` and awaits the `ready`
-event, inbound Discord messages are normalized into a portable `MessageEvent`, and
-outbound replies are auto-split at Discord's 2000-character cap. You construct a
-`DiscordAdapter`, hand it to a `GatewayRunner`, and your handler stays platform-agnostic —
-`ctx.reply` routes back to the same channel.
+# Discord
+
+`loopzero-gateway-discord` connects a `GatewayRunner` to Discord. It wraps
+[discord.js](https://discord.js.org/): `connect()` logs the bot in over Discord's WebSocket
+gateway, each message becomes a `MessageEvent` with `platform: "discord"`, and `ctx.reply` sends the
+answer back to the same channel. The bot opens the connection itself, so you host no public URL.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-discord discord.js loopzero-gateway loopzero-sdk
+npm install loopzero-gateway-discord discord.js loopzero-gateway loopzero-gateway-agent loopzero-sdk
 ```
 
-`discord.js` is a peer dependency — install the version your bot needs. `loopzero-gateway`
-is a peer too, and `loopzero-sdk` is its peer, so there is exactly one copy of each in your app.
+`discord.js` (`^14.16.0`) and `loopzero-gateway` (`>=0.7.0 <1.0.0`) are peer dependencies, so you
+install them yourself. The package imports `discord.js` at load time: without it installed,
+`import "loopzero-gateway-discord"` fails with `ERR_MODULE_NOT_FOUND`. `loopzero-gateway-agent` and
+`loopzero-sdk` are only needed for the agent wiring below. The package needs Node 22.19 or newer.
+
+## Set up the bot on Discord
+
+What the adapter needs from Discord, as its code and README state it. These steps have not been
+run against a live Discord account for this page.
+
+1. Create an application in the Discord Developer Portal and copy the bot token from its **Bot**
+   tab. That token is the adapter's `token`.
+2. On the same tab, turn on the **Message Content Intent**. It is a privileged intent, and the
+   adapter asks for it by default. If you ask for it here but it is not enabled in the portal,
+   Discord refuses the login and `connect()` returns `false`. If you leave it out of `intents`
+   instead, the bot connects but `event.text` is empty for guild messages that do not mention it.
+3. Invite the bot to a server with the permissions it uses: View Channel, Send Messages, Read
+   Message History, Add Reactions, and for the extras on this page Send Messages in Threads, Create
+   Public Threads and Manage Webhooks. `discordInstallUrl` builds that invite link for you
+   ([below](#add-to-discord)).
 
 ## Usage
 
-Construct the adapter, resolve an agent per session inside the handler, and reply:
+The adapter goes into a `GatewayRunner`, and `createAgentHandler` answers each message with an
+agent, one per session:
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { DiscordAdapter } from 'loopzero-gateway-discord'
+```ts title="bot.ts"
+// Runs until you stop it.
+// Needs: a Discord bot token in DISCORD_BOT_TOKEN, and discord.js installed
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { DiscordAdapter } from "loopzero-gateway-discord";
 
-const router = new SessionRouter()
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
-const adapter = new DiscordAdapter({
-  token: process.env.DISCORD_BOT_TOKEN!,
-  // intents defaults to [Guilds, GuildMessages, MessageContent,
-  // DirectMessages, DirectMessageReactions]. Enable Message Content Intent
-  // for the bot in the Discord Developer Portal; see the callout below.
-})
+const router = new SessionRouter();
+const discord = new DiscordAdapter({ token: process.env.DISCORD_BOT_TOKEN! });
 
 const runner = new GatewayRunner({
-  adapters: [adapter],
-  handler: async (event, ctx) => {
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-    await agent.dispose()
-  },
-})
+  adapters: [discord],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
+await runner.start();
+console.log("Discord bot is running. Mention it in a channel or send it a DM.");
 ```
 
-`DiscordAdapterOptions` is `{ token: string; intents?: GatewayIntentBits[]; requireMention?: boolean; fetch?: typeof fetch }`. When
-`intents` is omitted it falls back to the default intents. With `requireMention` (default `true`),
-a guild or thread message reaches the handler only when it mentions the bot; a DM always does. Messages from other bots
-(`msg.author.bot`) are always ignored so loops can't form.
+In a server channel the bot answers only when someone mentions it (`requireMention` is `true` by
+default). In a DM it answers every message.
 
-### Platform escape hatch
+`runner.start()` rejects with `adapter "discord" connect returned false` when the login fails, such
+as for a wrong token or an intent the portal has not enabled. The adapter also writes the reason
+to stderr as `[discord] connect failed: <message>`. With a malformed token the message is
+`An invalid token was provided.`
 
-For Discord-only features — slash commands via the Application Commands API,
-`interactionCreate`, presence updates — reach the underlying discord.js `Client` with
-`adapter.getBot()` and register handlers **before** calling `runner.start()`. Per-message
-platform fields (guild id, channel id, message id, the raw discord.js `Message` typed as `unknown`) are on
-`event.discord`.
+## `DiscordAdapter` options
 
-<Cards>
-  <Card title="Getting started" href="/loopzero/gateways/getting-started" />
-  <Card title="Core contracts" href="/loopzero/gateways/core" />
-</Cards>
+```text
+new DiscordAdapter(opts: DiscordAdapterOptions)
 
-## What you get
+interface DiscordAdapterOptions {
+  readonly token: string;
+  readonly intents?: GatewayIntentBits[];
+  readonly requireMention?: boolean;
+  readonly fetch?: typeof fetch;
+}
+```
 
-- **`DiscordAdapter`** — the discord.js wrapper implementing `BasePlatformAdapter`
-  (`connect` / `disconnect` / `sendMessage` / `onInbound`) over the WebSocket Gateway;
-  `connect()` never throws on a bad token (returns `false`).
-- **Default intents**: `[Guilds, GuildMessages, MessageContent, DirectMessages,
-  DirectMessageReactions]`, which includes the privileged `MessageContent` intent, so enable it in the
-  Discord Developer Portal or `connect()` returns `false`.
-- **Bot-to-bot filtering** — inbound messages from other bots (`msg.author.bot`) are
-  dropped at the adapter so bots can't reply to each other in a loop.
-- **2000-char message splitting** — outbound text is auto-split at Discord's hard message
-  limit; each chunk is sent in order and the last message id is returned.
-- **Error mapping** — discord.js `DiscordAPIError`s are mapped to stable send-result codes:
-  `dm_blocked` (50007), `permission_denied` (50001/50013), and `rate_limit` (HTTP 429). A channel
-  the bot cannot fetch returns `channel_fetch_failed` instead.
-- **`event.discord` fields + `adapter.getBot()`** — `guildId`, `channelId`, `messageId`,
-  and `raw` (the discord.js `Message`, typed `unknown`, so cast it) for platform-specific work, plus direct `Client`
-  access to register slash-command / interaction handlers.
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `token` | `string` | required | The bot token from the Developer Portal. Used by `client.login()` in `connect()`. The constructor does not check it. |
+| `intents` | `GatewayIntentBits[]` (from `discord.js`) | `[Guilds, GuildMessages, MessageContent, DirectMessages, DirectMessageReactions]` | The gateway intents the client asks for. Passing `[]` writes a warning to stderr, because the bot then receives no message content. Keep at least `Guilds`, `GuildMessages` and `MessageContent`. |
+| `requireMention` | `boolean` | `true` | When `true`, a guild or thread message reaches your handler only if it mentions the bot. DMs always pass. `false` delivers every message the bot can see. |
+| `fetch` | `typeof fetch` | the global `fetch` | The function that downloads inbound attachments from Discord's CDN. Meant for tests. |
 
-<Callout type="info">
-  This adapter is pre-release and ships the **WebSocket Gateway only**. There is
-  no webhook mode. The default intents include `MessageContent`, a privileged intent you must also
-  enable in the Discord Developer Portal: otherwise Discord closes the connection with code 4014 and
-  `connect()` returns `false`. With `requireMention: false`, a bot without `MessageContent` receives guild
-  messages that do not mention it with blank `event.text`. If you pass a custom
-  `intents` array, keep `GuildMessages` and `MessageContent` (passing `intents: []` logs a
-  warning). Slash commands, voice, and other Discord-native features are reached via
-  `adapter.getBot()` rather than the portable `MessageEvent`.
-</Callout>
+The client is always created with the `Channel` partial, which discord.js needs to deliver DMs.
+The default intents list is not exported; pass your own array of `GatewayIntentBits` values to
+change it.
+
+## How messages come in
+
+discord.js holds a WebSocket to Discord and emits `messageCreate`. The adapter then:
+
+1. Drops the message when no handler is subscribed yet.
+2. Drops every message whose author is a bot (`msg.author.bot`), which includes the bot's own
+   messages. Bots cannot answer each other in a loop.
+3. Applies the mention gate. A mention is the bot's user id in the message's `mentions.users`: a
+   direct `@bot`, or a reply that pings the bot. A reply with the ping turned off, `@everyone`,
+   `@here` and role mentions do not count. Until the client is ready the bot's id is unknown, so
+   with `requireMention` on every guild message is dropped and one stderr line says
+   `[discord] dropping every group message: requireMention is on and the bot user id is not known until the client is ready`.
+4. Builds the event and calls your handler. A handler that throws is reported on stderr as
+   `[discord] handler threw: <message>`, and the next message is still delivered.
+
+The event has these fields:
+
+| Field | Value |
+| --- | --- |
+| `id` | `dc-<channelId>-<messageId>` |
+| `sender` | `{ id, username, displayName }`. `displayName` is the global name, or the username when there is none |
+| `channel.type` | `"dm"` for a DM, `"thread"` inside a thread, `"group"` for any other guild channel |
+| `channel.id` | The channel the message is in (the thread's id inside a thread) |
+| `channel.topicId` | The thread's id, set only inside a thread |
+| `text` | `msg.content` as sent, mention markup such as `<@123>` included |
+| `replyTo` | The id of the message it replies to, when it is a reply |
+| `addressed` | `true` or `false` in a guild channel once the bot's id is known; unset in DMs |
+| `discord` | `{ guildId, channelId, messageId, raw }`. `guildId` is `null` in a DM. `raw` is the discord.js `Message`, typed `unknown` |
+| `images`, `files`, `audio` | The attachments, read on demand (see below) |
+
+### Images, files and voice
+
+Attachments are not downloaded until you call `read()` on them, so a hook that refuses a message
+costs no download.
+
+- `event.images`: every attachment whose content type starts with `image/`. `read()` takes at most
+  20 MiB.
+- `event.audio`: the first attachment whose content type starts with `audio/`. For a Discord voice
+  message it is the voice clip, labelled `audio/ogg` when Discord gives no type, with
+  `durationSeconds` from Discord. `read()` takes at most 20 MiB within 30 seconds.
+- `event.files`: every other attachment, each with `filename`, `mediaType` (or
+  `application/octet-stream`) and `size`. `read()` takes at most 100 MiB.
+
+`read()` fetches only `https` URLs on `cdn.discordapp.com` or `media.discordapp.net`, and sends no
+token, since Discord signs those URLs. It rejects when the file is too large, the host is not one
+of those two or Discord answers with an error. Image and file reads time out after 60 seconds.
+
+This bot answers each file it receives with its size and sends back a CSV:
+
+```ts title="files.ts"
+// Runs until you stop it.
+// Needs: a Discord bot token in DISCORD_BOT_TOKEN, and discord.js installed
+import { GatewayRunner } from "loopzero-gateway";
+import { DiscordAdapter } from "loopzero-gateway-discord";
+
+const discord = new DiscordAdapter({ token: process.env.DISCORD_BOT_TOKEN! });
+
+const runner = new GatewayRunner({
+  adapters: [discord],
+  handler: async (event, ctx) => {
+    const received = [...(event.images ?? []), ...(event.files ?? [])];
+    if (received.length === 0) {
+      await ctx.reply("Send me a file.");
+      return;
+    }
+    const rows = ["name,type,bytes"];
+    for (const file of received) {
+      const bytes = await file.read();
+      rows.push(`${file.filename ?? "unnamed"},${file.mediaType},${bytes.length}`);
+    }
+    await ctx.reply(`I read ${received.length} file(s).`, {
+      attachments: [
+        { kind: "file", filename: "sizes.csv", mediaType: "text/csv", data: new TextEncoder().encode(rows.join("\n")) },
+      ],
+    });
+  },
+});
+
+await runner.start();
+```
+
+## How messages go out
+
+`adapter.capabilities` on version 0.4.0:
+
+| Capability | Value |
+| --- | --- |
+| `maxMessageChars` | `2000` |
+| `edit` | `true` |
+| `streamingPreview` | one edit per second at most; 1000 characters per message for `format: "plain"`, 2000 otherwise |
+| `attachments` | `["image", "audio", "file"]` |
+| `files.maxBytes` | `20971520` (20 MiB), any media type |
+| `buttons` | not set: the adapter renders no buttons |
+| `cards` | set |
+| `typing`, `reactions`, `threads` | `true` |
+
+**Splitting.** A text over 2000 characters goes out as several messages. `splitForDiscord` cuts
+inside a 1900 character window, at a blank line if there is one, else at a newline, else at the
+window edge, and keeps table rows whole. The reply target goes on the first message; the
+`messageId` returned is that of the last one.
+
+**Formats.** Discord renders markdown itself, so `markdown` and an unset `format` are sent as they
+are. `format: "plain"` escapes `\`, `*`, `_`, `` ` `` and `~` so they show literally. Escaping can
+double a text's length, so a plain part that grows past 2000 characters is split again at 1000.
+`html` is sent as is; Discord does not render HTML.
+
+**Attachments.** Images, audio clips and files ride on the last message of the text, or go alone
+when the text is empty. At most 10 per send, each up to 20 MiB. Every attachment is checked and
+every file read before the first request, so a refusal sends nothing. An image or audio clip with
+no `filename` is named `<kind>-<n>.<ext>`, such as `image-1.png`. Video is not sent: send the clip
+as a `file` instead.
+
+**Buttons.** The adapter renders none. `ctx.reply` refuses buttons with `buttons_unsupported`. A
+direct `adapter.sendMessage()` call does not check them: it sends the text and leaves the buttons
+out, so check `capabilities.buttons` before you call it yourself.
+
+**Cards.** A card goes out as embeds on the last message, with each `link` section as a link
+button (5 per row). A `table` becomes a code block, `fields` and `metric` become inline fields, and
+text is escaped. Discord shows an embed's description, fields and image in that order, so a card
+that mixes them differently takes several embeds. A card over Discord's limits is refused as
+`invalid_card` with every problem listed: 256 characters for a title or field name, 1024 for a
+field value, 4096 for a description, 25 links, 10 embeds, 6000 characters for the whole card,
+80 for a link label and 512 for a link URL. A card with attachments is also `invalid_card`.
+
+**Edits and streaming.** `editMessage(messageId, out)` replaces the text of a message the bot sent,
+with one REST call. A text that a send would split into more than one message is refused as
+`edit_too_long` without a request; so are attachments (`attachments_unsupported`) and cards
+(`cards_unsupported`). `ctx.stream()` uses this to show a reply while it is written, and
+`createAgentHandler` streams its answers that way when you pass `streamReply: true`.
+
+**Reactions.** `react(channelId, messageId, emoji)` adds the bot's reaction, such as `"👍"`.
+
+**Typing.** `startTyping(channelId)` shows "bot is typing" for about 10 seconds. The runner renews
+it while your handler runs. It does nothing before `connect()` and ignores errors.
+
+## Personas and threads
+
+`sendAs(persona, out)` posts under another name and picture, for a bot that speaks as several
+characters. Discord has no "post as" for a bot, so the adapter creates a webhook named
+`"LoopZero personas"` (`PERSONA_WEBHOOK_NAME`) in the channel the first time and reuses it. That
+needs the Manage Webhooks permission. If someone deletes the webhook, the adapter creates a new one
+once and retries.
+
+- In a thread the message goes through the parent channel's webhook into the thread.
+- In a DM there are no webhooks, so the message goes out under the bot's own name.
+- Mentions in a persona message ping nobody, `out.replyTo` is not used, and attachments
+  (`attachments_unsupported`) and cards (`cards_unsupported`) are refused.
+
+`startThread(channelId, messageId, name)` starts a public thread on a message. The name is trimmed
+and cut to 100 characters, the thread archives after a day without activity, and it needs the
+Create Public Threads permission. It answers `{ ok: true, threadId }` or `{ ok: false, error }`.
+
+This bot opens a thread on each message that mentions it and answers there as a persona:
+
+```ts title="personas.ts"
+// Runs until you stop it.
+// Needs: a Discord bot token in DISCORD_BOT_TOKEN, and discord.js installed
+import { GatewayRunner } from "loopzero-gateway";
+import { DiscordAdapter } from "loopzero-gateway-discord";
+
+const discord = new DiscordAdapter({ token: process.env.DISCORD_BOT_TOKEN! });
+const compass = { username: "Compass", avatarUrl: "https://example.com/compass.png" };
+
+const runner = new GatewayRunner({
+  adapters: [discord],
+  handler: async (event, ctx) => {
+    if (event.platform !== "discord" || event.channel.type !== "group") {
+      await ctx.reply("Mention me in a server channel.");
+      return;
+    }
+    const thread = await discord.startThread(event.discord.channelId, event.discord.messageId, "Plan");
+    if (!thread.ok) {
+      await ctx.reply(`No thread: ${thread.error.code}`);
+      return;
+    }
+    const sent = await discord.sendAs(compass, {
+      channel: { id: thread.threadId, type: "thread" },
+      text: "Here is the plan.",
+    });
+    if (!sent.ok) console.error(sent.error);
+  },
+});
+
+await runner.start();
+```
+
+## Add to Discord
+
+To let other people add your bot to their own server, send them to `discordInstallUrl` and, when
+Discord redirects back, exchange the code with `exchangeDiscordOAuthCode`. It answers the server
+the bot joined, read from Discord itself rather than from the redirect's query, which anyone can
+edit. One bot token serves every server, so the install gives you no token to store.
+
+```text
+discordInstallUrl(opts: {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  permissions?: bigint;          // default DISCORD_PERSONA_PERMISSIONS
+}): string
+
+exchangeDiscordOAuthCode(opts: {
+  clientId: string;
+  clientSecret: string;
+  code: string;
+  redirectUri: string;
+  fetch?: typeof fetch;          // default the global fetch
+}): Promise<{ guildId: string; guildName: string }>
+
+DISCORD_PERSONA_PERMISSIONS: bigint
+class DiscordOAuthError extends Error { readonly code: string }
+```
+
+`DISCORD_PERSONA_PERMISSIONS` is View Channel, Send Messages, Send Messages in Threads, Create
+Public Threads, Read Message History, Add Reactions and Manage Webhooks, which is
+`309774584896n`. The redirect URI must be listed under OAuth2 in the Developer Portal. Make `state`
+a one-time value and check it before you exchange the code.
+
+```ts title="install.ts"
+// Runs until you stop it.
+// Needs: a Discord application's client id and secret in DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET, and discord.js installed
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { DiscordOAuthError, discordInstallUrl, exchangeDiscordOAuthCode } from "loopzero-gateway-discord";
+
+const clientId = process.env.DISCORD_CLIENT_ID!;
+const clientSecret = process.env.DISCORD_CLIENT_SECRET!;
+const redirectUri = "http://localhost:3000/discord/callback";
+const pending = new Set<string>();
+
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost:3000");
+  if (url.pathname === "/install") {
+    const state = randomUUID();
+    pending.add(state);
+    res.writeHead(302, { location: discordInstallUrl({ clientId, redirectUri, state }) }).end();
+    return;
+  }
+  if (url.pathname === "/discord/callback") {
+    const state = url.searchParams.get("state") ?? "";
+    const code = url.searchParams.get("code") ?? "";
+    if (!pending.delete(state)) {
+      res.writeHead(400).end("Unknown state");
+      return;
+    }
+    try {
+      const { guildId, guildName } = await exchangeDiscordOAuthCode({ clientId, clientSecret, code, redirectUri });
+      res.end(`Added to ${guildName} (${guildId})`);
+    } catch (err) {
+      const reason = err instanceof DiscordOAuthError ? err.code : "unexpected";
+      res.writeHead(502).end(`Install failed: ${reason}`);
+    }
+    return;
+  }
+  res.writeHead(404).end();
+}).listen(3000, () => console.log("Open http://localhost:3000/install"));
+```
+
+For a client id of `123`, a redirect of `https://example.com/discord/callback` and a state of
+`s1`, `discordInstallUrl` returns (from a run with discord.js 14.28.1):
+
+```text
+https://discord.com/oauth2/authorize?client_id=123&scope=bot&permissions=309774584896&integration_type=0&response_type=code&redirect_uri=https%3A%2F%2Fexample.com%2Fdiscord%2Fcallback&state=s1
+```
+
+`exchangeDiscordOAuthCode` throws `DiscordOAuthError`, and never puts the client secret in its
+message. Its `code` is:
+
+| `code` | When |
+| --- | --- |
+| Discord's `error`, such as `invalid_grant` | Discord refused the exchange |
+| `http_<status>` | Discord refused it with no `error` field |
+| `network_error` | Discord could not be reached |
+| `missing_guild` | Discord answered without a server, because the link did not ask for the `bot` scope |
+
+## Other exports
+
+```text
+splitForDiscord(text: string): string[]
+PERSONA_WEBHOOK_NAME: "LoopZero personas"
+discordChannel: { platform: "discord"; transport: "socket"; senderIdentity: "authenticated";
+                  config: readonly ConfigField[]; create(config): DiscordAdapter }
+type ThreadResult = { ok: true; threadId: string } | { ok: false; error: SendError }
+```
+
+`splitForDiscord("a".repeat(2500))` returns two parts of 1900 and 600 characters (from a run with
+discord.js 14.28.1). The adapter calls it for you; use it when you send through discord.js
+yourself.
+
+`discordChannel` describes the channel as data, for `configFromEnv` and `createChannels` in
+`loopzero-gateway`:
+
+| Key | Variable | Required | Secret | Notes |
+| --- | --- | --- | --- | --- |
+| `token` | `DISCORD_TOKEN` | yes | yes | |
+| `intents` | `DISCORD_INTENTS` | no | no | Intent numbers as an array or comma-separated digits, such as `1,512,32768` |
+| `requireMention` | `DISCORD_REQUIRE_MENTION` | no | no | A boolean or `"true"`/`"false"`. Default `true` |
+
+`create` throws `GatewayConfigurationError` with code `invalid_config` (naming the key in
+`detail`) for a value of the wrong shape, and `token_required` for an empty token. It makes no
+network call.
+
+```ts title="from-env.ts"
+// Runs until you stop it.
+// Needs: a Discord bot token in DISCORD_TOKEN, and discord.js installed
+import { GatewayRunner, configFromEnv, createChannels } from "loopzero-gateway";
+import { discordChannel } from "loopzero-gateway-discord";
+
+const { config, missing } = configFromEnv(discordChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, rejected } = createChannels([{ descriptor: discordChannel, config }]);
+for (const { platform, error } of rejected) console.error(platform, error.code, error.message);
+
+const runner = new GatewayRunner({
+  adapters,
+  handler: async (event, ctx) => {
+    await ctx.reply(`You said: ${event.text}`);
+  },
+});
+
+await runner.start();
+```
+
+For Discord features the `MessageEvent` does not carry, such as slash commands, buttons and
+presence, `adapter.getBot()` returns the discord.js `Client`. Register your listeners on it before
+`runner.start()`.
+
+## Error codes
+
+`sendMessage`, `editMessage`, `react`, `sendAs` and `startThread` return a result instead of
+throwing. `error.code` is one of these:
+
+| Code | Cause |
+| --- | --- |
+| `empty_text` | No text, and no card or attachment |
+| `channel_fetch_failed` | discord.js could not fetch the channel. Also what a send before `connect()` returns |
+| `channel_not_sendable` | The channel is missing or not text based |
+| `attachments_unsupported` | A `video` attachment; any attachment on an edit or `sendAs` |
+| `invalid_attachment` | More than 10 attachments, or one with no bytes. Also Discord's 30015 |
+| `attachment_too_large` | An attachment over 20 MiB. Also Discord's 40005 and HTTP 413 |
+| `invalid_card` | A card over Discord's limits, or with attachments; `error.problems` lists why |
+| `cards_unsupported` | A card on an edit or `sendAs` |
+| `edit_too_long` | An edit whose text would need more than one message |
+| `invalid_message_id` | `editMessage` with an empty message id |
+| `invalid_reaction` | `react` with an empty channel, message id or emoji |
+| `invalid_thread` | `startThread` with an empty channel, message id or name |
+| `dm_blocked` | Discord's 50007: the user does not accept DMs from the bot |
+| `permission_denied` | Discord's 50001 or 50013; `platformCode` holds which |
+| `rate_limit` | discord.js rate limit error or HTTP 429; `retryAfterMs` when Discord said how long |
+| `discord_<code>` | Any other Discord error, such as `discord_10003` for an unknown channel |
+| `unknown` | An error that is not from Discord's API, such as a network failure |
+
+## Limits and surprises
+
+- WebSocket only. There is no webhook mode, so run the bot in a process that stays up.
+- With `requireMention` on, guild messages are dropped until the client is ready. `runner.start()`
+  waits for ready, so this matters only for events you pass to `deliver()` yourself.
+- `adapter.deliver(event)` applies the mention gate but not the bot filter, since a hand-built
+  event has no discord.js author. An event it drops answers `"ok"`. Without discord.js
+  mentions on `raw`, it looks for `<@id>` or `<@!id>` in the text.
+- The text keeps the mention markup (`<@123> hello`). Remove it yourself if the model should not
+  see it.
+- `@types/node` 26 with `skipLibCheck: false` fails to compile discord.js's own types. The package
+  ships `shims/types-node-26.d.ts`; add
+  `node_modules/loopzero-gateway-discord/shims/types-node-26.d.ts` to `include` in your
+  `tsconfig.json`, or pin `@types/node` to `^22`, or set `skipLibCheck: true`.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): `createAgentHandler` and agents per
+  session.
+- [Replies](/loopzero/gateways/replies): `ctx.reply`, streaming, attachments and cards on every
+  platform.
+- [Channels](/loopzero/gateways/channels): build adapters from environment variables with
+  descriptors.
+- [Slack](/loopzero/gateways/slack): the same adapter contract for Slack.

@@ -1,75 +1,222 @@
 ---
 title: Advanced
-description: The resolved preset fields, save/reset semantics, tool and model overrides, project vs user precedence, prompt composition, and clearing.
+description: The preset object, the warnings the SDK sends about personalities, forks, concurrency, cloud agents, a disposed agent, and every error code.
 ---
 
 # Advanced personalities
 
-Verified against `loopzero-sdk` (`internal/personality/*`, `types/agent.ts`).
+## The preset object
 
-## The resolved preset — `PersonalityPreset`
+`usePersonality` returns the preset it switched to, or `null` when it cleared the personality.
 
-```ts
+```text
 interface PersonalityPreset {
   readonly name: string;
   readonly description: string | undefined;
-  readonly tools: ReadonlyArray<string> | undefined;   // tool allowlist for this personality
-  readonly model: string | undefined;                   // model override
+  readonly tools: ReadonlyArray<string> | undefined;
+  readonly model: string | undefined;
   readonly tags: ReadonlyArray<string> | undefined;
-  readonly systemPrompt: string;                        // the file body
-  readonly source: "project" | "user";                  // where it was found
-  readonly sourcePath: string;                          // the resolved file path
+  readonly systemPrompt: string;
+  readonly source: "project" | "user";
+  readonly sourcePath: string;
 }
 ```
 
-`usePersonality` returns this, or `null` when the personality was cleared.
+| Field | What it holds |
+| --- | --- |
+| `name` | The `name` from the frontmatter |
+| `description`, `tags`, `model` | The frontmatter values, or `undefined`. None of them is used by the SDK; `model` is not applied |
+| `tools` | The `tools` list, or `undefined` when the file has none |
+| `systemPrompt` | The body of the file, trimmed. This is the text added to the system prompt |
+| `source` | `"project"` or `"user"`: the folder the file came from |
+| `sourcePath` | The path of the file: the folder joined with the file name. A user preset's folder comes from the home folder, so its path is absolute. A project preset's folder comes from `local.cwd`, so its path is relative when `local.cwd` is relative. Pass an absolute `cwd` if you log or reopen this path |
 
-## save / reset
+Import the type with `import type { PersonalityPreset } from "loopzero-sdk"`. The fields are
+`readonly` and the object is the one the agent keeps. Do not change it.
 
-```ts
-await agent.usePersonality?.("reviewer", { save: true });  // persist across restarts
-await agent.usePersonality?.("writer", { reset: true });   // switch and clear history
+## Warnings
+
+The SDK reports problems that do not stop the agent through its diagnostics sink. No sink is
+installed by default, so these messages are dropped. Install one with `setDiagnosticsSink` to see
+them:
+
+| Message | When |
+| --- | --- |
+| `[loopzero-sdk] personality "<name>" references unknown tool "<tool>"; did you mean "<other>"?` | A `tools` entry matches no tool, and a tool name is one or two characters away |
+| `[loopzero-sdk] personality "<name>" references unknown tool "<tool>" (not exposed)` | A `tools` entry matches no tool |
+| `[loopzero-sdk] personality "<name>" overridden by project preset` | Two files declare this name and at least one is in the project folder: the project folder and the user folder, or two files in the project folder |
+| `[loopzero-sdk] personality.json is malformed; treating as empty` | The saved file is not valid JSON |
+| `[loopzero-sdk] personality.json has unknown version; treating as empty (file kept untouched)` | The saved file has a `version` other than `1` |
+| `[loopzero-sdk] personality persist failed for <agentId>: <reason>` | `save: true` could not write the file |
+| `[loopzero-sdk] personality hydrate failed for <agentId>: <reason>` | `personality.json` exists but could not be read when the agent started, for example because it is a folder (`EISDIR`). The agent starts with no personality |
+| `[loopzero-sdk] usePersonality is a no-op inside a fork (D168). …` | `usePersonality` was called from code running inside a fork |
+
+Each message is sent once per process for the same cause.
+
+```ts title="warnings.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, setDiagnosticsSink, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+// Collect the SDK's diagnostics instead of dropping them.
+const warnings: string[] = [];
+setDiagnosticsSink((message) => warnings.push(message.trim()));
+
+const cwd = await mkdtemp(join(tmpdir(), "warnings-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "support.md"),
+  "---\nname: support\ntools: [lookup_ordr, send_email]\n---\nBe friendly and brief.\n",
+);
+
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by its number.",
+  inputSchema: z.object({ order: z.number() }),
+  handler: ({ order }) => JSON.stringify({ order, status: "shipped" }),
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [lookupOrder],
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+await agent.usePersonality?.("support");
+await (await agent.send("Say hello.")).wait();
+await agent.dispose?.();
+
+for (const line of warnings.filter((w) => w.includes('personality "'))) console.log(line);
 ```
 
-- **`{ save: true }`** persists the active personality to `$LOOPZERO_HOME/personality.json` (default `.loopzero/personality.json` under the cwd), so the same agent
-  resumed in a new process (`Agent.resume(agentId)`) picks it up. Without it, the switch lasts only for the current process.
-- **`{ reset: true }`** clears the conversation history as it switches (default: history is
-  **preserved** across the switch). `Agent.resume` does not bring the earlier messages back, but they stay in the saved transcript.
-- If the requested personality (or the cleared state) is already active, the call changes nothing and neither option applies.
-
-## Tool and model overrides
-
-A preset can carry `tools` (an allowlist) and `model` in its frontmatter. Activating it narrows the
-tools the model sees (custom, built-in, MCP and memory) to those names. Omit `tools` and the agent keeps its base tools.
-The `model` field is returned on the preset but is not applied today: the agent keeps its own model.
-
-## Prompt composition
-
-The active personality's body is **appended** to your base system prompt:
-
-```
-[base system prompt] + "\n\n" + [personality body]
+```text
+[loopzero-sdk] personality "support" references unknown tool "lookup_ordr"; did you mean "lookup_order"?
+[loopzero-sdk] personality "support" references unknown tool "send_email" (not exposed)
 ```
 
-An empty base means the personality body stands alone (no leading separator). The personality augments your base prompt and never silently discards it.
+The warnings come from the `send()`, because the tool list is checked when a run starts. The run
+itself went ahead with no tools at all: neither name matched. In production, send the sink's
+messages to your logger. [Diagnostics](/loopzero/observability/diagnostics) covers the sink.
 
-## Project vs user precedence
+## Forks
 
-Presets are discovered from **project** (`.loopzero/personalities/*.md` under the cwd) and **user**
-(`~/.loopzero/personalities/*.md` in your home directory) sources. A project preset wins over a
-user preset with the same name. The `source` field on the resolved preset tells you
-which won.
+`agent.fork()` starts a child run with the parent's settings. The child gets the personality that
+is active when you call `fork()`. If the parent switches later, a fork already running keeps
+the one it started with. Inside a fork, `usePersonality` does nothing, returns `null` and sends the warning above.
 
-## Clearing
+The fork receives only the name. It is a new agent, so it reads the personality folders again and
+does not share the parent's copy of the files. If a file changed after the parent read it, the
+fork uses the file as it is now, with its current body and `tools` list, while the parent keeps
+the copy it read first.
 
-Pass a reserved name — `"none"`, `"default"`, or `"neutral"` — to clear the active personality;
-`usePersonality` returns `null`. With `{ save: true }`, the cleared state is persisted too.
+```ts title="fork.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
 
-<Callout type="info">
-All of the above is **local-runtime** only. On a cloud agent, `usePersonality` throws
-`UnsupportedRunOperationError`.
-</Callout>
+const cwd = await mkdtemp(join(tmpdir(), "fork-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "pirate.md"),
+  "---\nname: pirate\n---\nAnswer in the voice of a pirate, in one sentence.\n",
+);
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+await agent.usePersonality?.("pirate");
+
+// The fork starts with the personality that is active now.
+const fork = await agent.fork?.({ prompt: "Name the largest ocean.", allowedTools: new Set() });
+console.log("fork:", fork?.result);
+
+await agent.dispose?.();
+```
+
+It prints one sentence about the Pacific in a pirate voice.
+
+## Concurrency
+
+- `usePersonality` and `send` on the same agent take turns. A switch called while a run is in
+  progress waits for the run to end, and a `send` called during a switch waits for the switch.
+  The first switch of an agent is the exception: it reads the files before it takes its turn, so
+  a `send` started during that read runs first, under the previous personality. Await
+  `usePersonality` before you call `send`.
+- Each agent keeps its own active personality, keyed by its `agentId`. Two agents in one process
+  can use different personalities from the same folder.
+- Agents that share a folder also share `personality.json`, one entry each. See
+  [Save and restore](/loopzero/personalities/save-and-restore#where-the-file-lives) for what happens when two
+  processes save at once.
+
+## Pick up edited files
+
+An agent keeps the personality files it read until it is disposed. Neither `reload()` nor
+`invalidateCache()` reads them again. To apply an edited file to a long-lived agent, dispose it and
+resume it:
+
+```text
+await agent.dispose?.();
+const fresh = await Agent.resume(agent.agentId, options);
+```
+
+The new agent reads the files on its first `usePersonality` call, or on its first `send` when
+a personality was saved. With no saved personality, `send` does not read or check them, so an
+invalid file shows up only at the next `usePersonality`. The new agent restores the name in
+`personality.json`, which is the last choice made with `save: true`. A switch without `save` is
+lost: the resumed agent starts with the last saved personality, or with none if nothing was
+saved. You cannot save it later, because a call for the name that is already active does nothing,
+`save` included. Pass `save: true` on the call that switches.
+
+## Cloud agents
+
+A cloud agent does not support personalities:
+
+- `agent.supports("usePersonality")` returns `false`.
+- `agent.usePersonality(...)` returns a rejected promise with `UnsupportedRunOperationError`,
+  code `unsupported_run_operation`, and the message
+  `Agent.usePersonality() is not supported on cloud agents (pre-release). Use a local agent or wait for cloud GA.`
+
+To write code that runs on both, check `supports` first, or keep the instructions in
+`systemPrompt`. This behaviour is read from the package code. It has not been tested against a live cloud
+agent.
+
+## A disposed agent
+
+After `dispose()`, `usePersonality` throws `Error("Agent has been disposed")` synchronously,
+before it returns a promise. A `.catch()` chained on the call does not catch it. Use `await`
+inside `try`.
+
+## Errors
+
+| Code | Class | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `personality_not_found` | `ConfigurationError` | `usePersonality` | No file declares this name. The message lists the names that exist |
+| `personality_frontmatter_invalid` | `ConfigurationError` | `usePersonality`, the first `send` of an agent with a saved personality | A file has no `name`, a bad name or a field of the wrong type |
+| `personality_missing_frontmatter` | `ConfigurationError` | the same | A file has no closed `---` block at the top |
+| `personality_empty_body` | `ConfigurationError` | the same | A file has nothing after its frontmatter |
+| `personality_reserved_name` | `ConfigurationError` | the same | A file declares `none`, `default` or `neutral` |
+| `personality_file_too_large` | `ConfigurationError` | the same | A file is over 1 MB |
+| `personality_dir_read_error` | `ConfigurationError` | the same | A personalities folder exists but cannot be read |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `usePersonality` on a cloud agent | Cloud agents have no personalities |
+
+Every file error is raised for the whole folder: one invalid file blocks every name, as described
+in [Write a personality](/loopzero/personalities/write-a-personality#when-a-file-is-invalid).
+`ConfigurationError` is exported from `loopzero-sdk/errors`; check `error.code` to tell them apart.
+
+## Next
+
+- [Write a personality](/loopzero/personalities/write-a-personality): the file format the errors
+  above refer to.
+- [Save and restore](/loopzero/personalities/save-and-restore): `personality.json` and `reset`.
+- [Errors](/loopzero/errors): how LoopZero errors are structured.
 
 ## Reference
 
-- [`PersonalityPreset`](/loopzero/reference/PersonalityPreset) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`UnsupportedRunOperationError`](/loopzero/reference/UnsupportedRunOperationError)
+- [`PersonalityPreset`](/loopzero/reference/PersonalityPreset) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`ConfigurationError`](/loopzero/reference/ConfigurationError) · [`UnsupportedRunOperationError`](/loopzero/reference/UnsupportedRunOperationError)

@@ -1,100 +1,645 @@
 ---
 icon: sms
 title: "loopzero-gateway-sms"
-description: SMS platform adapter for loopzero-gateway — one adapter, three backends (Twilio, Plivo, Vonage) with mandatory inbound webhook signing, E.164 normalization, and grapheme-safe multipart splitting.
+description: Text messages for a LoopZero gateway through Twilio, Plivo or Vonage. Signed webhooks, E.164 numbers, long replies split into numbered parts, and Twilio voice helpers.
 ---
 
-`loopzero-gateway-sms` is the SMS platform adapter for `loopzero-gateway`. You construct one
-`SMSAdapter`, pick a backend (`twilio`, `plivo`, or `vonage`) via the `backend` field, and hand
-it to a `GatewayRunner` — the handler stays platform-agnostic, so `ctx.reply` routes back to the
-same phone number. Inbound messages arrive over an Express webhook whose provider signature is
-verified **before** any handler runs; outbound replies are normalized to E.164 and split into
-`(i/N)` parts when they exceed 1600 characters. Plivo and Vonage send numbers without a leading `+`,
-and today the webhook reads the sender and the destination as national numbers of `defaultCountry`, so it
-answers `400` when either does not parse there and can turn a foreign sender into a different number.
+# SMS
 
-The `backend` discriminated union means the credential shape matches the provider you chose — the
-compiler tells you which fields Twilio needs versus Plivo versus Vonage. v0.2 is text-only.
+`loopzero-gateway-sms` connects a gateway to text messages. One `SMSAdapter` talks to Twilio,
+Plivo or Vonage, chosen with its `backend` option. Messages come in as webhooks that your app
+receives over HTTP; the adapter checks the provider's signature, turns the request into a
+`MessageEvent` and hands it to your handler. Replies go out through the provider's SDK, split into
+`(1/N)` parts when they are longer than 1600 characters.
+
+The adapter sends and receives plain text only: no MMS, no formatting, no edits. The package also
+ships helpers for Twilio voice calls (`twiml`, `createVoiceCallHandler`, `placeCall`).
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-sms@^0.2.1 loopzero-gateway loopzero-sdk express
+pnpm add loopzero-gateway-sms loopzero-gateway loopzero-sdk libphonenumber-js
 
-# Then install ONE backend SDK you actually use (each is an optional peer):
-pnpm add twilio              # for backend: "twilio"
-pnpm add plivo               # for backend: "plivo"
-pnpm add @vonage/server-sdk  # for backend: "vonage"
+# One provider SDK, for the backend you use:
+pnpm add twilio              # backend: "twilio"
+pnpm add plivo               # backend: "plivo"
+pnpm add @vonage/server-sdk  # backend: "vonage"
+
+# Only for createWebhookServer:
+pnpm add express
 ```
 
-`loopzero-gateway` is a peer, and `loopzero-sdk` is its peer, so there is exactly one copy of each in your app. The
-backend SDKs (`twilio` / `plivo` / `@vonage/server-sdk`) and `express` (the webhook server) are
-**optional** peers — resolved by dynamic import on first use, so only the one you install is
-loaded. `libphonenumber-js` (E.164 normalization) is a peer as well.
+| Peer | Needed | How it loads |
+| --- | --- | --- |
+| `loopzero-gateway` | Always | Static import |
+| `libphonenumber-js` | Always | Static import. Without it, importing `loopzero-gateway-sms` fails with `ERR_MODULE_NOT_FOUND` |
+| `twilio`, `plivo`, `@vonage/server-sdk` | The one for your backend | Dynamic import in `adapter.connect()`. A missing one throws `BackendNotInstalledError` there |
+| `express` | Only for `createWebhookServer` | Dynamic import when you call it. Missing, it throws `ConfigurationError` with code `express_not_installed` |
 
-## Usage
+The examples on this page also use `loopzero-gateway-agent` for `createAgentHandler`.
 
-Construct the adapter, hand it to a `GatewayRunner`, then start an Express webhook server so the
-provider can POST inbound messages:
+## Set up the provider
 
-```ts title="server/bot.ts"
-import { GatewayRunner } from 'loopzero-gateway'
-import { SMSAdapter, createWebhookServer } from 'loopzero-gateway-sms'
+These steps come from the package's README and code. They have not been tried against live
+provider accounts.
+
+- **Twilio.** Buy a number with SMS. Under the number's messaging configuration, set "A message
+  comes in" to a webhook, method `HTTP POST`, URL `https://<your-host>/sms/twilio` (or the path you
+  mount). Copy the Account SID and Auth Token from the Console dashboard.
+- **Plivo.** Point the number's application message URL at `https://<your-host>/sms/plivo`. You need
+  the Auth ID and Auth Token.
+- **Vonage.** Use the Messages API inbound webhook, pointed at `https://<your-host>/sms/vonage`, with
+  signed webhooks on. You need the API key, the API secret and the signature secret. Callbacks of the
+  older SMS API, which sign with a `sig` parameter, are answered `401`.
+
+The provider calls your server, so the URL must be public HTTPS. For local work, run a tunnel such
+as `ngrok http 3000` and use its URL. Set `publicUrl` to the exact URL you entered in the console,
+path included: Twilio and Plivo sign that URL, and behind a tunnel or proxy the URL your server sees
+is a different one.
+
+## Quick start
+
+A Twilio number answered by an agent:
+
+```ts title="sms-bot.ts"
+// Runs until you stop it.
+// Needs: Twilio credentials, a public URL that reaches port 3000, and the twilio, express and libphonenumber-js packages
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { SMSAdapter, createWebhookServer } from "loopzero-gateway-sms";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
 
 const adapter = new SMSAdapter({
-  backend: 'twilio',
+  backend: "twilio",
   accountSid: process.env.TWILIO_ACCOUNT_SID!,
-  authToken: process.env.TWILIO_AUTH_TOKEN!, // also the webhook signing secret (required)
-  fromNumber: process.env.TWILIO_FROM!, // bot's own E.164 number
-  publicUrl: process.env.PUBLIC_URL!, // full webhook URL, e.g. https://abc.ngrok.io/sms/twilio; signatures are checked against it
-})
+  authToken: process.env.TWILIO_AUTH_TOKEN!,
+  fromNumber: process.env.TWILIO_FROM_NUMBER!, // for example "+14155550100"
+  publicUrl: process.env.SMS_PUBLIC_URL!, // for example "https://abc.ngrok.app/sms/twilio"
+});
 
 const runner = new GatewayRunner({
   adapters: [adapter],
-  handler: async (event, ctx) => {
-    if (event.platform !== 'sms') return
-    await ctx.reply(`Echo: ${event.text}`)
-  },
-})
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
+// start() connects the adapter, which loads the twilio SDK. Signatures cannot be checked before that.
+await runner.start();
 
-// The provider POSTs inbound to `${path}/${backend}` — here POST /sms/twilio.
-const server = await createWebhookServer({ adapter, port: 3000 })
-await server.start()
+const server = await createWebhookServer({ adapter, port: 3000 });
+await server.start();
+console.log("Listening on POST /sms/twilio");
 ```
 
-Each backend takes its own credential fields on the same union: Plivo uses `authId` + `authToken`,
-Vonage uses `apiKey` + `apiSecret` + `signatureSecret`. All three also take `fromNumber`,
-`publicUrl`, and an optional `defaultCountry` for parsing unprefixed inbound numbers. Point the
-provider's inbound webhook at `https://<your-host>/sms/<backend>` and set `publicUrl` to that same URL.
-For Vonage, use the Messages API inbound webhook: the adapter checks its JWT signature, so SMS API
-callbacks signed with `sig` get `401`.
+Each phone number gets its own session: `sender.id` and `channel.id` are both the sender's number.
 
-## What you get
+## Options
 
-- **`SMSAdapter`** — one adapter implementing `BasePlatformAdapter` (`connect` / `disconnect` /
-  `sendMessage` / `onInbound`) over a backend you pick with `backend: "twilio" | "plivo" |
-  "vonage"`. Backend SDKs are lazily imported, so only the one you installed loads.
-- **Mandatory webhook signing** — the constructor throws
-  `ConfigurationError({ code: "signing_secret_required" })` if the backend's signing secret is
-  empty, and the webhook responds `401` on a missing or invalid signature **before** any handler
-  dispatch. A public webhook endpoint with no HMAC validation is refused outright.
-- **E.164 normalization** — every phone number (inbound sender, outbound recipient) is normalized
-  to E.164 via `libphonenumber-js`; a non-parseable number surfaces as an `invalid_phone_number`
-  send result rather than throwing mid-send.
-- **`(i/N)` multipart splitting** — outbound text over 1600 chars is split into `(1/N) …` parts
-  with `Intl.Segmenter`, so emoji and combining characters are never severed. Parts are sent
-  sequentially to preserve order.
-- **`createWebhookServer({ adapter, port })`** — the Express helper that mounts
-  `POST /sms/<backend>`, captures the raw request body, verifies the signature, and dispatches.
-  Pass your own `app` to mount it into an existing server, before any middleware that reads the form
-  body, such as `express.urlencoded()`, or every callback gets `401`.
+`SMSAdapterOptions` is a union keyed by `backend`. Each backend takes its own credentials.
 
-<Callout type="info">
-  The backend signing secret is **mandatory** — `authToken` for Twilio/Plivo, `signatureSecret`
-  for Vonage. There is no unsigned mode; the constructor refuses to build without it. This is
-  v0.2, which is **text only**: MMS (image/audio), group SMS, per-message budget, and delivery
-  status callbacks are not supported. For a provider-specific feature meanwhile, reach the
-  underlying SDK.
-</Callout>
+| Option | Type | Backend | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `backend` | `"twilio" \| "plivo" \| "vonage"` | all | required | Picks the provider |
+| `fromNumber` | `string` | all | required | The sender of every reply. Passed to the provider as is, so a short code or alphanumeric sender id works for sending |
+| `publicUrl` | `string` | all | required | The URL the provider posts to. Twilio and Plivo signatures are checked against it, never against the request's own URL |
+| `defaultCountry` | `string` | all | none | ISO country code (`"US"`, `"BR"`) for numbers without a `+`. Used for outbound recipients on every backend, and for inbound `From`/`To` on Twilio only |
+| `accountSid` | `string` | twilio | required | Twilio Account SID |
+| `authToken` | `string` | twilio | required | Twilio Auth Token. Calls the API and verifies `X-Twilio-Signature` |
+| `authId` | `string` | plivo | required | Plivo Auth ID |
+| `authToken` | `string` | plivo | required | Plivo Auth Token. Calls the API and verifies `X-Plivo-Signature-V3` |
+| `apiKey` | `string` | vonage | required | Vonage API key |
+| `apiSecret` | `string` | vonage | required | Vonage API secret, for sending |
+| `signatureSecret` | `string` | vonage | required | Vonage signature secret, verifies the inbound JWT |
+
+The constructor throws `ConfigurationError` with code `signing_secret_required` when the signing
+secret (`authToken` for Twilio and Plivo, `signatureSecret` for Vonage) is an empty string. There is
+no unsigned mode. It makes no network call and loads no provider SDK; `connect()` does that.
+
+The adapter also has `adapter.publicUrl` and `adapter.getBackendKind()`, which returns the backend name.
+
+## Receive messages
+
+The adapter does not listen by itself. Pick one of three ways to route the provider's request to it.
+
+### `createWebhookServer` (Express, every backend)
+
+```text
+createWebhookServer(opts: {
+  adapter: SMSAdapter;
+  path?: string;      // default "/sms"; the route is `${path}/${backend}`
+  port?: number;      // default 3000; ignored with `app`
+  app?: Express;      // mount on your own app instead of creating one
+}): Promise<{ start(): Promise<void>; stop(): Promise<void> }>
+```
+
+It mounts one `POST` route, `/sms/twilio`, `/sms/plivo` or `/sms/vonage`, for the adapter's backend.
+`start()` rejects with the bind error (for example `EADDRINUSE`); `start()` and `stop()` can be
+called again. With `app`, they open no listener and you call `app.listen` yourself.
+
+| Answer | When |
+| --- | --- |
+| `204` | Signature valid and body parsed. The handler runs after the answer is sent |
+| `401` `invalid signature` | Signature missing or wrong, or the adapter is not connected yet (Twilio, Plivo) |
+| `400` `parse failed: ...` | A `From` or `To` that is not a valid phone number |
+| `413` | Body over 1 MiB |
+
+Things to know:
+
+- **Connect first.** Twilio and Plivo verification uses the provider SDK, which loads in
+  `connect()`. Before that, every request gets `401`, even a correctly signed one. `runner.start()`
+  connects the adapter. Vonage verification does not need the SDK.
+- **`204` even with no handler.** If nothing is subscribed with `onInbound` (the runner has not
+  started, or has stopped), the request is still answered `204` and the message is dropped. The
+  provider does not retry it.
+- **Mount it before body parsers.** The route reads the raw bytes. If `express.urlencoded()` or
+  `express.json()` already read the body, the route sees an empty body, logs a diagnostic to stderr
+  and answers `401`.
+- A handler that throws is logged to stderr as `[gateway-sms] handler threw: <message>`; the
+  provider already has its `204`.
+
+### `smsChannel` with `createWebhookHandler` (Twilio)
+
+The channel descriptor builds a Twilio adapter, and the core's `createWebhookHandler` routes Fetch
+`Request`s to it. This path verifies the Twilio signature with its own HMAC code, so the `twilio`
+SDK is only needed for sending.
+
+```ts title="sms-fetch.ts"
+// Runs until you stop it.
+// Needs: Twilio credentials in SMS_* variables, a public URL that reaches port 3000, and the twilio and libphonenumber-js packages
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter, configFromEnv, createChannels, createWebhookHandler } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { smsChannel } from "loopzero-gateway-sms";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+// Reads SMS_ACCOUNT_SID, SMS_AUTH_TOKEN, SMS_FROM_NUMBER and SMS_PUBLIC_URL.
+// SMS_PUBLIC_URL must be the public form of this route: https://<your-host>/webhooks/sms
+const { config, missing } = configFromEnv(smsChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, channels, rejected } = createChannels([{ descriptor: smsChannel, config }]);
+if (rejected.length > 0) throw rejected[0].error;
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters,
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
+
+// Routes POST /webhooks/sms (the last path segment names the platform).
+const handle = createWebhookHandler({
+  channels,
+  isStarted: (platform) => runner.connected().some((adapter) => adapter.platform === platform),
+});
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (typeof value === "string") headers.set(name, value);
+  }
+  const response = await handle(
+    new Request(`http://localhost${req.url}`, {
+      method: req.method,
+      headers,
+      body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
+    }),
+  );
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
+}).listen(3000);
+```
+
+`createWebhookHandler` answers `404` for an unknown platform, `503` while the runner has not started,
+`405` for a method other than `POST`, `413` past 1 MiB and `500` if the route throws. Then the SMS
+route answers:
+
+| Answer | When |
+| --- | --- |
+| `200` | Handed to the runner. Under `GatewayRunner` the hooks and the handler run in the background, so this comes back before the `pre_inbound` hooks have decided, before the handler starts and before any reply |
+| `401` | Signature missing or wrong, or an adapter the descriptor did not build (it holds no options to check with) |
+| `400` | No `MessageSid`, or a `From` or `To` that is not a valid phone number |
+| `503` | No handler subscribed, so Twilio can retry |
+| `500` | The handler threw. Only the words `[sms] handler threw` reach stderr, never the message text |
+
+`smsChannel.webhook.verify(adapter, request)` and `smsChannel.webhook.ingest(adapter, payload)` are
+there too, for a host that calls them itself. `ingest` takes the form fields as an object and returns
+`"delivered"`, `"malformed"` or `"no_handler"`.
+
+This block calls the route the way Twilio would, with a request it signs itself:
+
+```ts title="sms-route-check.ts"
+// Needs: libphonenumber-js installed
+import { createHmac } from "node:crypto";
+import { createChannels, createWebhookHandler } from "loopzero-gateway";
+import { smsChannel } from "loopzero-gateway-sms";
+
+const authToken = "test-auth-token";
+const publicUrl = "https://bot.example.com/webhooks/sms";
+const { channels } = createChannels([
+  { descriptor: smsChannel, config: { accountSid: "AC123", authToken, fromNumber: "+14155550100", publicUrl } },
+]);
+const handle = createWebhookHandler({ channels, isStarted: () => true });
+
+function twilioRequest(fields: Record<string, string>, secret: string): Request {
+  const signed = publicUrl + Object.keys(fields).sort().map((name) => name + fields[name]).join("");
+  return new Request(publicUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "x-twilio-signature": createHmac("sha1", secret).update(signed).digest("base64"),
+    },
+    body: new URLSearchParams(fields).toString(),
+  });
+}
+
+const fields = { MessageSid: "SM1", From: "+14155552671", To: "+14155550100", Body: "hello" };
+console.log("no handler yet:", (await handle(twilioRequest(fields, authToken))).status);
+
+channels[0].adapter.onInbound(async (event) => {
+  if (event.platform === "sms") console.log(event.sender.id, event.text, event.sms.messageId);
+});
+console.log("signed:", (await handle(twilioRequest(fields, authToken))).status);
+console.log("forged:", (await handle(twilioRequest(fields, "wrong-token"))).status);
+console.log("short code:", (await handle(twilioRequest({ ...fields, From: "12345" }, authToken))).status);
+```
+
+In a project with `libphonenumber-js` installed, it prints:
+
+```text
+no handler yet: 503
++14155552671 hello SM1
+signed: 200
+forged: 401
+short code: 400
+```
+
+### Your own route (every backend)
+
+For another framework, verify and parse the request yourself, then hand the event to the adapter.
+
+```text
+smsWebhookVerifier(adapter: SMSAdapter, opts?: { publicUrl?: string }):
+  (request: Request) => Promise<{ ok: true } | { ok: false; reason: string }>
+
+parseInbound(options: SMSAdapterOptions, ctx: {
+  headers: Record<string, string>;   // lower-case names
+  rawBody: string;                    // the bytes as received
+  url: string;                        // the URL the provider signed
+}): SMSMessageEvent | null
+
+adapter.deliver(event: MessageEvent): Promise<"ok" | "no_handler" | "handler_threw">
+```
+
+- `smsWebhookVerifier` reads the request body, so pass `request.clone()` if you read it again. It
+  checks against `opts.publicUrl`, else `adapter.publicUrl`. The only failure reason it gives is
+  `signature mismatch`, including for an adapter that is not connected yet (Twilio, Plivo).
+- `parseInbound` loads no SDK and opens no connection. It returns `null` for a body it does not
+  recognise, a missing message id, or a number that does not parse; it never throws.
+- `adapter.deliver(event)` runs the subscribed handler. `"no_handler"` means nothing is subscribed;
+  answer with a status that makes the provider retry, such as `503`. Under `GatewayRunner`, `"ok"`
+  means the runner took the event; its hooks may still block it, and the handler may not have
+  started.
+
+### How each provider signs
+
+| Backend | Header | What is checked |
+| --- | --- | --- |
+| `twilio` | `X-Twilio-Signature` | Base64 HMAC-SHA1, keyed with `authToken`, of `publicUrl` followed by each form field, sorted by name, as name + value. Checked by `twilio.validateRequest` (adapter, `createWebhookServer`) or by the package's own code (`smsChannel`, `twilioRequestVerifier`) |
+| `plivo` | `X-Plivo-Signature-V3`, `X-Plivo-Signature-V3-Nonce` | `plivo.validateV3Signature("POST", publicUrl, nonce, authToken, signature, params)`. Form or JSON bodies |
+| `vonage` | `Authorization: Bearer <jwt>` | An HS256 JWT signed with `signatureSecret`. A JWT with `exp` in the past is refused. If it has `payload_hash`, that must be the SHA-256 hex of the raw body |
+
+### What the handler gets
+
+```text
+{
+  id: string;                 // the provider's message id
+  platform: "sms";
+  sender: { id: string };     // sender number, E.164
+  channel: { id: string; type: "dm" };   // the same number; replies go there
+  text: string;
+  receivedAt: number;         // when the adapter parsed it (Date.now())
+  sms: {
+    backend: "twilio" | "plivo" | "vonage";
+    messageId: string;        // Twilio MessageSid, Plivo MessageUUID, Vonage message_uuid or messageId
+    from: string;             // E.164
+    to: string;               // your number, E.164
+    raw: unknown;             // the parsed form fields or JSON body
+  };
+}
+```
+
+The fields read from the body:
+
+| Backend | Body | Text | Id | Numbers |
+| --- | --- | --- | --- | --- |
+| `twilio` | Form | `Body` | `MessageSid` or `SmsMessageSid` | `From`, `To`, read with `defaultCountry` when they have no `+` |
+| `plivo` | Form or JSON | `Text` or `text` | `MessageUUID` or `message_uuid` | `From`, `To`, with a `+` added |
+| `vonage` | JSON | `text` | `messageId`, `message-id` or `message_uuid` | `msisdn` or `from`, and `to`, with a `+` added |
+
+The SMS caller id can be forged by the sender, and the descriptor says so:
+`smsChannel.senderIdentity` is `{ unauthenticated: "the caller id of a text message" }`, so
+`isAuthenticatedSender(smsChannel)` is `false`. Do not grant rights based on `sender.id` alone.
+
+Inbound has no deduplication and no media: MMS images and audio are not read.
+
+## Send messages
+
+`ctx.reply()` and `adapter.sendMessage({ channel: { id }, text })` send to `channel.id`:
+
+1. The text must not be empty (`empty_text`), and `attachments` must be empty
+   (`attachments_unsupported`).
+2. `channel.id` is normalized to E.164 with `defaultCountry`. A number that does not parse returns
+   `invalid_phone_number`; nothing throws.
+3. The text is split with `splitForSMS` and the parts are sent one after another. If a part fails, the
+   send stops and returns that part's error code, with a message like `partial send failed after 1/3:
+   ...`. The parts already sent stay sent.
+4. A `format` other than `"plain"` is dropped, with one warning per adapter on stderr.
+
+The adapter declares no capabilities: no edits, attachments, buttons, cards, typing, reactions or
+threads, and no maximum message length. `sendMessage` does its own splitting with `splitForSMS`.
+
+| Backend | Send call |
+| --- | --- |
+| `twilio` | `client.messages.create({ from: fromNumber, to, body })`, returns the message SID |
+| `plivo` | `client.messages.create(fromNumber, to, body)`, returns the message UUID |
+| `vonage` | `vonage.sms.send({ from: fromNumber, to, text })` on the SMS API. A per-message `status` other than `"0"` is `send_failed` |
+
+### Splitting and phone numbers
+
+```text
+splitForSMS(text: string, limit = 1600): string[]
+normalizeE164(input: string, defaultCountry?: string): string
+```
+
+`splitForSMS` returns a text of up to `limit` characters as one part. A longer text becomes parts of
+at most `limit` characters each, prefix included, numbered `(i/N) `. It cuts at the character count,
+in the middle of a word if that is where the limit falls; it never cuts inside an emoji or a
+combining sequence, and it moves a cut that falls inside a Markdown table row back to the start of
+that row. Characters are UTF-16 units. The package does not count GSM-7 or UCS-2 segments: your
+provider still splits each part into the billed segments of its own encoding, so one 1600-character
+part is several billed messages. A `limit` too small for the prefix throws `RangeError`.
+
+`normalizeE164` returns the number in E.164 form or throws `ConfigurationError` with code
+`invalid_phone_number`.
+
+```ts title="split-and-normalize.ts"
+// Needs: libphonenumber-js installed
+import { normalizeE164, splitForSMS } from "loopzero-gateway-sms";
+
+console.log(normalizeE164("+1 (415) 555-2671"));
+console.log(normalizeE164("(11) 99999-9999", "BR"));
+try {
+  normalizeE164("12345");
+} catch (error) {
+  console.log((error as { code?: string }).code);
+}
+
+console.log(splitForSMS("Short replies stay in one part."));
+console.log(splitForSMS("The quick brown fox jumps over the lazy dog", 20));
+const parts = splitForSMS("x".repeat(4000));
+console.log(parts.length, parts.map((part) => part.length));
+```
+
+In a project with `libphonenumber-js` installed, it prints:
+
+```text
++14155552671
++5511999999999
+invalid_phone_number
+[ 'Short replies stay in one part.' ]
+[
+  '(1/4) The quick brow',
+  '(2/4) n fox jumps ov',
+  '(3/4) er the lazy do',
+  '(4/4) g'
+]
+3 [ 1600, 1600, 818 ]
+```
+
+## Channel descriptor
+
+`smsChannel` builds a Twilio adapter from configuration, for `configFromEnv` and `createChannels`.
+For Plivo, Vonage or `defaultCountry`, construct `SMSAdapter` yourself.
+
+| Key | Env | Required | Secret |
+| --- | --- | --- | --- |
+| `accountSid` | `SMS_ACCOUNT_SID` | yes | no |
+| `authToken` | `SMS_AUTH_TOKEN` | yes | yes |
+| `fromNumber` | `SMS_FROM_NUMBER` | yes | no |
+| `publicUrl` | `SMS_PUBLIC_URL` | yes | no |
+
+`configFromEnv(smsChannel, process.env, "APP_")` reads `APP_SMS_ACCOUNT_SID` and so on.
+`smsChannel.create` throws `ConfigurationError` with code `invalid_config` for a value that is not a
+non-empty string, naming the key. Its transport is `"webhook"`, method `POST`.
+
+## Twilio voice calls
+
+These work on Twilio voice webhooks and need neither the adapter nor the `twilio` SDK.
+
+```text
+twilioRequestVerifier(opts: { authToken: string; publicUrl?: string }):
+  (request: Request) => Promise<{ ok: true } | { ok: false; reason: string }>
+
+twiml.say(text, { voice?, language? }?): string
+twiml.gather({ action, input?: "speech" | "dtmf", timeoutSeconds?, prompt?, speechTimeout?: number | "auto", method?: "GET" | "POST" }): string
+twiml.redirect(url): string
+twiml.hangup(): string
+twiml.response(...verbs: string[]): string
+```
+
+`twilioRequestVerifier` reads the body, so pass a clone if you need it later. Its reasons are
+`missing X-Twilio-Signature header` and `signature mismatch`. Without `publicUrl` it checks against
+the request's URL. The `twiml` builders escape every text and attribute value.
+
+```ts title="voice-verify.ts"
+// Needs: libphonenumber-js installed
+import { createHmac } from "node:crypto";
+import { twilioRequestVerifier, twiml } from "loopzero-gateway-sms";
+
+const authToken = "my-auth-token";
+const publicUrl = "https://bot.example.com/voice";
+const body = new URLSearchParams({ CallSid: "CA123", From: "+14155552671", SpeechResult: "hi" }).toString();
+
+// Twilio signs the URL followed by every form field, sorted by name, as name + value.
+const data = publicUrl + [...new URLSearchParams(body)].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => k + v).join("");
+const signature = createHmac("sha1", authToken).update(data).digest("base64");
+
+const verify = twilioRequestVerifier({ authToken, publicUrl });
+const request = (sig: string) =>
+  new Request("http://localhost:3000/voice", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", "x-twilio-signature": sig },
+    body,
+  });
+console.log(await verify(request(signature)));
+console.log(await verify(request("forged")));
+
+console.log(twiml.response(twiml.say("Ask me <anything>."), twiml.gather({ action: "/voice", input: "speech", speechTimeout: "auto" })));
+```
+
+In a project with `libphonenumber-js` installed, it prints:
+
+```text
+{ ok: true }
+{ ok: false, reason: 'signature mismatch' }
+<?xml version="1.0" encoding="UTF-8"?><Response><Say>Ask me &lt;anything&gt;.</Say><Gather action="/voice" input="speech" speechTimeout="auto"/></Response>
+```
+
+### A voice conversation
+
+`createVoiceCallHandler` returns a Fetch handler for one voice webhook URL. It verifies the
+signature (`403 invalid signature` otherwise), answers `400` without `From` or `CallSid`, and hangs
+up on numbers not listed in `allowed`. The first request greets the caller with a speech
+`<Gather>`; each utterance goes to `turn`, and its answer is spoken with the next `<Gather>`.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `authToken` | `string` | required | Verifies `X-Twilio-Signature` |
+| `publicUrl` | `string` | the request URL | The signed URL, and the `action` of each `<Gather>` |
+| `turn` | `(turn: { from, callSid, text }) => string \| Promise<string>` | required | The spoken answer to one utterance |
+| `allowed` | `readonly string[]` | required | Caller numbers, matched exactly against `From` |
+| `goodbye` | `RegExp \| (text) => boolean` | none | An utterance that ends the call |
+| `greeting` | `string` | `"Hello."` | Said when the call starts, and again after a silent turn |
+| `goodbyeText` | `string` | `"Goodbye."` | Said before hanging up |
+| `maxSilence` | `number` | `2` | Silent turns in a row before hanging up; the greeting does not count |
+| `stateTtlMs` | `number` | one hour | Drops a call's silence count after this long without a request |
+
+The silence counts live in memory, so one call must reach one process. `publicUrl` must be exactly the URL set
+as the number's voice webhook, because the signature is checked against it (a mismatch answers 403), and a caller whose
+number is not in `allowed` is hung up on without a word.
+
+```ts title="voice-agent.ts"
+// Runs until you stop it.
+// Needs: a Twilio number whose voice webhook is VOICE_PUBLIC_URL (your public URL routed to port 3000), TWILIO_AUTH_TOKEN, the caller's number in E.164 in ALLOWED_CALLER, and libphonenumber-js installed
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Agent } from "loopzero-sdk";
+import { createVoiceCallHandler } from "loopzero-gateway-sms";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const handle = createVoiceCallHandler({
+  authToken: process.env.TWILIO_AUTH_TOKEN!,
+  publicUrl: process.env.VOICE_PUBLIC_URL!,
+  allowed: [process.env.ALLOWED_CALLER!],
+  goodbye: /\b(bye|goodbye)\b/i,
+  greeting: "Hi, what do you need?",
+  turn: async ({ callSid, text }) => {
+    const agent = await Agent.getOrCreate(`call-${callSid}`, { model: { id: "openai/gpt-4o-mini" } });
+    const result = await (await agent.send(text)).wait();
+    return result.result ?? "Sorry, I have no answer.";
+  },
+});
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const response = await handle(
+    new Request(`http://localhost${req.url}`, {
+      method: "POST",
+      headers: { "x-twilio-signature": String(req.headers["x-twilio-signature"] ?? "") },
+      body: Buffer.concat(chunks),
+    }),
+  );
+  res.writeHead(response.status, { "content-type": response.headers.get("content-type") ?? "text/plain" });
+  res.end(await response.text());
+}).listen(3000);
+```
+
+### Place a call
+
+```text
+placeCall(opts: {
+  to: string; from: string;               // E.164
+  url?: string; twiml?: string;           // exactly one
+  credentials: { accountSid: string; authToken: string };
+  fetch?: typeof fetch;                   // default the global fetch
+  timeoutMs?: number;                     // default 15000
+}): Promise<string>                       // the call SID
+```
+
+It posts to Twilio's `Calls.json`. It throws `ConfigurationError` (`invalid_config`) before any
+request unless exactly one of `url` and `twiml` is set. It throws a plain `Error` on timeout, on a
+non-2xx answer (with Twilio's `message`, credentials removed) and on an answer without a `sid`.
+Redirects are refused.
+
+## Errors
+
+Thrown errors are `ConfigurationError`, a subclass of the core's `GatewayConfigurationError`. Read
+`error.code`.
+
+| Code | Thrown by | Cause |
+| --- | --- | --- |
+| `signing_secret_required` | `new SMSAdapter` | Empty `authToken` (Twilio, Plivo) or `signatureSecret` (Vonage) |
+| `backend_not_installed` | `adapter.connect()` | The provider SDK for the backend is not installed. The error is a `BackendNotInstalledError` and its message names the `pnpm add` command |
+| `express_not_installed` | `createWebhookServer` | `express` is not installed |
+| `invalid_phone_number` | `normalizeE164` | A number that does not parse |
+| `invalid_config` | `smsChannel.create`, `placeCall` | A missing config value; `url` and `twiml` both or neither set |
+
+`sendMessage` does not throw. It returns `{ ok: false, error: { code, message } }`:
+
+| Code | Cause |
+| --- | --- |
+| `empty_text` | `text` is empty |
+| `attachments_unsupported` | The message has attachments |
+| `invalid_phone_number` | `channel.id` does not parse as a number |
+| `not_connected` | `connect()` has not run |
+| `rate_limit` | The provider answered 429 |
+| `permission_denied` | The provider answered 401 or 403 |
+| `invalid_request` | The provider answered 400 (Twilio, Plivo) |
+| `send_failed` | Any other failure, or a Vonage message status other than `"0"` |
+
+## Limits
+
+- **Short codes on Twilio inbound.** Twilio's `From` and `To` must parse as phone numbers. If your
+  `fromNumber` is a short code, every inbound message gets `400`; so does a message from a short code
+  or an alphanumeric sender.
+- **Plivo and Vonage numbers are international.** A `+` is added to their `From` and `To`;
+  `defaultCountry` does not apply to them.
+- **Vonage mixes two APIs.** Inbound must be Messages API webhooks with a JWT; outbound uses the SMS
+  API.
+- **No delivery receipts, MMS or group SMS.** Status callbacks are not handled and media is neither
+  read nor sent.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): `createAgentHandler` and sessions per number.
+- [Channels](/loopzero/gateways/channels): `createChannels`, `configFromEnv` and `createWebhookHandler`.
+- [Replies](/loopzero/gateways/replies): what `ctx.reply` does with long text and errors.
+- [Testing](/loopzero/gateways/testing): drive an adapter without a provider.

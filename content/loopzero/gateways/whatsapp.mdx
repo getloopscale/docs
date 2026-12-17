@@ -1,127 +1,758 @@
 ---
 icon: whatsapp
 title: "loopzero-gateway-whatsapp"
-description: WhatsApp adapter for LoopZero gateways with three backends (the official Meta WhatsApp Business Cloud API, an unofficial whatsapp-web.js subprocess bridge, and Baileys) behind one BasePlatformAdapter with 4096-char splitting.
+description: WhatsApp adapter for LoopZero gateways with three backends (the Meta WhatsApp Business Cloud API, a whatsapp-web.js bridge and Baileys) behind one WhatsAppAdapter, with a channel descriptor for the Cloud webhook and 4096-character splitting.
 ---
 
-`loopzero-gateway-whatsapp` is the WhatsApp platform adapter for `loopzero-gateway`. It
-ships **three backends** behind one `WhatsAppAdapter` (ADR D303). This page covers two: **cloud**, the official
-[Meta WhatsApp Business Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api)
-(Bearer access token, signed inbound webhooks, verify-token handshake); and **web** — an
-unofficial [`whatsapp-web.js`](https://wwebjs.dev/) subprocess bridge for personal accounts
-that pairs over a QR code. You build a `WhatsAppCloudBackend` or `WhatsAppWebBackend`, hand it
-to a `WhatsAppAdapter`, and your handler stays platform-agnostic — inbound WhatsApp messages
-normalize into a portable `MessageEvent` and outbound replies auto-split at WhatsApp's
-4096-character cap.
+# WhatsApp
+
+`loopzero-gateway-whatsapp` connects a LoopZero gateway to WhatsApp. One class, `WhatsAppAdapter`,
+sits in front of one of three backends:
+
+| Backend | Build it with | How messages arrive | What it needs |
+| --- | --- | --- | --- |
+| `cloud` | `WhatsAppAdapter.fromCloud(...)` or the `whatsappChannel` descriptor | Meta POSTs a signed webhook to a route your app hosts | A Meta app with a WhatsApp Business phone number |
+| `baileys` | `WhatsAppAdapter.fromBaileys(...)` or `selectVariant(whatsappChannel, "baileys")` | A WebSocket the backend holds | The `baileys` peer and a phone to scan a QR code once |
+| `web` | `WhatsAppAdapter.fromWeb(...)` | A `whatsapp-web.js` child process that drives Chrome | The `whatsapp-web.js` peer, a Chrome binary and a phone to scan a QR code |
+
+The Cloud API is Meta's official interface. `baileys` and `web` automate a WhatsApp Web session,
+which WhatsApp's terms do not allow and which can get the number banned. Use them only with a
+number created for the bot.
+
+This page was written from the package code and its tests. The flows against the real WhatsApp
+service (Meta's webhook, QR pairing, delivery) were not run for it.
 
 ## Install
 
 ```bash
-# Cloud backend (official Meta API) — no extra peer:
-pnpm add loopzero-gateway-whatsapp loopzero-gateway loopzero-sdk
-
-# Web backend adds the whatsapp-web.js peer (optional, only for the bridge); the puppeteer build downloads Chrome:
-pnpm add whatsapp-web.js --allow-build=puppeteer
+pnpm add loopzero-gateway-whatsapp loopzero-gateway loopzero-gateway-agent loopzero-sdk
 ```
 
-`loopzero-gateway` is a peer, so there is exactly one copy in your app.
-`whatsapp-web.js` is an **optional** peer — install it only when you use the web bridge; the
-cloud backend never pulls it in.
+`loopzero-gateway` is a peer dependency, so your app holds the single copy. The package accepts
+`>=0.2.0`, but `whatsappChannel` and `createWebhookHandler` as used on this page need
+`loopzero-gateway` 0.7.0.
 
-## Usage
+The other two backends each need an optional peer, loaded only when that backend connects:
 
-### Cloud backend (official Meta API)
+```bash
+# Baileys backend (baileys >=7.0.0-rc14)
+pnpm add baileys
 
-The cloud backend has no persistent connection — inbound is push over a webhook you host, and
-send is HTTP. Build the backend, wrap it in a `WhatsAppAdapter`, and drive it with a
-`GatewayRunner`:
+# whatsapp-web.js backend (whatsapp-web.js ^1.23.0), plus a Chrome you point it at
+pnpm add whatsapp-web.js
+export PUPPETEER_EXECUTABLE_PATH=/usr/bin/google-chrome
+```
+
+The Cloud backend uses `fetch` and needs neither. Importing the package never loads them, so a
+Cloud-only app does not install them.
+
+## Set up the Cloud API
+
+The package code expects these values. Where they come from is Meta's console, as the package's
+docs describe it:
+
+| Value | Where Meta issues it | Env variable read by the descriptor |
+| --- | --- | --- |
+| Access token | Business Manager, System Users, Generate token, scoped to the WhatsApp Business account | `WHATSAPP_ACCESS_TOKEN` |
+| Phone number id | The phone number's id in the app's WhatsApp API setup. It is not the phone number | `WHATSAPP_PHONE_NUMBER_ID` |
+| App secret | Meta for Developers, the app's Settings, Basic | `WHATSAPP_APP_SECRET` |
+| Verify token | A string you choose and type into the webhook setup | `WHATSAPP_VERIFY_TOKEN` |
+
+Register `https://<your host>/webhooks/whatsapp` as the callback URL, with the verify token, and
+subscribe to the `messages` field. Meta checks the URL with a GET request before it sends anything.
+
+A new Cloud API app sends from a test number, and that number may only message recipients
+registered under it. A send to anyone else fails with `recipient_not_allowlisted`.
+
+## Connect an agent (Cloud API)
+
+The Cloud backend does not receive anything by itself. Your HTTP server passes each request to a
+handler built from the channel descriptor:
 
 ```ts title="server/whatsapp.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { WhatsAppAdapter, WhatsAppCloudBackend } from 'loopzero-gateway-whatsapp'
+// Runs until you stop it.
+// Needs: a Meta WhatsApp Business app (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN) and a public HTTPS URL routed to port 3000
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Agent } from "loopzero-sdk";
+import { configFromEnv, createChannels, createWebhookHandler, GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { whatsappChannel } from "loopzero-gateway-whatsapp";
 
-const router = new SessionRouter()
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const { config, missing } = configFromEnv(whatsappChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, channels, rejected } = createChannels([{ descriptor: whatsappChannel, config }]);
+for (const r of rejected) throw r.error;
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters,
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start(); // checks the access token against the Graph API
+
+const handle = createWebhookHandler({
+  channels,
+  isStarted: (platform) => runner.connected().some((adapter) => adapter.platform === platform),
+});
+
+createServer(async (req, res) => {
+  try {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(name, value);
+    // A Fetch Request refuses a body on GET and HEAD, even an empty one.
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const response = await handle(
+      new Request(`http://${req.headers.host}${req.url}`, {
+        method: req.method,
+        headers,
+        body: hasBody ? Buffer.concat(chunks).toString("utf8") : undefined,
+      }),
+    );
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    res.end(await response.text());
+  } catch (error) {
+    console.error("webhook request failed:", error);
+    if (!res.headersSent) res.writeHead(500);
+    res.end();
+  }
+}).listen(3000);
+```
+
+`createWebhookHandler` routes `/webhooks/whatsapp` (the last path segment after `/webhooks/`) to
+the descriptor's `webhook.handle`. `runner.start()` calls `adapter.connect()`, which asks
+`GET https://graph.facebook.com/<apiVersion>/<phoneNumberId>` with the token and checks that the
+answer names the configured phone number id. When the check fails, `connect()` resolves `false`
+and writes the reason to stderr, and `start()` rejects with `adapter "whatsapp" connect returned
+false`.
+
+### Try the route without Meta
+
+The route can be driven with requests you build and sign yourself. This program sends the GET
+check and a signed POST through the same handler, with a handler that prints instead of an agent:
+
+```ts title="try-webhook.ts"
+import { createHmac } from "node:crypto";
+import { createChannels, createWebhookHandler } from "loopzero-gateway";
+import { whatsappChannel } from "loopzero-gateway-whatsapp";
+
+const appSecret = "my-app-secret";
+const { channels } = createChannels([
+  {
+    descriptor: whatsappChannel,
+    config: { accessToken: "unused-here", phoneNumberId: "1098765", appSecret, verifyToken: "my-verify-token" },
+  },
+]);
+channels[0]!.adapter.onInbound(async (event) => {
+  console.log("event:", event.sender.id, event.channel.type, JSON.stringify(event.text));
+});
+const handle = createWebhookHandler({ channels, isStarted: () => true });
+const url = "https://example.com/webhooks/whatsapp";
+
+const check = await handle(new Request(`${url}?hub.mode=subscribe&hub.verify_token=my-verify-token&hub.challenge=8251`));
+console.log("GET, right token:", check.status, await check.text());
+const wrong = await handle(new Request(`${url}?hub.mode=subscribe&hub.verify_token=guess&hub.challenge=8251`));
+console.log("GET, wrong token:", wrong.status);
+
+const body = JSON.stringify({
+  object: "whatsapp_business_account",
+  entry: [{ id: "WABA_ID", changes: [{ field: "messages", value: {
+    messaging_product: "whatsapp",
+    metadata: { display_phone_number: "15550000000", phone_number_id: "1098765" },
+    contacts: [{ profile: { name: "Ada" }, wa_id: "15551234567" }],
+    messages: [{ from: "15551234567", id: "wamid.ABC", timestamp: "1760000000", type: "text", text: { body: "hello" } }],
+  } }] }],
+});
+const signature = "sha256=" + createHmac("sha256", appSecret).update(body).digest("hex");
+const post = await handle(new Request(url, { method: "POST", body, headers: { "x-hub-signature-256": signature } }));
+console.log("POST, signed:", post.status);
+const forged = await handle(new Request(url, { method: "POST", body, headers: { "x-hub-signature-256": "sha256=00" } }));
+console.log("POST, bad signature:", forged.status);
+const put = await handle(new Request(url, { method: "PUT", body }));
+console.log("PUT:", put.status, put.headers.get("allow"));
+```
+
+```text
+GET, right token: 200 8251
+GET, wrong token: 403
+event: 15551234567 dm "hello"
+POST, signed: 200
+POST, bad signature: 401
+PUT: 405 GET, POST
+```
+
+No `connect()` runs here, so no request leaves the process.
+
+### What the route answers
+
+| Request | Status | Body |
+| --- | --- | --- |
+| Path not routed to a webhook channel | 404 | none |
+| `isStarted("whatsapp")` is false | 503 | none |
+| Method other than GET or POST | 405, with `allow: GET, POST` | none |
+| Body over `maxBodyBytes` (default 1 MiB) | 413 | none |
+| GET with `hub.mode=subscribe`, the right `hub.verify_token` and a non-empty `hub.challenge` | 200, `text/plain` | the challenge |
+| Any other GET, or any GET when no `verifyToken` is configured | 403 | none |
+| POST whose `x-hub-signature-256` does not match | 401 | none |
+| Signed POST whose body is not JSON, or is not a JSON object | 400 | none |
+| Signed POST, every message delivered (or none in it) | 200 | none |
+| Signed POST with a message and no handler subscribed | 503 | none |
+| Signed POST where the handler threw | 500 | none |
+| Signed POST that is a JSON object but not shaped like an envelope (see [Limits](#limits-and-surprises)) | 500, and `onError` is called | none |
+
+"Delivered" means the adapter's inbound handler was called. Under `GatewayRunner`, that handler
+starts your handler in the background and returns, so the route answers 200 before the agent has
+replied, and an error in your handler never turns into a 500. A 500 or 503 makes Meta send the
+whole envelope again, including messages that were already delivered.
+
+### Write the route yourself
+
+Two other entry points exist when you do not use `createWebhookHandler`. Both verify the signature
+over the raw body, so read the body as bytes or text before any JSON parser touches it.
+
+```text
+WhatsAppCloudBackend.handleWebhookPayload(rawBody: Buffer | string, signatureHeader: string | undefined)
+  : Promise<boolean | "unreadable_body">
+
+WhatsAppAdapter.toDeliverableEvents(envelope: MetaWebhookEnvelope): WhatsAppMessageEvent[]
+WhatsAppAdapter.deliver(event: MessageEvent): Promise<"ok" | "no_handler" | "handler_threw">
+```
+
+`handleWebhookPayload` does the whole job and also feeds status receipts to `onStatusReceipt`:
+
+| Returns | When | Answer with |
+| --- | --- | --- |
+| `true` | Signature valid and every message passed to the inbound handler (a body with none is `true` too) | 200 |
+| `false` | Signature invalid, or the body holds a message for this number and no inbound handler is subscribed | 401 for a bad signature, a non-2xx either way |
+| `"unreadable_body"` | Signature valid, but the body is not JSON or `parseWebhookPayload` refuses its shape | 200, since Meta would resend the same bytes |
+
+It throws `ConfigurationError` with code `missing_option` when the backend's `appSecret` is empty
+or only whitespace. A handler that throws is caught and logged; the rest of the batch still runs.
+
+```ts title="server/own-route.ts"
+// Runs until you stop it.
+// Needs: a Meta WhatsApp Business app (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_APP_SECRET, WHATSAPP_VERIFY_TOKEN) and a public HTTPS URL routed to port 3000
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { verifyWebhookSubscription, WhatsAppAdapter, WhatsAppCloudBackend } from "loopzero-gateway-whatsapp";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
 const backend = new WhatsAppCloudBackend({
   accessToken: process.env.WHATSAPP_ACCESS_TOKEN!,
-  phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // Meta phone-number-id, not the phone
-  appSecret: process.env.WHATSAPP_APP_SECRET!, // verifies X-Hub-Signature-256 on inbound
-})
+  phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID!,
+  appSecret: process.env.WHATSAPP_APP_SECRET!,
+});
+const adapter = new WhatsAppAdapter(backend);
+adapter.onStatusReceipt(async (receipt) => {
+  console.log(receipt.wamid, receipt.status, receipt.recipient);
+});
 
-const adapter = new WhatsAppAdapter(backend, {
-  botPhoneId: process.env.WHATSAPP_PHONE_NUMBER_ID!, // cloud delivers every message as a DM, so no group gating applies
-})
-
+const router = new SessionRouter();
 const runner = new GatewayRunner({
   adapters: [adapter],
-  handler: async (event, ctx) => {
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-  },
-})
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
 
-await runner.start()
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (req.method === "GET") {
+    const challenge = verifyWebhookSubscription(Object.fromEntries(url.searchParams), process.env.WHATSAPP_VERIFY_TOKEN!);
+    res.writeHead(challenge === null ? 403 : 200, { "content-type": "text/plain" }).end(challenge ?? "");
+    return;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const signature = req.headers["x-hub-signature-256"];
+  const result = await backend.handleWebhookPayload(Buffer.concat(chunks), typeof signature === "string" ? signature : undefined);
+  res.writeHead(result === false ? 401 : 200).end();
+}).listen(3000);
 ```
 
-Inbound is delivered by **your** HTTP route calling `backend.handleWebhookPayload(rawBody, sig)`.
-Wire two routes: a `GET /webhook` handshake with `verifyWebhookSubscription(query, verifyToken)`,
-and a `POST /webhook` that passes the body and the `X-Hub-Signature-256` header to `handleWebhookPayload`,
-which verifies them with `verifyWebhookSignature` before dispatching. Preserve the **raw request bytes**: the HMAC is computed over them.
+The other path is `adapter.toDeliverableEvents(envelope)` on an envelope from
+`parseWebhookPayload`, then `adapter.deliver(event)` for each event. `deliver()` answers `"ok"`
+when the handler ran, `"no_handler"` when nothing is subscribed (answer 503 so Meta retries) and
+`"handler_threw"` when it threw. Read receipts on this path with `normalizeStatusReceipts(envelope)`,
+because `onStatusReceipt` only hears what reaches the backend.
 
-### Web backend (unofficial bridge)
+## Baileys backend
 
-The web backend spawns the `whatsapp-web.js` bridge as a subprocess; `connect()` writes the QR
-payload as text to stderr; render it as a QR code and scan it once from **WhatsApp → Linked devices**. The session persists,
-so there is no webhook to host:
+Baileys holds its own WebSocket, so there is no route to host. The first `connect()` prints a QR
+code; scan it from WhatsApp, Settings, Linked devices, Link a device. The pairing is saved in
+`sessionDir`, and later starts reuse it.
+
+```ts title="server/whatsapp-baileys.ts"
+// Runs until you stop it.
+// Needs: baileys installed, a phone with WhatsApp to scan the pairing QR code, the bot's number in WHATSAPP_BOT_NUMBER
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { WhatsAppAdapter } from "loopzero-gateway-whatsapp";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const adapter = WhatsAppAdapter.fromBaileys(
+  // A temporary folder means a new pairing on every run. A real bot keeps a fixed private folder here.
+  { sessionDir: mkdtempSync(join(tmpdir(), "whatsapp-session-")), connectTimeoutMs: 120_000, onQr: (qr) => console.log("Scan this QR payload:", qr) },
+  { botPhoneId: process.env.WHATSAPP_BOT_NUMBER ?? "" }, // the bot's own number, so a group message that mentions it gets through
+);
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
+```
+
+`onQr` receives the QR payload as a string; turning it into an image is up to you. Without
+`onQr`, the payload goes to stderr. WhatsApp issues a new code about every 20 seconds.
+`backend.pairing` on a `WhatsAppBaileysBackend` answers what is true now:
+
+```text
+{ status: "idle" | "awaiting_scan" | "connected" | "closed", qr?: string, qrAt?: number }
+```
+
+`qr` is set only while `status` is `"awaiting_scan"`. Reach the backend with `adapter.getBackend()`.
+
+Treat `sessionDir` like a password: whoever holds it is the account.
+
+## whatsapp-web.js backend
+
+The `web` backend starts `dist/bridge/whatsapp-web-bridge.mjs` with `node` as a child process. The
+bridge runs `whatsapp-web.js` with `LocalAuth({ clientId: sessionId })` and headless Chrome, and
+writes the QR payload to stderr. The package ships no browser: set `PUPPETEER_EXECUTABLE_PATH`,
+which the child inherits.
 
 ```ts title="server/whatsapp-web.ts"
-import { WhatsAppAdapter, WhatsAppWebBackend } from 'loopzero-gateway-whatsapp'
+// Runs until you stop it.
+// Needs: whatsapp-web.js installed, PUPPETEER_EXECUTABLE_PATH set to a Chrome binary, a phone with WhatsApp to scan the pairing QR code, and the bot's number in WHATSAPP_BOT_NUMBER
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { WhatsAppAdapter, WhatsAppWebBackend } from "loopzero-gateway-whatsapp";
 
-const backend = new WhatsAppWebBackend({ sessionId: 'my-bot' })
-const adapter = new WhatsAppAdapter(backend, {
-  botPhoneId: process.env.WHATSAPP_BOT_PHONE, // required for group mention gating in web mode
-})
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
-// same adapter.onInbound / adapter.sendMessage (or GatewayRunner) as above
-await adapter.connect() // races a 120s timeout so an unattended QR pairing fails fast
+const backend = new WhatsAppWebBackend({ sessionId: "support-bot", connectTimeoutMs: 300_000 });
+const adapter = new WhatsAppAdapter(backend, { botPhoneId: process.env.WHATSAPP_BOT_NUMBER ?? "" });
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
 ```
 
-## What you get
+`WhatsAppAdapter.fromWeb({ sessionId })` builds the same thing with the default timeouts; use the
+constructor, as above, to change them.
 
-- **`WhatsAppAdapter`** — the `BasePlatformAdapter` façade (`connect` / `disconnect` /
-  `sendMessage` / `onInbound` / `onStatusReceipt`). It is backend-agnostic: you pass it a
-  pre-built `WhatsAppCloudBackend` or `WhatsAppWebBackend` plus `{ requireMention?, botPhoneId? }`.
-- **`WhatsAppCloudBackend`**: official Meta Cloud API backend. `connect` checks the access
-  token against the Graph API once, and sends fail until it succeeds (webhook push + HTTP send); inbound flows through `handleWebhookPayload(rawBody, sig)`.
-  Ships the webhook helpers `verifyWebhookSubscription`, `verifyWebhookSignature`,
-  `parseWebhookPayload`, `normalizeInboundMessages`, and `normalizeStatusReceipts`.
-- **`WhatsAppWebBackend`** — unofficial `whatsapp-web.js` subprocess bridge for personal
-  accounts. QR pairing, `connectTimeoutMs` (default 120000) and `sendTimeoutMs` (default 30000)
-  guards, and a `sessionId` that keeps one bridge per id under `LOOPZERO_HOME` (default `~/.loopzero`): starting
-  another bridge with the same id stops the running one.
-- **Group `@mention` gating**: `requireMention` (default `true`) drops web group messages whose
-  text does not contain the bot's phone number (digits compared, so a typed number also passes). DMs
-  always pass, and cloud delivers every message as a DM. Misconfigured groups (no `botPhoneId`) are dropped, with a line on stderr.
-- **`event.whatsapp` fields** — `wamid` (message id: `wamid.xxx` on cloud, serialized id on
-  web), `phoneNumberId` (cloud only), `contactName`, `backend` (`"cloud" | "web" | "baileys"`), and `raw`
-  (the backend-specific envelope) for platform-specific work.
-- **Status receipts** — `adapter.onStatusReceipt(...)` surfaces `sent` / `delivered` / `read` /
-  `failed` per `wamid` on cloud; the web backend reports only `sent`, `delivered` and `read`.
-- **`splitForWhatsApp(text)`** — splitting at the fixed 4096-char cap (breaks on `\n\n` → `\n`
-  → space, surrogate-pair safe, empty parts filtered). Applied automatically by `sendMessage`.
+- `connect()` waits for the bridge to report ready. It throws `WhatsAppConnectTimeoutError` when
+  `connectTimeoutMs` (default 120000) passes, and `WhatsAppBridgeError` when the bridge reports it
+  cannot start. Without `whatsapp-web.js` that error has code `peer_missing`. In both cases the
+  bridge process is stopped.
+- One bridge runs per `sessionId`. Its PID is written to
+  `<LOOPZERO_HOME or ~/.loopzero>/whatsapp-bridge-<sessionId>.pid`; the next `connect()` with the
+  same id stops that process first, if it is still a bridge.
+- The bridge's stderr is piped to your process's stderr.
+- After the bridge reported ready, a later failure (`DISCONNECTED: ...`) is only written to stderr.
+  The adapter still counts itself connected, and nothing reconnects it.
 
-<Callout type="info">
-  This adapter is pre-release. Breaking
-  changes can land in any 0.x version. The **web** backend is **unofficial**: it drives a headless
-  `whatsapp-web.js` session in a subprocess and carries account-ban risk — WhatsApp does not
-  support automation of personal accounts. Use it for dev/prototypes; use **cloud** for
-  production. The **cloud** backend requires a Meta app with a WhatsApp Business phone number,
-  and you host the signed webhook yourself (`verifyWebhookSignature` over the raw request
-  bytes).
-</Callout>
+## Adapter options
+
+`WhatsAppAdapter.fromCloud(cloud, opts?)`, `fromBaileys(baileys, opts?)`, `fromWeb(web, opts?)`,
+`from(options, opts?)` and `new WhatsAppAdapter(backend, opts?)` all take the same `opts`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `requireMention` | `boolean` | `true` | Drops a group message whose text does not contain `botPhoneId`. Only `baileys` and `web` deliver group messages |
+| `botPhoneId` | `string` | `fromCloud`: the phone number id. Others: none | The bot's number. Non-digits are removed before comparing. With `requireMention` on and no `botPhoneId`, every group message is dropped and a line goes to stderr |
+| `allowedSenders` | `string` | absent | Comma-separated senders allowed through. `*` admits everyone. An empty string admits nobody. Absent lets everyone through. Entries and senders are compared as digits, after a `:device` suffix and `@domain` are removed |
+
+`WhatsAppAdapter.from` takes the backend as data:
+
+```text
+type WhatsAppAdapterOptions =
+  | { backend: "cloud"; cloud: WhatsAppCloudConfig }
+  | { backend: "web"; web: WhatsAppWebConfig }
+  | { backend: "baileys"; baileys: WhatsAppBaileysConfig };
+```
+
+### Backend options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| **Cloud** (`fromCloud`, `new WhatsAppCloudBackend`) | | | |
+| `accessToken` | `string` | required | Sent as `authorization: Bearer ...` to the Graph API. `fromCloud` throws `missing_option` when empty |
+| `phoneNumberId` | `string` | required | The number the adapter sends as and answers for. Messages and receipts addressed to another number of the same Meta app are dropped |
+| `appSecret` | `string` | required in the type | Verifies `X-Hub-Signature-256`. `fromCloud` accepts `""` for an adapter that only sends; verifying then throws `missing_option` |
+| `apiVersion` | `string` | `"v18.0"` | Graph API version in every URL. `fromCloud` refuses an empty string |
+| **Baileys** (`fromBaileys`, `new WhatsAppBaileysBackend`) | | | |
+| `sessionDir` | `string` | required | Folder for Baileys' multi-file auth state |
+| `connectTimeoutMs` | `number` | `60000` | `connect()` resolves `false` when the socket has not opened by then |
+| `sendTimeoutMs` | `number` | `30000` | A send with no acknowledgement by then fails with `timeout` and is not retried |
+| `onQr` | `(qr: string) => void` | write to stderr | Called with each pairing QR payload |
+| **Web** (`fromWeb` takes `sessionId` and `bridgeScriptPath`; `new WhatsAppWebBackend` takes all) | | | |
+| `sessionId` | `string` | required | Names the `LocalAuth` session and the PID lock |
+| `bridgeScriptPath` | `string` | the bundled bridge | Another bridge script to run |
+| `connectTimeoutMs` | `number` | `120000` | `connect()` throws `WhatsAppConnectTimeoutError` after this |
+| `sendTimeoutMs` | `number` | `30000` | A send with no answer from the bridge by then fails with `timeout` |
+
+The backend constructors also accept test seams (`fetch`, `socketFactory`, `spawnFactory`,
+`loopzeroHome`).
+
+## Channel descriptor
+
+`whatsappChannel` describes the channel as data for `createChannels`, `configFromEnv` and
+`createWebhookHandler` from `loopzero-gateway`. The descriptor itself is the Cloud shape. Its
+variants are `cloud` (the same) and `baileys`; pick one with `selectVariant(whatsappChannel, name)`.
+No variant builds the `web` backend.
+
+| Variant | Field | Env | Required | Secret |
+| --- | --- | --- | --- | --- |
+| `cloud` | `accessToken` | `WHATSAPP_ACCESS_TOKEN` | yes | yes |
+| `cloud` | `phoneNumberId` | `WHATSAPP_PHONE_NUMBER_ID` | yes | no |
+| `cloud` | `appSecret` | `WHATSAPP_APP_SECRET` | yes | yes |
+| `cloud` | `verifyToken` | `WHATSAPP_VERIFY_TOKEN` | no, but GET answers 403 without it | yes |
+| `baileys` | `sessionDir` | `WHATSAPP_SESSION_DIR` | yes | no |
+| `baileys` | `botPhoneId` | `WHATSAPP_BOT_PHONE_ID` | no | no |
+| both | `requireMention` | `WHATSAPP_REQUIRE_MENTION` | no, default `true` | no |
+
+- `cloud` has `transport: "webhook"` with methods GET and POST. `baileys` has `transport: "socket"`.
+  Both declare `senderIdentity: "authenticated"`.
+- `requireMention` accepts a boolean or the strings `"true"` and `"false"`. A value of the wrong
+  type makes `create` throw `ConfigurationError` with code `invalid_config`.
+- The `baileys` variant reads `onQr` and `connectTimeoutMs` from the entry's `deps`.
+- The descriptor has no field for `allowedSenders` or `apiVersion`. Build the adapter with
+  `fromCloud` when you need them, and write the route yourself.
+
+## Inbound
+
+### What arrives
+
+| | Cloud | Baileys | Web |
+| --- | --- | --- | --- |
+| Text | yes | `conversation` and `extendedTextMessage`, also inside ephemeral and view-once wrappers | the message `body` |
+| Audio (`event.audio`) | `audio` messages | `audioMessage` | `ptt` and `audio` messages |
+| Other types | skipped; the type is named once on stderr | skipped | delivered with whatever `body` whatsapp-web.js gives (a caption, or empty) |
+| Groups | never; every message is a DM | yes | yes |
+| Your own messages | no | only notes to yourself, never the bot's own replies | no |
+| Status broadcasts | no | dropped | not filtered by the bridge |
+
+`event.text` is empty on an audio message. `event.audio.read()` downloads the bytes on first call,
+at most 20 MiB within 30 seconds, and rejects with `InboundAudioReadError` from `loopzero-gateway`
+otherwise. On Cloud it fetches the media URL from Meta with your token and refuses any URL that is
+not HTTPS on `fbsbx.com`, `facebook.com` or `whatsapp.net` (reason `untrusted_host`). Other reasons:
+`media_lookup_status_<status>`, `media_lookup_no_url`, `too_large`, `timeout`, `download_failed`,
+`download_status_<status>`, and on web and Baileys `disconnected`.
+
+### The event
+
+Each message becomes a `WhatsAppMessageEvent`:
+
+| Field | Cloud | Baileys | Web |
+| --- | --- | --- | --- |
+| `id`, `whatsapp.wamid` | `wamid.…` | the message key id | the serialized message id |
+| `sender.id` | phone digits | phone digits of the author | the chat id, such as `15551234567@c.us`; in a group, the group id |
+| `sender.displayName`, `whatsapp.contactName` | profile name | push name | notify name |
+| `channel.id` | phone digits | digits of the chat JID | the chat id, with its domain |
+| `channel.type` | `"dm"` | `"dm"` or `"group"` | `"dm"` or `"group"` |
+| `addressed` | absent | in a group with `botPhoneId`: whether the text mentions it | same as Baileys |
+| `whatsapp.phoneNumberId` | the number it was sent to | absent | absent |
+| `whatsapp.channelJid` | absent | the chat JID as received | absent |
+| `whatsapp.backend` | `"cloud"` | `"baileys"` | `"web"` |
+| `whatsapp.raw` | Meta's message object | Baileys' message | the bridge's event |
+
+### Filters, in order
+
+1. **Number.** A Cloud message or receipt for another `phone_number_id` of the same Meta app is
+   dropped, and the last four digits of that id are written to stderr once.
+2. **Sender allowlist.** With `allowedSenders` set, other senders are dropped and the last four
+   digits of the sender go to stderr. A Baileys note to yourself skips this check.
+3. **Mention.** In a group, with `requireMention` on, the message passes only when a run of digits
+   in its text contains `botPhoneId`. A dropped message writes nothing.
+
+`adapter.toDeliverableEvent(inbound)` applies the same filters to one message without any network
+call. This program builds Baileys group messages by hand and runs them through it:
+
+```ts title="mention-gate.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WhatsAppAdapter, type WhatsAppInboundEvent } from "loopzero-gateway-whatsapp";
+
+// Nothing is written here: the session directory is used only by connect().
+const adapter = WhatsAppAdapter.fromBaileys(
+  { sessionDir: mkdtempSync(join(tmpdir(), "whatsapp-session-")) },
+  { botPhoneId: "+1 555 000 1111", allowedSenders: "15551234567, 15559876543" },
+);
+
+const groupMessage = (text: string, fromPhone: string): WhatsAppInboundEvent => ({
+  wamid: "3EB0C0FFEE",
+  fromPhone,
+  conversationType: "group",
+  channelId: "120363000000000000",
+  channelJid: "120363000000000000@g.us",
+  text,
+  receivedAt: Date.now(),
+  backend: "baileys",
+  raw: {},
+});
+
+for (const [label, message] of [
+  ["no mention", groupMessage("hello everyone", "15551234567")],
+  ["mention", groupMessage("@15550001111 sum up this thread", "15551234567")],
+  ["not allowed", groupMessage("@15550001111 hi", "15550002222")],
+] as const) {
+  const event = adapter.toDeliverableEvent(message);
+  console.log(label, "->", event === undefined ? "dropped" : `delivered, addressed: ${event.addressed}`);
+}
+```
+
+```text
+no mention -> dropped
+mention -> delivered, addressed: true
+not allowed -> dropped
+```
+
+The refused sender also writes one line to stderr:
+`[whatsapp] dropped inbound from a sender ending in 2222: not in the configured allowlist`.
+
+### Repeats
+
+Meta resends an envelope that was not answered in time or was answered with an error. Nothing in
+the package drops a `wamid` it has already seen: a resent message reaches your handler again. If
+that matters, keep the `wamid`s you have handled (`event.whatsapp.wamid`) and skip repeats, for
+example in a [`pre_inbound` hook](/loopzero/gateways/hooks).
+
+## Outbound
+
+`adapter.sendMessage(out)` (and `ctx.reply` in a handler) sends text only.
+
+- **Splitting.** Text longer than 4096 characters is split by `splitForWhatsApp`: at a blank line,
+  then a line break, then a space, never inside a surrogate pair or a table row. Parts are trimmed
+  and empty parts dropped. Parts go out one at a time. If one fails, `sendMessage` returns that
+  error and the earlier parts stay sent. On success, `messageId` is the `wamid` of the last part.
+- **Format.** WhatsApp has no format flag. A `format` other than `"plain"` writes one line to stderr
+  (once per adapter) and the text goes out unchanged.
+- **Not sent.** Attachments return `attachments_unsupported`. Empty text returns `empty_text`.
+  `buttons`, `card` and `replyTo` are ignored: the text is sent and the result is `ok`.
+- **Capabilities.** `adapter.capabilities` is `{ edit: false, attachments: [], typing: false,
+  reactions: false, threads: false, maxMessageChars: 4096 }`. There are no buttons, cards, typing
+  indicator or edits.
+- **Addresses.** Cloud sends to the phone digits. Baileys turns a number into a JID by asking
+  WhatsApp whether it is registered, and caches the answer for the life of the socket; an
+  unregistered number fails with `undeliverable`. A `channel.id` that contains `@` is used as is,
+  and a group id gets `@g.us`. Web passes `channel.id` to `whatsapp-web.js` unchanged.
+- **Notes to yourself (Baileys).** A note to yourself arrives addressed by your account's linked
+  id. Reply to `event.whatsapp.channelJid`, not `channel.id`, to reach it.
+- **Baileys sends** run one at a time, in order.
+
+```ts title="split.ts"
+import { splitForWhatsApp } from "loopzero-gateway-whatsapp";
+
+const parts = splitForWhatsApp("word ".repeat(2000));
+console.log(parts.length, parts.map((part) => part.length));
+```
+
+```text
+3 [ 4094, 4094, 1809 ]
+```
+
+### Templates and the 24-hour window
+
+Meta refuses free-form text to someone who has not written to the number in the last 24 hours.
+The send fails with `session_window_expired`. Only an approved template reaches them, through the
+Cloud backend:
+
+```text
+WhatsAppCloudBackend.sendTemplate(to: string, templateName: string, languageCode: string,
+  components?: ReadonlyArray<MetaTemplateComponent>): Promise<WhatsAppSendResult>
+```
+
+```ts title="send-template.ts"
+// Needs: a Meta WhatsApp Business app (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID), an approved template named hello_world, and a recipient number in WHATSAPP_TO
+import { WhatsAppCloudBackend } from "loopzero-gateway-whatsapp";
+
+const backend = new WhatsAppCloudBackend({
+  accessToken: process.env.WHATSAPP_ACCESS_TOKEN!,
+  phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID!,
+  appSecret: "",
+});
+if (!(await backend.connect())) throw new Error("Meta refused the credentials; see stderr");
+console.log(await backend.sendTemplate(process.env.WHATSAPP_TO!, "hello_world", "en_US"));
+```
+
+A send before a successful `connect()`, or after `disconnect()`, returns `not_connected` on every
+backend and sends nothing.
+
+### Status receipts
+
+`adapter.onStatusReceipt(handler)` receives `{ wamid, status, recipient, timestamp, phoneNumberId? }`.
+
+- **Cloud:** `sent`, `delivered`, `read` and `failed`, but only for webhooks passed to
+  `backend.handleWebhookPayload`. The `createWebhookHandler` route ignores receipts.
+- **Web:** `sent`, `delivered` and `read`.
+- **Baileys:** none. The handler is accepted and never called.
+
+## Exports
+
+| Export | Signature or shape | What it does |
+| --- | --- | --- |
+| `verifyWebhookSignature` | `(rawBody: Buffer \| string, signatureHeader: string \| undefined, appSecret: string) => boolean` | HMAC-SHA256 of the raw body, compared in constant time with the `sha256=<hex>` header. A malformed header is `false`. An empty `appSecret` throws `missing_option` |
+| `verifyWebhookSubscription` | `(query: Record<string, string \| undefined>, expectedVerifyToken: string) => string \| null` | The `hub.challenge` to echo, or `null`. An empty expected token is always `null` |
+| `parseWebhookPayload` | `(json: unknown) => MetaWebhookEnvelope \| null` | The envelope, or `null` when any part of it has the wrong shape |
+| `normalizeInboundMessages` | `(envelope, media?: CloudMediaSource) => WhatsAppInboundEvent[]` | Text messages, and audio when `media` is given. No number or sender filter |
+| `normalizeStatusReceipts` | `(envelope) => WhatsAppStatusReceipt[]` | Every receipt in the envelope, with its `phoneNumberId` |
+| `splitForWhatsApp` | `(text: string) => string[]` | The splitter `sendMessage` uses |
+| `digitsOnly` | `(s: string) => string` | Removes every non-digit |
+| `mapWhatsAppCloudError` | `(status: number, body: unknown) => { code, message }` | Meta's error to a send error code |
+| `mapWhatsAppWebError` | `(ipcError: string \| undefined) => { code, message }` | A bridge error string to a send error code |
+| `createBaileysSocket` | `(opts: { sessionDir, specifier?, onQr? }) => Promise<BaileysSocketLike>` | The socket factory the Baileys backend uses |
+| `defaultBridgeScriptPath` | `() => string` | Path of the bundled bridge; throws `WhatsAppBridgeError` (`bridge_script_missing`) when it is missing |
+| `parseEvent`, `formatCommand`, `LineBuffer` | | The bridge's JSON-lines protocol |
+| `WhatsAppAdapter.getBackend()` | `() => WhatsAppBackend` | The backend, for `sendTemplate`, `handleWebhookPayload` or `pairing` |
+
+This program checks a signature and a subscription request the way a route would:
+
+```ts title="verify.ts"
+import { createHmac } from "node:crypto";
+import { verifyWebhookSignature, verifyWebhookSubscription } from "loopzero-gateway-whatsapp";
+
+const appSecret = "my-app-secret";
+const rawBody = '{"object":"whatsapp_business_account","entry":[]}';
+const header = "sha256=" + createHmac("sha256", appSecret).update(rawBody).digest("hex");
+
+console.log(verifyWebhookSignature(rawBody, header, appSecret));
+console.log(verifyWebhookSignature(rawBody.replace("[]", "[ ]"), header, appSecret));
+console.log(verifyWebhookSignature(rawBody, undefined, appSecret));
+console.log(verifyWebhookSubscription({ "hub.mode": "subscribe", "hub.verify_token": "tok", "hub.challenge": "42" }, "tok"));
+console.log(verifyWebhookSubscription({ "hub.mode": "subscribe", "hub.verify_token": "nope", "hub.challenge": "42" }, "tok"));
+```
+
+```text
+true
+false
+false
+42
+null
+```
+
+The second line shows why the route needs the raw bytes: one added space and the signature no
+longer matches.
+
+## Errors
+
+### Thrown
+
+| Class | Code | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `ConfigurationError` | `missing_option` | `fromCloud`, `fromBaileys`, `fromWeb`, `from` | An empty `accessToken`, `phoneNumberId`, `apiVersion`, `sessionDir` or `sessionId` |
+| `ConfigurationError` | `missing_option` | `verifyWebhookSignature`, `handleWebhookPayload` | An empty or whitespace `appSecret` |
+| `ConfigurationError` | `invalid_config` | `whatsappChannel.create` | A config value of the wrong type |
+| `ConfigurationError` | `missing_phone_number_id` | `toDeliverableEvents`, `toDeliverableEvent` with a Cloud message | The backend declares no `phoneNumberId` |
+| `ConfigurationError` | `peer_missing`, `peer_incompatible` | Baileys `connect()` | `baileys` is not installed, or does not export `makeWASocket` and `useMultiFileAuthState` |
+| `WhatsAppBridgeError` | `peer_missing`, `peer_load_failed`, `peer_incompatible`, `bridge_script_missing`, or `undefined` | Web `connect()` | The bridge could not start; `message` says why |
+| `WhatsAppConnectTimeoutError` | | Web `connect()` | No ready signal within `connectTimeoutMs`, often an unscanned QR |
+
+`ConfigurationError` extends `GatewayConfigurationError` from `loopzero-gateway`. Cloud and
+Baileys `connect()` resolve `false` for an operational failure (a refused token, a socket that
+never opened) and write the reason to stderr.
+
+### Send results
+
+`sendMessage` and `sendTemplate` never throw. They return `{ ok: false, error: { code, message } }`:
+
+| Code | Cause |
+| --- | --- |
+| `attachments_unsupported` | `attachments` was not empty |
+| `empty_text` | The text was empty, or nothing was left after splitting |
+| `not_connected` | No successful `connect()`, or after `disconnect()` |
+| `auth_failed` | Meta error 190 or HTTP 401; on web, an error containing `AUTHENTICATION` or `UNAUTHORIZED` |
+| `rate_limit` | Meta error 4, 80007 or 130429, or HTTP 429; on web, `RATE` or `THROTTLE` |
+| `session_window_expired` | Meta error 131047: send a template instead |
+| `recipient_not_allowlisted` | Meta error 131030: register the recipient under the test number |
+| `undeliverable` | Meta error 130403 or 131026; on Baileys, a number WhatsApp does not know |
+| `invalid_request` | Another HTTP 400, or Meta error 100. `connect()` names it on stderr when the token resolves to an id other than `phoneNumberId`, such as a WhatsApp Business Account id |
+| `server_error` | HTTP 5xx, a network error, a Baileys send that threw, or the bridge going away mid-send |
+| `timeout` | No acknowledgement within `sendTimeoutMs` (web, Baileys). Baileys does not retry, since the message may have arrived |
+| `unknown` | Anything else, including a Meta answer with no `wamid` |
+
+The checks run in the order listed, so an HTTP 401 is `auth_failed` whatever Meta's error code.
+
+## Limits and surprises
+
+- **A malformed but signed envelope answers 500 on the descriptor route.** `webhook.handle` and
+  `webhook.ingest` hand any JSON object to `toDeliverableEvents` without `parseWebhookPayload`, so
+  a body such as `{"object":"whatsapp_business_account","entry":[{"id":"W"}]}` throws
+  `TypeError: entry.changes is not iterable`, `createWebhookHandler` answers 500 and Meta retries
+  it. `handleWebhookPayload` answers `"unreadable_body"` for the same body.
+- **Cloud is DM only.** Every Cloud message has `channel.type: "dm"`, so `requireMention` never
+  applies to it.
+- **Cloud handles text and audio.** Images, documents, stickers, locations and the rest are skipped
+  with a stderr line per type.
+- **Web groups lose the author.** The bridge reports the chat as the sender, so in a group
+  `sender.id` is the group id, and `allowedSenders` compares the group's digits.
+- **Web needs `botPhoneId` for groups.** The bridge learns its own number on ready but the adapter
+  does not use it; leave `botPhoneId` unset and every group message is dropped.
+- **No reconnect inside the backends.** When a Baileys socket closes after it opened, sends return
+  `not_connected` until something calls `connect()` again. The web bridge only logs a disconnect.
+- **The default Graph API version is `v18.0`.** Set `apiVersion` to a version Meta still serves.
+- **`LOOPZERO_WHATSAPP_TRACE=1`** makes the Baileys backend log each inbound batch (sender digits cut
+  to the last four) and the account ids it learned.
+- The package is 0.x: a minor version may change the API.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): the runner, the agent handler and sessions, end to end.
+- [Channels](/loopzero/gateways/channels): `createChannels`, `configFromEnv`, `selectVariant` and `createWebhookHandler` for every platform.
+- [Hooks](/loopzero/gateways/hooks): drop repeats or refuse senders before the handler runs.
+- [Proactive messages](/loopzero/gateways/proactive): send without an inbound message first.

@@ -1,101 +1,822 @@
 ---
 icon: slack
 title: "loopzero-gateway-slack"
-description: Slack adapter for LoopZero gateways — wraps @slack/bolt in the BasePlatformAdapter contract over Socket Mode, with mention-required channel gating, a bot-loop guard, and surrogate-safe 4000-char message splitting.
+description: Run a LoopZero agent in Slack over Socket Mode with SlackAdapter, or across many workspaces over HTTP with SlackWorkspaceAdapter. Setup, options, inbound filtering, files, buttons, cards, edits, slash commands and error codes.
 ---
 
-`loopzero-gateway-slack` is the Slack platform adapter for `loopzero-gateway`. It wraps
-[@slack/bolt](https://slack.dev/bolt-js/) in the `BasePlatformAdapter` contract over
-**Socket Mode**: `connect()` starts the Bolt app and caches the bot user id, inbound Slack
-`message` events are normalized into a portable `MessageEvent`, and outbound replies go out
-via `chat.postMessage`, auto-split into chunks of at most 4000 characters. You construct a
-`SlackAdapter`, hand it to a `GatewayRunner`, and your handler stays platform-agnostic —
-`ctx.reply` routes back to the same channel (and thread, when the inbound was threaded).
+# Slack
+
+`loopzero-gateway-slack` connects a `GatewayRunner` to Slack. It ships two adapters:
+
+- `SlackAdapter` opens a Socket Mode connection with `@slack/bolt`. The bot dials out, so you host
+  no public URL. It fits an app that lives in one workspace.
+- `SlackWorkspaceAdapter`, from `loopzero-gateway-slack/workspace`, sends over HTTP with one
+  workspace's bot token. It fits an app people add to their own workspaces with OAuth, which
+  receives events on its own route. That subpath does not load `@slack/bolt`.
+
+Both post with `chat.postMessage`, split long text at 4000 characters, render buttons and cards as
+Block Kit, edit with `chat.update` and react with `reactions.add`.
+
+<Callout type="info" title="What was tested">
+  The behaviour on this page was read from the published package (0.5.0) and checked by running
+  its code against stand-in clients. Nothing here was run against a live Slack workspace. The setup
+  steps come from the package's README and doc comments.
+</Callout>
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-slack @slack/bolt loopzero-gateway loopzero-sdk
+npm install loopzero-gateway-slack loopzero-gateway @slack/bolt loopzero-gateway-agent loopzero-sdk
 ```
 
-`@slack/bolt` is a peer dependency — install the version your bot needs. `loopzero-gateway`
-is a peer too, and `loopzero-sdk` is its peer, so there is exactly one copy of each in your app.
+`loopzero-gateway` (0.7.0 or later) and `@slack/bolt` (4 or 5) are peer dependencies.
+`loopzero-gateway-slack` imports `@slack/bolt` at load time, so without it the import fails with
+`ERR_MODULE_NOT_FOUND` ("Cannot find package '@slack/bolt'"). `loopzero-gateway-agent` and
+`loopzero-sdk` are what the examples below use to run an agent.
 
-Before wiring the adapter, create a Slack app, enable **Socket Mode**, add the bot token
-scopes (`chat:write`, `app_mentions:read`, the `*:history` scopes, `users:read`), and
-generate an **App-Level Token** with the `connections:write` scope. Under **Event Subscriptions**, subscribe
-to the `message.channels`, `message.groups` and `message.im` bot events. The adapter needs both a
-Bot User OAuth token (`xoxb-...`) and that App-Level token (`xapp-...`).
+`@slack/web-api` (7) is an optional peer. `SlackAdapter` does not need it. The `workspace` subpath
+needs it unless you pass your own client:
 
-## Usage
+```bash
+npm install loopzero-gateway-slack loopzero-gateway @slack/web-api
+```
 
-Construct the adapter, resolve an agent per session inside the handler, and reply:
+## Set up the Slack app
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { SlackAdapter } from 'loopzero-gateway-slack'
+`SlackAdapter` needs two tokens: a bot token (`xoxb-`) that acts as the bot, and an app-level
+token (`xapp-`) that opens the socket. The package README gives these steps:
 
-const router = new SessionRouter()
+1. Create an app at [api.slack.com/apps](https://api.slack.com/apps), from scratch.
+2. Turn on **Socket Mode** (Settings, Socket Mode).
+3. Under **OAuth & Permissions**, add the bot token scopes `chat:write`, `app_mentions:read`,
+   `channels:history`, `groups:history`, `im:history`, `mpim:history` and `users:read`. Add
+   `files:write` to send files and `files:read` to read files people send.
+4. Under **Basic Information**, App-Level Tokens, create a token with the `connections:write` scope.
+   This is the `xapp-` token.
+5. Install the app to the workspace and copy the **Bot User OAuth Token** (`xoxb-`).
+6. Under **Event Subscriptions**, subscribe to the bot events `message.channels`, `message.groups`
+   and `message.im`.
 
-const adapter = new SlackAdapter({
-  botToken: process.env.SLACK_BOT_TOKEN!, // xoxb-...
-  appToken: process.env.SLACK_APP_TOKEN!, // xapp-... with connections:write
-  // requireMention defaults to true: public-channel messages without @bot are dropped, except thread replies.
-})
+The adapter listens to Slack `message` events only. It registers no `app_mention` listener. Two
+features call Slack methods whose scopes the README does not list: reactions (`reactions.add`,
+which Slack documents under `reactions:write`) and the typing status
+(`assistant.threads.setStatus`, under `assistant:write`). Slash commands and button presses also
+have to be turned on in the app's settings; see [Slash commands](#slash-commands) and
+[Buttons](#buttons).
+
+## Run an agent in Slack
+
+```ts title="slack-bot.ts"
+// Runs until you stop it.
+// Needs: a Slack app with Socket Mode, its tokens in SLACK_BOT_TOKEN and SLACK_APP_TOKEN
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { SlackAdapter } from "loopzero-gateway-slack";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
+const slack = new SlackAdapter({
+  botToken: process.env.SLACK_BOT_TOKEN!,
+  appToken: process.env.SLACK_APP_TOKEN!,
+});
 
 const runner = new GatewayRunner({
-  adapters: [adapter],
-  handler: async (event, ctx) => {
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-  },
-})
+  adapters: [slack],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
+await runner.start();
+console.log(`Listening as ${slack.getBotUserId()}`);
 ```
 
-`SlackAdapterOptions` is `{ botToken; appToken; transport?: "socket"; requireMention?; logLevel?; slashCommands?; fetch? }`.
-`transport` accepts only `"socket"` in v1. When `requireMention` is left at its default
-(`true`), public-channel messages that don't `@mention` the bot are dropped before the handler
-runs, except replies in a thread, which always get through. Set it to `false` for FAQ bots that should hear every message. `logLevel`
-(`debug` | `info` | `warn` | `error`) is passed straight through to the underlying Bolt app.
+`runner.start()` calls `slack.connect()`, which starts the Bolt app in Socket Mode and then calls
+`auth.test` to learn the bot's user id. `connect()` never throws. On a bad token it writes
+`[slack-adapter] connect failed: <reason>` to stderr, stops the Bolt app and resolves `false`.
+`runner.start()` then rejects with `adapter "slack" connect returned false` (with the default
+`connectFailure: "rollback"`). Concurrent `connect()` calls share one start, and `disconnect()`
+can be called more than once.
 
-### Platform escape hatch
+In a public channel the bot answers only when mentioned. In a DM it answers everything. A reply goes
+to the same channel, and into the thread when the message was in one.
 
-Modals and most of Block Kit are not part of the v1 surface. To reach any of those,
-grab the underlying Bolt `App` via `adapter.getApp()` and register handlers on it directly.
-`adapter.getBotUserId()` returns the id resolved via `auth.test` on connect.
+## Options
 
-## What you get
+`new SlackAdapter(options)`:
 
-- **`SlackAdapter`** — the `@slack/bolt` wrapper implementing `BasePlatformAdapter`
-  (`connect` / `disconnect` / `sendMessage` / `onInbound`) over Socket Mode. `connect()`
-  never throws on a bad token — it cleans up any orphaned Bolt app and returns `false`;
-  concurrent `connect()` calls share one in-flight start, and `disconnect()` is idempotent.
-- **Mention-required channel gating** — `requireMention: true` (default) drops public-channel
-  messages that don't `@mention` the bot, but replies in a thread still reach the handler.
-  Opt out per adapter with `requireMention: false`.
-- **Bot-loop guard** — the bot user id is cached via `auth.test` on connect and used to
-  suppress the adapter's own messages, so a reply can't re-trigger the handler.
-- **`splitForSlack(text)`**: splits text into chunks of at most 4000 chars, preferring
-  `\n\n` → `\n` → space boundaries with a UTF-16 surrogate-pair guard so a chunk never breaks
-  a code point. Applied automatically by `sendMessage`; multi-chunk replies stay in the same
-  thread and the last chunk's `ts` is returned as the `messageId`.
-- **Canonical `SendResult` errors** — Slack API failures are mapped to typed results
-  (`not_connected`, `empty_text`, and mapped Slack errors) rather than thrown.
-- **`getApp()` / `getBotUserId()`** — escape hatches for advanced Bolt features (Block Kit,
-  slash commands, modals) and the cached bot user id.
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `botToken` | `string` | required | The bot token, `xoxb-`. Used for every Web API call and to download inbound files. |
+| `appToken` | `string` | required | The app-level token, `xapp-`, with `connections:write`. Opens the Socket Mode connection. |
+| `transport` | `"socket"` | `"socket"` | The only value. The adapter always uses Socket Mode and does not read this field. |
+| `requireMention` | `boolean` | `true` | Drop public-channel messages that do not contain `<@bot>`. See [mention gating](#mention-gating). |
+| `logLevel` | `"debug" \| "info" \| "warn" \| "error"` | Bolt's default | Passed to the Bolt `App`. |
+| `slashCommands` | `boolean` | `false` | Register one listener for every slash command and deliver each one as an inbound event. |
+| `fetch` | `typeof fetch` | global `fetch` | Used to upload outbound files and download inbound ones. `respondToCommand` uses the global `fetch` whatever you pass. |
 
-<Callout type="info">
-  This adapter is **Socket Mode only** in v1 — there is no HTTP-webhook transport, so the
-  `transport` option accepts only `"socket"`. That means you must enable Socket Mode on the
-  Slack app and provide **both** tokens: a Bot User OAuth token (`xoxb-...`) and an App-Level
-  token (`xapp-...`) carrying the `connections:write` scope. Modals and most of Block Kit
-  are out of scope for v1; reach them through `adapter.getApp()`.
-</Callout>
+The constructor checks nothing and makes no request. Empty or wrong tokens show up at `connect()`.
+
+## How messages arrive
+
+Bolt holds the socket. Each Slack `message` event goes through a filter, then becomes a
+`MessageEvent` with `platform: "slack"`. A message is dropped when:
+
+- its `user` is the bot's own id;
+- it has a `bot_id` and no `user` (a bot talking). A message with both a `bot_id` and a `user` is
+  kept: that is a person posting through an app;
+- it has a `subtype` other than `thread_broadcast` or `file_share`, so edits, deletes, joins and
+  `bot_message` posts never reach the handler;
+- `requireMention` is on and it is a top-level message in a public channel without `<@bot>`.
+
+The channel type comes from the event. A message whose `thread_ts` differs from its own `ts` is
+`"thread"`, with `channel.topicId` set to the thread's `ts`. `channel_type: "im"` is `"dm"`.
+Everything else, public channels, private channels and group DMs, is `"group"`.
+
+`readSlackEvent` from the `workspace` subpath applies the same filter as `SlackAdapter` with
+`requireMention` at its default, so you can watch it work without a workspace:
+
+```ts title="inbound.ts"
+import { readSlackEvent } from "loopzero-gateway-slack/workspace";
+
+const BOT = "UBOT";
+const delivery = (event: Record<string, unknown>) => ({
+  type: "event_callback",
+  team_id: "T1",
+  event: { type: "message", user: "UALICE", channel: "C123", ts: "1700000000.000200", ...event },
+});
+
+const cases = {
+  "public channel, no mention": delivery({ channel_type: "channel", text: "hello all" }),
+  "public channel, mention": delivery({ channel_type: "channel", text: `<@${BOT}> what is new?` }),
+  "private channel, no mention": delivery({ channel_type: "group", text: "hello all" }),
+  "thread reply, no mention": delivery({ channel_type: "channel", text: "and then?", thread_ts: "1700000000.000100" }),
+  "direct message": delivery({ channel_type: "im", channel: "D9", text: "hi" }),
+  "the bot itself": delivery({ channel_type: "im", user: BOT, text: "my own reply" }),
+  "another bot": delivery({ channel_type: "channel", subtype: "bot_message", bot_id: "B2", text: `<@${BOT}> ping` }),
+  "an edit": delivery({ channel_type: "im", subtype: "message_changed" }),
+};
+
+for (const [name, payload] of Object.entries(cases)) {
+  const event = readSlackEvent(payload, BOT);
+  console.log(name.padEnd(28), event === undefined ? "dropped" : JSON.stringify({ channel: event.channel, addressed: event.addressed }));
+}
+
+const event = readSlackEvent(cases["thread reply, no mention"], BOT);
+if (event) {
+  const { raw, ...slack } = event.slack;
+  console.log(JSON.stringify({ id: event.id, sender: event.sender, text: event.text, receivedAt: event.receivedAt, slack }, null, 2));
+}
+```
+
+```text
+public channel, no mention   dropped
+public channel, mention      {"channel":{"id":"C123","type":"group"},"addressed":true}
+private channel, no mention  {"channel":{"id":"C123","type":"group"},"addressed":false}
+thread reply, no mention     {"channel":{"id":"C123","type":"thread","topicId":"1700000000.000100"},"addressed":false}
+direct message               {"channel":{"id":"D9","type":"dm"}}
+the bot itself               dropped
+another bot                  dropped
+an edit                      dropped
+{
+  "id": "slack-T1-C123-1700000000.000200",
+  "sender": {
+    "id": "UALICE"
+  },
+  "text": "and then?",
+  "receivedAt": 1700000000000,
+  "slack": {
+    "teamId": "T1",
+    "channelId": "C123",
+    "userId": "UALICE",
+    "ts": "1700000000.000200",
+    "threadTs": "1700000000.000100"
+  }
+}
+```
+
+### What lands in `event.slack`
+
+| Field | What it is |
+| --- | --- |
+| `teamId` | The workspace id (`team_id`), or `undefined` when the event has none. |
+| `channelId` | The channel id, the same as `event.channel.id`. |
+| `userId` | The sender's user id, or `"anonymous"` when the event has no `user`. |
+| `ts` | The message's timestamp, Slack's message id. For a slash command it is the command's `trigger_id`. |
+| `threadTs` | The thread's `ts`, when the message is in a thread. |
+| `subtype` | `"thread_broadcast"` or `"file_share"`, when set. |
+| `command` | For a slash command only: `{ name, text, responseUrl, triggerId }`. |
+| `raw` | The Bolt event body, or the slash command payload. Typed `unknown`. |
+
+`event.id` is `slack-<team>-<channel>-<ts>`. `event.sender` carries only `id`: the adapter looks up
+no user name. `event.text` is Slack's text as sent, so a mention stays in it as `<@U0123ABC>`; the
+adapter does not strip it. `event.receivedAt` is the message's `ts` in milliseconds.
+
+### Mention gating
+
+With `requireMention` at its default `true`, a top-level message in a **public** channel
+(`channel_type: "channel"`) reaches the handler only when its text contains `<@bot>`. The gate does
+not apply to:
+
+- thread replies, so a conversation can go on in its thread without a mention;
+- private channels and group DMs, which Slack marks `group` and `mpim`;
+- DMs and slash commands.
+
+Set `requireMention: false` to hear every message in public channels too.
+
+Separately from the gate, the adapter sets `event.addressed` on group and thread events: `true`
+when the text contains `<@bot>`, `false` otherwise. DMs leave it unset. `groupActivationHook` in
+`loopzero-gateway` uses it to gate private channels as well; see [Hooks](/loopzero/gateways/hooks).
+
+### Images, audio and files
+
+A `file_share` message carries Slack file objects. The adapter attaches them to the event without
+downloading anything:
+
+| Event field | Which files | Read limit |
+| --- | --- | --- |
+| `event.images` | Files whose media type starts with `image/` | 20 MiB each, 60 s timeout |
+| `event.audio` | The first file with an audio media type | 20 MiB, 30 s timeout |
+| `event.files` | Every other file | 100 MiB each, 60 s timeout |
+
+`read()` downloads `url_private_download` (or `url_private`) with the bot token, which needs
+`files:read`. It only fetches from `https://files.slack.com`; any other host rejects the read, so the
+token never leaves Slack. A failed image or file read rejects with an error whose message starts
+`file not read:` and never contains the token. A failed audio read rejects with `InboundAudioReadError`
+from `loopzero-gateway`. A Slack Connect file that arrives with no URL is left out.
+`createAgentHandler` reads `event.images` and sends them to the model unless you pass
+`readImages: false`.
+
+## How replies go out
+
+`SlackAdapter.capabilities`:
+
+```text
+edit: true
+attachments: ["image", "audio", "file"]
+files: { maxBytes: 1000000000 }
+buttons: { actionKinds: ["url", "callback"], maxRows: 49, maxButtonsPerRow: 25, maxCallbackDataBytes: 2000 }
+cards: present
+typing: true
+reactions: true
+threads: true
+maxMessageChars: 4000
+streamingPreview: { minUpdateIntervalMs: 1500, maxCharsPerMessage: 4000 }
+```
+
+### Text, splitting and threads
+
+Text longer than 4000 characters is split into several `chat.postMessage` calls, breaking at a blank
+line, then a line break, then a space. A split never cuts a UTF-16 surrogate pair and keeps the rows
+of a Markdown table together. When `channel.topicId` is set, every part goes to that thread
+(`thread_ts`). The result's `messageId` is the `ts` of the last part.
+
+`SlackWorkspaceAdapter` posts through the same code, so with a stand-in client you can see the calls
+both adapters make:
+
+```ts title="outbound.ts"
+import { SlackWorkspaceAdapter, type SlackWorkspaceClient } from "loopzero-gateway-slack/workspace";
+
+// A stand-in for @slack/web-api's WebClient that prints each call instead of sending it.
+let next = 1;
+const client: SlackWorkspaceClient = {
+  auth: { test: async () => ({ user_id: "UBOT", team_id: "T1" }) },
+  chat: {
+    postMessage: async (args) => {
+      console.log("chat.postMessage", JSON.stringify({ ...args, text: `${args.text.length} chars` }));
+      return { ts: `1700000000.00000${next++}` };
+    },
+    update: async (args) => {
+      console.log("chat.update", JSON.stringify(args));
+      return {};
+    },
+  },
+  reactions: {
+    add: async (args) => {
+      console.log("reactions.add", JSON.stringify(args));
+      return {};
+    },
+  },
+};
+
+const slack = new SlackWorkspaceAdapter({ botToken: "xoxb-not-used", client });
+console.log("connect:", await slack.connect(), slack.getBotUserId());
+
+const thread = { id: "C123", type: "thread", topicId: "1700000000.000100" } as const;
+
+const long = await slack.sendMessage({ channel: thread, text: "word ".repeat(1800), format: "markdown" });
+console.log("long reply:", JSON.stringify(long));
+
+const withButtons = await slack.sendMessage({
+  channel: thread,
+  text: "Deploy to production?",
+  buttons: [[
+    { label: "Deploy", action: { kind: "callback", data: "deploy:prod" } },
+    { label: "Runbook", action: { kind: "url", url: "https://example.com/runbook" } },
+  ]],
+});
+console.log("buttons:", JSON.stringify(withButtons));
+
+console.log("edit:", JSON.stringify(await slack.editMessage("1700000000.000001", { channel: thread, text: "x".repeat(4001) })));
+console.log("react:", JSON.stringify(await slack.react("C123", "1700000000.000001", "👀")));
+
+const card = { title: "x".repeat(200), sections: [{ kind: "text", text: "Release notes" }] } as const;
+console.log("card:", JSON.stringify(await slack.sendMessage({ channel: thread, text: "", card })));
+```
+
+```text
+connect: true UBOT
+chat.postMessage {"channel":"C123","thread_ts":"1700000000.000100","mrkdwn":true,"text":"3999 chars"}
+chat.postMessage {"channel":"C123","thread_ts":"1700000000.000100","mrkdwn":true,"text":"3999 chars"}
+chat.postMessage {"channel":"C123","thread_ts":"1700000000.000100","mrkdwn":true,"text":"1000 chars"}
+long reply: {"ok":true,"messageId":"1700000000.000003"}
+chat.postMessage {"channel":"C123","thread_ts":"1700000000.000100","text":"21 chars","blocks":[{"type":"section","text":{"type":"plain_text","text":"Deploy to production?"}},{"type":"actions","elements":[{"type":"button","action_id":"button-0-0","text":{"type":"plain_text","text":"Deploy"},"value":"deploy:prod"},{"type":"button","action_id":"button-0-1","text":{"type":"plain_text","text":"Runbook"},"url":"https://example.com/runbook"}]}]}
+buttons: {"ok":true,"messageId":"1700000000.000004"}
+edit: {"ok":false,"error":{"code":"edit_too_long","message":"text needs 2 Slack messages; an edit replaces one"}}
+reactions.add {"channel":"C123","timestamp":"1700000000.000001","name":"eyes"}
+react: {"ok":true,"messageId":"1700000000.000001"}
+card: {"ok":false,"error":{"code":"invalid_card","message":"the title length is 200, over Slack's limit of 150","problems":["the title length is 200, over Slack's limit of 150"]}}
+```
+
+### Formats
+
+`format: "markdown"` adds `mrkdwn: true` to `chat.postMessage`. `"plain"` and `"html"` add nothing,
+so Slack's own default for the field applies. The adapter does not rewrite the text: Markdown
+`**bold**` arrives as is. `createAgentHandler` translates the model's Markdown before it sends,
+with `channelRendering("slack")` from `loopzero-gateway`:
+
+```ts title="render.ts"
+import { channelRendering } from "loopzero-gateway";
+
+const slack = channelRendering("slack");
+console.log(slack.format);
+console.log(slack.translate("**Done.** See [the runbook](https://example.com/runbook) and `deploy.sh`."));
+```
+
+```text
+markdown
+*Done.* See [the runbook](https://example.com/runbook) and `deploy.sh`.
+```
+
+Bold becomes Slack's `*bold*`. Links keep their Markdown form. If you call `ctx.reply` yourself with
+model output, run it through the same `translate` first.
+
+### Attachments
+
+`ctx.reply(text, { attachments })` sends `image`, `audio` and `file` attachments through Slack's
+external upload flow: `files.getUploadURLExternal` per file, a `POST` of the bytes to the URL it
+returns (120 s timeout), then one `files.completeUploadExternal` that shares them all in the channel,
+or in the thread when `channel.topicId` is set. This needs `files:write`.
+
+- Any media type, up to 1,000,000,000 bytes a file. A larger one is refused with
+  `attachment_too_large` before any request.
+- Text that `splitForSlack` keeps in one part becomes the share's comment, and the result then has
+  no `messageId`. Text it cuts into several parts is posted first as a normal send, and the files
+  follow with no comment.
+- An image or audio clip with no `filename` is named `image-1.png`, `audio-2.ogg` and so on, from
+  its position and media type.
+- `video` attachments are not sent: the core refuses them with `attachments_unsupported`. Send the
+  bytes as a `file` instead.
+- Attachments and buttons in one send are refused with `invalid_buttons`.
+- `SlackWorkspaceAdapter` sends no attachments (`attachments_unsupported`).
+
+### Buttons
+
+Buttons go under the text as Block Kit `actions` blocks, one per row, with the text in a `section`
+block above them (`mrkdwn` for `format: "markdown"`, `plain_text` otherwise). A `url` button opens its
+address. A `callback` button carries its `data` as the button's `value`, and its `action_id` is
+`button-<row>-<column>`, counting from 0. `web_app` buttons are refused with `buttons_unsupported`.
+
+With buttons or a card, the text is split at 3000 characters (what one `section` holds) and the
+blocks go on the last part. The adapter refuses, with `invalid_buttons` and no request: more than 49
+rows, an empty row, more than 25 buttons in a row, a blank label or one over 75 characters, empty
+`data` or `data` over 2000 characters, and a `url` that is not an absolute URL.
+
+`SlackAdapter` does not route presses for you. Over Socket Mode, Bolt receives them on the same
+connection, so register a Bolt action listener once the adapter is connected. Turn on
+**Interactivity** in the app's settings.
+
+```ts title="buttons.ts"
+// Runs until you stop it.
+// Needs: a Slack app with Socket Mode and Interactivity on, its tokens in SLACK_BOT_TOKEN and SLACK_APP_TOKEN
+import { GatewayRunner } from "loopzero-gateway";
+import { SlackAdapter } from "loopzero-gateway-slack";
+
+const slack = new SlackAdapter({ botToken: process.env.SLACK_BOT_TOKEN!, appToken: process.env.SLACK_APP_TOKEN! });
+
+const runner = new GatewayRunner({
+  adapters: [slack],
+  handler: async (_event, ctx) => {
+    await ctx.reply("Deploy to production?", {
+      buttons: [[{ label: "Deploy", action: { kind: "callback", data: "deploy:prod" } }]],
+    });
+  },
+});
+
+await runner.start();
+
+// getApp() is undefined until connect() has run.
+slack.getApp()?.action(/^button-/, async ({ ack, action, body }) => {
+  await ack();
+  if (body.type !== "block_actions" || action.type !== "button") return;
+  console.log(`${body.user.id} pressed ${action.value} on ${body.message?.ts}`);
+});
+```
+
+An app that receives interactivity over HTTP instead reads the form body Slack posts with
+`readSlackButtonPress` (see [Many workspaces](#an-app-installed-in-many-workspaces)).
+
+### Cards
+
+A `card` goes out as Block Kit after the text: the title as a `header`, `text` as a `section`,
+`fields` and `metric` as `section` fields (10 per block), `table` as a `table` block, `image` as an
+`image` block and `link` as a URL button. When you send a card with no text, the message's `text`
+field carries the card as plain text, up to 3000 characters. The adapter refuses a card with `invalid_card`, listing
+every problem, when it passes one of these limits:
+
+| Part | Limit |
+| --- | --- |
+| Title | 150 characters |
+| `text` section | 3000 characters |
+| One field (label and value as rendered) | 2000 characters |
+| Table | 100 rows with the header, 20 columns, 10,000 characters across all tables |
+| `image` | URL 3000, alt text 2000 characters |
+| `link` | label 75, URL 3000 characters |
+| Blocks | 49 for the card; card, text and buttons together 50 |
+
+### Edits and streaming
+
+`editMessage(ts, out)` replaces the text with `chat.update`. It refuses, with no request:
+attachments (`attachments_unsupported`), a card (`cards_unsupported`), empty text (`empty_text`), a
+disconnected adapter (`not_connected`), an empty id (`invalid_message_id`) and text that would need
+more than one message (`edit_too_long`). `chat.update` gets no `mrkdwn` flag, whatever the format.
+
+Because the adapter can edit, `ctx.stream()` shows a reply as one message edited while it grows, at
+most once every 1500 ms (`chat.update` is a Tier 3 method), and continues in a new message past 4000
+characters. See [Replies](/loopzero/gateways/replies).
+
+### Reactions and typing
+
+`react(channelId, ts, emoji)` calls `reactions.add`. It takes a Slack name (`eyes` or `:eyes:`) or
+one of 15 common emoji, which it maps to names: 👀 👍 👎 ✅ ❌ ❤ 🎉 🙏 🔥 😄 🤔 ⏳ ⚠ 💯 🚀. Any other
+character is sent as it is, and Slack is likely to refuse it. An empty channel, id or emoji is
+`invalid_reaction`.
+
+Slack has no typing call for bots. `startTyping` sets the status `is typing…` with
+`assistant.threads.setStatus` on the thread of the last message seen in that channel, and
+`stopTyping` clears it. Outside an assistant thread Slack refuses the call and the adapter ignores
+the failure, so in ordinary channels nothing shows.
+
+## Slash commands
+
+With `slashCommands: true`, the adapter registers one Bolt listener for every command. It
+acknowledges each command at once, with no text, then delivers it as an inbound event:
+
+- `text` is the command and its argument, such as `/ask what time is it`, so `runner.command("ask")`
+  matches it;
+- `slack.command` holds `name`, `text`, `responseUrl` and `triggerId`;
+- `channel.type` is `"dm"` for a channel id starting with `D`, `"group"` otherwise, with
+  `addressed: true`. The mention gate does not apply.
+
+Each command must also be created under **Slash Commands** in the app's settings.
+
+`respondToCommand(event, text, { responseType })` answers through the command's `response_url`,
+which works in channels the bot has not joined, where `sendMessage` gets `permission_denied`. The
+reply is visible only to the caller unless `responseType` is `"in_channel"`. The package's doc
+comment gives Slack's limit as 5 responses per command within 30 minutes.
+
+```ts title="slash.ts"
+// Runs until you stop it.
+// Needs: a Slack app with Socket Mode and an /ask command, its tokens in SLACK_BOT_TOKEN and SLACK_APP_TOKEN
+import { GatewayRunner } from "loopzero-gateway";
+import { SlackAdapter } from "loopzero-gateway-slack";
+
+const slack = new SlackAdapter({
+  botToken: process.env.SLACK_BOT_TOKEN!,
+  appToken: process.env.SLACK_APP_TOKEN!,
+  slashCommands: true,
+});
+
+const runner = new GatewayRunner({
+  adapters: [slack],
+  handler: async (event, ctx) => {
+    if (event.platform !== "slack" || event.slack.command === undefined) {
+      await ctx.reply(`You said: ${event.text}`);
+      return;
+    }
+    const sent = await slack.respondToCommand(event, `You asked: ${event.slack.command.text}`, { responseType: "in_channel" });
+    if (!sent.ok) console.error(sent.error?.code, sent.error?.message);
+  },
+});
+
+await runner.start();
+```
+
+`respondToCommand` refuses with `not_a_command` for an event that is not a slash command,
+`invalid_response_url` for a URL that is not `https://hooks.slack.com`, and `empty_text`. An HTTP
+refusal maps by status (`expired_url` and `used_url` come back in the body, kept in `platformCode`),
+and a request with no answer is `network_error`. The result has no `messageId`.
+
+## Errors
+
+Send, edit and react return a `SendResult` and do not throw on Slack errors. Refusals made before
+any request:
+
+| Code | When |
+| --- | --- |
+| `empty_text` | No text and no card (no text, for an edit) |
+| `not_connected` | `connect()` has not succeeded, or `disconnect()` ran |
+| `invalid_buttons` | Rows over a limit above, or buttons with attachments |
+| `buttons_unsupported` | A `web_app` button |
+| `invalid_card` | A card over a limit above; `error.problems` lists each one |
+| `cards_unsupported` | A card in an edit |
+| `invalid_attachment` | An attachment with no bytes or no file name |
+| `attachment_too_large` | A file over 1,000,000,000 bytes |
+| `attachments_unsupported` | A `video` attachment, or attachments in an edit |
+| `edit_too_long`, `invalid_message_id` | `editMessage` only |
+| `invalid_reaction` | `react` only |
+
+Slack's own errors are mapped like this (`mapSlackError`, also exported):
+
+| Slack error | `error.code` | Notes |
+| --- | --- | --- |
+| `rate_limited` | `rate_limit` | `retryAfterMs` from Slack's `retry_after` |
+| `not_in_channel`, `missing_scope` | `permission_denied` | Slack's code in `platformCode` |
+| `invalid_auth`, `token_revoked`, `account_inactive` | `auth_error` | Not the shared `auth_failed` code |
+| `channel_not_found` | `channel_not_found` | |
+| `msg_too_long`, `message_limit_exceeded` | `message_too_long` | |
+| `file_upload_size_restricted` | `attachment_too_large` | If `splitForSlack(text)` gives one part, the text rode as the caption and is not posted; if it gives more, those parts were posted first |
+| `file_type_not_allowed`, `blocked_file_type`, `file_uploads_disabled`, `file_uploads_except_images_disabled`, `slack_connect_blocked_file_type`, `slack_connect_file_upload_sharing_blocked` | `attachments_unsupported` | If `splitForSlack(text)` gives one part, the text rode as the caption and is not posted; if it gives more, those parts were posted first |
+| anything else | `platform_error` | message is `<slack error>: <message>` |
+
+An error with no Slack error string falls back to the client's `code`. An HTTP 429 that the Web API
+client raises as `slack_webapi_rate_limited_error` therefore comes back as `platform_error`, not
+`rate_limit`. A failed upload `POST` is `platform_error` (Slack answered another status than 200)
+or `network_error` (no answer).
+
+## Configure from the environment
+
+`slackChannel` describes the adapter as data, for `configFromEnv` and `createChannels` in
+`loopzero-gateway`. Its `transport` is `"socket"` and its `senderIdentity` is `"authenticated"`.
+
+| Field | Variable | Required | Secret |
+| --- | --- | --- | --- |
+| `botToken` | `SLACK_BOT_TOKEN` | yes | yes |
+| `appToken` | `SLACK_APP_TOKEN` | yes | yes |
+| `transport` | `SLACK_TRANSPORT` | no | no |
+| `requireMention` | `SLACK_REQUIRE_MENTION` | no | no |
+| `logLevel` | `SLACK_LOG_LEVEL` | no | no |
+
+`create` takes `requireMention` as a boolean or `"true"`/`"false"`, `transport` only as `"socket"`
+and `logLevel` as one of the four levels. Anything else throws `GatewayConfigurationError` with code
+`invalid_config` and the key in `detail`, for example
+`gateway-slack: config.transport must be the string "socket"`. It makes no network call.
+
+```ts title="from-env.ts"
+// Needs: SLACK_BOT_TOKEN and SLACK_APP_TOKEN set for a Slack app with Socket Mode
+import { configFromEnv, createChannels } from "loopzero-gateway";
+import { slackChannel } from "loopzero-gateway-slack";
+
+const { config, missing } = configFromEnv(slackChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, rejected } = createChannels([{ descriptor: slackChannel, config }]);
+console.log(adapters.map((a) => a.platform), rejected.length);
+```
+
+See [Channels](/loopzero/gateways/channels) for the descriptor model.
+
+## An app installed in many workspaces
+
+`loopzero-gateway-slack/workspace` is for an app people add with "Add to Slack". Each workspace has
+its own bot token from OAuth, and events reach your HTTP route through the Events API. The subpath
+exports:
+
+```text
+slackInstallUrl(opts: { clientId: string; scopes: readonly string[]; redirectUri: string; state: string }): string
+exchangeSlackOAuthCode(opts: { clientId: string; clientSecret: string; code: string; redirectUri: string; client?: SlackOAuthClient }): Promise<SlackInstallation>
+  SlackInstallation = { teamId; teamName; botToken; botUserId; appId; scopes: readonly string[] }
+class SlackOAuthError extends Error { readonly code: string }
+readSlackEvent(payload: unknown, botUserId: string): SlackMessageEvent | undefined
+readSlackButtonPress(formBody: string): SlackButtonPress | undefined
+  SlackButtonPress = { data; userId; teamId?; channelId; messageTs; threadTs?; responseUrl? }
+class SlackWorkspaceAdapter extends BasePlatformAdapter
+  constructor(opts: { botToken: string; botUserId?: string; client?: SlackWorkspaceClient })
+  sendAs(persona: { username: string; iconUrl?: string }, out: OutboundMessage): Promise<SendResult>
+SLACK_BUTTONS: ButtonCapability
+```
+
+The OAuth helpers run without a workspace when you pass a client:
+
+```ts title="oauth.ts"
+import { exchangeSlackOAuthCode, SlackOAuthError, slackInstallUrl, type SlackOAuthClient } from "loopzero-gateway-slack/workspace";
+
+console.log(slackInstallUrl({
+  clientId: "1234.5678",
+  scopes: ["chat:write", "channels:history", "im:history"],
+  redirectUri: "https://bot.example.com/slack/oauth",
+  state: "c0ffee",
+}));
+
+// Stand-ins for @slack/web-api's WebClient: one that accepts the code, one that refuses it.
+const accepts: SlackOAuthClient = {
+  oauth: { v2: { access: async () => ({ access_token: "xoxb-T1-secret", bot_user_id: "UBOT", app_id: "A1", scope: "chat:write,im:history", team: { id: "T1", name: "Acme" } }) } },
+};
+const refuses: SlackOAuthClient = {
+  oauth: { v2: { access: async () => { throw Object.assign(new Error("An API error occurred: invalid_code"), { data: { ok: false, error: "invalid_code" } }); } } },
+};
+const args = { clientId: "1234.5678", clientSecret: "shh", code: "abc", redirectUri: "https://bot.example.com/slack/oauth" };
+
+const installation = await exchangeSlackOAuthCode({ ...args, client: accepts });
+console.log({ ...installation, botToken: "(secret)" });
+
+try {
+  await exchangeSlackOAuthCode({ ...args, client: refuses });
+} catch (err) {
+  if (err instanceof SlackOAuthError) console.log(err.name, err.code, err.message);
+}
+```
+
+```text
+https://slack.com/oauth/v2/authorize?client_id=1234.5678&scope=chat%3Awrite%2Cchannels%3Ahistory%2Cim%3Ahistory&redirect_uri=https%3A%2F%2Fbot.example.com%2Fslack%2Foauth&state=c0ffee
+{
+  teamId: 'T1',
+  teamName: 'Acme',
+  botToken: '(secret)',
+  botUserId: 'UBOT',
+  appId: 'A1',
+  scopes: [ 'chat:write', 'im:history' ]
+}
+SlackOAuthError invalid_code Slack refused the OAuth code exchange: invalid_code
+```
+
+`state` comes back unchanged on the redirect: make it a one-time value and check it before you
+exchange the code. `exchangeSlackOAuthCode` also throws `SlackOAuthError` with `missing_bot_token`
+when the answer has no bot token or bot user id, and `missing_team` when it names no workspace. The
+client secret never appears in an error message. Without a `client` and without `@slack/web-api`
+installed, it throws a plain `Error` saying so.
+
+`readSlackButtonPress` reads the form Slack posts to the app's interactivity URL. It checks no
+signature, so verify the request with the signing secret first:
+
+```ts title="press.ts"
+import { readSlackButtonPress } from "loopzero-gateway-slack/workspace";
+
+const payload = {
+  type: "block_actions",
+  user: { id: "UALICE" },
+  team: { id: "T1" },
+  channel: { id: "C123" },
+  container: { type: "message", message_ts: "1700000000.000004", channel_id: "C123", thread_ts: "1700000000.000100" },
+  actions: [{ action_id: "button-0-0", value: "deploy:prod" }],
+  response_url: "https://hooks.slack.com/actions/T1/1/abc",
+};
+const formBody = new URLSearchParams({ payload: JSON.stringify(payload) }).toString();
+
+console.log(readSlackButtonPress(formBody));
+console.log(readSlackButtonPress("payload=not-json"));
+```
+
+```text
+{
+  data: 'deploy:prod',
+  userId: 'UALICE',
+  teamId: 'T1',
+  channelId: 'C123',
+  messageTs: '1700000000.000004',
+  threadTs: '1700000000.000100',
+  responseUrl: 'https://hooks.slack.com/actions/T1/1/abc'
+}
+undefined
+```
+
+It returns `undefined` for anything that is not a `block_actions` press of a button with a `value`,
+which includes URL buttons. It never throws.
+
+`SlackWorkspaceAdapter` holds no connection. `connect()` calls `auth.test` to check the token and
+learn the bot's id when you did not pass `botUserId`; it never throws and resolves `false` on
+failure. `disconnect()` does nothing. It posts, edits, reacts and renders buttons and cards exactly
+as `SlackAdapter` does, with the same capabilities except `attachments: []` and `typing: false`.
+`sendAs(persona, out)` signs a message with another name and picture, which Slack shows only when the
+app has `chat:write.customize`. `readSlackEvent` applies the inbound filter shown
+[above](#how-messages-arrive) with the mention gate on, and does not attach images or files.
+
+A complete events route, with the signature check and the `url_verification` handshake from the
+`loopzero` package:
+
+```ts title="events-route.ts"
+// Runs until you stop it.
+// Needs: @slack/web-api installed, SLACK_BOT_TOKEN, SLACK_BOT_USER_ID and SLACK_SIGNING_SECRET from an installed app
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { handleChannelWebhook } from "loopzero/server/agent";
+import { slack, slackChallenge } from "loopzero/server/webhook";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { readSlackEvent, SlackWorkspaceAdapter } from "loopzero-gateway-slack/workspace";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const botUserId = process.env.SLACK_BOT_USER_ID!;
+const workspace = new SlackWorkspaceAdapter({ botToken: process.env.SLACK_BOT_TOKEN!, botUserId });
+const router = new SessionRouter();
+
+const runner = new GatewayRunner({
+  adapters: [workspace],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const request = new Request(`http://localhost${req.url}`, {
+    method: req.method,
+    headers: Object.entries(req.headers).map(([name, value]) => [name, String(value)] as [string, string]),
+    body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
+  });
+  const response = await handleChannelWebhook(request, { agent: "team", platform: "slack" }, {
+    validators: { slack: slack({ signingSecret: process.env.SLACK_SIGNING_SECRET! }) },
+    challenge: { slack: slackChallenge() },
+    onMessage: ({ payload }) => {
+      const event = readSlackEvent(payload, botUserId);
+      // Not awaited: Slack gets its answer only after onMessage returns.
+      if (event !== undefined) void workspace.deliver(event);
+    },
+  });
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
+}).listen(3000);
+```
+
+Without a `client` option and without `@slack/web-api` installed, `SlackWorkspaceAdapter`'s
+`sendMessage`, `editMessage` and `react` reject with
+`SlackWorkspaceAdapter needs @slack/web-api, or a client in its options` instead of returning a
+`SendResult`. `connect()` catches the same error and resolves `false`.
+
+## Other exports
+
+From `loopzero-gateway-slack`:
+
+```text
+splitForSlack(text: string, limit?: number): string[]            // default limit 4000
+mapSlackError(err: unknown): SendResult                          // the table above
+normalizeSlackEvent(body: BoltMessageBody, botUserId: string | undefined, opts?: { requireMention?: boolean }): SlackMessageEvent | undefined
+normalizeSlackCommand(payload: SlashCommandPayload, receivedAt: number): SlackMessageEvent   // throws TypeError without command, channel_id, user_id or trigger_id
+readSlackButtonPress(formBody: string): SlackButtonPress | undefined
+SLACK_BUTTONS: ButtonCapability
+slackChannel
+
+SlackAdapter
+  getApp(): App | undefined          // the Bolt App, after connect()
+  getBotUserId(): string | undefined // from auth.test, after connect()
+  respondToCommand(event: MessageEvent, text: string, opts?: { responseType?: "ephemeral" | "in_channel" }): Promise<SendResult>
+  deliver(event: MessageEvent): Promise<"ok" | "no_handler" | "handler_threw">
+```
+
+`deliver()` hands an event you built yourself to the handler. It applies the mention gate (a gated
+event answers `"ok"` with no handler call) and fills in `addressed`, but not the bot and subtype
+filter. `normalizeSlackEvent` drops events by that filter but does not attach files.
+
+## Limits and surprises
+
+- **Socket Mode only for `SlackAdapter`.** For HTTP events use the `workspace` subpath.
+- **A short window without a self filter.** The adapter learns its own id from `auth.test` after
+  the socket is open. A message that arrives before that answer passes without the self check and
+  without the mention gate.
+- **The mention gate covers public channels only.** Private channels and group DMs reach the
+  handler unmentioned. Use `event.addressed` or `groupActivationHook` to gate them.
+- **Mentions stay in the text** as `<@U…>`.
+- **A top-level message gets a top-level reply.** Only a message already in a thread is answered in
+  that thread.
+- **Two auth codes.** A revoked or wrong token after connect is `auth_error` from this adapter, while
+  other adapters and `SendErrorCode` use `auth_failed`. Check both if you branch on it.
+- **Typing shows only in assistant threads.**
+- **No user lookup.** `event.sender` has the user id only.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): `createAgentHandler` and sessions end to end.
+- [Replies](/loopzero/gateways/replies): `ctx.reply`, streaming, buttons and cards across platforms.
+- [Hooks](/loopzero/gateways/hooks): `groupActivationHook` and other inbound filters.
+- [Channels](/loopzero/gateways/channels): descriptors, `configFromEnv` and `createChannels`.

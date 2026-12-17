@@ -1,0 +1,177 @@
+---
+title: What a personality changes
+description: The exact system prompt, conversation messages and tool list the model receives while a personality is active, and the parts of a preset the model never sees.
+---
+
+# What a personality changes
+
+An active personality changes three things in each request the agent sends to the model. Everything
+else stays as it was.
+
+| What | Change |
+| --- | --- |
+| System prompt | The personality's body is added after the base prompt, after two newlines |
+| Conversation | A user message `[persona switched to <name>]` or `[persona cleared]` is added when you switch |
+| Tools | With a `tools` list in the file, only the tools it names are offered |
+
+After a switch to a personality with `tools: [read_file]`, the next request has the base system
+prompt with the body added after it, the `[persona switched to reviewer]` message before the new user
+message, and only `read_file` among your tools. After `usePersonality("none")`, the base prompt
+and every tool come back, and the conversation keeps both switch messages.
+
+## The system prompt
+
+While a personality is active, the parts of the system prompt come in this order. A part that is
+not in use is left out. For most models the system prompt is one string with a blank line between
+parts. For Anthropic models it is a list of separate text blocks with no separator between them:
+the first block holds the skills catalog, your prompt, the body and the untrusted-output note,
+joined by blank lines and marked for caching. The `processRequest` text, the memory recall block
+and the current time each follow as their own block.
+
+```text
+Most models:
+  memory recall block
+  skills catalog
+  your system prompt
+  personality body
+  untrusted-output note
+  processRequest text
+  current time
+
+Anthropic models (id starts with anthropic/ or claude, also after openrouter/ or vertex/):
+  skills catalog
+  your system prompt
+  personality body
+  untrusted-output note
+  processRequest text
+  memory recall block
+  current time
+```
+
+- The body always comes right after your `systemPrompt`. The `<skills>` catalog comes before
+  your prompt. The memory recall block is at the top for most models, and after the
+  personality for Anthropic models, so that it does not break the cached prefix.
+- The body is not the last text of the system prompt when these are in use: the note on
+  untrusted tool output that `toolResultGuard: { delimit: true }` adds
+  ([Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results)), text a
+  [`processRequest`](/loopzero/guardrails/shape-the-request) processor adds, and the current
+  time from the `currentTime` send option.
+- Your `systemPrompt` can be a string, a function, or a per-send `send(text, { systemPrompt })`.
+  In each case the body is added after it. A per-send `systemPrompt` replaces only the base. It does not remove the
+  personality.
+- With no base prompt at all, the system prompt is the body alone, with no leading newlines.
+- A `systemPrompt` function does not receive the active personality in its context. It cannot see
+  which one is active, and it cannot remove the body.
+
+## The switch message
+
+Each switch adds one user message to the conversation: `[persona switched to <name>]`, or
+`[persona cleared]` when you clear it. The SDK adds it so that the model sees its earlier answers
+were written under another role. It is never added for a call that changes nothing.
+
+- With `reset: true`, the history is cleared first, so the switch message is the first message
+  of the new conversation.
+- The message lives in the agent's in-memory conversation. It is not written to the saved
+  history, so an agent [resumed](/loopzero/personalities/save-and-restore) in a new process does
+  not see it.
+
+## The tools list
+
+A `tools` list in the file is an allowlist over every tool of the run: your tools, the built-in
+tools, MCP tools, memory tools and subagent tools. The filter runs before each request, so a
+tool left out is not offered to the model at all. The model cannot call it, and the tool's
+description costs no tokens.
+
+| `tools` in the file | Tools the model gets |
+| --- | --- |
+| no `tools` key | every tool the agent has |
+| `[read_file, grep]` | only the tools with those exact names |
+| `[]` | none |
+
+- Names are matched exactly, case included, against the name the model sees. For an MCP tool,
+  use its full name as it appears in the request.
+- A name that matches no tool is skipped without an error. The SDK sends a warning, with a
+  `did you mean` hint for a name that is off by one or two characters. You only see it if you
+  installed a [diagnostics sink](/loopzero/personalities/advanced#warnings).
+- The list can only remove tools. A personality cannot give the agent a tool it does not have.
+- Clearing the personality, or switching to one with no `tools` key, gives every tool back.
+- [Tool search](/loopzero/tools/tool-search) runs after the filter. When it is on, the allowed
+  tools can be deferred, and the request then offers `tool_search` (a name the personality did not
+  list) instead of them. `tool_search` finds only the tools the personality allows. With
+  `tools: [lookup]` and `toolSearch: { mode: "always" }`, a fresh conversation offers
+  `tool_search` alone. A tool already called earlier in the conversation is never deferred, so
+  after `lookup` has been called once, the request offers `lookup` directly and no `tool_search`.
+
+The program below asks a real model which tools it can call, before and after switching to a
+personality that allows only `lookup_order`:
+
+```ts title="tools.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const cwd = await mkdtemp(join(tmpdir(), "tools-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "read-only.md"),
+  "---\nname: read-only\ntools: [lookup_order]\n---\nYou may look orders up. You may not change them.\n",
+);
+
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by its number.",
+  inputSchema: z.object({ order: z.number() }),
+  handler: ({ order }) => JSON.stringify({ order, status: "shipped" }),
+});
+const refundOrder = Tool.create({
+  name: "refund_order",
+  description: "Refund an order by its number.",
+  inputSchema: z.object({ order: z.number() }),
+  handler: ({ order }) => `order ${order} refunded`,
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [lookupOrder, refundOrder],
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+
+const question = "Without calling any tool, list the exact names of the tools you can call, comma separated.";
+console.log("all tools:", (await (await agent.send(question)).wait()).result);
+
+await agent.usePersonality?.("read-only");
+console.log("read-only:", (await (await agent.send(question)).wait()).result);
+
+await agent.dispose?.();
+```
+
+The first line names `lookup_order` and `refund_order`. The second names only `lookup_order`.
+Some models also list a helper of their own, such as `multi_tool_use.parallel`, which is not a
+tool of the agent.
+
+## What the model never sees
+
+The model gets only the body of the personality and, through the switch message, its name. The
+other fields are for your code:
+
+- `description` and `tags` are returned on the preset and go nowhere else.
+- `model` is returned on the preset and is not applied. The agent keeps its model.
+
+## When a change takes effect
+
+- A switch applies from the next `send()`. If a run is in progress, `usePersonality` waits for it
+  to finish first, so the run keeps the personality it started with.
+- The `send()` after a switch first reloads the agent's context files, skills, file plugins and
+  subagents, as [`invalidateCache`](/loopzero/agents/advanced#personalities-and-cache-invalidation)
+  does. It does not reread the personality files. See [when the files are read](/loopzero/personalities/load-personalities#when-the-files-are-read).
+
+## Next
+
+- [Save and restore](/loopzero/personalities/save-and-restore): keep the active personality
+  across restarts and clear the history on a switch.
+- [Advanced](/loopzero/personalities/advanced): warnings, forks and errors.
+- [Tools](/loopzero/tools): the tools a personality can narrow.
