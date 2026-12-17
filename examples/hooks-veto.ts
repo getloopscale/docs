@@ -1,17 +1,7 @@
 import { posix } from "node:path";
-import { Agent, Plugin, Tool } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
-import { z } from "zod";
+import { Plugin, type PluginContext, type PreToolCallContext, type PreToolCallDecision } from "loopzero-sdk";
 
-// The tool to protect. In a real app this would delete the file.
-const deleteFile = Tool.create({
-  name: "delete_file",
-  description: "Delete a file in the workspace.",
-  inputSchema: z.object({ path: z.string() }),
-  handler: ({ path }) => `deleted ${path}`,
-});
-
-// The guard: deletes are allowed under tmp/ only.
+// The guard from "Block a tool call": deletes are allowed under tmp/ only.
 const protectData = Plugin.create({
   kind: "general",
   name: "protect-data",
@@ -19,10 +9,7 @@ const protectData = Plugin.create({
   register(ctx) {
     ctx.on("pre_tool_call", (call) => {
       if (call.name !== "delete_file") return undefined;
-      // args come from the model: check the type before you trust a value.
       const raw = typeof call.args.path === "string" ? call.args.path : "";
-      // A "\" separates folders on Windows, so "tmp/..\data\x" would leave tmp/ there: refuse it.
-      // Then resolve "." and "..", so "tmp/../data/x" is checked as "data/x".
       const path = raw.includes("\\") ? "" : posix.normalize(raw);
       if (path.startsWith("tmp/")) return undefined;
       return { block: true, message: `Only files under tmp/ may be deleted, not "${raw}". Ask the user instead.` };
@@ -30,45 +17,20 @@ const protectData = Plugin.create({
   },
 });
 
-// A local model that asks for four deletes in one step, then answers.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "delete_file", input: { path: "data/customers.db" } },
-        { name: "delete_file", input: { path: "tmp/cache.json" } },
-        { name: "delete_file", input: { path: "tmp/../data/customers.db" } },
-        { name: "delete_file", input: { path: "tmp\\..\\data\\customers.db" } },
-      ],
-    },
-    { text: "I deleted tmp/cache.json. data/customers.db is protected." },
-  ],
-});
-
-const ran: string[] = [];
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [deleteFile],
-  plugins: [protectData],
-  onToolEnd: ({ toolName, args }) => void ran.push(`${toolName} ${JSON.stringify(args)}`),
-});
-
-const run = await agent.send("Clean up the workspace.", {
-  onRunEvent: (event) => {
-    if (event.type === "permission_denied") console.log(`denied by ${event.source}: ${event.toolName}`);
+// No model is called: register the plugin on a context that only records handlers, then call the
+// pre_tool_call handler with the arguments a model could send. A quick unit test for a policy.
+type PreToolCall = (call: PreToolCallContext) => PreToolCallDecision | undefined;
+let handler: PreToolCall | undefined;
+const recorder = {
+  on: (name: string, fn: PreToolCall) => {
+    if (name === "pre_tool_call") handler = fn;
+    return () => undefined;
   },
-});
-const result = await run.wait();
+} as unknown as PluginContext;
+await protectData.register?.(recorder);
 
-console.log("handlers that ran:", ran);
-console.log("\nWhat the model read back:");
-for (const message of model.requests[1]?.messages ?? []) {
-  if (message.role === "tool") console.log(`- ${String(message.content)}`);
+const paths = ["tmp/cache.json", "data/customers.db", "tmp/../data/customers.db", "tmp\\..\\data\\customers.db"];
+for (const path of paths) {
+  const decision = handler?.({ name: "delete_file", args: { path }, agentId: "test", runId: "test" });
+  console.log(`${path.padEnd(28)} ${decision === undefined ? "allowed" : `blocked: ${decision.message}`}`);
 }
-console.log("\nstatus:", result.status);
-console.log("reply: ", result.result);
-
-model.assertConsumed();
-await agent.dispose();
-await model.close();

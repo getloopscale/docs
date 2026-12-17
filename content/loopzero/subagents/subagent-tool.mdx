@@ -1,0 +1,283 @@
+---
+title: Build a subagent tool
+description: SubAgent.create from loopzero-sdk/a2a builds the delegation tool yourself. Every field of SubAgentSpec, how it differs from the agents option, and what the supervisor gets when the child fails.
+---
+
+# Build a subagent tool
+
+`SubAgent.create(spec)` from `loopzero-sdk/a2a` returns the delegation tool as a `CustomTool`. You
+put it in the supervisor's `tools`, or in the `tools` of a single `send()`. Use it instead of the
+[`agents` option](/loopzero/subagents/define-subagents) when you need the delegation hooks,
+forwarded context, the child's tool results or a step cap, all on
+[Control each delegation](/loopzero/subagents/control-delegation).
+
+```ts title="subagent-tool.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const stock: CustomTool = {
+  name: "stock_level",
+  description: "Units in stock for a product id.",
+  inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  handler: async (input) => (input.id === "A-100" ? "12" : "0"),
+};
+
+const inventory = SubAgent.create({
+  name: "inventory",
+  description: "Answer stock questions about a product id.",
+  instructions: "You answer stock questions with the stock_level tool. One sentence.",
+  tools: [stock], // the child's only tool; the supervisor does not get it
+});
+
+// Turn 1: supervisor delegates. Turns 2 and 3: the child. Turn 4: supervisor.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "inventory", input: { input: "How many A-100 are in stock?" } }] },
+    { toolCalls: [{ name: "stock_level", input: { id: "A-100" } }] },
+    { text: "There are 12 units of A-100." },
+    { text: "We have 12 units of A-100 in stock." },
+  ],
+});
+
+const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [inventory] });
+const result = await (await supervisor.send("Is A-100 in stock?")).wait();
+
+const toolNames = (i: number) => (model.requests[i]?.tools as { function: { name: string } }[]).map((t) => t.function.name);
+console.log("supervisor tools:", toolNames(0).join(", ")); // inventory
+console.log("child tools:     ", toolNames(1).join(", ")); // stock_level
+console.log(result.status, result.result); // finished We have 12 units of A-100 in stock.
+
+model.assertConsumed();
+await supervisor.dispose();
+await model.close();
+```
+
+## `SubAgentSpec`
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | The tool name. Checked when the agent is created, see [Name the tool](#name-the-tool) |
+| `description` | `string` | required | The tool description the supervisor's model chooses by |
+| `instructions` | `string` | required | The child's system prompt |
+| `model` | `string \| ModelSelection` | the supervisor's model | The child's model. A string becomes `{ id }`; pass the object form to keep `params` such as `[{ id: "thinking", value: "low" }]` |
+| `tools` | `CustomTool[]` | `[]` | The child's custom tools. The child does not get the supervisor's custom tools. It still gets the builtins the supervisor opted into and its plugins' tools, see [The child's tools](#the-childs-tools) |
+| `sandbox` | `boolean` | the supervisor's | `true` sandboxes the child's shell, `false` turns the sandbox off for the child even under a sandboxed supervisor |
+| `withheldBuiltinTools` | `("shell" \| "memory_search" \| "memory_get")[]` | none | Builtins removed from the child, added to the ones the supervisor withholds |
+| `maxDelegationDepth` | `number` | `3` | How long a chain of delegations may get through this tool ([Limit nesting](/loopzero/subagents/control-delegation#limit-nesting)) |
+| `onDelegationStart` | `(ctx) => decision \| void` | none | Runs before the child: refuse, rewrite the task, cap the child's steps ([details](/loopzero/subagents/control-delegation#before-the-child-runs)) |
+| `onDelegationComplete` | `(ctx) => { feedback? } \| void` | none | Runs after the child: observe it, append to its answer ([details](/loopzero/subagents/control-delegation#after-the-child-answers)) |
+| `messageFilter` | `({ messages, input, name }) => messages` | none | Forwards part of the supervisor's conversation to the child ([details](/loopzero/subagents/control-delegation#forward-context-to-the-child)) |
+| `includeToolResults` | `boolean` | `false` | Appends the child's tool results to its answer ([details](/loopzero/subagents/control-delegation#return-the-childs-tool-results)) |
+
+`SubAgent.create` takes a second argument, `parentDepth` (default `0`), that adds to the depth
+count; see [Limit nesting](/loopzero/subagents/control-delegation#limit-nesting).
+
+The tool it returns has a fixed input schema: one required string, `input`, described to the model
+as "Task for the subagent". It does not change with the spec.
+
+## Name the tool
+
+`Agent.create` validates every tool in `tools` the way it validates any custom tool, and so does
+`send()` for the `tools` passed to it. A subagent tool with a bad name stops the agent from starting
+with a `ConfigurationError`:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `tool_missing_name` | `name` is empty | `Custom tool requires a non-empty name` |
+| `tool_invalid_name` | `name` does not match `/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/`: a letter first, then up to 63 letters, digits, `_` or `-` | `Custom tool name "1abc" must match /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/` |
+| `tool_reserved_name` | `name` is `shell`, `memory_search` or `memory_get` (unless the agent withholds that builtin), or starts with `mcp_` | `Custom tool name "shell" collides with a reserved SDK tool name` |
+
+```ts title="tool-name.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { ConfigurationError } from "loopzero-sdk/errors";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [] });
+for (const name of ["1st-pass", "mcp_reviewer", "reviewer"]) {
+  try {
+    const agent = await Agent.create({
+      apiKey: "test",
+      model: model.model,
+      tools: [SubAgent.create({ name, description: "Review a change.", instructions: "You review code." })],
+    });
+    console.log(`${name}: ok`);
+    await agent.dispose();
+  } catch (error) {
+    if (error instanceof ConfigurationError) console.log(`${name}: ${error.code}`);
+    else throw error;
+  }
+}
+// 1st-pass: tool_invalid_name
+// mcp_reviewer: tool_reserved_name
+// reviewer: ok
+
+await model.close();
+```
+
+The keys of the [`agents` option](/loopzero/subagents/define-subagents#name-a-subagent) are not
+checked this way. Keep them to the same pattern so a role can move between the two forms.
+
+## `SubAgent.create` or `agents`
+
+| | `agents: { name: definition }` | `SubAgent.create(spec)` |
+| --- | --- | --- |
+| Child's custom tools | The supervisor's, or a whitelist of them | Only `spec.tools` |
+| Child's builtins and plugin tools | Inherited; a whitelist removes the unlisted builtins | Inherited |
+| Delegation hooks, `messageFilter`, `includeToolResults` | No | Yes |
+| `maxDelegationDepth` | Always `3` | Configurable |
+| Can live in a file in `.loopzero/agents/` | Yes | No |
+| Listed by `Agent.describe().subagents` | Yes | No, it is listed under `tools` |
+| Key, model, plugins, sandbox, setting sources | Inherited the same way | Inherited the same way |
+
+## The child's tools
+
+The child's catalog has five parts:
+
+- `spec.tools`, the custom tools you give it.
+- The builtins the supervisor opted into with `builtinTools`, minus the ones the supervisor or the
+  spec withholds. A supervisor created with `builtinTools: ["shell"]` gives every child `shell`,
+  even with no `spec.tools`. Add `withheldBuiltinTools: ["shell"]` to the spec for a child that
+  must not run commands.
+- The tools of the supervisor's code plugins, which the child inherits whole.
+- The project's file subagents, from `.loopzero/agents/` (plus any `compatSources` folders),
+  when the supervisor's `local.settingSources` includes `"project"` or `"all"`. The child inherits
+  `settingSources` and loads them as delegation tools of its own, so it can delegate further. A
+  `withheldBuiltinTools` entry does not remove them. To keep a child from delegating, run the
+  supervisor without those setting sources, or restrict the run with `activeTools` as below.
+- The tools of MCP servers configured in files: `.loopzero/mcp.json` in the working directory when
+  the inherited `settingSources` includes `"project"` or `"all"`, and `mcp.json` in the LoopZero
+  home folder (`~/.loopzero`, or `LOOPZERO_HOME`) when it includes `"user"` or `"all"`. A child
+  gets them even with no `spec.tools`, and `withheldBuiltinTools` does not remove them. Each one
+  reaches the model as `mcp_<server>_<tool>` only when the server name has just letters, digits and
+  `-`, the tool name has just letters, digits, `_` and `-`, and the result is at most 64
+  characters. Any other pair gets a hashed name, `mcp__<readable part>_<32 hex characters>`: a
+  server named `user_demo` with a tool `lookup` becomes
+  `mcp__user_demo_lookup_f06dde03bf0a0303815cec0541951fed`. Use that exact name in `activeTools`;
+  `mcp_user_demo_lookup` would block the tool. The supervisor's inline `mcpServers` option is not
+  passed to the child. To keep file-configured MCP tools from a specialist, run the supervisor
+  without those setting sources, or restrict the run with `activeTools` as below.
+
+A supervisor run restricted with `send(text, { activeTools })` passes that restriction to the child.
+The child's model still sees its own tools, and every call to one not named in `activeTools` fails
+with `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`. To restrict
+the supervisor to delegating and keep the child working, name the child's tools in `activeTools` as
+well:
+
+```ts title="active-tools.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const stock: CustomTool = {
+  name: "stock_level",
+  description: "Units in stock for a product id.",
+  inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+  handler: async () => "12",
+};
+const inventory = SubAgent.create({
+  name: "inventory",
+  description: "Answer stock questions.",
+  instructions: "You answer stock questions.",
+  tools: [stock],
+});
+
+for (const activeTools of [["inventory"], ["inventory", "stock_level"]]) {
+  const model = await startScriptedModelServer({
+    steps: [
+      { toolCalls: [{ name: "inventory", input: { input: "Stock of A-100?" } }] },
+      { toolCalls: [{ name: "stock_level", input: { id: "A-100" } }] },
+      { text: "12 units." },
+      { text: "We have 12 units." },
+    ],
+  });
+  const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [inventory] });
+  await (await supervisor.send("Is A-100 in stock?", { activeTools })).wait();
+  // The child's second model call carries the result of its stock_level call.
+  console.log(activeTools.join(" + "), "->", String(model.requests[2]?.messages.at(-1)?.content));
+  await supervisor.dispose();
+  await model.close();
+}
+// inventory -> Tool blocked by fork whitelist: Tool "stock_level" not available in this fork context
+// inventory + stock_level -> 12
+```
+
+The same applies to a subagent declared in `agents`, with or without a `tools` whitelist.
+
+## One tool, several runs
+
+The child inherits from the supervisor at the moment of the delegation, from the run that called
+the tool. One tool object can therefore serve several supervisors, each child getting the key and
+model of the supervisor that called it.
+
+A tool object keeps its own count of delegations (`ctx.iteration` in the hooks). Reuse it across
+runs or agents and the count goes on; create a new tool to start again from 1.
+
+## When the child fails
+
+If the child's run ends with status `error`, the tool throws. The supervisor's model gets a tool
+error, and the supervisor's run goes on: the model can retry, use another tool or explain. The
+error text contains `subagent "<name>" run failed:` followed by the child's error message. An error
+thrown while the child is being created, before it runs, such as a missing key or a bad tool name,
+reaches the model with its own message and without that prefix.
+
+```ts title="child-failure.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Turn 2 is the child's model call, and it fails with HTTP 400.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "inventory", input: { input: "Stock of A-100?" } }] },
+    { error: { status: 400, body: { error: { message: "context too long" } } } },
+    { text: "The inventory service failed, please try again later." },
+  ],
+});
+
+const supervisor = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  tools: [SubAgent.create({ name: "inventory", description: "Answer stock questions.", instructions: "You answer stock questions." })],
+});
+
+const run = await supervisor.send("Is A-100 in stock?");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.status === "error") console.log("tool_call", event.name, event.status);
+}
+const result = await run.wait();
+
+console.log(String(model.requests[2]?.messages.at(-1)?.content));
+console.log(result.status, result.result);
+
+await supervisor.dispose();
+await model.close();
+```
+
+It prints:
+
+```text
+tool_call inventory error
+[stderr]
+subagent "inventory" run failed: lmstudio API error: invalid_request (HTTP 400): context too long
+finished The inventory service failed, please try again later.
+```
+
+The provider name in the message is the one the child used; here the scripted server presents
+itself as a local `lmstudio` provider. A child that finishes with no text returns `(no response)`.
+When the supervisor's run is cancelled, the child's run is cancelled with it.
+
+## Next
+
+- [Control each delegation](/loopzero/subagents/control-delegation): the hooks, forwarded context,
+  tool results, step caps and depth.
+- [Advanced](/loopzero/subagents/advanced): streaming, cost and the errors table.
+
+## Reference
+
+- [`SubAgent`](/loopzero/reference/SubAgent) · [`SubAgentSpec`](/loopzero/reference/SubAgentSpec) · [`CustomTool`](/loopzero/reference/CustomTool)

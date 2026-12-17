@@ -3,8 +3,6 @@ title: Plugin hooks
 description: The ten hook points a plugin can attach to with ctx.on, what each handler receives and may return, injected messages, failure behaviour, and the rest of the plugin context.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Plugin hooks
 
 A plugin attaches hooks in `register(ctx)`, which runs once when the agent is created:
@@ -24,7 +22,13 @@ const audit = Plugin.create({
 });
 
 const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, plugins: [audit] });
+const result = await (await agent.send("Say hello in one word.")).wait();
+console.log("status:", result.status, "| reply:", result.result);
+await agent.dispose();
 ```
+
+The agent has no tools, so `post_tool_call` never fires here and the program prints only the status
+and the reply. The [lifecycle example](#see-the-order) below shows every hook firing.
 
 | `Plugin.create` field | Type | What it does |
 | --- | --- | --- |
@@ -64,16 +68,92 @@ result belongs on `transform_tool_result`; on `post_tool_call` it only observes.
 
 ## See the order
 
-One plugin on every point, with a tool call in the run. It calls no real model.
+One plugin on every point, with a tool call in the run. The output below is from a real run; the
+reply's wording changes from run to run. When the model's first response is only a tool call, the
+order is the one shown. When that response also has text, one more `transform_llm_output` comes
+between the first `post_llm_call` and `pre_tool_call`.
 
-<RunInSandbox example="hooks-plugin-lifecycle" title="Plugin hook order" description="Every plugin hook point in one run" />
+```ts title="hook-order.ts"
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-<include cwd lang="ts" meta='title="hooks-plugin-lifecycle.ts"'>examples/hooks-plugin-lifecycle.ts</include>
+const order: string[] = [];
+const seen = (name: string) => () => void order.push(name);
 
-<include cwd lang="text">components/example-outputs/hooks-plugin-lifecycle.txt</include>
+// One plugin on every hook point. Three of them change what the model or the caller gets.
+const tracer = Plugin.create({
+  kind: "general",
+  name: "tracer",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_user_send", () => {
+      order.push("pre_user_send");
+      return { recalledContext: "The user prefers 24-hour times." };
+    });
+    ctx.on("on_session_start", () => {
+      order.push("on_session_start");
+      ctx.injectMessage("Today is a public holiday.", "system");
+    });
+    ctx.on("pre_llm_call", seen("pre_llm_call"));
+    ctx.on("post_llm_call", seen("post_llm_call"));
+    ctx.on("pre_tool_call", seen("pre_tool_call"));
+    ctx.on("post_tool_call", seen("post_tool_call"));
+    ctx.on("transform_tool_result", seen("transform_tool_result"));
+    ctx.on("transform_llm_output", (text) => {
+      order.push("transform_llm_output");
+      return `${String(text)} (checked)`;
+    });
+    ctx.on("on_session_end", seen("on_session_end"));
+    ctx.on("post_assistant_reply", (reply) => void order.push(`post_assistant_reply usedTools=${reply.usedTools}`));
+  },
+});
 
-`pre_user_send` runs before the run exists. The injected system message and the recalled context
-reach the model on this run only: the next `send()` does not find them in the history.
+const clock = Tool.create({
+  name: "get_time",
+  description: "Current time in a city.",
+  inputSchema: z.object({ city: z.string() }),
+  handler: ({ city }) => `18:00 in ${city}`,
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Always call get_time for a time question. Answer in one sentence.",
+  tools: [clock],
+  plugins: [tracer],
+  onToolStart: seen("  onToolStart"),
+  onToolEnd: seen("  onToolEnd"),
+});
+
+const result = await (await agent.send("What time is it in Oslo? Is today a working day?")).wait();
+await new Promise((resolve) => setTimeout(resolve, 50)); // post_assistant_reply is not awaited by wait()
+
+console.log(order.map((name, i) => `${String(i + 1).padStart(2)}. ${name}`).join("\n"));
+console.log("\nreply:", result.result);
+await agent.dispose();
+```
+
+```text
+ 1. pre_user_send
+ 2. on_session_start
+ 3. pre_llm_call
+ 4. post_llm_call
+ 5. pre_tool_call
+ 6.   onToolStart
+ 7.   onToolEnd
+ 8. post_tool_call
+ 9. transform_tool_result
+10. pre_llm_call
+11. post_llm_call
+12. transform_llm_output
+13. on_session_end
+14. post_assistant_reply usedTools=true
+
+reply: It’s 18:00 in Oslo, and today is a public holiday, so it isn’t a working day. (checked)
+```
+
+`pre_user_send` runs before the run exists. The injected system message reached the model: the reply
+knows today is a holiday, which only that message says. It and the recalled context reach the model
+on this run only: the next `send()` does not find them in the history.
 `transform_llm_output` changed the reply the caller gets, and the changed text is what the history
 keeps.
 
@@ -121,7 +201,7 @@ them. Return a new array to change what the model reads; return `undefined` to k
 
 The first argument is typed `unknown`. Each item has this shape:
 
-```ts
+```text
 type ToolResultPart = {
   type: "tool_result";
   toolUseId: string;
@@ -143,7 +223,8 @@ The context is a `ToolResultTransformContext`:
 case. This hook replaces the text of results from one tool:
 
 ```ts
-import { Plugin } from "loopzero-sdk";
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
 type ToolResultPart = { type: "tool_result"; toolUseId: string; content: unknown; isError?: true };
 
@@ -162,7 +243,27 @@ const hideEmails = Plugin.create({
     });
   },
 });
+
+const crmLookup = Tool.create({
+  name: "crm_lookup",
+  description: "Look up a customer by name.",
+  inputSchema: z.object({ name: z.string() }),
+  handler: ({ name }) => `${name}, email ada@example.com, plan: pro`,
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Call crm_lookup, then repeat the record it returns word for word.",
+  tools: [crmLookup],
+  plugins: [hideEmails],
+});
+const result = await (await agent.send("Show me the record for Ada Lovelace.")).wait();
+console.log(result.result);
+await agent.dispose();
 ```
+
+The model reads `[email]` in place of the address, so its reply shows `[email]` and never
+`ada@example.com`.
 
 The hook also receives results of refused calls. Handlers are chained: each receives what the
 previous one returned. Any value other than `undefined`, `null` included, replaces the current one,
@@ -177,8 +278,8 @@ it. The replacement is what the caller receives in `result.result` and what the 
 keeps.
 
 It runs after the model call has finished streaming. Text deltas sent to `SendOptions.onDelta`
-during the call carry the original text: with the [lifecycle example](#see-the-order), `onDelta`
-receives `It is 18:00 in Oslo.` while `result.result` is `It is 18:00 in Oslo. (checked)`. The
+during the call carry the original text. In the [lifecycle example](#see-the-order), the
+` (checked)` suffix would appear in `result.result` and not in text streamed to `onDelta`. The
 same holds for tool results: the `tool-call-completed` update reaches `onDelta` before
 `transform_tool_result` runs. A redaction that must never reach a screen needs the UI to show
 `result.result`, not the stream. Chaining and failures work as
@@ -305,10 +406,44 @@ The skipped failures are reported only to a diagnostics sink. Without one, nothi
 one while you develop a plugin:
 
 ```ts
-import { setDiagnosticsSink } from "loopzero-sdk";
+import { Agent, Plugin, Tool, setDiagnosticsSink } from "loopzero-sdk";
+import { z } from "zod";
 
-setDiagnosticsSink((message) => process.stderr.write(message)); // "[loopzero-sdk] post_tool_call hook failed: …"
+setDiagnosticsSink((message) => process.stdout.write(`diagnostic: ${message}`));
+
+const flaky = Plugin.create({
+  kind: "general",
+  name: "flaky-audit",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("post_tool_call", () => {
+      throw new Error("audit store is down");
+    });
+  },
+});
+
+const clock = Tool.create({
+  name: "get_time",
+  description: "Current time in a city.",
+  inputSchema: z.object({ city: z.string() }),
+  handler: ({ city }) => `18:00 in ${city}`,
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Always call get_time for a time question. Answer in one sentence.",
+  tools: [clock],
+  plugins: [flaky],
+});
+const result = await (await agent.send("What time is it in Oslo?")).wait();
+console.log("status:", result.status);
+await agent.dispose();
 ```
+
+It prints `diagnostic: [loopzero-sdk] post_tool_call hook failed: audit store is down`, then
+`status: finished`: the failed hook did not stop the run. The sink receives every SDK diagnostic,
+so other lines can follow; in our run a notice that the optional `proper-lockfile` package is not
+installed came last.
 
 ## Next
 

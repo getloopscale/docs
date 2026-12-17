@@ -1,0 +1,194 @@
+---
+title: When a handoff fails
+description: What the sender's model receives when a transfer is refused or the receiver fails, the exact messages, how to spot a failed transfer from your code, and the errors Agent.create raises.
+---
+
+# When a handoff fails
+
+A transfer that does not produce a reply never throws at your code. The transfer tool fails, the
+sender's model gets the error message as a failed tool result, and the sender's run goes on. Its model
+can answer by itself, call another target or try again. The run usually ends `finished` with the
+sender's own reply.
+
+**Three failed steps in a row end the run.** The SDK stops a run after three consecutive steps that
+each had a failed tool call, and `AgentOptions` has no setting to change that. Three calls to a
+disabled target ended the sender's run with `status: "error"`, no `result` and no `error`, after
+exactly three model requests; the model was never asked for the answer it would have given next. A
+step whose tool calls all succeed resets the count. One exception: when a step holds several
+transfers and one of them succeeds, the receiver's reply ends the run before the count is checked.
+Two steps with a refused transfer, then a third with a refused transfer and a successful one, ended
+`finished` with the successful receiver's reply. A second exception is the doom-loop guard
+(`SendOptions.doomLoop`, on by default), which is checked before the failure count. It counts
+calls, not steps, and stops the run in two cases:
+
+- **Identical calls.** 5 calls in a row with the same tool and the same input (`hardThreshold`,
+  default 5). Three steps holding 2, 2 and 1 identical calls to a disabled `transfer_to_b` ended
+  `finished` with `stoppedByDoomLoop: true` and `result` set to
+  ``Detected 5 consecutive identical calls to `transfer_to_b`; stopping to avoid a loop.``
+- **Argument churn.** 6 calls in a row to the same tool with different inputs and the same result
+  (the published `DoomLoopThresholds` type has no field for this 6; `doomLoop: false` turns off
+  both checks). A disabled target always returns the same message, so a model that
+  changes only the `reason` hits this. Three steps holding 2 calls each to a disabled `transfer_to_b`,
+  each with a different `reason`, ended `finished` with `stoppedByDoomLoop: true` and `result` set to
+  ``Detected argument churn: 6 consecutive calls to `transfer_to_b` with different arguments and no change in the result; stopping to avoid a loop.``
+
+In both runs no transfer succeeded. With one transfer per step, neither count can reach its limit
+before the third failed step ends the run `error`. So with parallel transfers, the failure count alone does not tell you the
+run will end `error`: check `stoppedByDoomLoop` too. Tell the sender's model in its prompt to answer
+itself after a refused transfer rather than retry.
+
+Errors in the setup are different: they make `Agent.create` reject, and you catch them there.
+
+## What the model gets
+
+The example makes three transfers fail and prints the tool result the sender's model received:
+
+<include cwd lang="ts" meta='title="failures.ts"'>examples/handoffs-failures.ts</include>
+
+<include cwd lang="text">components/example-outputs/handoffs-failures.txt</include>
+
+The SDK puts a failed tool's message after `[stderr]` and a line break. Two of your callbacks
+can throw into the tool result: an `isEnabled` function and `onHandoff`. When either throws the SDK's
+`ToolError` (from `loopzero-sdk`), the model gets the `ToolError`'s content as it is, with no
+`[stderr]` line; `throw new ToolError("frozen")` from `isEnabled` reached the model as `frozen`. Any
+other error they throw comes after `[stderr]` with its own message. An error with an empty message,
+such as `new Error()`, is the exception: the model gets an empty string with no `[stderr]` line, so
+do not rely on the prefix to detect a failure; check the `tool_call` event's `status` (below). A
+throwing `inputFilter` does not fail the transfer: the full history is used and a warning goes to
+stderr the first time, once for the `plugins` wiring and once for the `handoffs` option.
+These are all the cases:
+
+| Cause | Message after `[stderr]` | Error class |
+| --- | --- | --- |
+| The receiver was disposed | `Handoff target agent "<id>" is disposed. Don't dispose receivers while their parent is still active.` | `HandoffReceiverDisposedError` |
+| `isEnabled` returned false | `Handoff to <id> is disabled (isEnabled returned false)` | `Error` |
+| The input failed `inputType` | `Handoff input validation failed: <first Zod issue>` | `Error` |
+| An `isEnabled` function threw | Your error's message, or a `ToolError`'s content without `[stderr]`. An empty message gives an empty result with no `[stderr]` | Yours |
+| `onHandoff` threw | Your error's message, or a `ToolError`'s content without `[stderr]`. An empty message gives an empty result with no `[stderr]` | Yours |
+| The chain passed `maxHandoffDepth` | `Handoff loop exceeded max depth <limit>. Chain: <ids>. Use Agent.create({ maxHandoffDepth: N }) to raise the cap.` | `HandoffLoopError` |
+| The same pair twice in one chain | `Handoff loop: <sender> -> <receiver> already invoked in this send() call. Likely a ping-pong loop; revisit your handoff conditions.` | `HandoffPairLoopError` |
+| The receiver's run did not finish with a reply | `(Handoff target <id> returned status=<status>: <error message>)`, without the `: <error message>` part when the run has no error | `Error` |
+
+`<id>` is the receiver's `agentId`. The tool result carries only the message, so the error classes are
+what [`handoffTo`](/loopzero/handoffs/hand-off-from-code) throws, not something you can catch around
+`send()`.
+
+Two things do not fail a transfer:
+
+- An `inputFilter` that throws. The transfer goes on with the unfiltered messages, and the first
+  failure prints a warning on stderr ([details](/loopzero/handoffs/configure-a-handoff#redact-what-the-receiver-sees)).
+- A receiver created with `throwOnError: true`. Its failed run is reported to the sender's model like
+  any other failed run, with the same `returned status=error` message.
+
+## Spot a failed transfer from your code
+
+The sender's stream has a `tool_call` event for each transfer. A failed one ends with `status: "error"`
+and the message in `result.stderr`. A successful one ends with `status: "completed"` and the receiver's
+reply in `result.stdout`. `result` is typed `unknown`, so cast it:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
+    { text: "I'll handle this myself." },
+  ],
+});
+
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [Handoff.create(billing, { isEnabled: false })],
+    }),
+  ],
+});
+
+const run = await support.send("Refund order 42.");
+for await (const event of run.stream()) {
+  if (event.type !== "tool_call" || !event.name.startsWith("transfer_to_")) continue;
+  const output = event.result as { stdout?: string; stderr?: string } | undefined;
+  if (event.status === "error") console.log(`${event.name} failed:`, output?.stderr);
+  if (event.status === "completed") console.log(`${event.name} answered:`, output?.stdout);
+}
+console.log("reply:", (await run.wait()).result);
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+It prints the failure, then the sender's own reply (the ID is generated):
+
+```text
+transfer_to_billing failed: Handoff to agent-dee64d86-… is disabled (isEnabled returned false)
+reply: I'll handle this myself.
+```
+
+With a custom `toolName`, match on your own names in place of the `transfer_to_` prefix.
+
+## Errors when you create the sender
+
+The plugin checks its targets while `Agent.create` runs, so these reject the `Agent.create` of the
+sender:
+
+| Error | Message | Cause |
+| --- | --- | --- |
+| `HandoffSelfReferenceError` | `Agent "<id>" has a self-reference in its handoffs[]. Self-handoff causes infinite recursion; introduce a sibling agent for re-entry.` | A target's `agentId` equals `parentAgentId` |
+| `HandoffNameCollisionError` | `Two handoffs share the same tool name "<name>". Set { toolName } on at least one of them to disambiguate.` | Two targets resolve to the same tool name |
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff, HandoffNameCollisionError } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [] });
+const base = { apiKey: "test", model: model.model };
+const euWest = await Agent.create({ ...base, name: "billing EU" });
+const euCentral = await Agent.create({ ...base, name: "billing (EU)" });
+
+try {
+  await Agent.create({
+    ...base,
+    name: "support",
+    plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [euWest, euCentral] })],
+  });
+} catch (error) {
+  if (error instanceof HandoffNameCollisionError) {
+    console.log(error.name, error.conflictingName);
+    // HandoffNameCollisionError transfer_to_billing_EU
+  }
+}
+
+await euWest.dispose();
+await euCentral.dispose();
+await model.close();
+```
+
+With the [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) in place
+of the plugin, the same two errors reject `Agent.create`, but `instanceof` is `false` for them; check
+`error.name`.
+
+`Handoff.create` throws `ConfigurationError` from `loopzero-sdk/errors` when the target is missing or
+is not an agent:
+
+| Code | Message |
+| --- | --- |
+| `handoff_target_required` | `Handoff.create: target agent is required` |
+| `handoff_target_invalid` | `Handoff.create: target must be an SDKAgent instance` |
+
+`handoffTo` throws the same two, with the same `Handoff.create:` prefix. The `handoff_package_missing`
+error of the `handoffs` option and its full message are in [Advanced](/loopzero/handoffs/advanced#errors).
+
+## Next
+
+- [Chains and loops](/loopzero/handoffs/chains-and-loops): when the depth and pair errors happen.
+- [Hand off from code](/loopzero/handoffs/hand-off-from-code): `handoffTo`, which throws these errors.
+- [Advanced](/loopzero/handoffs/advanced): the fields on each error class.

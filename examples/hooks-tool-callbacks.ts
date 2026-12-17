@@ -1,64 +1,43 @@
-import { Agent, Tool } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
-import { z } from "zod";
+import { Agent } from "loopzero-sdk";
 
-const weather = Tool.create({
-  name: "get_weather",
-  description: "Weather for a city.",
-  inputSchema: z.object({ city: z.string() }),
-  handler: ({ city }) => {
-    if (city === "Atlantis") throw new Error("no station in Atlantis");
-    return JSON.stringify({ city, celsius: 21 }); // without outputSchema a handler returns a string
-  },
-});
+// No model is called: onBeforeCreate and onBeforeSend run before any request leaves the process.
+// The model id names a local Ollama model, which needs no key; it is never contacted.
+const blocked = new Set(["user-42"]);
+const sendsLeft = new Map<string, number>([["ticket-7", 0]]);
 
-// Three calls in one step: one succeeds, one throws, one has arguments that fail the schema.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "get_weather", input: { city: "Lisbon" } },
-        { name: "get_weather", input: { city: "Atlantis" } },
-        { name: "get_weather", input: { town: "Paris" } },
-      ],
-    },
-    { text: "Lisbon is 21°C. I could not get the other two." },
-  ],
-});
+const onBeforeCreate = ({ conversationId, userId }: { conversationId: string; userId?: string }) => {
+  console.log(`onBeforeCreate conversationId=${conversationId} userId=${userId}`);
+  if (userId !== undefined && blocked.has(userId)) throw new Error(`${userId} may not start a conversation.`);
+};
 
-const started = new Map<string, string>(); // callId -> city
-const lines: string[] = [];
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [weather],
-  onToolStart: ({ callId, args }) => {
-    started.set(callId, JSON.stringify(args));
-  },
-  onToolEnd: ({ callId, toolName, result }) => {
-    lines.push(`end   ${toolName} ${started.get(callId)} -> ${JSON.stringify(result)}`);
-  },
-  onToolError: ({ callId, toolName, error, attempt }) => {
-    lines.push(`error ${toolName} ${started.get(callId)} -> ${error.message.replace(/\s+/g, " ").slice(0, 60)} (attempt ${attempt})`);
-    throw new Error("a broken observer does not stop the run");
-  },
-  onBeforeSend: ({ previousMessageCount }) => {
-    if (previousMessageCount >= 4) {
-      throw new Error(`This conversation already has ${previousMessageCount} messages. Start a new one.`);
-    }
-  },
-});
-
-const result = await (await agent.send("Weather in Lisbon, Atlantis and Paris?")).wait();
-console.log(lines.sort().join("\n"));
-console.log("\nstatus:", result.status);
-
+// 1. A create that onBeforeCreate refuses.
 try {
-  await agent.send("And tomorrow?");
+  await Agent.create({
+    model: { id: "ollama/llama3.2" },
+    metadata: { userId: "user-42" },
+    onBeforeCreate,
+  });
 } catch (error) {
-  console.log("second send refused:", (error as Error).message);
+  console.log("create refused:", (error as Error).message);
 }
 
-model.assertConsumed();
+// 2. A create it allows, then a send that onBeforeSend refuses before any model call.
+const agent = await Agent.create({
+  agentId: "ticket-7",
+  model: { id: "ollama/llama3.2" },
+  metadata: { userId: "user-7" },
+  onBeforeCreate,
+  onBeforeSend: ({ conversationId, previousMessageCount }) => {
+    console.log(`onBeforeSend conversationId=${conversationId} previousMessageCount=${previousMessageCount}`);
+    const left = sendsLeft.get(conversationId) ?? 0;
+    if (left <= 0) throw new Error("Daily message quota reached.");
+    sendsLeft.set(conversationId, left - 1);
+  },
+});
+console.log("create allowed");
+try {
+  await agent.send("Where is my order?");
+} catch (error) {
+  console.log("send refused:", (error as Error).message);
+}
 await agent.dispose();
-await model.close();

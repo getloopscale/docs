@@ -3,8 +3,6 @@ title: Runs and results
 description: The Run handle that send returns, the four ways a run ends, every field of RunResult, provider errors and retries, cancelling, the iteration budget and continuation, and every per-send option.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Runs and results
 
 `agent.send(message, options?)` starts a run and resolves with a `Run` handle, usually while the
@@ -63,7 +61,8 @@ A local run does not support `listArtifacts` or `downloadArtifact`.
 returns. A call that throws is reported to the model as an error result and the run goes on.
 
 ```ts
-import { Tool } from "loopzero-sdk";
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
 const submitAnswer = {
@@ -71,22 +70,131 @@ const submitAnswer = {
     name: "submit_answer",
     description: "Submit the final answer.",
     inputSchema: z.object({ answer: z.string() }),
-    handler: async ({ answer }) => answer,
+    handler: async ({ answer }) => `ANSWER: ${answer}`,
   }),
   endsRun: true,
 };
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  systemPrompt: "Always give your answer by calling submit_answer.",
+  tools: [submitAnswer],
+});
+const result = await (await agent.send("What is 6 times 7?")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
 ```
+
+It prints `finished ANSWER: 42`: the tool's text is the reply, and the model is not called again.
 
 ## Try it
 
-The example makes a run end five ways against a scripted model: a rejected key, the same with
-`throwOnError`, a 500 that is retried, a run past its iteration budget, and a cancel.
+The example makes runs end in four ways: a run past its iteration budget followed by
+`runToCompletion()`, an invalid send option, the same with `throwOnError`, and a cancel while a
+tool works.
 
-<RunInSandbox example="agents-results" title="How a run ends" description="Errors, retries, the iteration budget and cancel against a scripted model" />
+```ts title="results.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-<include cwd lang="ts" meta='title="results.ts"'>examples/agents-results.ts</include>
+const options = { apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" };
 
-<include cwd lang="text">components/example-outputs/agents-results.txt</include>
+const lookup = Tool.create({
+  name: "lookup",
+  description: "Read one page of the manual. Returns the text of that page.",
+  inputSchema: z.object({ page: z.number() }),
+  // Each page points to the next, so only the tool can give the answer.
+  handler: async ({ page }) => (page < 5 ? `Page ${page}: the code word is on page ${page + 1}.` : "Page 5: the code word is TEAL."),
+});
+const task =
+  "What is the code word in the manual? You do not know it. Use the lookup tool, starting at page 1, " +
+  "one page per call, and follow where each page points.";
+
+// 1. The model needs more model calls than maxIterations allows.
+{
+  const agent = await Agent.create({ ...options, tools: [lookup] });
+  const result = await (await agent.send(task, { maxIterations: 1 })).wait();
+  console.log("limit       ->", result.status, result.error?.code ?? "(no error code)",
+    "| stoppedAtIterationLimit:", result.stoppedAtIterationLimit);
+
+  // runToCompletion sends a continuation prompt while a round stops at the budget.
+  const done = await agent.runToCompletion!(task, { sendOptions: { maxIterations: 3 } });
+  console.log("completion  ->", done.terminal, "| rounds:", done.rounds, "| status:", done.lastResult.status);
+  await agent.dispose();
+}
+
+// 2. An invalid per-send option ends the run before any model call.
+{
+  const agent = await Agent.create(options);
+  const result = await (await agent.send("Hello", { maxIterations: 0 })).wait();
+  console.log("bad option  ->", result.status, result.error?.code,
+    (result.error?.cause as { code?: string } | undefined)?.code);
+
+  // 3. The same with throwOnError on the agent: wait() rejects with the typed cause.
+  const strict = await Agent.create({ ...options, throwOnError: true });
+  try {
+    await (await strict.send("Hello", { maxIterations: 0 })).wait();
+  } catch (error) {
+    console.log("throwOnError -> rejected with", (error as Error).constructor.name, (error as { code?: string }).code);
+  }
+  await agent.dispose();
+  await strict.dispose();
+}
+
+// 4. Cancel a run while a tool is working. The tool's signal fires.
+{
+  let toolSawAbort = false;
+  let toolStarted!: () => void;
+  const started = new Promise<void>((resolve) => (toolStarted = resolve));
+  const slow = Tool.create({
+    name: "start_job",
+    description: "Start the nightly job and wait for it to finish.",
+    inputSchema: z.object({}),
+    handler: (_input, ctx) =>
+      new Promise<string>((resolve) => {
+        toolStarted();
+        ctx?.signal?.addEventListener("abort", () => {
+          toolSawAbort = true;
+          resolve("stopped");
+        });
+      }),
+  });
+  const agent = await Agent.create({ ...options, tools: [slow] });
+  const run = await agent.send("Start the nightly job with the start_job tool.");
+  const statuses: string[] = [];
+  run.onDidChangeStatus((status) => statuses.push(status));
+  // Wait for the tool to start. If the run ends first (a provider error, or no tool call), say so.
+  const endedEarly = await Promise.race([started.then(() => undefined), run.wait()]);
+  if (endedEarly) {
+    console.log("cancel      -> the run ended", endedEarly.status, "before start_job started:", endedEarly.error?.message ?? endedEarly.result);
+  } else {
+    await run.cancel();
+    const result = await run.wait();
+    console.log("cancel      ->", result.status, "| tool saw abort:", toolSawAbort, "| statuses:", statuses.join(" > "));
+  }
+  await agent.dispose();
+}
+```
+
+```text
+limit       -> error iteration_limit_reached | stoppedAtIterationLimit: true
+completion  -> no_progress | rounds: 1 | status: error
+bad option  -> error build_inputs_failed invalid_max_iterations
+throwOnError -> rejected with ConfigurationError invalid_max_iterations
+cancel      -> cancelled | tool saw abort: true | statuses: running > cancelled
+```
+
+- `limit`: the task needs six model calls and `maxIterations: 1` allows two (one plus the grace
+  call). The model wrote no text, so the run ends in `error` with `iteration_limit_reached`.
+- `completion`: `runToCompletion()` with `maxIterations: 3` stopped at the budget twice. Each
+  continuation starts without the stopped round's tool calls, so the model read the same pages
+  again and the call returned `no_progress`. A budget that fits the whole task, such as
+  `maxIterations: 10`, finishes in round 0 with `done`.
+  [Long tasks](#long-tasks-the-iteration-budget) explains the gap.
+- `bad option` and `throwOnError`: `maxIterations: 0` fails before any model call.
+- `cancel`: the tool's `ctx.signal` fired, and the status went from `running` to `cancelled`.
 
 ## `RunResult`
 
@@ -118,6 +226,7 @@ provider's final frame. A run can then return partial text with no usage to bill
 A failed run resolves. Check `status` before using `result`:
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 import { RateLimitError } from "loopzero-sdk/errors";
 
@@ -128,7 +237,10 @@ if (result.status === "error") {
   const { code, message, cause } = result.error ?? { message: "unknown" };
   if (cause instanceof RateLimitError) console.error("rate limited, try later:", message);
   else console.error(code, message);
+} else {
+  console.log(result.status, result.result);
 }
+await agent.dispose();
 ```
 
 - `error.code` is a short code such as `auth_failed`, `server_error`, `iteration_limit_reached` or
@@ -159,14 +271,16 @@ running: a tool sees `ctx.signal` fire. No new model call starts after a cancel.
 usable, and the next send continues the conversation.
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
-const run = await agent.send("Write a long report.");
-const timer = setTimeout(() => void run.cancel(), 30_000);
+const run = await agent.send("Write a long report on the history of the bicycle.");
+const timer = setTimeout(() => void run.cancel(), 2_000);
 const result = await run.wait();
 clearTimeout(timer);
-console.log(result.status); // "cancelled" if it took longer than 30 s
+console.log(result.status); // "cancelled" if it took longer than 2 s
+await agent.dispose();
 ```
 
 `SendOptions.signal` also stops a run: it is combined with the run's own cancellation, so an
@@ -278,13 +392,21 @@ call `cancel()` on its run.
 Pass an object instead of a string to attach images, by URL or as base64 data:
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
+
+// A plain red 32 by 32 pixel PNG, as base64.
+const redSquare =
+  "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJ0lEQVR42u3NsQkAAAjAsP7/tF7hIASyp6lTCQQCgUAgEAgEgi/BAjLD/C5w/SM9AAAAAElFTkSuQmCC";
 
 const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
 const run = await agent.send({
-  text: "What is in this picture?",
-  images: [{ url: "https://example.com/photo.jpg" }],
+  text: "What colour is this image? Answer with one word.",
+  images: [{ data: redSquare, mimeType: "image/png" }],
 });
+const result = await run.wait();
+console.log(result.status, result.result); // finished Red
+await agent.dispose();
 ```
 
 | `SDKImage` field | Type | What it holds |

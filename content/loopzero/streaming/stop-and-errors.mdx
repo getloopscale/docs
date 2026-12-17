@@ -1,0 +1,209 @@
+---
+title: Stop a run and handle errors
+description: Cancel a run you are streaming with run.cancel(), an AbortSignal or dispose(), watch its status, read what a failed run streams and every RunResult field, and replay a finished run.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Stop a run and handle errors
+
+A streaming UI needs a Stop button and a way to show failures. This page covers both, and what the
+stream contains after each.
+
+## Stop a run
+
+There are three ways to stop a run. All three abort the tool calls and the model request in flight.
+Only `run.cancel()` always ends the run with `status: "cancelled"`.
+
+| How | Use it when | Final status | What the stream shows last |
+| --- | --- | --- | --- |
+| `await run.cancel()` | You hold the `Run`, for example behind a Stop button | `cancelled` | The last message recorded before the call. Nothing recorded after it is delivered |
+| `signal` option of `send()` | Your code already has an `AbortSignal`, such as a request's | `cancelled` while a tool runs or between rounds. `error` while the model is writing | While a tool runs: its `tool_call` with `status: "error"` and exit code `124`. While the model writes: see below |
+| `await agent.dispose()` | You are shutting the agent down | The same as `signal` | The same as `signal` |
+
+When `signal` or `dispose()` lands while the model is still sending text, the run today ends with
+`status: "error"`, `result: "[aborted]"` and no `error`. The stream records an `assistant` message
+with the text `[aborted]` in place of the partial reply, then a `status: "ERROR"` message with no
+text. A Stop button wired to a request signal therefore shows a failure. Use `run.cancel()` for a
+Stop button, or treat `result === "[aborted]"` as a cancel.
+
+This example cancels the run while a slow tool works:
+
+<RunInSandbox example="streaming-stop" title="Stop a run" description="run.cancel() while a tool runs, then replay the stream" />
+
+<include cwd lang="ts" meta='title="streaming-stop.ts"'>examples/streaming-stop.ts</include>
+
+<include cwd lang="text">components/example-outputs/streaming-stop.txt</include>
+
+What it shows:
+
+- `cancel()` resolves at once. The stream ends after the `running` message, `wait()` resolves with
+  `status: "cancelled"` and no `result`, and the model is not called again.
+- The tool's handler receives the run's signal as `ctx.signal`. The run stops waiting for the tool
+  either way, but the handler's own work (here a 10-second timer) goes on unless it listens to the
+  signal. Here the abort listener clears the timer and the handler prints that it stopped.
+- The `running` message is recorded before the handler is called. A Stop pressed at that moment can
+  land before the handler starts, and then `ctx.signal` is already aborted when the handler runs and
+  an `abort` listener added afterwards never fires. Check `ctx.signal.aborted` first, as the handler
+  does. The example presses Stop only once the handler reports that its work started.
+- `onDidChangeStatus` calls the listener at once with the current status, then on each change. It
+  returns a function that removes the listener.
+- `cancel()` on a run that already ended does nothing: the status and the result stay as they were.
+
+### Leaving the loop is not stopping
+
+A `break` out of `for await (… of run.stream())` or `run.events()` ends your loop and nothing else. The
+run keeps calling the model and running tools until it ends. When a client goes away, call
+`run.cancel()`, as [Stream over HTTP](/loopzero/streaming/stream-over-http) does.
+
+## What a failed run streams
+
+When a run fails, the stream does not throw. Its last message is a `status` message with
+`status: "ERROR"` and, for most failures, the error text in `message`. `run.wait()` resolves with
+`status: "error"` and the details in `error`. Some failures carry no `error`; see
+[failures without an error](#failures-without-an-error).
+
+With a provider that answers HTTP 400, the stream is:
+
+```text
+system
+user
+status  ERROR  "lmstudio API error: invalid_request (HTTP 400): bad request here"
+```
+
+and `wait()` returns:
+
+| Field | Value |
+| --- | --- |
+| `status` | `"error"` |
+| `error.message` | The same text as the `status` message |
+| `error.code` | A stable code to branch on, here `invalid_request` |
+| `error.cause` | The typed error, a `LoopZeroAgentError` subclass, here `ConfigurationError` |
+| `result` | The text received before the failure, if any |
+
+```ts
+import { Agent, AuthenticationError } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+const run = await agent.send("Hello");
+
+for await (const message of run.stream()) {
+  if (message.type === "status" && message.status === "ERROR") console.error(`Run failed: ${message.message}`);
+}
+
+const result = await run.wait();
+if (result.status === "error" && result.error?.cause instanceof AuthenticationError) {
+  console.error("Check the API key.");
+}
+```
+
+Errors you will meet while streaming:
+
+| `error.code` | Cause |
+| --- | --- |
+| `iteration_limit_reached` | The model was still calling tools after `maxIterations` rounds and the extra round, and wrote no text. `result.stoppedAtIterationLimit` is `true`. [Continue the run](/loopzero/streaming/advanced#stream-across-continuation-rounds) |
+| `build_inputs_failed` | A `send()` option was invalid. For `maxIterations: 0` the message is `SendOptions.maxIterations must be a positive integer, got 0`, the stream holds only the `ERROR` message, and `error.cause.code` is `invalid_max_iterations` |
+| `agent_loop_failed` | The agent loop threw an error the SDK did not classify |
+| A provider code, such as `invalid_request` | The model provider answered with an error |
+
+An MCP server that fails to start does not fail the run. The run goes on without that server's
+tools, `onRunEvent` receives `mcp_server_failed` with the server's name, and a run that then
+finishes has no `error`. The SDK records the failure as `mcp_init_failed`, but today
+`RunResult.error` is set only on a run whose status is `error`, so checking `error.code` does not
+detect it. Watch `mcp_server_failed` instead.
+
+### Failures without an error
+
+These outcomes do not show up as `error.code`. Check for them explicitly:
+
+| Outcome | What you get | Check |
+| --- | --- | --- |
+| Three rounds in a row with a failed tool call | `status: "error"` with no `error`, and a last `status: "ERROR"` message with no `message`. `wait()` resolves even with `throwOnError: true` | `status === "error"` |
+| Iteration limit after the model wrote text | `status: "finished"`, `result` holds that text (often a preamble such as "Let me check"), no `ERROR` message | `stoppedAtIterationLimit === true` |
+| `signal` or `dispose()` while the model writes | `status: "error"`, `result: "[aborted]"`, no `error` | `result === "[aborted]"` |
+| An MCP server failed to start | `status: "finished"`, no `error` | `mcp_server_failed` run event |
+| A guardrail blocked the input or the output | `status: "cancelled"` with `tripwire: { reason, processorId }` | `tripwire !== undefined` |
+
+The first case is the SDK's limit on consecutive tool errors (three) and applies even with
+`doomLoop: false`. Code that reads `error.message` for every failed run renders `undefined` there.
+
+### With `throwOnError`
+
+An agent created with `throwOnError: true` changes `wait()` only: it rejects with the typed error
+(here a `ConfigurationError` with code `lmstudio_invalid_request`) instead of resolving. The stream
+still ends normally with its `ERROR` message, so a UI can show the failure and the code that awaits
+`wait()` can catch it. A run that ends in `error` with no `error` detail, such as the
+consecutive-tool-error stop above, does not reject: `wait()` resolves with `status: "error"`.
+
+## Watch the status
+
+`run.status` is `"running"` when `send()` returns, then one of `"finished"`, `"error"`,
+`"cancelled"` or `"deferred"`. It changes once. To react to the change without reading the stream:
+
+```ts
+import type { Run } from "loopzero-sdk";
+
+function watch(run: Run) {
+  const stop = run.onDidChangeStatus((status) => {
+    console.log(`run ${run.id}: ${status}`);
+    if (status !== "running") stop();
+  });
+}
+```
+
+A listener that throws is ignored and does not affect the run.
+
+Guardrail runs are the exception. When an input processor blocks the prompt, `send()` returns a run
+that is already `cancelled`: its streams are empty and `onDidChangeStatus` never calls the
+listener, so read `run.status` or `wait()` as well. When an output processor blocks the answer, the
+text has already streamed, `run.status` stays `"finished"` and only `wait()` reports
+`"cancelled"` with a `tripwire`. If an output guardrail must keep text from the user, render from
+`wait()` and do not stream the text.
+
+## Read the result
+
+`await run.wait()` resolves with a `RunResult`. These are its fields in `loopzero-sdk` 0.9.1:
+
+| Field | Type | Set when |
+| --- | --- | --- |
+| `id` | `string` | Always. The run id |
+| `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | Always |
+| `result` | `string` | The final text, when there is one. On a cut-off run, the text written before the cut |
+| `error` | `{ message: string; code?: string; cause?: LoopZeroAgentError }` | Most `error` runs. Absent on a finished run |
+| `deferredToolCalls` | `readonly DeferredToolCall[]` | `status` is `"deferred"`: each held call's `toolUseId`, `toolName`, `input`, `deferredAt` and `reason?` |
+| `tripwire` | `{ reason: string; processorId: string }` | A guardrail processor called `abort()`. `status` is `"cancelled"` |
+| `stoppedAtIterationLimit` | `boolean` | The loop ran out of rounds while the model still wanted tools |
+| `stoppedByDoomLoop` | `boolean` | The doom-loop guard stopped identical repeated tool calls. `status` is `"finished"` |
+| `modelFallbackAttempts` | `{ model: string; errorCode?: string; message?: string }[]` | With `modelFallback`, when a model's attempt failed before any output and the SDK moved on to the next model. Any error does that except a configuration error such as HTTP 400, a disposed agent, or a run that was cancelled or whose `signal` was aborted (cancelling stops any further fallback and adds no record for the attempt that was cut off, but attempts that failed earlier keep their records), so non-transient failures like HTTP 402 `quota_exceeded` are recorded here too. It keeps every attempt recorded so far, also when a later model ends the run with an error that does not fall back, such as HTTP 400 `invalid_request`. It is `undefined` only when no model fell back |
+| `completionCheck` | `{ complete: boolean; reason: string; parseFailed: boolean }` | `completionCheck` was set on `send()` and the run finished |
+| `usage` | `TokenUsage` | At least one model call reported token counts. A run stopped with `cancel()` has no `usage`, even when model requests completed before it. A run cancelled by an output processor's `abort()` keeps `usage` and `cost`, because the tokens were spent, so do not drop every `cancelled` result from your accounting |
+| `cost` | `CostBreakdown` | Can be absent while `usage` is set. When present, `status` may be `"unknown"` with `source: "unknown"` and `amountUsd: undefined`: the provider reported no charge and the SDK has no price for the model. Check `cost?.amountUsd !== undefined` before you read a dollar amount, and do not treat `undefined` as 0 |
+| `servedServiceTier` | `string` | The provider named the tier it served |
+| `model` | `ModelSelection` | The model the run used |
+| `durationMs` | `number` | The run's duration |
+| `origin` | `MessageOrigin` | `send()` was given an `origin` |
+| `git` | `RunGitInfo` | A cloud run reported branches or pull requests |
+
+## Replay a run
+
+The run keeps every event in memory. Each call to `run.stream()` or `run.events()`
+starts at the first event, so:
+
+- two readers of the same run (a UI and a logger) each get every event;
+- a reader that attaches late, or after `wait()`, gets the whole run;
+- a page reload in a server that kept the `Run` object can stream the run again from the start.
+
+The run keeps its events in memory, in the process that sent the message. To show a past
+conversation after a restart, read it with `Agent.transcript(agentId)`; see
+[Sessions](/loopzero/sessions).
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult) · [`RunStatus`](/loopzero/reference/RunStatus) · [`RunErrorDetail`](/loopzero/reference/RunErrorDetail) · [`SendOptions`](/loopzero/reference/SendOptions)
+
+## Next
+
+- [Stream over HTTP](/loopzero/streaming/stream-over-http): cancel the run when the browser goes away.
+- [Advanced](/loopzero/streaming/advanced): continue a run that hit the step limit, and the errors
+  table.
+- [Errors](/loopzero/errors): every error class and code of the SDK.

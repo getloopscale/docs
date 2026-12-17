@@ -3,8 +3,6 @@ title: Observe the tool lifecycle
 description: The callbacks on Agent.create that need no plugin. onToolStart, onToolEnd and onToolError around every tool call, and onBeforeCreate and onBeforeSend to refuse a create or a send.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Observe the tool lifecycle
 
 Five callbacks on `Agent.create` cover the common needs without a plugin. Three observe tool calls:
@@ -13,7 +11,6 @@ each send, and can refuse it: use them for quotas.
 
 ```ts
 import { Agent, Tool } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
 const searchTool = Tool.create({
@@ -23,15 +20,10 @@ const searchTool = Tool.create({
   handler: ({ query }) => `3 results for ${query}`,
 });
 
-// A local model that calls the tool once, then answers.
-const model = await startScriptedModelServer({
-  steps: [{ toolCalls: [{ name: "search", input: { query: "hooks" } }] }, { text: "Found 3 pages." }],
-});
-
 const started = new Map<string, string>();
 const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Always use the search tool once before you answer. Answer in one sentence.",
   tools: [searchTool],
   onToolStart: ({ toolName, callId }) => void started.set(callId, toolName),
   onToolEnd: ({ callId, durationMs }) => console.log(`${started.get(callId)} ended after ${durationMs} ms`),
@@ -40,21 +32,78 @@ const agent = await Agent.create({
 const result = await (await agent.send("Find the hooks pages.")).wait();
 console.log(result.result);
 await agent.dispose();
-await model.close();
 ```
 
-It prints `search ended after <n> ms`, then `Found 3 pages.`
+It prints `search ended after <n> ms`, then the model's one-sentence answer. Its wording changes from run to run.
 
 ## Try it
 
-Three calls in one step: one succeeds, one handler throws, one has arguments the schema rejects.
-Then `onBeforeSend` refuses a second message. A local scripted model stands in for the real one.
+Three calls in one step: one succeeds, one handler throws, and one has arguments the schema rejects.
+The schema's `refine` check is not part of the JSON schema the model sees, so the model sends
+`São Paulo` as written and the SDK refuses it. Then `onBeforeSend` refuses a second message. The
+output below is from a real run.
 
-<RunInSandbox example="hooks-tool-callbacks" title="Tool callbacks" description="onToolStart, onToolEnd, onToolError and onBeforeSend" />
+```ts title="tool-callbacks-agent.ts"
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-<include cwd lang="ts" meta='title="hooks-tool-callbacks.ts"'>examples/hooks-tool-callbacks.ts</include>
+const weather = Tool.create({
+  name: "get_weather",
+  description: "Weather for a city.",
+  // The check runs on the SDK side: the model is not told about it.
+  inputSchema: z.object({ city: z.string().refine((city) => /^[A-Za-z ]+$/.test(city), "letters A-Z only") }),
+  handler: ({ city }) => {
+    if (city === "Atlantis") throw new Error("no station in Atlantis");
+    return JSON.stringify({ city, celsius: 21 }); // without outputSchema a handler returns a string
+  },
+});
 
-<include cwd lang="text">components/example-outputs/hooks-tool-callbacks.txt</include>
+const started = new Map<string, string>(); // callId -> arguments
+const lines: string[] = [];
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt:
+    "Call get_weather once for each city the user names, all in one step, with the name exactly as written. Never retry a failed call.",
+  tools: [weather],
+  onToolStart: ({ callId, args }) => {
+    started.set(callId, JSON.stringify(args));
+  },
+  onToolEnd: ({ callId, toolName, result }) => {
+    lines.push(`end   ${toolName} ${started.get(callId)} -> ${JSON.stringify(result)}`);
+  },
+  onToolError: ({ callId, toolName, error, attempt }) => {
+    lines.push(`error ${toolName} ${started.get(callId)} -> ${error.message.replace(/\s+/g, " ").slice(0, 60)} (attempt ${attempt})`);
+    throw new Error("a broken observer does not stop the run");
+  },
+  // One question per conversation.
+  onBeforeSend: ({ previousMessageCount }) => {
+    if (previousMessageCount > 0) {
+      throw new Error(`This conversation already has ${previousMessageCount} messages. Start a new one.`);
+    }
+  },
+});
+
+const result = await (await agent.send("Weather in Lisbon, Atlantis and São Paulo?")).wait();
+console.log(lines.sort().join("\n"));
+console.log("\nstatus:", result.status);
+
+try {
+  await agent.send("And tomorrow?");
+} catch (error) {
+  console.log("second send refused:", (error as Error).message);
+}
+
+await agent.dispose();
+```
+
+```text
+end   get_weather {"city":"Lisbon"} -> "{\"city\":\"Lisbon\",\"celsius\":21}"
+error get_weather {"city":"Atlantis"} -> no station in Atlantis (attempt 1)
+error get_weather {"city":"São Paulo"} -> [ { "code": "custom", "path": [ "city" ], "message": "letter (attempt 1)
+
+status: finished
+second send refused: This conversation already has 4 messages. Start a new one.
+```
 
 The weather tool has no `outputSchema`, so TypeScript requires its handler to return a string; it
 returns `JSON.stringify(...)`. The lines are sorted because the three calls run in parallel, so their callbacks can arrive in any
@@ -100,7 +149,9 @@ What to expect:
 | `onBeforeSend` | At each `send()`, after input guardrails and before file `UserPromptSubmit` hooks, plugins or any model call | `{ conversationId, previousMessageCount }` | Throw: `send()` rejects with your error, unchanged |
 
 `conversationId` is the agent's ID: pass `agentId` to `Agent.create` to give each conversation its
-own. In `onBeforeCreate` it is the string `"auto"` when you pass no `agentId`, and `userId` is
+own. Without `agentId`, `onBeforeCreate` receives the string `"auto"` while `onBeforeSend` receives the
+generated ID (`agent-<uuid>`), so state keyed in `onBeforeCreate` is not found again at send time.
+`userId` is
 `metadata.userId` when that is a string. `previousMessageCount` is the number of messages the conversation already holds before this send
 adds its own. In the example, one question answered with one round of three tool calls left 4.
 
@@ -144,6 +195,16 @@ await agent.dispose();
 ```
 
 It prints `first send: finished`, then `second send refused: Daily message quota reached.`
+
+Both callbacks run before any model request, so a refusal costs nothing. This program shows both
+refusing, and calls no model:
+
+<include cwd lang="ts" meta='title="hooks-tool-callbacks.ts"'>examples/hooks-tool-callbacks.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-tool-callbacks.txt</include>
+
+The example passes `agentId: "ticket-7"` so both callbacks see the same `conversationId`. A refused
+send rejects with your error and never reaches the model.
 
 Unlike the tool callbacks, these two are not wrapped: whatever they throw is what your caller
 catches.
