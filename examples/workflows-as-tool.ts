@@ -1,5 +1,5 @@
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { Workflow, fn, workflowAsTool } from "loopzero-sdk/workflow";
 import { z } from "zod";
 
@@ -28,34 +28,30 @@ const tools = [
   }),
 ];
 
-// A local model that calls both tools in one turn, then answers.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "lookup_order", input: { orderId: "A-1001" } },
-        { name: "start_refund", input: { orderId: "A-1001", amount: 40 } },
-      ],
-    },
-    { text: "Your order shipped. The refund is waiting for a manager." },
-  ],
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY, // a provider key is not read from the environment on its own
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are a support agent. Use the tools for every request.",
+  tools,
 });
-const agent = await Agent.create({ apiKey: "test", model: model.model, tools });
 
-const result = await (await agent.send("Where is order A-1001? Also refund 40 EUR.")).wait();
-console.log("reply:", result.result);
+const result = await (await agent.send("Where is order A-1001? Also refund 40 EUR on it.")).wait();
+console.log("agent status:", result.status);
+console.log("reply is text:", typeof result.result === "string" && result.result.length > 0);
 
-// What each tool returned to the model.
-const toolMessages = model.requests[1]?.messages.filter((m) => m.role === "tool") ?? [];
-const [lookupResult, refundResult] = toolMessages.map((m) => String(m.content));
-console.log("lookup_order ->", lookupResult);
-const report = JSON.parse(refundResult!) as { status: string; runId: string; stepId: string };
-console.log("start_refund ->", report.status, "at", report.stepId);
+// The tool calls ran the workflows. The refund run waits in the workflow's store.
+const lookups = await lookup.listRuns();
+console.log("lookup_order runs left in the store:", lookups.length);
+const waiting = (await refund.listRuns()).filter((r) => r.status === "suspended");
+console.log("refund runs waiting:", waiting.length, "at", waiting[0]?.currentStepId);
 
-// Your code, not the model, decides the approval.
-const approved = await Workflow.resume({ runId: report.runId, workflow: refund, payload: { approved: true } });
-console.log("after approval:", approved.output);
+// Your code, not the model, decides the approval. The model may also skip the refund tool.
+const pending = waiting[0];
+if (pending === undefined) {
+  console.log("no refund run to approve: the model did not call start_refund");
+} else {
+  const approved = await Workflow.resume({ runId: pending.runId, workflow: refund, payload: { approved: true } });
+  console.log("after approval:", approved.status, approved.output);
+}
 
-model.assertConsumed();
 await agent.dispose();
-await model.close();
