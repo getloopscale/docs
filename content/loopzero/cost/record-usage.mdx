@@ -1,0 +1,168 @@
+---
+title: Record usage
+description: Keep one record of tokens and cost per run with local.usageStore, in a store you write or in PostgreSQL with PostgresUsageStore, and sum it per agent and per day for billing.
+---
+
+# Record usage
+
+`result.usage` and `result.cost` reach only the code that awaited the run, and a
+[budget](/loopzero/cost/budgets) forgets everything on restart. For billing, quotas or reports, give
+the agent a usage store: after every run that reported usage, it appends one record.
+
+```text
+interface UsageRecordStore {
+  appendUsage(record: RunUsageRecord): Promise<void>;
+  dispose?(): Promise<void>;
+}
+```
+
+## Write your own store
+
+A store is any object with `appendUsage`. This one keeps the records in an array and sums them:
+
+```ts title="usage-store.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent, type RunUsageRecord, type UsageRecordStore } from "loopzero-sdk";
+
+const records: RunUsageRecord[] = [];
+const store: UsageRecordStore = {
+  async appendUsage(record) {
+    records.push(record);
+  },
+};
+
+const agent = await Agent.create({
+  agentId: "support-bot",
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { usageStore: store },
+});
+
+await (await agent.send("Say hello in French.")).wait();
+await (await agent.send("Now in Spanish.")).wait();
+await agent.dispose();
+
+for (const r of records) {
+  console.log(r.agentId, r.model, r.status, JSON.stringify(r.usage), r.cost?.status);
+}
+const tokens = records.reduce((sum, r) => sum + r.usage.totalTokens, 0);
+console.log(`${records.length} runs, ${tokens} tokens`);
+```
+
+A real run on `openai-chatgpt/gpt-6-luna` printed this; counts vary:
+
+```text
+support-bot openai-chatgpt/gpt-6-luna finished {"inputTokens":11,"outputTokens":6,"totalTokens":17} unknown
+support-bot openai-chatgpt/gpt-6-luna finished {"inputTokens":27,"outputTokens":7,"totalTokens":34} unknown
+2 runs, 51 tokens
+```
+
+## `RunUsageRecord`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `runId` | `string` | The run's id, the same as `result.id`. Unique, so a store can ignore a second append of the same run |
+| `agentId` | `string` | The agent that ran it |
+| `model` | `string` | The agent's model id when the run ended, as you wrote it, such as `openai/gpt-4o-mini`. A `model` passed to `send()` replaces the agent's model from that send on, so it shows here for that run and the ones after it |
+| `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | How the run ended. Failed and cancelled runs are recorded too: they were billed |
+| `recordedAt` | `string` | ISO 8601 time of the append |
+| `usage` | `TokenUsage` | Tokens of the run, with `requests` when two or more model calls reported usage |
+| `cost` | `CostBreakdown`, optional | The run's cost when the SDK computed one; `status` may be `unknown` |
+
+## When the agent appends
+
+- Once per run that reported usage, after the run resolved. A run refused by a
+  [`budgetTracker`](/loopzero/cost/cap-a-run) before any model call has no usage and no record.
+- One agent's records arrive in run order: the append happens inside the agent's send lock.
+- A rejected `appendUsage` never fails the run, whose result your code already has. It is reported on
+  the [diagnostics channel](/loopzero/observability/diagnostics). Retry inside the store if a record
+  must not be lost, and keep one record per `runId` so a retry is harmless.
+- The agent never calls `dispose()`. One store usually serves many agents, so close it yourself.
+- `usageStore` is an option of a local agent, under `local`.
+
+## Store in PostgreSQL
+
+`PostgresUsageStore` from `loopzero-storage-postgres` writes one row per run, ignores a second
+append of the same `runId`, and sums in the database:
+
+```sh
+npm install loopzero-storage-postgres
+```
+
+```ts title="postgres-usage.ts"
+// Needs: a PostgreSQL database in DATABASE_URL, and an OpenAI API key in OPENAI_API_KEY
+import { Agent } from "loopzero-sdk";
+import { PostgresUsageStore } from "loopzero-storage-postgres";
+
+const store = new PostgresUsageStore({ connectionString: process.env.DATABASE_URL! });
+const agent = await Agent.create({
+  agentId: "support-bot",
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { usageStore: store },
+});
+
+await (await agent.send("Summarise our refund policy in one line.")).wait();
+await agent.dispose();
+
+const startOfDay = new Date();
+startOfDay.setUTCHours(0, 0, 0, 0);
+console.log(await store.summarize({ agentId: "support-bot", from: startOfDay }));
+console.log(await store.list({ agentId: "support-bot" }, 10));
+await store.dispose();
+```
+
+Constructor options (`PostgresUsageStoreOptions`). Give exactly one of `connectionString` and `pool`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `connectionString` | `string` | none | A URL that starts with `postgres://` or `postgresql://`. The store opens its own pool |
+| `pool` | `PostgresPool` | none | A pool you own, such as a `pg.Pool`: `query(text, values?)`, `connect()` and `end()`. The `PostgresPool` contract asks for session-level connections. The usage store itself runs plain queries and takes only a transaction-scoped advisory lock (`pg_advisory_xact_lock`) while it creates its tables |
+| `schemaName` | `string` | `"loopzero"` | 1 to 63 lowercase letters, digits or `_`, starting with a letter or `_` (`^[a-z_][a-z0-9_]{0,62}$`), and not starting with `pg_` |
+
+Tables are created in that schema on first use. The constructor checks the options and throws a
+`ConfigurationError` with no `code` when they are wrong:
+
+| Problem | Message |
+| --- | --- |
+| Both or neither of `connectionString` and `pool` | `PostgresUsageStore needs exactly one of connectionString and pool (got both)` or `(got neither)` |
+| Another URL scheme | `PostgresUsageStore connectionString must start with postgres:// or postgresql://` |
+| Bad `schemaName` | `invalid PostgreSQL schema name "<name>": use 1 to 63 lowercase letters, digits or underscores, starting with a letter or underscore, and not starting with pg_` |
+
+| Member | Signature | What it does |
+| --- | --- | --- |
+| `appendUsage` | `(record: RunUsageRecord) => Promise<void>` | Writes one row. A second append of the same `runId` is ignored |
+| `list` | `(query?: UsageQuery, limit?: number) => Promise<RunUsageRecord[]>` | Records oldest first, at most `limit` (default 1000) |
+| `summarize` | `(query?: UsageQuery) => Promise<UsageSummary>` | `{ runs, inputTokens, outputTokens, totalTokens, costUsd, unpricedRuns }`, all numbers, summed in the database |
+| `dispose` | `() => Promise<void>` | Closes the pool the store opened. A pool you passed stays open |
+
+`UsageQuery` is `{ agentId?: string, from?: Date, to?: Date }`; `from` is inclusive and `to`
+exclusive. `costUsd` sums only the runs that had an amount, and `unpricedRuns` counts the others, so
+with unpriced runs `costUsd` is a lower bound.
+
+A failed query rejects with `PostgresStorageError` from `loopzero-storage-postgres`:
+
+| Field | Value |
+| --- | --- |
+| `code` | `postgres_storage_failed` |
+| `message` | `PostgreSQL <operation> failed on schema "<schema>": <driver message>`, with ` for agent "<id>"` after the schema when the call concerned one agent |
+| `operation` | What failed: `migrate` for the table setup on first use (a failed setup is tried again on the next call), `appendUsage`, or `readUsage` for `list` and `summarize` |
+| `schemaName`, `agentId` | The schema, and the agent when there is one |
+| `isRetryable` | `true` when the driver error is a connection failure: a SQLSTATE of class `08`, or `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND` or `EPIPE`. `false` for a failed statement |
+| `cause` | The driver's error |
+
+A failure with `isRetryable: true` can succeed once the server is back. Inside `appendUsage` it is
+caught by the agent and reported on the diagnostics channel, so retry there if a record must not be
+lost; a second write of the same `runId` is harmless. The options and errors were checked by
+constructing the store with bad options and with a pool that fails; the store was not run against a
+live database here.
+
+## Next
+
+- [Track what a run costs](/loopzero/cost/track-run-cost): price runs whose `cost` is `unknown`.
+- [Token usage](/loopzero/cost/token-usage): what each field of `usage` counts.
+- [Sessions](/loopzero/sessions): the other store a local agent writes to.
+
+## Reference
+
+- [`TokenUsage`](/loopzero/reference/TokenUsage) · [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`RunResult`](/loopzero/reference/RunResult)

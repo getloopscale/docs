@@ -1,64 +1,214 @@
 ---
 title: Advanced
-description: Budgets with scopes, windows, and warn/block thresholds; preflight enforcement; usage accumulation; and raw pricing lookup.
+description: Write your own budgetTracker, see budget messages through a diagnostics sink, use the loopzero-sdk-budget package and its own registry, format a cost for display, and every error code of the cost API.
 ---
 
 # Advanced cost
 
-Verified against the SDK.
+## Write your own tracker
 
-## Budgets — `Budget.create`
+A `budgetTracker` is any object with three methods. The loop calls them on its own schedule:
 
-Register a budget with stacked limits over time windows, attributed to a scope:
+```text
+interface BudgetTracker {
+  track(event: BudgetUsageEvent): void;  // after each model call, once per non-zero bucket
+  check(): BudgetCheck;                  // at the start of each loop iteration
+  getTotal(): BudgetTotal;               // never called by the loop; for your code
+  nextIteration?(): void;                // after each iteration the loop goes on from (tools, nudge, stop-hook feedback)
+}
 
-```ts
-import { Budget } from "loopzero-sdk";
+interface BudgetUsageEvent { tokens: number; model: string; type: "input" | "output" | "cache_read" | "cache_write"; at?: string }
+interface BudgetCheck { allowed: boolean; reason?: "budget_exceeded" | "iteration_limit" | "cost_limit" | "token_limit" | "custom"; detail?: string }
+interface BudgetTotal { tokens: number; costUsd?: number; iterations?: number }
+```
 
-const b = Budget.create({
-  name: "monthly",          // grammar ^[a-z0-9][a-z0-9_-]*$ (else ConfigurationError)
-  scope: "process",         // only "process" is implemented; "agent" and "call" throw ConfigurationError
-  limits: [ /* stacked warn/block limits over windows; [] ⇒ registry-only tracking */ ],
+This one prints what the loop reports and stops on prompt tokens, input and cache together:
+
+```ts title="prompt-cap.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent, type BudgetCheck, type BudgetTracker, type BudgetUsageEvent } from "loopzero-sdk";
+
+// Logs what the loop reports and refuses once the prompt side passes 5,000 tokens.
+function promptCap(maxPromptTokens: number): BudgetTracker {
+  let prompt = 0;
+  let output = 0;
+  return {
+    track(event: BudgetUsageEvent) {
+      console.log(`track: ${event.type} ${event.tokens} (model "${event.model}")`);
+      if (event.type === "output") output += event.tokens;
+      else prompt += event.tokens; // input, cache_read and cache_write
+    },
+    check(): BudgetCheck {
+      if (prompt >= maxPromptTokens) {
+        return { allowed: false, reason: "token_limit", detail: `prompt tokens ${prompt} >= ${maxPromptTokens}` };
+      }
+      return { allowed: true };
+    },
+    getTotal() {
+      return { tokens: prompt + output };
+    },
+  };
+}
+
+const tracker = promptCap(5000);
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  budgetTracker: tracker,
 });
-
-Budget.get("monthly");      // the handle, or undefined
-Budget.list();              // all registered budgets
+const result = await (await agent.send("Reply with the word ok.")).wait();
+console.log("status:", result.status, "total:", JSON.stringify(tracker.getTotal()));
+await agent.dispose();
 ```
 
-A `BudgetHandle` exposes per-window accounting with `spentIn(window)` and `remainingIn(window)`.
-`Budget.snapshot()` returns the spend of every window, and `chargeAndCheckThresholds(name, usd)`
-records a charge and fires the `onThreshold` / `onExceed` callbacks.
+A run on `openai-chatgpt/gpt-6-luna` printed this. With `openai/gpt-4o-mini` the model in each line
+is `"gpt-4o-mini"`: the loop strips the provider prefix when that provider serves the run:
 
-## Preflight enforcement — `preflightCheck`
-
-Before an expensive call, check the estimate against a budget:
-
-```ts
-import { preflightCheck } from "loopzero-sdk";
-
-const estimatedUsd = 0.25;
-preflightCheck("monthly", estimatedUsd); // in "block" mode, throws BudgetExceededError if a limit would be crossed
+```text
+track: input 12 (model "gpt-6-luna")
+track: output 5 (model "gpt-6-luna")
+status: finished total: {"tokens":17}
 ```
 
-Distinguish it from a post-hoc charge: `preflightCheck` blocks *before* spending; charging records
-what was spent and updates thresholds.
+Rules the loop expects a tracker to follow:
 
-## Usage accounting
+- **Synchronous.** `track` and `check` must return a value, never a promise. A promise returned by
+  `check` is not awaited; it has no `allowed: false`, so the call goes ahead.
+- **`track` should not throw.** If it does, the loop catches the error, reports it on the
+  [diagnostics channel](/loopzero/observability/diagnostics), which writes it to stderr when no sink
+  is installed, and goes on.
+- **`check` may throw.** The run stops with `error.code` `custom` and a message that starts with
+  `budget_tracker_check_threw:`. If you threw an SDK error such as `ConfigurationError`, `error.cause`
+  is that error with its own `code`. Any other value is wrapped in an `UnknownAgentError` with code
+  `custom`, and what you threw is at `error.cause.cause`.
+- **`check` runs once per iteration.** Model calls a request processor makes with `complete()` reach
+  `track` with the processor's model name, but no `check` runs before them.
+- **Return a `detail` with every refusal.** It becomes `error.message`; without it the run ends with
+  `status: "error"` and no `error`, and `throwOnError` does not make `wait()` reject.
+- Reasoning tokens are not reported as a separate event: they are part of `output`.
 
-- **`normalizeUsage(raw, { provider })`**: canonicalize a provider's usage shape into `TokenUsage`
-  (`inputTokens` / `outputTokens` / `cacheReadTokens` / `cacheWriteTokens` / `reasoningTokens` /
-  `totalTokens`).
-- **`UsageAccumulator`** — sum usage across many calls (a batch, a multi-turn run) into one total to
-  cost once.
-- **`getPricingEntry({ provider, model })`**: the raw pricing row behind `computeCost`, for your own
-  math or display.
-- **`inferApiMode`**: guess from a provider name which usage shape `normalizeUsage` reads.
+## See budget messages: `setDiagnosticsSink`
 
-## Subscription-included providers
+`Budget` reports three things on the SDK's diagnostics channel: a callback that threw, a warn-mode
+budget crossed with no `onExceed`, and a charge to a name that is not registered. The channel drops
+them unless a sink is installed:
 
-Some providers are billed by subscription, not per-token — `computeCost` returns a
-`subscription_included` source for those, so a flat-rate provider doesn't report a misleading
-per-call USD figure.
+```ts title="budget-diagnostics.ts"
+import { Budget, chargeAndCheckThresholds, setDiagnosticsSink } from "loopzero-sdk";
+
+// Without a sink, budget messages are dropped. With one, you get them.
+setDiagnosticsSink((message) => process.stdout.write(`diag: ${message}`));
+
+Budget.create({
+  name: "nightly",
+  scope: "process",
+  limits: [{ window: "1d", limitUsd: 0.5 }],
+  onThreshold: () => {
+    throw new Error("pager is down");
+  },
+});
+await chargeAndCheckThresholds("nightly", 0.45); // 90%: onThreshold throws
+await chargeAndCheckThresholds("nightly", 0.1); // 110%: warn mode, no onExceed
+await chargeAndCheckThresholds("deleted-or-never-created", 1);
+```
+
+```text
+diag: [budget] onThreshold callback threw: pager is down
+diag: [budget] "nightly" exceeded 1d limit: $0.5500 > $0.5000
+diag: [budget] charge for deleted budget "deleted-or-never-created" is a no-op (was the budget removed during in-flight send?)
+```
+
+The sink is shared by every copy of `loopzero-sdk` in the process and replaces stderr for all SDK
+diagnostics, not only budget ones.
+
+## The `loopzero-sdk-budget` package
+
+The `Budget` class in `loopzero-sdk` is marked `@deprecated`, and its note points to
+`loopzero-sdk-budget`. Both packages ship today and both work. What
+`loopzero-sdk-budget` 0.2.0 exports:
+
+| Export | What it is |
+| --- | --- |
+| `createUsdBudgetTracker`, `BUILTIN_PRICING`, `computeUsdCost` | The USD tracker of [Cap a run](/loopzero/cost/cap-a-run#stop-at-a-usd-amount), its price table, and `computeUsdCost(pricing, model, type, tokens)`, which prices one bucket or returns `undefined` for a model not in `pricing` |
+| `formatCostUsd(cost: number \| undefined, opts?: FormatCostUsdOptions)` | Formats an amount with two decimals. See the options below |
+| `createBudget`, `getBudget`, `listBudgets`, `deleteBudget`, `snapshotAll` | The `Budget` functions as plain functions |
+| `preflightCheck`, `chargeAndCheckThresholds` | Enforcement, the same as in `loopzero-sdk`: the check before a call, and the charge that runs the callbacks |
+| `charge(name: string, amountUsd: number): Promise<void>` | The raw ledger append. See below |
+| `spentIn(name: string, window: BudgetWindow, now?: Date): number` | Spend of `name` from the start of `window` before `now` (default: the current time) onward. Charges after `now` are counted too, so a past `now` does not give the spend at that instant. `0` for a name never charged |
+| `normalizeUsage`, `inferApiMode` | The same readers as in `loopzero-sdk` |
+| `startOfDayUtc`, `startOfWeekUtc`, `windowStartMs` | The window boundaries |
+| `defaultMode`, `getBudgetOptionsRaw` | The mode with its default, and the options a budget was created with |
+
+`FormatCostUsdOptions`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `unknown` | `string` | an em dash (U+2014) | What an `undefined` cost renders as. `0` is a known cost and renders `$0.00` |
+| `currency` | `string` | `"$"` | Prefix of a known amount |
+
+`charge` is not `chargeAndCheckThresholds`. It appends to the ledger and nothing else:
+
+- No callbacks: `onThreshold` and `onExceed` never run.
+- No name check: charging a name that `createBudget` never saw records spend that no limit enforces
+  and `snapshotAll` never shows. `chargeAndCheckThresholds` with such a name drops the charge instead.
+- Not idempotent: two calls with the same arguments record the spend twice. Guard retries yourself.
+- An amount of 0 or less is not recorded.
+
+Use `chargeAndCheckThresholds` unless you are importing old spend, and check the name with
+`getBudget` first.
+
+Differences that matter if you move to it:
+
+- **Its own registry and ledger.** A budget created with its `createBudget` is invisible to
+  `Budget.get` and `preflightCheck` from `loopzero-sdk`, and the other way round. Pick one package for
+  all budget calls of a process.
+- **No `reserve`.** Holds exist only in `loopzero-sdk`; `snapshotAll()` reports `heldUsd: 0`.
+- **No scope check.** Its `createBudget` accepts `scope: "agent"` and `"call"` and accounts them
+  process-wide, where `Budget.create` throws `unimplemented_budget_scope`.
+- **Messages go to stderr** instead of the diagnostics channel.
+- **There is no `computeCost`.** `computeUsdCost` uses its own nine-model table; for the full table
+  keep `computeCost` from `loopzero-sdk`.
+- `formatCostUsd` rounds to cents: `formatCostUsd(0.004)` is `$0.00`. Format small amounts yourself.
+
+## Smaller helpers
+
+| Helper | From | What it does |
+| --- | --- | --- |
+| `getPricingEntry({ provider, model })` | `loopzero-sdk` | The rates `computeCost` would use: `{ provider, model, inputCostPerMillion, outputCostPerMillion, cacheReadCostPerMillion?, cacheWriteCostPerMillion?, reasoningCostPerMillion?, pricingVersion }`, or `undefined` |
+| `costAmountUsd(cost)` | `loopzero-sdk/messages` | `cost?.amountUsd`, kept `undefined` for an unknown cost |
+| `refreshModelCatalog()` | `loopzero-sdk/models` | Fetches newer model data, which changes catalog-fallback prices ([Estimate cost](/loopzero/cost/estimate-cost#how-a-model-id-is-looked-up)) |
+
+## Errors
+
+| Error | `code` | Thrown by | When |
+| --- | --- | --- | --- |
+| `BudgetExceededError` | `budget_exceeded` | `preflightCheck`, `Budget.reserve` | Block mode, and spend plus holds plus the estimate is over a limit. Message: `Budget "<name>" exceeded for window <window>: spent $<amount> > limit $<limit>` |
+| `ConfigurationError` | `invalid_budget_name` | `Budget.create` | Empty name: `Budget name must be a non-empty string` |
+| `ConfigurationError` | `invalid_budget_name` | `Budget.create` | Name outside the grammar: `Budget name "<name>" must match ^[a-z0-9][a-z0-9_-]*$ (lowercase + dash/underscore, start alphanumeric)` |
+| `ConfigurationError` | `invalid_budget_name` | `Budget.create` | Name already registered: `Budget "<name>" already exists` |
+| `ConfigurationError` | `unimplemented_budget_scope` | `Budget.create` | `scope` is `"agent"` or `"call"`: `Budget scope "<scope>" is declared but not implemented — only "process" is honoured. A budget created with it would have been accounted process-wide with no warning.` |
+| `ConfigurationError` | `invalid_budget_amount` | `Budget.reserve` | Negative or non-finite estimate, in every mode: `estimatedUsd must be a finite number >= 0 (got -1)` |
+| `ConfigurationError` | `invalid_budget_amount` | `reservation.settle` (rejects) | Negative or non-finite amount: `actualUsd must be a finite number >= 0 (got -1)`. The hold stays open |
+| `PostgresStorageError` | `postgres_storage_failed` | `PostgresUsageStore` methods | A query failed. `isRetryable` is `true` for connection failures ([Record usage](/loopzero/cost/record-usage#store-in-postgresql)) |
+
+All but `PostgresStorageError` are exported from `loopzero-sdk` and `loopzero-sdk/errors`;
+`PostgresStorageError` comes from `loopzero-storage-postgres`. `computeCost`, `normalizeUsage`,
+`chargeAndCheckThresholds` and `preflightCheck` with an unregistered name never throw.
+`UnsupportedBudgetOperationError` (`budget_op_unsupported`) is exported, but nothing in the package
+throws it.
+
+A run stopped by a `budgetTracker` does not throw by default: `run.wait()` resolves with
+`status: "error"` and the tracker's reason in `error.code`. With `throwOnError: true` on
+`Agent.create`, `run.wait()` rejects with `error.cause`: an `UnknownAgentError` whose `code` is that
+reason, or the SDK error a `check()` threw. A refusal without a `detail` has no `error.cause` and
+still resolves ([Cap a run](/loopzero/cost/cap-a-run#what-a-stopped-run-looks-like)).
+
+## Next
+
+- [Overview](/loopzero/cost): which tool fits which job.
+- [Budgets](/loopzero/cost/budgets): the `Budget` API in full.
+- [Diagnostics](/loopzero/observability/diagnostics): the channel budget messages go to.
 
 ## Reference
 
-- [`Budget`](/loopzero/reference/Budget) · [`BudgetExceededError`](/loopzero/reference/BudgetExceededError) · [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`UsageAccumulator`](/loopzero/reference/UsageAccumulator)
+- [`BudgetTracker`](/loopzero/reference/BudgetTracker) · [`BudgetUsageEvent`](/loopzero/reference/BudgetUsageEvent) · [`BudgetCheck`](/loopzero/reference/BudgetCheck) · [`BudgetExceededError`](/loopzero/reference/BudgetExceededError) · [`UnsupportedBudgetOperationError`](/loopzero/reference/UnsupportedBudgetOperationError) · [`getPricingEntry`](/loopzero/reference/getPricingEntry) · [`costAmountUsd`](/loopzero/reference/costAmountUsd)

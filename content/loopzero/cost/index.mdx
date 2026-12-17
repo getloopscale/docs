@@ -1,13 +1,18 @@
 ---
 title: Overview
-description: Estimate the USD cost of token usage from a bundled pricing snapshot, and enforce process-wide budgets in warn or block mode.
+description: What a run costs, how the SDK prices tokens, and the three ways to keep spend in check, from a per-agent cap inside the loop to a process-wide USD budget and a usage log that outlives the process.
 ---
 
 # Cost
 
-Two things: **estimate** what a run costs, and **enforce** a spending limit.
+Every model call spends tokens, and tokens cost money. The SDK counts the tokens of each run, prices
+them from a price table bundled in the package, and gives you three ways to act on the number: stop
+an agent past a cap, refuse a call before it would cross a daily budget, and keep a record of every
+run for billing.
 
-```ts
+All of it runs in your process. Pricing a run makes no network call and no model call.
+
+```ts title="price.ts"
 import { computeCost } from "loopzero-sdk";
 
 const cost = computeCost({
@@ -15,40 +20,94 @@ const cost = computeCost({
   provider: "openai",
   model: "gpt-4o-mini",
 });
-cost.amountUsd; // 0.000525
+
+console.log(cost.amountUsd, cost.status); // 0.000525 estimated
 ```
 
-`computeCost` maps a run's token usage to a `CostBreakdown` using a **bundled pricing snapshot** — no
-network, no LLM. A `RunResult` carries its `usage` only when the provider reported token counts, so check that it is defined before costing a run.
+## What you get after a run
 
-## Estimate — `computeCost`
+`run.wait()` resolves to a `RunResult` with two fields for this:
 
-```ts
-interface CostBreakdown {
-  amountUsd: number | undefined;  // undefined when the model isn't in the snapshot
-  status: CostStatus;             // e.g. "estimated"
-  currency: "USD";
-  source: CostSource;             // e.g. "litellm_snapshot"
-  pricingVersion: string | undefined;
-  detail?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; reasoning?: number }; // per-bucket USD
-}
-```
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `usage` | `TokenUsage \| undefined` | Input, output, cache and reasoning tokens summed over every model call of the run. `undefined` when no call reported usage |
+| `cost` | `CostBreakdown \| undefined` | The run's price in USD and how far to trust it. Set whenever `usage` is set, unless the model id is `"auto"` |
 
-Helpers: `normalizeUsage` (canonicalize a provider's usage shape), `getPricingEntry` (raw pricing for
-a model), `inferApiMode`, and `UsageAccumulator` (sum usage across many calls).
+`cost.status` says where the number came from:
 
-## Enforce — `Budget`
+| `status` | `amountUsd` | Meaning |
+| --- | --- | --- |
+| `actual` | a number | What the provider says it billed. Only OpenRouter reports this, and only when every call that reported usage also reported a charge. A call that sent no usage is not counted, so `actual` can miss it |
+| `estimated` | a number | Tokens times the rates in the bundled price table |
+| `included` | `0` | A subscription route priced at zero. Only the provider names `openai-codex` and `codex` get it |
+| `unknown` | `undefined` | The SDK has no price for this model. It never reports `0` in place of an unknown price |
 
-`Budget.create({ name, scope: "process", limits, mode })` registers a budget with stacked limits over
-time windows and a `warn` or `block` mode. In `block` mode, `preflightCheck(name, estimatedUsd)` throws a `BudgetExceededError` before an expensive
-call; charging a run with `chargeAndCheckThresholds(name, actualUsd)` updates the budget and fires threshold callbacks. See
-[Advanced](/loopzero/cost/advanced).
+Runs on the ChatGPT login (`openai-chatgpt/...`) report `unknown`: that provider is not in the price
+table and is not treated as `included`. [Track what a run costs](/loopzero/cost/track-run-cost) shows
+how to price such runs with your own rates.
+
+## Which tool to use
+
+| You want to | Use | Where it acts |
+| --- | --- | --- |
+| Show or log what one run cost | `result.usage` and `result.cost` | After the run |
+| Price tokens without running anything | [`computeCost`](/loopzero/cost/estimate-cost) | Anywhere |
+| Stop one local agent after N tokens, N loop rounds or $N | [`budgetTracker`](/loopzero/cost/cap-a-run) on `Agent.create` | Inside the loop, before each loop iteration |
+| Cap spend of the whole process per hour, day, week | [`Budget`](/loopzero/cost/budgets) with `preflightCheck` and `chargeAndCheckThresholds` | Around each call, in your code |
+| Bill or report per agent across restarts | [`local.usageStore`](/loopzero/cost/record-usage) | After each run, in a store you own |
+| Stop a long objective after a token total | `tokenBudget` of [goals](/loopzero/goals) | Between goal turns |
+
+The tracker and the `Budget` do not know about each other. A `Budget` is never charged by the agent
+on its own: your code charges it with the run's cost. A tracker is called by the agent loop and needs
+no code around `send()`.
+
+## How a run is priced, step by step
+
+1. After each model call, the provider's usage report is read into the five token buckets: input,
+   output, cache read, cache write and reasoning. Input is always the uncached part of the prompt.
+   A call whose provider sent no usage at all is skipped here and in every step below. When a call of
+   the loop itself finishes without usage, the SDK writes
+   `[loopzero-sdk] llm usage missing from <provider> finish` to the
+   [diagnostics channel](/loopzero/observability/diagnostics), which drops it unless you installed a
+   sink with `setDiagnosticsSink`. A call that errored mid-stream and a `complete()` call from a
+   request processor get no such message, so the channel does not catch every unmetered call.
+2. If a `budgetTracker` is set, the loop passes it one event per non-zero bucket (input, output,
+   cache read, cache write) with the model name.
+3. At the start of each loop iteration, the loop asks the tracker `check()`. A refusal ends the run
+   with `status: "error"` and the tracker's reason as `error.code`. One iteration can make more than
+   one model call: a [request processor](/loopzero/guardrails/shape-the-request) that calls
+   `complete()` is reported to the tracker but not checked first.
+4. When the run ends, the buckets of every call that reported usage are summed into `result.usage`.
+   With two or more such calls, `usage.requests` lists each one.
+5. `result.cost` is the provider's billed amount when every counted call reported one (OpenRouter).
+   Otherwise the SDK looks the run's model up in the price table and multiplies, for all calls,
+   including any a request processor made on a cheaper model.
+6. If `local.usageStore` is set, the agent appends one record with the usage and cost.
+
+## Where the prices come from
+
+The table ships inside `loopzero-sdk`: 23 models from Anthropic, OpenAI, Google and DeepSeek, from a
+snapshot dated May 2026 (`pricingVersion: "litellm-2026-05-snapshot"`). For a model not in it, the SDK
+falls back to the cost field of its provider catalog. Nothing is fetched at run time. The table
+changes only with a new SDK version; catalog prices also change when you call `refreshModelCatalog()`
+from `loopzero-sdk/models`, which fetches newer catalog data and marks those prices
+`pricingVersion: "catalog-models-dev"`. [Estimate cost](/loopzero/cost/estimate-cost) lists the
+models and the lookup rules.
 
 ## Next
 
-- [Estimate cost](/loopzero/cost/estimate-cost) — a runnable computeCost example.
-- [Advanced](/loopzero/cost/advanced) — budgets, scopes, windows, and preflight enforcement.
+- [Track what a run costs](/loopzero/cost/track-run-cost): run an agent, read its cost, charge a daily
+  budget, end to end.
+- [Estimate cost](/loopzero/cost/estimate-cost): `computeCost`, the price table and the cases that
+  give `unknown`.
+- [Token usage](/loopzero/cost/token-usage): the `TokenUsage` shape, `normalizeUsage` and
+  `UsageAccumulator`.
+- [Budgets](/loopzero/cost/budgets): windows, modes, thresholds and reservations.
+- [Cap a run](/loopzero/cost/cap-a-run): `budgetTracker`, by tokens, loop rounds or USD.
+- [Record usage](/loopzero/cost/record-usage): keep one record per run in your own store or Postgres.
+- [Advanced](/loopzero/cost/advanced): write your own tracker, the `loopzero-sdk-budget` package, and
+  the errors.
 
 ## Reference
 
-- [`Budget`](/loopzero/reference/Budget) · [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`UsageAccumulator`](/loopzero/reference/UsageAccumulator)
+- [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`CostStatus`](/loopzero/reference/CostStatus) · [`TokenUsage`](/loopzero/reference/TokenUsage) · [`computeCost`](/loopzero/reference/computeCost) · [`Budget`](/loopzero/reference/Budget) · [`BudgetTracker`](/loopzero/reference/BudgetTracker)

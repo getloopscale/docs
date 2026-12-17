@@ -1,15 +1,19 @@
 ---
 title: Estimate cost
-description: Map a run's token usage to a USD CostBreakdown with computeCost — deterministic, no network.
+description: Price token usage in USD with computeCost, from the price table bundled in loopzero-sdk. Every field of the result, the models the table covers, how a model id is looked up, and each case that gives an unknown cost.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Estimate cost
 
-`computeCost` turns `{ usage, provider, model }` into a `CostBreakdown` from the bundled pricing
-snapshot. You can pass a `RunResult.usage` once you have checked that it is defined, because it is
-`undefined` when no model call completed.
+`computeCost({ usage, provider, model })` returns a `CostBreakdown`: the USD price of the tokens, how
+far to trust it, and the price of each token bucket. It reads a table bundled in `loopzero-sdk`, so it
+makes no network call and gives the same answer on every run. It never throws.
+
+The agent calls it for you after each run and puts the result in `result.cost`. Call it yourself to
+price usage you got elsewhere, to show a price before a run, or to price a run whose `cost` is
+`unknown` at the rates of another model.
 
 <RunInSandbox example="cost-basics" title="Estimate cost" description="computeCost maps token usage to USD" />
 
@@ -17,14 +21,182 @@ snapshot. You can pass a `RunResult.usage` once you have checked that it is defi
 
 ## Output
 
-Deterministic — from the bundled pricing snapshot:
+The table is part of the package, so this is the exact output:
 
 <include cwd lang="text">components/example-outputs/cost-basics.txt</include>
 
-## What it shows
+1,500 input tokens at $0.15 per million is $0.000225, and 500 output tokens at $0.60 per million is
+$0.0003.
 
-- **`computeCost({ usage, provider, model })`** → a `CostBreakdown` with `amountUsd`, a `status`
-  (`"estimated"` from the snapshot), and per-bucket `detail` (input / output / cache / reasoning).
-- **No network, no LLM** — pricing is a bundled snapshot (`source: "litellm_snapshot"`,
-  `pricingVersion` stamped), so costing is instant and reproducible.
-- **Unknown model** → `amountUsd: undefined` with `status: "unknown"`, rather than a wrong number.
+## Arguments
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `usage` | `TokenUsage` | The tokens to price. `totalTokens` is not read; `requests` is not read |
+| `provider` | `string` | The provider part of the model id, such as `"openai"` for `openai/gpt-4o-mini` |
+| `model` | `string` | The model name without the provider |
+| `baseUrl` | `string`, optional | Accepted and passed on, but no lookup uses it today |
+
+## The result
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `amountUsd` | `number \| undefined` | The total, rounded to a millionth of a dollar. `undefined` when `status` is `unknown` |
+| `status` | `"actual" \| "estimated" \| "included" \| "unknown"` | `computeCost` returns the last three. `actual` comes only from a run billed through OpenRouter |
+| `currency` | `"USD"` | Always USD |
+| `source` | `"litellm_snapshot" \| "subscription_included" \| "unknown" \| "openrouter_api" \| "user_override"` | Where the price came from. Nothing in the package produces `user_override` |
+| `pricingVersion` | `string \| undefined` | `"litellm-2026-05-snapshot"` for the bundled table, `"catalog-vendored"` or `"catalog-models-dev"` for the catalog fallback |
+| `notes` | `ReadonlyArray<string>`, optional | Why a price is unknown or approximate |
+| `detail` | `{ input?, output?, cacheRead?, cacheWrite?, reasoning? }`, optional | USD per bucket. Absent when `status` is not `estimated` |
+
+Each bucket is rounded to a millionth of a dollar before it is added, so a single token of a cheap
+model can price at `0`.
+
+## The models in the table
+
+Rates are USD per million tokens, from a snapshot taken in May 2026.
+
+| Model id | Input | Output | Cache read | Cache write |
+| --- | --- | --- | --- | --- |
+| `anthropic/claude-opus-4-7`, `-4-6`, `-4-5` | 5 | 25 | 0.5 | 6.25 |
+| `anthropic/claude-sonnet-4-6`, `-4-5` | 3 | 15 | 0.3 | 3.75 |
+| `anthropic/claude-haiku-4-5` | 1 | 5 | 0.1 | 1.25 |
+| `anthropic/claude-3-5-sonnet` | 3 | 15 | 0.3 | 3.75 |
+| `anthropic/claude-3-5-haiku` | 0.8 | 4 | 0.08 | 1 |
+| `anthropic/claude-3-opus` | 15 | 75 | 1.5 | 18.75 |
+| `anthropic/claude-3-haiku` | 0.25 | 1.25 | 0.03 | 0.3 |
+| `openai/gpt-4o` | 2.5 | 10 | 1.25 | none |
+| `openai/gpt-4o-mini` | 0.15 | 0.6 | 0.075 | none |
+| `openai/gpt-4.1` | 2 | 8 | 0.5 | none |
+| `openai/gpt-4.1-mini` | 0.4 | 1.6 | 0.1 | none |
+| `openai/gpt-4.1-nano` | 0.1 | 0.4 | 0.025 | none |
+| `openai/o3` | 2 | 8 | 0.5 | none |
+| `openai/o3-mini` | 1.1 | 4.4 | 0.55 | none |
+| `openai/o4-mini` | 1.1 | 4.4 | 0.275 | none |
+| `deepseek/deepseek-chat` | 0.14 | 0.28 | none | none |
+| `deepseek/deepseek-reasoner` | 0.55 | 2.19 | none | none |
+| `google/gemini-2.5-pro` | 1.25 | 10 | none | none |
+| `google/gemini-2.5-flash` | 0.15 | 0.6 | none | none |
+| `google/gemini-2.0-flash` | 0.1 | 0.4 | none | none |
+
+No model has a separate reasoning rate. `getPricingEntry({ provider, model })` returns the row
+`computeCost` would use, or `undefined`.
+
+## How a model id is looked up
+
+The SDK tries these in order and stops at the first hit:
+
+1. `provider/model` as given. A `model` that starts with `openrouter/` has that prefix removed first.
+2. The same with a date suffix removed: `-20250507` or `-2025-05-07` at the end.
+3. For `provider: "anthropic"`, a dot between two digits becomes a dash: `claude-sonnet-4.6` finds
+   `claude-sonnet-4-6`.
+4. When `model` itself contains a `/`, such as `anthropic/claude-sonnet-4-6` under
+   `provider: "openrouter"`, that id alone, with and without its date suffix.
+5. The cost field of the SDK's provider catalog, for models the table does not list. The result has
+   `pricingVersion: "catalog-vendored"`, or `"catalog-models-dev"` after you called
+   `refreshModelCatalog()` from `loopzero-sdk/models`, the only call that fetches newer catalog data.
+   Its `source` still reads `litellm_snapshot`.
+
+```ts title="lookup.ts"
+import { computeCost } from "loopzero-sdk";
+
+const usage = { inputTokens: 1000, outputTokens: 500, totalTokens: 1500 };
+const cases = [
+  { provider: "anthropic", model: "claude-sonnet-4.6-20250101" }, // dots and a date suffix: found
+  { provider: "groq", model: "llama-3.3-70b-versatile" }, // not in the table: provider catalog
+  { provider: "openai", model: "gpt-5" }, // in neither: unknown
+  { provider: "codex", model: "gpt-5" }, // subscription route: included
+];
+for (const c of cases) {
+  const cost = computeCost({ usage, ...c });
+  console.log(`${c.provider}/${c.model}: ${cost.status} ${cost.amountUsd} (${cost.pricingVersion})`);
+}
+```
+
+```text
+anthropic/claude-sonnet-4.6-20250101: estimated 0.0105 (litellm-2026-05-snapshot)
+groq/llama-3.3-70b-versatile: estimated 0.000985 (catalog-vendored)
+openai/gpt-5: unknown undefined (undefined)
+codex/gpt-5: included 0 (undefined)
+```
+
+## When the cost is unknown
+
+`computeCost` answers `unknown` rather than a number it cannot stand behind:
+
+| Case | `source` | `notes` |
+| --- | --- | --- |
+| The model is in neither the table nor the catalog | `unknown` | none |
+| The usage has cache-read tokens and the model has no cache-read rate | `litellm_snapshot` | `cache-read tokens present but cacheReadCostPerMillion is undefined` |
+| The usage has cache-write tokens and the model has no cache-write rate | `litellm_snapshot` | `cache-write tokens present but cacheWriteCostPerMillion is undefined` |
+| A rate in the entry is negative | `unknown` | `pricing entry has negative rates; treated as invalid` |
+
+The cache rule matters for OpenAI models: none has a cache-write rate, so usage that reports cache
+writes for them prices as `unknown`. DeepSeek and Google models have no cache rates at all.
+
+```ts title="cache-unknown.ts"
+import { computeCost } from "loopzero-sdk";
+
+// Gemini 2.5 Flash has no cache-read rate in the table.
+const cost = computeCost({
+  usage: { inputTokens: 200, outputTokens: 100, cacheReadTokens: 5000, totalTokens: 300 },
+  provider: "google",
+  model: "gemini-2.5-flash",
+});
+console.log(cost.status, cost.amountUsd, cost.notes);
+```
+
+```text
+unknown undefined [
+  'cache-read tokens present but cacheReadCostPerMillion is undefined'
+]
+```
+
+## Subscription routes
+
+For the provider names `openai-codex` and `codex`, `computeCost` returns `amountUsd: 0`,
+`status: "included"` and `source: "subscription_included"` without looking at the tokens. No other
+name gets this, including `openai-chatgpt`, the provider of the ChatGPT login, whose runs price as
+`unknown`.
+
+## Reasoning tokens
+
+`reasoningTokens` are priced at the output rate, since no model in the table has a reasoning rate,
+and the result carries the note `reasoning tokens billed at output rate (no dedicated reasoning rate
+available)`. They are added on top of `outputTokens`. Providers already count reasoning inside their
+output total, and `normalizeUsage` keeps it there, so today a run with reasoning tokens is priced
+higher than it was billed by the reasoning tokens times the output rate:
+
+```ts title="reasoning.ts"
+import { computeCost } from "loopzero-sdk";
+
+const cost = computeCost({
+  usage: { inputTokens: 1000, outputTokens: 500, reasoningTokens: 400, cacheReadTokens: 2000, totalTokens: 1500 },
+  provider: "openai",
+  model: "o3",
+});
+console.log(cost.amountUsd, JSON.stringify(cost.detail));
+console.log(cost.notes);
+```
+
+```text
+0.0102 {"input":0.002,"output":0.004,"cacheRead":0.001,"reasoning":0.0032}
+[
+  'reasoning tokens billed at output rate (no dedicated reasoning rate available)'
+]
+```
+
+If the 500 output tokens include the 400 reasoning tokens, the bill is $0.007 and the `reasoning`
+bucket ($0.0032) is counted twice. To price such usage, drop `reasoningTokens` before you call
+`computeCost`.
+
+## Next
+
+- [Token usage](/loopzero/cost/token-usage): turn a provider's raw usage report into the `usage` this
+  function takes.
+- [Track what a run costs](/loopzero/cost/track-run-cost): price real runs and charge a budget.
+- [Providers and models](/loopzero/providers-models): the model ids and the catalog.
+
+## Reference
+
+- [`computeCost`](/loopzero/reference/computeCost) · [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`CostStatus`](/loopzero/reference/CostStatus) · [`CostSource`](/loopzero/reference/CostSource) · [`getPricingEntry`](/loopzero/reference/getPricingEntry)

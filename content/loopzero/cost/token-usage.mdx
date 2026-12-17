@@ -1,0 +1,178 @@
+---
+title: Token usage
+description: The TokenUsage shape on every run, how the SDK reads a provider's raw usage report with normalizeUsage and inferApiMode, and how UsageAccumulator sums several calls into one total.
+---
+
+# Token usage
+
+A run's `usage` splits its tokens into five buckets, the same for every provider. This page covers the
+shape, and the two helpers that build it: `normalizeUsage` reads one raw usage object from a provider
+response, and `UsageAccumulator` sums several calls. Use them when you call a model yourself and want
+to price it the way the SDK prices a run.
+
+## `TokenUsage`
+
+| Field | Type | What it counts |
+| --- | --- | --- |
+| `inputTokens` | `number` | Prompt tokens not served from or written to the provider's cache |
+| `outputTokens` | `number` | Completion tokens. Reasoning tokens are already inside this count |
+| `cacheReadTokens` | `number`, optional | Prompt tokens read from the provider's cache. Absent means 0 |
+| `cacheWriteTokens` | `number`, optional | Prompt tokens written to the provider's cache. Absent means 0 |
+| `reasoningTokens` | `number`, optional | The part of the output spent on reasoning, as the provider reports it. Absent means 0 |
+| `totalTokens` | `number` | On `result.usage`: `inputTokens + outputTokens`. See the note on `normalizeUsage` below |
+| `requests` | `ReadonlyArray<Omit<TokenUsage, "requests">>`, optional | One entry per model call that reported usage, present only when there were two or more. Entries never have their own `requests` |
+
+Every field is `readonly`. The prompt a provider saw is
+`inputTokens + cacheReadTokens + cacheWriteTokens`. A run's `usage` is the sum over every model call that
+reported usage: the loop's own calls and the calls a request processor makes with `complete()`.
+
+`requests` does not count provider calls or loop rounds. A call whose provider sent no usage at all is left out of
+the sum and of `requests`, so a run of two calls where one sent no usage has no `requests` array.
+
+## Read a provider's usage report: `normalizeUsage`
+
+Providers report usage in three shapes. `normalizeUsage(raw, { provider, apiMode? })` reads any of
+them into `TokenUsage`:
+
+| `apiMode` | Shape | How cache tokens are read | Where `reasoningTokens` comes from |
+| --- | --- | --- | --- |
+| `anthropic_messages` | `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` | Separate from `input_tokens`, taken as they are | Nowhere: always 0, so the field is left out. Thinking tokens are counted in `outputTokens` only |
+| `openai_chat_completions` | `prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` and `.cache_write_tokens` | Inside `prompt_tokens`, so they are subtracted from it. Top-level `cache_read_input_tokens` and `cache_creation_input_tokens`, which proxies send for Claude, are read when the nested values are 0 or missing | `completion_tokens_details.reasoning_tokens` |
+| `openai_responses` | `input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens` and `.cache_creation_tokens` | Inside `input_tokens`, subtracted the same way | `output_tokens_details.reasoning_tokens` |
+
+Without `apiMode`, `inferApiMode(provider)` picks one from the provider name:
+
+```ts title="infer.ts"
+import { inferApiMode } from "loopzero-sdk";
+
+for (const provider of ["anthropic", "Claude", "bedrock_anthropic", "codex", "openai", "openrouter", "my-claude-proxy"]) {
+  console.log(provider.padEnd(18), inferApiMode(provider));
+}
+```
+
+```text
+anthropic          anthropic_messages
+Claude             anthropic_messages
+bedrock_anthropic  anthropic_messages
+codex              openai_responses
+openai             openai_chat_completions
+openrouter         openai_chat_completions
+my-claude-proxy    openai_chat_completions
+```
+
+The match is exact and ignores case: `anthropic`, `claude` and `bedrock_anthropic` read as Anthropic,
+`openai-codex` and `codex` as Responses, and every other name as Chat Completions. There is no
+"unknown" answer, so a wrong guess gives zeros. Pass `apiMode` for any provider whose name does not
+say its shape:
+
+```ts title="normalize.ts"
+import { normalizeUsage } from "loopzero-sdk";
+
+// An OpenAI Chat Completions usage object: prompt_tokens includes the cached tokens.
+const openai = normalizeUsage(
+  { prompt_tokens: 1200, completion_tokens: 300, prompt_tokens_details: { cached_tokens: 1000 }, completion_tokens_details: { reasoning_tokens: 120 } },
+  { provider: "openai" },
+);
+// An Anthropic Messages usage object: cache tokens are separate from input_tokens.
+const anthropic = normalizeUsage(
+  { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 1000, cache_creation_input_tokens: 300 },
+  { provider: "anthropic" },
+);
+// The same Anthropic object under a provider name the SDK does not know.
+const guessed = normalizeUsage(
+  { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 1000 },
+  { provider: "my-claude-proxy" },
+);
+const explicit = normalizeUsage(
+  { input_tokens: 200, output_tokens: 50, cache_read_input_tokens: 1000 },
+  { provider: "my-claude-proxy", apiMode: "anthropic_messages" },
+);
+console.log("openai:   ", JSON.stringify(openai));
+console.log("anthropic:", JSON.stringify(anthropic));
+console.log("guessed:  ", JSON.stringify(guessed));
+console.log("explicit: ", JSON.stringify(explicit));
+```
+
+```text
+openai:    {"inputTokens":200,"outputTokens":300,"cacheReadTokens":1000,"reasoningTokens":120,"totalTokens":1500}
+anthropic: {"inputTokens":200,"outputTokens":50,"cacheReadTokens":1000,"cacheWriteTokens":300,"totalTokens":1550}
+guessed:   {"inputTokens":0,"outputTokens":0,"cacheReadTokens":1000,"totalTokens":1000}
+explicit:  {"inputTokens":200,"outputTokens":50,"cacheReadTokens":1000,"totalTokens":1250}
+```
+
+What `normalizeUsage` does with odd input:
+
+- It never throws. `null`, `undefined` or a value that is not an object gives all zeros, which looks
+  the same as a call that used no tokens.
+- Numeric strings are parsed, numbers are truncated, and negative or non-finite values become 0.
+- A cache count larger than the prompt total leaves `inputTokens` at 0, never negative.
+- A `total_tokens` the provider sent is ignored. Its `totalTokens` is input plus output plus both
+  cache buckets, while a run's `result.usage.totalTokens` is input plus output only. Compare the two
+  bucket by bucket, not by `totalTokens`.
+- `cacheReadTokens`, `cacheWriteTokens` and `reasoningTokens` are left out when they are 0.
+
+## Sum several calls: `UsageAccumulator`
+
+`UsageAccumulator` is what the agent uses to build `result.usage`. Call `add()` once per model call,
+then `toTokenUsage()`:
+
+```ts title="accumulate.ts"
+import { UsageAccumulator, computeCost } from "loopzero-sdk";
+
+const total = new UsageAccumulator();
+total.add({ inputTokens: 900, outputTokens: 120, cacheReadTokens: 400 });
+total.add({ inputTokens: 1300, outputTokens: 80 });
+
+const usage = total.toTokenUsage();
+console.log(JSON.stringify(usage, null, 2));
+console.log("reported cost:", total.reportedCostUsd());
+console.log("price:", computeCost({ usage, provider: "openai", model: "gpt-4o-mini" }).amountUsd);
+```
+
+```text
+{
+  "inputTokens": 2200,
+  "outputTokens": 200,
+  "cacheReadTokens": 400,
+  "totalTokens": 2400,
+  "requests": [
+    {
+      "inputTokens": 900,
+      "outputTokens": 120,
+      "cacheReadTokens": 400,
+      "totalTokens": 1020
+    },
+    {
+      "inputTokens": 1300,
+      "outputTokens": 80,
+      "totalTokens": 1380
+    }
+  ]
+}
+reported cost: undefined
+price: 0.00048
+```
+
+| Method | What it does |
+| --- | --- |
+| `add(step)` | Adds one call. `step` has optional `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` and `reportedCostUsd` (what the provider says it billed) |
+| `toTokenUsage()` | The running total. `totalTokens` is input plus output. `requests` appears from the second `add()` |
+| `reportedCostUsd()` | The sum of `reportedCostUsd` when every step added had one, `undefined` when any did not |
+| `hasAny()` | Whether any step was added |
+
+There is no reset. Create one accumulator per run or per billing period.
+
+The agent calls `add()` only for a model call that reported at least one token count. A call with no
+usage is never added, so it neither appears in `requests` nor stops `reportedCostUsd()` from
+returning a sum. An `actual` cost on a run therefore covers the calls that reported usage, which may
+not be every call the provider billed.
+
+## Next
+
+- [Estimate cost](/loopzero/cost/estimate-cost): price a `TokenUsage`.
+- [Record usage](/loopzero/cost/record-usage): keep each run's usage in a store.
+- [Advanced](/loopzero/cost/advanced): the building blocks and the errors.
+
+## Reference
+
+- [`TokenUsage`](/loopzero/reference/TokenUsage) · [`normalizeUsage`](/loopzero/reference/normalizeUsage) · [`inferApiMode`](/loopzero/reference/inferApiMode) · [`UsageAccumulator`](/loopzero/reference/UsageAccumulator)

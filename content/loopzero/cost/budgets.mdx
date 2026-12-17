@@ -1,0 +1,232 @@
+---
+title: Budgets
+description: A process-wide USD budget with Budget.create. Limits over hourly, daily, weekly, 30-day and yearly windows; audit, warn and block modes; threshold callbacks; refusing a call before it starts; and holding an estimate while a call runs.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Budgets
+
+A budget is a named USD ledger in your process with one or more limits. You tell it what each call
+cost with `chargeAndCheckThresholds`, and ask it before a call whether an estimate still fits with
+`preflightCheck`. It calls you back at 80%, 95% and 100% of a limit.
+
+The agent never charges a budget by itself. Your code does, usually with `result.cost` after each run
+([Track what a run costs](/loopzero/cost/track-run-cost)). To stop a single agent without code around
+`send()`, use a [`budgetTracker`](/loopzero/cost/cap-a-run) instead.
+
+## Try it
+
+A budget of $1 a day and $0.25 an hour, in block mode, with four calls. The example calls no model.
+
+<RunInSandbox example="cost-budget" title="Budgets" description="preflightCheck, chargeAndCheckThresholds and Budget.snapshot" />
+
+<include cwd lang="ts" meta='title="budget.ts"'>examples/cost-budget.ts</include>
+
+<include cwd lang="text">components/example-outputs/cost-budget.txt</include>
+
+The third call is refused because the hour has $0.21 spent and its $0.05 estimate would make $0.26.
+The `spent` amount in the error message is that sum: spent plus open holds plus the estimate. The
+fourth call fits, and its charge crosses 95% of the hourly limit.
+
+## `Budget.create` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | Lowercase letters, digits, `-` and `_`, starting with a letter or digit (`^[a-z0-9][a-z0-9_-]*$`). Unique in the process |
+| `scope` | `"process" \| "agent" \| "call"` | required | Only `"process"` works. The other two throw `unimplemented_budget_scope` |
+| `limits` | `{ window, limitUsd }[]` | required | Every limit is checked; crossing any one counts. `[]` makes a budget that only records spend |
+| `mode` | `"audit" \| "warn" \| "block"` | `"warn"` | What happens near and past a limit, below |
+| `onThreshold` | `(event) => void \| Promise<void>` | none | Called after a charge leaves a limit at 80% or more and under 100% |
+| `onExceed` | `(event) => void \| Promise<void>` | none | Called after a charge leaves a limit at 100% or more |
+
+`Budget.create` returns a handle with `name`, `mode` (the default filled in), `scope`, `limits`,
+`spentIn(window)` and `remainingIn(window)`. `remainingIn` is never below 0, and is `Infinity` for a
+window the budget has no limit for.
+
+## Windows
+
+| `window` | Counts the charges since |
+| --- | --- |
+| `"1h"` | 60 minutes ago |
+| `"1d"` | Midnight UTC today |
+| `"1w"` | Monday 00:00 UTC of this week |
+| `"30d"` | 30 days ago |
+| `"365d"` | 365 days ago |
+
+`1d` and `1w` restart at a UTC boundary: a daily budget is full again at midnight UTC, whatever your
+time zone. The others roll. Once the ledger holds more than 10,000 charges, charges older than a
+year are dropped.
+
+## Modes
+
+| Mode | `onThreshold` | `onExceed` | `preflightCheck` |
+| --- | --- | --- | --- |
+| `audit` | never | never | never throws |
+| `warn` | yes | yes | never throws |
+| `block` | yes | yes | throws `BudgetExceededError` when the estimate would cross a limit |
+
+```ts title="modes.ts"
+import { Budget, chargeAndCheckThresholds, preflightCheck } from "loopzero-sdk";
+
+for (const mode of ["audit", "warn", "block"] as const) {
+  Budget.create({
+    name: mode,
+    scope: "process",
+    mode,
+    limits: [{ window: "1d", limitUsd: 1 }],
+    onThreshold: (e) => console.log(`${mode}: onThreshold ${e.threshold}`),
+    onExceed: (e) => console.log(`${mode}: onExceed, spent $${e.spentUsd}`),
+  });
+  await chargeAndCheckThresholds(mode, 0.85);
+  await chargeAndCheckThresholds(mode, 0.3);
+  try {
+    preflightCheck(mode, 0.5);
+    console.log(`${mode}: preflightCheck passed`);
+  } catch (error) {
+    console.log(`${mode}: preflightCheck threw ${(error as Error).name}`);
+  }
+}
+```
+
+```text
+audit: preflightCheck passed
+warn: onThreshold 0.8
+warn: onExceed, spent $1.15
+warn: preflightCheck passed
+block: onThreshold 0.8
+block: onExceed, spent $1.15
+block: preflightCheck threw BudgetExceededError
+```
+
+A charge is always recorded, in every mode, even when it takes the budget past its limit. Block mode
+stops calls only at `preflightCheck`; it never refuses a charge.
+
+## The callbacks
+
+`onThreshold` receives `{ budgetName, window, threshold, spentUsd, limitUsd }`, with `threshold`
+`0.8` or `0.95`. `onExceed` receives `{ budgetName, window, spentUsd, limitUsd, mode }`.
+
+- They run after every charge, not once per crossing. While a limit stays at 80% or more, each charge
+  calls `onThreshold` again. Keep your own flag if you want to alert once.
+- For each limit only the highest level applies: at 96% you get `0.95`, not `0.8` too.
+- `chargeAndCheckThresholds` awaits them one after the other, limit by limit.
+- An error thrown in a callback is caught and does not reach your code. It goes to the
+  [diagnostics channel](/loopzero/observability/diagnostics), which drops it unless you installed a
+  sink with `setDiagnosticsSink`.
+- In warn mode with no `onExceed`, crossing a limit writes `[budget] "<name>" exceeded <window> limit`
+  to the same channel, so by default you see nothing.
+- A limit of `0` is crossed by any charge above 0. In block mode, `limits: [{ window: "1d", limitUsd: 0 }]`
+  refuses every call with an estimate above 0, which works as an emergency stop.
+
+## Refuse a call before it starts: `preflightCheck`
+
+`preflightCheck(name, estimatedUsd)` throws `BudgetExceededError` when the budget is in block mode
+and, for any limit, the charges in its window plus open holds plus `estimatedUsd` would be more than
+`limitUsd`. An estimate that lands exactly on the limit passes. In audit and warn mode it returns
+without checking. For a name that is not registered, it returns too: a deleted budget blocks nothing.
+
+The error has `code: "budget_exceeded"`, `isRetryable: false`, and `budgetName`, `window`,
+`spentUsd`, `limitUsd` and `mode` fields. `instanceof BudgetExceededError` works with the class from
+`loopzero-sdk` or `loopzero-sdk/errors`.
+
+## Record what a call cost: `chargeAndCheckThresholds`
+
+`await chargeAndCheckThresholds(name, actualUsd)` adds the amount to the ledger, then runs the
+callbacks. For a name that is not registered it does nothing, and writes
+`[budget] charge for deleted budget "<name>" is a no-op` to the diagnostics channel.
+
+An amount of 0 or less is not recorded, but in warn and block mode the callbacks still run against
+the current spend. On a $1 budget at $0.85, charging `0` and then `-1` calls `onThreshold` with `0.8`
+twice more while spend stays $0.85. A free call or an attempted refund can repeat an alert, so skip
+the call when the amount is not above 0.
+
+It does not check that `actualUsd` is a number. Today, charging `NaN` (for example
+`result.cost.amountUsd * 1` when the cost is `unknown`) makes the budget's spend `NaN` for the rest of
+the window, and `preflightCheck` then never throws. Check the amount before you charge it.
+
+## Hold an estimate while a call runs
+
+`preflightCheck` sees only what was charged. Two calls that check at the same moment both pass, and
+together they can cross the limit. `Budget.reserve(name, estimatedUsd)` checks the same way and then
+holds the estimate, so the next check counts it:
+
+```ts title="reserve.ts"
+import { Budget, BudgetExceededError } from "loopzero-sdk";
+
+Budget.create({ name: "batch", scope: "process", mode: "block", limits: [{ window: "1h", limitUsd: 0.1 }] });
+
+// Two calls start at the same time. Each holds its estimate before it runs.
+const first = Budget.reserve("batch", 0.06);
+try {
+  Budget.reserve("batch", 0.06); // 0.06 held + 0.06 > 0.10
+} catch (error) {
+  if (!(error instanceof BudgetExceededError)) throw error;
+  console.log("second call refused:", error.message);
+}
+console.log("held while the first runs:", Budget.snapshot()[0]!.heldUsd);
+
+await first.settle(0.045); // the first call cost less than estimated
+console.log("after settle:", JSON.stringify(Budget.snapshot()[0]));
+
+const third = Budget.reserve("batch", 0.05);
+third.release(); // the call failed before the provider billed anything
+console.log("after release:", JSON.stringify(Budget.snapshot()[0]));
+```
+
+```text
+second call refused: Budget "batch" exceeded for window 1h: spent $0.1200 > limit $0.1000
+held while the first runs: 0.06
+after settle: {"name":"batch","window":"1h","spentUsd":0.045,"limitUsd":0.1,"ratio":0.44999999999999996,"heldUsd":0}
+after release: {"name":"batch","window":"1h","spentUsd":0.045,"limitUsd":0.1,"ratio":0.44999999999999996,"heldUsd":0}
+```
+
+| Member | What it does |
+| --- | --- |
+| `settle(actualUsd)` | Returns a promise. Charges the real cost, drops the hold and runs the callbacks, like `chargeAndCheckThresholds` |
+| `release()` | Drops the hold without charging |
+| `budgetName`, `estimatedUsd` | What was reserved |
+
+`settle` and `release` act once: a second call of either does nothing. A hold is not spend: it
+counts in `preflightCheck` and in `heldUsd`, not in `spentIn`, `spentUsd` or `ratio`.
+
+What can go wrong:
+
+- **A bad amount throws in every mode.** `reserve` checks the estimate before it looks at the mode,
+  so `Budget.reserve(name, -1)` throws `ConfigurationError` with code `invalid_budget_amount` and
+  the message `estimatedUsd must be a finite number >= 0 (got -1)` in audit and warn mode too. Only
+  the limit check depends on the mode: in audit and warn mode, `reserve` never throws
+  `BudgetExceededError`, but still holds.
+- **A rejected `settle` keeps the hold.** `settle(-1)` rejects with `invalid_budget_amount` and
+  `actualUsd must be a finite number >= 0 (got -1)`, and the hold stays open. It keeps counting
+  against later checks until you call `settle` with a valid amount or `release`.
+- **A name that is not registered gives an empty reservation.** `reserve` returns without a hold
+  and without an error, and its `settle` charges nothing, even if a budget of that name is created
+  before you settle. A typo in the name loses the charge. Check the name with `Budget.get` first.
+
+## Inspect and remove budgets
+
+| Call | Returns |
+| --- | --- |
+| `Budget.get(name)` | The handle, or `undefined` |
+| `Budget.list()` | Every handle |
+| `Budget.snapshot()` | One entry per limit of every budget: `{ name, window, spentUsd, limitUsd, ratio, heldUsd }`. `ratio` is `spentUsd / limitUsd`, and `0` for a limit of 0 |
+| `Budget.delete(name)` | `true` if it existed. Its open holds are dropped. Its charges stay in the ledger, so a new budget with the same name starts with them |
+
+## Limits
+
+- **Memory only.** The ledger is a variable in your process. A restart forgets every charge, and two
+  processes or two servers each have their own budget. For spend that must survive, persist runs with
+  a [usage store](/loopzero/cost/record-usage).
+- **Process scope only.** There is no per-agent or per-user budget. Create one budget per user, named
+  for example `user-42`, and charge the right one.
+
+## Next
+
+- [Cap a run](/loopzero/cost/cap-a-run): let the agent loop stop itself on tokens, tool rounds or USD.
+- [Track what a run costs](/loopzero/cost/track-run-cost): a budget around real agent runs.
+- [Advanced](/loopzero/cost/advanced): the same functions in `loopzero-sdk-budget`, and the errors.
+
+## Reference
+
+- [`Budget`](/loopzero/reference/Budget) · [`BudgetOptions`](/loopzero/reference/BudgetOptions) · [`BudgetHandle`](/loopzero/reference/BudgetHandle) · [`BudgetSnapshot`](/loopzero/reference/BudgetSnapshot) · [`BudgetExceededError`](/loopzero/reference/BudgetExceededError) · [`preflightCheck`](/loopzero/reference/preflightCheck) · [`chargeAndCheckThresholds`](/loopzero/reference/chargeAndCheckThresholds)

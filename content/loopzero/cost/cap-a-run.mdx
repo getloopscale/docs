@@ -1,0 +1,264 @@
+---
+title: Cap a run
+description: Give a local agent a budgetTracker so its own loop stops before the next iteration once a token, loop-round or USD limit is reached. createCounterBudgetTracker, createUsdBudgetTracker from loopzero-sdk-budget, and what a stopped run looks like.
+---
+
+# Cap a run
+
+`budgetTracker` on `Agent.create` puts a limit inside the agent loop. The loop reports the tokens of
+every model call to the tracker and asks it at the start of each loop iteration whether to go on. When
+the tracker says no, the run ends with `status: "error"` before that iteration's model call. Your code
+around `send()` stays as it is.
+
+The check runs once per iteration, and an iteration usually makes one model call. A
+[request processor](/loopzero/guardrails/shape-the-request) that calls `complete()` makes another call
+in the same iteration: its tokens are reported to the tracker, but no check runs before it or between
+it and the main call. A processor can take spend past the cap, and the iteration's main call still
+goes ahead.
+
+Only a local agent runs the tracker. A cloud agent (`cloud` on `Agent.create`) does not send
+`budgetTracker` to the cloud and has no code that calls it, so it caps nothing there. This was
+checked in the code, not against a live cloud agent.
+
+A tracker belongs to the agent, not to a run. Its totals carry over from one `send()` to the next
+until you create a new tracker, so it caps the agent's lifetime spend.
+
+| Tracker | Package | Stops on |
+| --- | --- | --- |
+| `createCounterBudgetTracker({ maxTokens?, maxIterations? })` | `loopzero-sdk` | Total tokens, or loop rounds |
+| `createUsdBudgetTracker({ maxUsd?, maxTokens?, pricing? })` | `loopzero-sdk-budget` | USD at your rates, or total tokens |
+| Your own object with `track`, `check`, `getTotal` | any | Whatever you decide ([Advanced](/loopzero/cost/advanced#write-your-own-tracker)) |
+
+## Stop after a number of tokens
+
+```ts title="max-tokens.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent, createCounterBudgetTracker } from "loopzero-sdk";
+
+const tracker = createCounterBudgetTracker({ maxTokens: 1 });
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  budgetTracker: tracker,
+});
+
+for (const question of ["Name one planet.", "Name another planet."]) {
+  const result = await (await agent.send(question)).wait();
+  console.log(result.status, JSON.stringify(result.error), JSON.stringify(result.usage), JSON.stringify(tracker.getTotal()));
+}
+await agent.dispose();
+```
+
+A real run on `openai-chatgpt/gpt-6-luna` printed this. The token counts vary:
+
+```text
+finished undefined {"inputTokens":10,"outputTokens":5,"totalTokens":15} {"tokens":15,"iterations":0}
+error {"message":"15 >= maxTokens 1","code":"token_limit","cause":{"name":"UnknownAgentError","isRetryable":false,"code":"token_limit"}} undefined {"tokens":15,"iterations":0}
+```
+
+The first run is allowed, because the check happens before each loop iteration and the tracker was at 0.
+The run ends over the limit: a tracker cannot stop a call that is already running. The second `send()`
+is refused before any model call, so it has no `usage` and no `cost`.
+
+`maxTokens` counts every token the loop reports: input, output, cache read and cache write. A run
+whose first call is larger than the limit still makes that call, so set `maxTokens` with one call of
+headroom.
+
+## Stop after a number of loop rounds
+
+`maxIterations` counts loop iterations after which the loop goes on to another model call. Most of
+them are tool rounds, but an iteration without tools counts too when the loop re-prompts the model
+(see the list below the example). An iteration that ends the run does not count. A run that was
+about to finish but goes on because a [steered message](/loopzero/agents/conversations#send-while-a-run-is-going) arrived during its last
+call does not advance the count for that round, however many messages arrived; the rounds after it
+count as usual. So a steered run can make more model calls than `maxIterations`. It goes on only while
+the separate `SendOptions.maxIterations` budget has a round left (list below the example).
+For the usual tool run: after N rounds, the loop runs the tools of the
+Nth and then stops before the model sees their results:
+
+```ts title="max-iterations.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent, Tool, createCounterBudgetTracker } from "loopzero-sdk";
+import { z } from "zod";
+
+const getWeather = Tool.create({
+  name: "get_weather",
+  description: "Look up the current weather in a city.",
+  inputSchema: z.object({ city: z.string() }),
+  async handler({ city }) {
+    console.log(`tool ran for ${city}`);
+    return `${city}: 18°C, cloudy`;
+  },
+});
+
+const tracker = createCounterBudgetTracker({ maxIterations: 1 });
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Always call get_weather before you answer a weather question.",
+  tools: [getWeather],
+  budgetTracker: tracker,
+});
+
+const result = await (await agent.send("What's the weather in Tokyo?")).wait();
+console.log("status:", result.status);
+console.log("error: ", result.error?.code, "-", result.error?.message);
+console.log("reply: ", result.result);
+console.log("stopped at iteration limit:", result.stoppedAtIterationLimit);
+console.log("total: ", JSON.stringify(tracker.getTotal()));
+await agent.dispose();
+```
+
+```text
+tool ran for Tokyo
+status: error
+error:  iteration_limit - 1 >= maxIterations 1
+reply:  undefined
+stopped at iteration limit: true
+total:  {"tokens":84,"iterations":1}
+```
+
+A run that answers without a tool call in one step does not count: in the token example above,
+`iterations` stays at 0 after two sends. The count is of rounds, not of tools, so it is not an exact
+tool limit:
+
+- An iteration counts when the loop goes on without tools too: when it re-prompts after an answer it
+  judged incomplete (at most twice), or when a `stop` hook sends feedback (accepted at most twice per
+  run). A run can reach `maxIterations` without calling a tool.
+- A round that ends the run does not count: an answer the loop accepts, a terminal tool (`endsRun`),
+  a repeated-call stop, or the third tool round in a row that returned an error. A terminal tool or an
+  answer leads to a counted round only when a `stop` hook sends feedback and fewer than two feedbacks
+  were accepted earlier in the run. A third feedback is ignored and the round ends the run without
+  counting. A steered message can also make the loop go on after such a round, without counting it
+  (next item).
+- Steered messages that arrive as the run ends are all added to the conversation together, and the
+  round that ended is still not counted. That round does use one round of the separate
+  `SendOptions.maxIterations` budget (default 8, plus one last grace call). If that budget is spent,
+  the loop stops at once: the run finishes with the answer it already had, no new model call is made
+  and the tracker is not asked. Otherwise the next round passes the tracker check first: if the
+  tracker refuses, the run ends with that error and no model call. If it calls the model, it counts
+  like any other round: it counts when the loop goes on after it, and not when it ends the run.
+- A run the tracker stopped on a plain tool loop has as many counted iterations as model calls, as
+  in the example above: one call, one iteration. The count goes up after each round that continues,
+  and the tracker refuses the next round before it calls the model. A run that ended on its own has
+  one iteration fewer than its calls, and one fewer again for each round that ended the run and then
+  went on because steered messages arrived, however many messages arrived in that round. A request
+  processor that calls `complete()` makes calls that are not rounds, so it breaks both rules. Bill
+  from `result.usage`, not from `iterations`. `usage` holds only the calls that reported token
+  counts, and `usage.requests` is present only when two or more did, so neither is a complete count
+  of calls when a provider leaves usage out.
+
+## Stop at a USD amount
+
+`loopzero-sdk-budget` adds a tracker that prices each token as it is reported:
+
+```sh
+npm install loopzero-sdk-budget
+```
+
+```ts title="max-usd.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent } from "loopzero-sdk";
+import { createUsdBudgetTracker } from "loopzero-sdk-budget";
+
+const modelId = "openai/gpt-4o-mini";
+// The loop reports the model name without its provider prefix ("gpt-4o-mini"), so key the rates by that.
+const modelName = modelId.slice(modelId.indexOf("/") + 1);
+
+// Stop this agent once it has spent $0.05. Rates are USD per million tokens.
+const tracker = createUsdBudgetTracker({
+  maxUsd: 0.05,
+  pricing: { [modelName]: { inputPerMillionUsd: 0.15, outputPerMillionUsd: 0.6, cacheReadPerMillionUsd: 0.075 } },
+});
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: modelId }, budgetTracker: tracker });
+
+const result = await (await agent.send("Give me one tip for writing clear error messages.")).wait();
+console.log("status:     ", result.status);
+console.log("priced as:  ", modelName);
+console.log("tokens:     ", tracker.getTotal().tokens);
+console.log("spent USD:  ", tracker.getTotalUsd());
+console.log("next check: ", JSON.stringify(tracker.check()));
+await agent.dispose();
+```
+
+A run on `openai-chatgpt/gpt-6-luna` printed this, with the same rates under the name `gpt-6-luna`.
+The counts vary; with `openai/gpt-4o-mini` the second line reads `gpt-4o-mini`:
+
+```text
+status:      finished
+priced as:   gpt-6-luna
+tokens:      53
+spent USD:   0.000024599999999999998
+next check:  {"allowed":true}
+```
+
+If no rate matches the name the tracker receives, `spent USD` is `undefined` and `next check` is
+`{"allowed":false,"reason":"cost_limit","detail":"cost unknown — cannot verify maxUsd 0.05"}`. The
+tracker cannot prove the agent is under $0.05, so it refuses every later call. That is on purpose: a
+spend cap that does not know the price stops instead of letting spend run.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxUsd` | `number` | none | Refuse the next call once spend is at or above this. With a model it has no rate for, refuse after the first call |
+| `maxTokens` | `number` | none | Refuse the next call once total tokens are at or above this. Checked after `maxUsd` |
+| `pricing` | `Record<string, ModelPricing>` | the built-in table | Rates by model id, merged over the built-in table. `ModelPricing` is `{ inputPerMillionUsd, outputPerMillionUsd, cacheReadPerMillionUsd?, cacheWritePerMillionUsd? }`; a missing cache rate falls back to the input rate |
+
+The tracker returns `getTotalUsd()`, the spend so far or `undefined` once any call could not be
+priced, and `nextIteration()`, which counts iterations but never stops on them.
+
+Things to know before you rely on it:
+
+- **The key is the model name the tracker receives.** When the provider in the id is the run's
+  provider, which is the usual case, the loop strips the prefix: `openai/gpt-4o-mini` arrives as
+  `gpt-4o-mini`, `anthropic/claude-3-5-haiku-latest` as `claude-3-5-haiku-latest`. The full id
+  arrives only when another provider serves the run, for example when `providers.routes` puts a
+  different provider first. Log one event with your own tracker
+  ([Advanced](/loopzero/cost/advanced#write-your-own-tracker)) to see the key for your setup.
+- **Its built-in table does not match an agent's events today.** `BUILTIN_PRICING` lists nine older
+  models under prefixed keys: `openai/gpt-4o`, `openai/gpt-4o-mini`, `openai/gpt-4-turbo`,
+  `openai/gpt-3.5-turbo`, `anthropic/claude-3-5-sonnet-latest`, `anthropic/claude-3-5-haiku-latest`,
+  `anthropic/claude-3-opus-latest`, `google/gemini-1.5-pro` and `google/gemini-1.5-flash`. Because
+  the loop strips the prefix, those keys miss and the spend becomes unknown. With `maxUsd` set, the
+  tracker then refuses after the first call with `cost_limit` and
+  `cost unknown — cannot verify maxUsd <n>`; without `maxUsd`, it never refuses on cost. Pass
+  `pricing` keyed by the bare name for every model. The table is separate from the
+  one behind `computeCost`.
+- **Once unknown, always unknown.** One unpriced call makes `getTotalUsd()` `undefined` for the rest
+  of the tracker's life.
+
+## What a stopped run looks like
+
+| Field | Value |
+| --- | --- |
+| `status` | `"error"` |
+| `error.code` | The tracker's `reason`: `token_limit`, `iteration_limit`, `cost_limit`, `budget_exceeded` or `custom`. `budget` when the refusal has a `detail` but no `reason` |
+| `error.message` | The tracker's `detail`, such as `15 >= maxTokens 1` |
+| `stoppedAtIterationLimit` | `true` when the reason is `iteration_limit` |
+| `result` | Usually `undefined`. If the model wrote text in a turn that also called tools, and the next check refused, `result` holds that text |
+| `usage`, `cost` | The calls made before the stop that reported usage, or `undefined` if none |
+| `error.cause` | An `UnknownAgentError` with the same `code` and message |
+
+A tracker whose `check()` throws stops the run too, with `error.code` `custom` and a message that
+starts with `budget_tracker_check_threw:`. If the thrown value is an SDK error (a `LoopZeroAgentError`
+such as `ConfigurationError`), `error.cause` is that error itself, with its own `code`. Anything else
+is wrapped: `error.cause` is an `UnknownAgentError` with code `custom`, and the thrown value is at
+`error.cause.cause`.
+
+A refusal without a `detail` gives `status: "error"` with no `error` at all, so return a `detail`
+from your own trackers.
+
+By default `run.wait()` resolves with this result. With `throwOnError: true` on `Agent.create`, it
+rejects with `error.cause`: for a refusal with a `detail`, an `UnknownAgentError` whose `code` is the
+tracker's reason; for a `check()` that threw an SDK error, that error. A refusal without a `detail`
+has no `error.cause`, so `wait()` resolves with `status: "error"` even then. Check `status` as well
+as catching.
+
+## Next
+
+- [Budgets](/loopzero/cost/budgets): a process-wide budget over hours and days.
+- [Advanced](/loopzero/cost/advanced): write your own tracker.
+- [Goals](/loopzero/goals): `tokenBudget` caps a long objective across its turns.
+
+## Reference
+
+- [`BudgetTracker`](/loopzero/reference/BudgetTracker) · [`createCounterBudgetTracker`](/loopzero/reference/createCounterBudgetTracker) · [`CounterBudgetTrackerOptions`](/loopzero/reference/CounterBudgetTrackerOptions) · [`BudgetCheck`](/loopzero/reference/BudgetCheck) · [`BudgetTotal`](/loopzero/reference/BudgetTotal)

@@ -1,0 +1,249 @@
+---
+title: Track what a run costs
+description: Run an agent, read its token usage and USD cost, price it yourself when the SDK cannot, and charge a daily budget that refuses the next call once it is spent.
+---
+
+# Track what a run costs
+
+This page builds the loop most applications need: check a daily budget before a call, run the agent,
+read what the run cost, and charge the budget with it. The program below is complete. Copy it into a
+file and run it with `npx tsx`. It calls `openai/gpt-4o-mini`, so it needs an OpenAI key in
+`OPENAI_API_KEY`, passed as `apiKey`. The SDK reads only `LOOPZERO_API_KEY` from the environment by
+itself: with `OPENAI_API_KEY` set and no `apiKey`, `Agent.create` throws `AuthenticationError`
+(`missing_api_key`).
+
+```ts title="track-cost.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import {
+  Agent,
+  Budget,
+  BudgetExceededError,
+  chargeAndCheckThresholds,
+  preflightCheck,
+  type RunResult,
+} from "loopzero-sdk";
+
+// Your own rates, used when the SDK has no price for the model (status "unknown").
+const FALLBACK_USD_PER_MILLION = { input: 0.15, output: 0.6 };
+
+Budget.create({
+  name: "daily",
+  scope: "process",
+  mode: "block",
+  limits: [{ window: "1d", limitUsd: 2 }],
+  onThreshold: (e) => console.log(`warning: ${e.threshold * 100}% of the ${e.window} budget spent`),
+});
+
+function priceOf(result: RunResult): number {
+  if (result.cost?.amountUsd !== undefined) return result.cost.amountUsd;
+  const usage = result.usage;
+  if (usage === undefined) {
+    // No call reported usage. Either none completed, or the provider sent no usage: the SDK cannot tell.
+    console.log("warning: no usage reported, charging $0");
+    return 0;
+  }
+  return (
+    (usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)) * FALLBACK_USD_PER_MILLION.input +
+    usage.outputTokens * FALLBACK_USD_PER_MILLION.output
+  ) / 1_000_000;
+}
+
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" } });
+
+try {
+  preflightCheck("daily", 0.01); // throws BudgetExceededError when $0.01 more would cross $2
+  const result = await (await agent.send("Name three uses of a paperclip, one line each.")).wait();
+
+  console.log("status:", result.status);
+  console.log("usage: ", JSON.stringify(result.usage));
+  console.log("cost:  ", JSON.stringify(result.cost));
+
+  const usd = priceOf(result);
+  await chargeAndCheckThresholds("daily", usd);
+  console.log(`charged $${usd.toFixed(6)}, $${Budget.get("daily")!.remainingIn("1d").toFixed(6)} left today`);
+} catch (error) {
+  if (!(error instanceof BudgetExceededError)) throw error;
+  console.log("refused:", error.message);
+} finally {
+  await agent.dispose();
+}
+```
+
+## Output
+
+A run on `openai-chatgpt/gpt-6-luna`, a model the bundled table does not price, printed this. The
+token counts change from run to run:
+
+```text
+status: finished
+usage:  {"inputTokens":18,"outputTokens":19,"totalTokens":37}
+cost:   {"status":"unknown","currency":"USD","source":"unknown"}
+charged $0.000014, $1.999986 left today
+```
+
+`cost` is `unknown`, so `priceOf` used the fallback rates. With `openai/gpt-4o-mini`, which the table
+prices, the `cost` line has a number and `status` `estimated`:
+
+```text
+cost:   {"amountUsd":<n>,"status":"estimated","currency":"USD","source":"litellm_snapshot","pricingVersion":"litellm-2026-05-snapshot","detail":{"input":<n>,"output":<n>}}
+```
+
+## What each step does
+
+1. **`Budget.create`** registers a budget in this process. Mode `"block"` makes `preflightCheck`
+   throw. The limit is $2 per UTC day. See [Budgets](/loopzero/cost/budgets) for windows and modes.
+2. **`preflightCheck("daily", 0.01)`** compares what was charged today plus your estimate with the
+   limit. It reads only the ledger; it does not know what the call will cost. Pass your own estimate:
+   the price of a typical run, or a worst case.
+3. **`result.usage`** holds the tokens of every model call of the run that reported usage, summed.
+   A call that reported no token counts is left out. `usage.requests` lists each call only when two
+   or more calls reported usage; after one, it is absent. A tool round usually adds a call, because
+   the model reads the tool results. A terminal tool (`endsRun`) whose result is not an error ends the
+   run without another call, except that the loop can go on when a `stop` hook sends feedback and
+   fewer than two feedbacks were accepted earlier in the run, or when a steered message is waiting
+   when that round ends.
+   Some events can make the loop go on:
+   a tool error, `stop` hook feedback (accepted at most twice per run, after an answer or a terminal
+   tool), a steered message, a re-prompt after an empty answer (at most twice) and a request processor
+   that calls `complete()`. None of them guarantees another call: the third tool round in a row with
+   an error ends the run, a third `stop` feedback is ignored, and a `budgetTracker` or the iteration
+   limit (`SendOptions.maxIterations`, default 8) can refuse the next call. Read what `usage` reports; do not predict calls from what the run did.
+4. **`result.cost`** is the SDK's price for those tokens. Read `amountUsd` only after checking it is
+   not `undefined`: `unknown` cost has no number.
+5. **`chargeAndCheckThresholds("daily", usd)`** adds the amount to the ledger and calls
+   `onThreshold` or `onExceed` if a limit is at 80%, 95% or 100%. Nothing charges a budget for you.
+
+## Things to know
+
+- A run that failed after a model call keeps the `usage` and `cost` of the calls that reported
+  usage. Charge it: the provider billed it. A call cancelled while it streamed may have reported
+  neither.
+- `usage` is `undefined` when no call reported usage. That happens when no call completed, such as a
+  run refused by a [`budgetTracker`](/loopzero/cost/cap-a-run), and also when the provider sent no
+  usage for a call that it may still bill. `priceOf` above charges $0 then and says so; decide what
+  your billing should do in that case.
+- The ledger lives in memory. A restart starts every budget at $0. To keep spend across restarts,
+  record each run with a [usage store](/loopzero/cost/record-usage) and sum it on start.
+- Two calls that pass `preflightCheck` at the same time can together cross the limit, because neither
+  has been charged yet. [`Budget.reserve`](/loopzero/cost/budgets#hold-an-estimate-while-a-call-runs)
+  holds the estimate so the second call sees the first.
+
+## Check that the numbers agree
+
+The SDK reports the same run in three places: `result.usage`, the agent's `budgetTracker` and its
+`local.usageStore`. Your budget is the fourth. This program runs the agent loop with a tool on
+`openai-chatgpt/gpt-6-luna` with a ChatGPT login (see
+[Use a ChatGPT login](/loopzero/providers-models/chatgpt-login)) and checks that all four agree. For an
+API key, set `model` to `"openai/gpt-4o-mini"` and add `apiKey: process.env.OPENAI_API_KEY`. Without
+a stored login it prints `status: error error: missing_credential` and the SDK's message, and exits
+with code 1:
+
+<include cwd lang="ts" meta='title="cost-reconcile.ts"'>examples/cost-reconcile.ts</include>
+
+A real run printed this:
+
+<include cwd lang="text">components/example-outputs/cost-reconcile.txt</include>
+
+The program prints no token counts, because they change from run to run; it prints only checks that
+hold for every run. When the model calls `get_time` and then answers, the run makes two calls, so
+`usage.requests` has two entries and the tracker counts one iteration. A model that answers without
+calling `get_time` makes one call, so `requests` is absent and the tracker counts none.
+
+Each `true` in the program is a rule you can rely on in your own billing code:
+
+- `usage.totalTokens` is input plus output. Cache reads and writes are left out of it.
+- The tracker receives one event per non-zero bucket of every call, cache buckets included, so its
+  `tokens` is the whole prompt plus output, larger than `totalTokens` when the provider cached.
+- The tracker's `iterations` counts each round after which the loop goes on to another call. A run
+  that ended on its own, as here, has one iteration fewer than its calls, when every call reported
+  usage and no request processor or late steered message added a call. A run the tracker stopped
+  on a plain tool loop has as many iterations as calls: the tracker refuses the next round before it
+  calls the model (see [Cap a run](/loopzero/cost/cap-a-run#stop-after-a-number-of-loop-rounds)).
+- `usage` counts only calls that reported token counts, and `requests` appears only when two or more
+  did. A request processor's `complete()` call adds a call that `iterations` does not count. Late
+  steered messages, however many arrive together, leave the round that ended uncounted. The loop
+  then makes another call only if the `SendOptions.maxIterations` budget has a round left and the
+  tracker allows it; otherwise the run finishes with the answer it had. A call that reported no usage is not in `usage`. Neither number is
+  a complete count of billed calls when a provider leaves usage out.
+- The usage store gets one record per run that reported usage, keyed by `result.id`, with the run's
+  own `usage` and `cost`. It is appended after `wait()` resolves; `agent.dispose()` waits for it.
+- `openai-chatgpt/gpt-6-luna` is not in the price table, so `result.cost.status` was `unknown` and
+  the program charged the budget at its own rates. With `openai/gpt-4o-mini`, which the table
+  prices, it charges `result.cost.amountUsd`.
+
+## Reconcile a usage object without a model
+
+This program calls no model. It takes a `usage` shaped like the one above, with a cache read on the
+second call, and does by hand what the loop and your billing code do: it feeds the tracker one event
+per non-zero bucket, prices the usage for a priced and an unpriced model, and charges the budget:
+
+```ts title="reconcile.ts"
+import {
+  Budget,
+  chargeAndCheckThresholds,
+  computeCost,
+  createCounterBudgetTracker,
+  type TokenUsage,
+} from "loopzero-sdk";
+
+// The usage of a run of two model calls (a tool call, then the answer), as result.usage reports it.
+const usage: TokenUsage = {
+  inputTokens: 900,
+  outputTokens: 120,
+  cacheReadTokens: 400,
+  totalTokens: 1020,
+  requests: [
+    { inputTokens: 500, outputTokens: 40, totalTokens: 540 },
+    { inputTokens: 400, outputTokens: 80, cacheReadTokens: 400, totalTokens: 480 },
+  ],
+};
+
+// The loop gives a budgetTracker one event per non-zero bucket of each call. Do the same here.
+const tracker = createCounterBudgetTracker({ maxTokens: 100_000 });
+for (const call of usage.requests!) {
+  if (call.inputTokens) tracker.track({ type: "input", tokens: call.inputTokens, model: "gpt-4o-mini" });
+  if (call.outputTokens) tracker.track({ type: "output", tokens: call.outputTokens, model: "gpt-4o-mini" });
+  if (call.cacheReadTokens) tracker.track({ type: "cache_read", tokens: call.cacheReadTokens, model: "gpt-4o-mini" });
+}
+const prompt = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+console.log("totalTokens (input + output):", usage.totalTokens);
+console.log("tracker tokens (whole prompt + output):", tracker.getTotal().tokens, tracker.getTotal().tokens === prompt + usage.outputTokens);
+
+// A priced model gets an amount; an unpriced one does not, so price it with your own rates.
+const priced = computeCost({ usage, provider: "openai", model: "gpt-4o-mini" });
+const unpriced = computeCost({ usage, provider: "openai-chatgpt", model: "gpt-6-luna" });
+console.log("gpt-4o-mini:", priced.status, priced.amountUsd, JSON.stringify(priced.detail));
+console.log("gpt-6-luna: ", unpriced.status, unpriced.amountUsd);
+const fallbackUsd = (prompt * 0.15 + usage.outputTokens * 0.6) / 1_000_000;
+
+// Nothing charges a budget for you: charge what you decided the run cost.
+const budget = Budget.create({ name: "daily", scope: "process", mode: "block", limits: [{ window: "1d", limitUsd: 2 }] });
+await chargeAndCheckThresholds("daily", priced.amountUsd ?? fallbackUsd);
+await chargeAndCheckThresholds("daily", unpriced.amountUsd ?? fallbackUsd);
+console.log("charged today: $" + budget.spentIn("1d").toFixed(6));
+```
+
+It prints:
+
+```text
+totalTokens (input + output): 1020
+tracker tokens (whole prompt + output): 1420 true
+gpt-4o-mini: estimated 0.000237 {"input":0.000135,"output":0.000072,"cacheRead":0.00003}
+gpt-6-luna:  unknown undefined
+charged today: $0.000504
+```
+
+`totalTokens` leaves the 400 cached prompt tokens out; the tracker counts them. `computeCost` prices
+cache reads at their own rate, in `detail.cacheRead`. For the unpriced model `amountUsd` is
+`undefined`, and the fallback rates priced the whole prompt at the input rate.
+
+## Next
+
+- [Estimate cost](/loopzero/cost/estimate-cost): which models the table prices and why a cost can be
+  `unknown`.
+- [Budgets](/loopzero/cost/budgets): every option, the callbacks and reservations.
+- [Cap a run](/loopzero/cost/cap-a-run): let the agent loop stop itself instead.
+
+## Reference
+
+- [`RunResult`](/loopzero/reference/RunResult) · [`CostBreakdown`](/loopzero/reference/CostBreakdown) · [`preflightCheck`](/loopzero/reference/preflightCheck) · [`chargeAndCheckThresholds`](/loopzero/reference/chargeAndCheckThresholds)
