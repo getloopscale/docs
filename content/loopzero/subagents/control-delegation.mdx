@@ -1,0 +1,261 @@
+---
+title: Control each delegation
+description: Refuse, rewrite or cap a delegation before the child runs, observe and annotate its answer, forward part of the supervisor's conversation, return the child's tool results, and limit how deep subagents can nest.
+---
+
+# Control each delegation
+
+These options belong to [`SubAgent.create`](/loopzero/subagents/subagent-tool). A subagent declared
+in `agents` or in a file has none of them; build the tool with `SubAgent.create` when you need one.
+
+## In order
+
+For each call of the tool, the SDK does this:
+
+1. Checks the [nesting depth](#limit-nesting). Past the limit, the call fails here.
+2. Adds 1 to the tool's delegation count, then calls `onDelegationStart`. A refusal ends the call
+   here, and still counts.
+3. Calls `messageFilter` and prepends what it returns to the task.
+4. Creates the child, runs it on the task, waits for its result and disposes it.
+5. With `includeToolResults`, appends the child's tool results to its answer.
+6. Calls `onDelegationComplete` and appends its `feedback`.
+7. Returns the text to the supervisor's model as the tool result.
+
+## Try it
+
+This example refuses one delegation, caps the other at three iterations, forwards the user's
+messages, returns the child's tool results and appends a note. It runs against a scripted model.
+
+<include cwd lang="ts" meta='title="subagents-hooks.ts"'>examples/subagents-hooks.ts</include>
+
+<include cwd lang="text">components/example-outputs/subagents-hooks.txt</include>
+
+The first delegation never reached a child: the refusal text is the tool result. The second
+counted as delegation 2 because the refused one counted too.
+
+## Before the child runs
+
+`onDelegationStart(ctx)` receives:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `input` | `string` | The task the supervisor's model wrote |
+| `name` | `string` | The subagent's name |
+| `iteration` | `number` | How many times this tool object has been called, this call included, starting at 1. Refused calls count. The count lives on the tool object, so it goes on across runs |
+
+The hook may be `async`. Its type, from `loopzero-sdk/a2a`:
+
+```text
+onDelegationStart?: (ctx: DelegationStartContext) =>
+  DelegationStartDecision | void | Promise<DelegationStartDecision | void>
+
+type DelegationStartDecision =
+  | { proceed: false; rejectionReason?: string }
+  | { proceed?: true; modifiedInput?: string; modifiedMaxSteps?: number }
+```
+
+The decision is one of two shapes, told apart by `proceed`. TypeScript rejects an object that mixes
+them, such as `{ proceed: false, modifiedInput: "..." }`.
+
+| Return | Effect |
+| --- | --- |
+| nothing, `undefined` or `{}` | The delegation goes ahead unchanged |
+| `{ proceed: false, rejectionReason? }` | The child does not run. `rejectionReason` (`string`) is the tool result, or `(delegation rejected)` without one. The supervisor's model reads it as a normal result, not an error |
+| `{ proceed?: true, modifiedInput?, modifiedMaxSteps? }` | The delegation goes ahead. `modifiedInput` (`string`) replaces the task. `modifiedMaxSteps` (`number`) sets the child's iteration budget for this delegation. `proceed: true` is optional and changes nothing |
+
+`modifiedInput` and `modifiedMaxSteps` can go together. A hook that throws or rejects makes the tool
+call fail; the supervisor's model gets the error.
+
+### What a step cap does
+
+`modifiedMaxSteps` is passed to the child's `send()` as `maxIterations`. Without it the child runs
+with the SDK default of 8.
+
+The value must be a positive integer. With any other value, `0` included, the child's `send()`
+does not throw: the child's run ends with status `error`, `error.code` `build_inputs_failed`, and
+an `error.cause` with code `invalid_max_iterations`. The supervisor's model gets
+`subagent "<name>" run failed: SendOptions.maxIterations must be a positive integer, got 0`. The
+child never calls its model.
+
+A cap of `n` allows `n` model calls, and then one extra call so the child can write its answer. The
+SDK does not take the tools away for that extra call: if the child asks for a tool there, the tool
+runs, and then the run stops. So with `modifiedMaxSteps: 1`, a child that keeps calling tools runs
+its tools twice before it fails. The supervisor then gets a tool error that starts with
+`subagent "<name>" run failed: Run stopped after 1 iteration(s) without producing a reply`.
+
+```ts title="step-cap.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+let searches = 0;
+const search: CustomTool = {
+  name: "search",
+  description: "Search the archive.",
+  inputSchema: { type: "object", properties: {} },
+  handler: async () => `result ${++searches}`,
+};
+const researcher = SubAgent.create({
+  name: "researcher",
+  description: "Search the archive.",
+  instructions: "You search.",
+  tools: [search],
+  onDelegationStart: () => ({ modifiedMaxSteps: 1 }),
+});
+
+// The child asks for a tool on both of its model calls.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "researcher", input: { input: "Find the 2023 report." } }] },
+    { toolCalls: [{ name: "search", input: {} }] },
+    { toolCalls: [{ name: "search", input: {} }] },
+    { text: "The search did not finish." },
+  ],
+});
+const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [researcher] });
+await (await supervisor.send("Find last year's report.")).wait();
+
+console.log("search ran", searches, "times");
+console.log(String(model.requests[3]?.messages.at(-1)?.content).split(" \u2014 ")[0]);
+// search ran 2 times
+// [stderr]
+// subagent "researcher" run failed: Run stopped after 1 iteration(s) without producing a reply
+
+await supervisor.dispose();
+await model.close();
+```
+
+Count on `n + 1` rounds of tool calls, with their side effects and cost, when you pick the cap. Give
+the child instructions that let it finish within it.
+
+## After the child answers
+
+`onDelegationComplete(ctx)` receives:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `input` | `string` | The task the child got, with the forwarded context if `messageFilter` added any |
+| `name` | `string` | The subagent's name |
+| `result` | `string \| undefined` | The child's answer, with the tool results block if `includeToolResults` is on. Set on success |
+| `error` | `unknown` | What the child threw. Set on failure |
+| `iteration` | `number` | The same number `onDelegationStart` saw for this delegation |
+
+The hook may be `async`:
+
+```text
+onDelegationComplete?: (ctx: DelegationCompleteContext) =>
+  DelegationCompleteDecision | void | Promise<DelegationCompleteDecision | void>
+
+interface DelegationCompleteDecision { feedback?: string }
+```
+
+On success, return `{ feedback }` to append text to the result. It is appended as is, so start it
+with a space or a newline. A throw from the hook on success fails the tool call.
+
+On failure the hook is for observing only. Its return value is ignored, a throw from it is
+swallowed, and the child's original error goes on to the supervisor's model. A refused delegation
+does not call this hook.
+
+## Forward context to the child
+
+By default the child sees only the task. `messageFilter` receives the supervisor's conversation so
+far and returns the messages to forward. It is synchronous: the SDK uses its return value directly,
+so it cannot be `async` or return a promise.
+
+```text
+messageFilter?: (args: MessageFilterArgs) => readonly ToolContextMessage[]
+
+interface MessageFilterArgs {
+  messages: readonly ToolContextMessage[];
+  input: string;
+  name: string;
+}
+```
+
+Return a subset of `messages`, a new array, or `[]`. Each forwarded item becomes one
+`<role>: <content>` line.
+
+- `messages` holds `{ role, content }` items with role `user` or `assistant`, text only. The system
+  prompt is not in it. Tool calls and tool results are not in it, and an assistant turn that only
+  called tools is left out.
+- `input` is the task after any `modifiedInput`.
+
+When the filter returns at least one message, the child's user message becomes:
+
+```text
+Prior conversation:
+user: I'm Dana from support. When did v2 ship?
+
+Task:
+When was v2 released?
+```
+
+An empty array forwards nothing. A filter that throws makes the tool call fail. Forward only what
+the child needs: everything forwarded is sent to the child's model, and paid for again.
+
+## Return the child's tool results
+
+With `includeToolResults: true`, each tool call the child finished is appended to its answer, one
+line per call, as `<tool name>: <result>`, inside a `<subagent-tool-results>` block. A result that is
+not a string is written as JSON; a custom tool's result appears in the shape the run's events use,
+`{"stdout":"...","stderr":"","exitCode":0}`. Nothing is appended when the child called no tool.
+
+Use it when the supervisor must quote or check what the child found, not only its summary. The
+block adds to the supervisor's context on every delegation.
+
+## Limit nesting
+
+A subagent's own `tools` can hold another subagent tool, so delegation can nest. The SDK counts the
+chain during the run: the first subagent is depth 1, a subagent it calls is depth 2. Each subagent
+tool compares that depth with its own `maxDelegationDepth`, default 3, when it is called. Past it,
+the call fails with `MaxDelegationDepthError` (`max_delegation_depth`), and the model of the agent
+that tried gets the error `Max delegation depth <max> exceeded (current: <depth>)` as a tool error.
+Nothing is thrown out of `send()`.
+
+```ts title="depth.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// The checker may only run as the first link of a chain.
+const checker = SubAgent.create({ name: "checker", description: "Check a fact.", instructions: "You check facts.", maxDelegationDepth: 1 });
+const writer = SubAgent.create({ name: "writer", description: "Write a paragraph.", instructions: "You write.", tools: [checker] });
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "writer", input: { input: "Write about the Moon landing." } }] }, // supervisor
+    { toolCalls: [{ name: "checker", input: { input: "Was it 1969?" } }] }, // writer, at depth 1
+    { text: "Apollo 11 landed on the Moon in July 1969." }, // writer
+    { text: "Here is the paragraph." }, // supervisor
+  ],
+});
+
+const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [writer] });
+await (await supervisor.send("Write a paragraph about the Moon landing.")).wait();
+
+console.log(String(model.requests[2]?.messages.at(-1)?.content));
+// [stderr]
+// Max delegation depth 1 exceeded (current: 2)
+
+await supervisor.dispose();
+await model.close();
+```
+
+Each tool checks only its own limit. A subagent with `maxDelegationDepth: 1` does not stop a
+subagent it calls from going deeper, if that one's limit is higher. To cap a whole tree, set the
+limit on every subagent in it. Subagents declared in `agents` or in files always use 3.
+
+`SubAgent.create(spec, parentDepth)` adds `parentDepth` to the count. If `parentDepth + 1` is
+already past the limit, `SubAgent.create` throws `MaxDelegationDepthError` at once.
+
+## Next
+
+- [Advanced](/loopzero/subagents/advanced): streaming a delegation, cancellation, cost and the
+  errors table.
+- [Build a subagent tool](/loopzero/subagents/subagent-tool): the rest of `SubAgentSpec`.
+
+## Reference
+
+- [`DelegationStartContext`](/loopzero/reference/DelegationStartContext) · [`DelegationStartDecision`](/loopzero/reference/DelegationStartDecision) · [`DelegationCompleteContext`](/loopzero/reference/DelegationCompleteContext) · [`DelegationCompleteDecision`](/loopzero/reference/DelegationCompleteDecision) · [`MessageFilterArgs`](/loopzero/reference/MessageFilterArgs) · [`ToolContextMessage`](/loopzero/reference/ToolContextMessage) · [`MaxDelegationDepthError`](/loopzero/reference/MaxDelegationDepthError)

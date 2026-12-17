@@ -1,0 +1,198 @@
+---
+title: Declare subagents
+description: The agents option of Agent.create, every field of a subagent definition, the tool whitelist, what the child inherits and reads from the project, and the errors a definition can raise.
+---
+
+# Declare subagents
+
+`agents` on `Agent.create` maps a name to a definition. Each entry becomes a delegation tool of the
+supervisor, named after the key. It is the usual way to declare a subagent.
+
+```text
+Agent.create({
+  ...,
+  agents: {
+    reviewer: { description, prompt, model?, tools?, sandbox?, withheldBuiltinTools?, memory?, mcpServers? },
+  },
+})
+```
+
+`agents` works on a local agent. A cloud agent sends a reduced form to the platform; see
+[Advanced](/loopzero/subagents/advanced#cloud-agents).
+
+## Definition fields
+
+From `AgentDefinition` in `loopzero-sdk`:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `description` | `string` | required | The tool description the supervisor's model reads to decide when to delegate. Must not be empty |
+| `prompt` | `string` | required | The child's system prompt. Must not be empty |
+| `model` | `ModelSelection \| "inherit"` | `"inherit"` | The child's model. `"inherit"` or absent uses the model the supervisor was created with. The child uses the supervisor's `apiKey` ([see below](#the-childs-key)) |
+| `tools` | `string[]` | all the supervisor's tools | Names of the supervisor's own tools the child gets. Absent or `[]` gives the child all of them |
+| `sandbox` | `boolean` | the supervisor's | `true` runs the child's shell in the SDK sandbox, `false` turns it off for this child, absent inherits `local.sandboxOptions.enabled` |
+| `withheldBuiltinTools` | `("shell" \| "memory_search" \| "memory_get")[]` | none | Builtin tools removed from the child, added to the ones the supervisor already withholds. A child can never get back a builtin its supervisor withholds |
+| `memory` | `string` | none | Kept on the definition for other packages to read. The SDK does nothing with it |
+| `mcpServers` | `Array<string \| Record<string, McpServerConfig>>` | none | Has no effect today: the child starts no MCP server and gets no MCP tool from it |
+| `source` | `string` | none | Set by the SDK on a definition read from a file: the path of the `.md`, joined from the `cwd` the SDK read from and the folder, such as `.loopzero/agents/reviewer.md` under `cwd`. The SDK does not make it absolute: it is relative when that `cwd` was relative, as in `discoverSubagents(".")`, so resolve it before you change folder. Absent on one you pass in code |
+
+## Name a subagent
+
+The key is the tool name the model calls. `Agent.create` does not check an `agents` key, but the
+model provider does: most providers accept only letters, digits, `_` and `-` in a tool name. Use the
+pattern a [`SubAgent.create` name](/loopzero/subagents/subagent-tool#name-the-tool) must match,
+`/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/`, and avoid `shell`, `memory_search`, `memory_get` and names that
+start with `mcp_`. A key
+that is also the name of one of the supervisor's `tools` produces two tools with the same name in
+the request, which a provider can reject. Give subagents names no tool uses.
+
+## Choose the child's tools
+
+Without `tools`, the child gets every tool the supervisor has for this run (`tools` of
+`Agent.create`, or the `tools` passed to `send()`). With `tools`, it gets only the ones named. Names
+match exactly.
+
+A `tools` list also removes the builtins `shell`, `memory_search` and `memory_get` from the child
+unless the list names them. A list is how you make a read-only role read-only.
+
+```ts title="whitelist.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const tool = (name: string): CustomTool => ({
+  name,
+  description: `${name} in the repository`,
+  inputSchema: { type: "object", properties: { path: { type: "string" } } },
+  handler: async () => `${name}: ok`,
+});
+
+// Turn 1: supervisor delegates. Turn 2: the reviewer answers. Turn 3: supervisor replies.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "reviewer", input: { input: "Review src/cart.ts" } }] },
+    { text: "No bugs found." },
+    { text: "The reviewer found no bugs." },
+  ],
+});
+
+const supervisor = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  tools: [tool("read_file"), tool("write_file")],
+  agents: {
+    reviewer: { description: "Review a change for bugs.", prompt: "You review code.", tools: ["read_file"] },
+  },
+});
+await (await supervisor.send("Review my change")).wait();
+
+const names = (i: number) => (model.requests[i]?.tools as { function: { name: string } }[]).map((t) => t.function.name);
+console.log("supervisor:", names(0).join(", ")); // read_file, write_file, reviewer
+console.log("reviewer:  ", names(1).join(", ")); // read_file
+
+await supervisor.dispose();
+await model.close();
+```
+
+Tools that the supervisor's [plugins](/loopzero/plugins) add are not filtered: the child inherits
+the plugins whole, so it gets their tools whatever `tools` says.
+
+A `send(text, { activeTools })` restriction on the supervisor's run reaches the child too: the
+child's model sees its tools, and its calls to any not named in `activeTools` are blocked. Name the
+child's tools in `activeTools` as well ([example](/loopzero/subagents/subagent-tool#the-childs-tools)).
+
+## What the child inherits
+
+| From the supervisor | What the child gets |
+| --- | --- |
+| `apiKey` | The same key ([see below](#the-childs-key)) |
+| `model` given to `Agent.create` | The same model, unless the definition sets `model`. A per-run `send(text, { model })` is not passed on |
+| `tools` | All of them, or the `tools` whitelist |
+| `plugins` | The code plugins, so a permission plugin also gates the child's tool calls |
+| `local.sandboxOptions.enabled` | The same value, unless the definition sets `sandbox` |
+| `withheldBuiltinTools`, `builtinTools` | The same, plus what the definition withholds |
+| `local.settingSources`, `local.compatSources` | The same values |
+
+The child gets none of the supervisor's conversation or `systemPrompt`, and none of its `hooks`,
+`skills`, `memory` or `mcpServers` options.
+
+### The child's key
+
+The child gets the supervisor's `apiKey` option. It gets no other credential: `providers`, key
+pools included, is not passed on.
+
+A supervisor that authenticates only with a key pool, `providers: { apiKeys: { openai: [...] } }`,
+runs its own model calls, but its children do not get the pool. Each child's `Agent.create` looks
+for a key the usual way, in `LOOPZERO_API_KEY`. With that unset, creating the child throws, and the
+supervisor's model gets a tool error with the creation error's own text. That text starts with
+`Missing API key` and tells you to set `LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create()`. It
+has no `subagent "<name>" run failed:` prefix, which only a child's failed run gets.
+`Agent.create` refuses `apiKey` and `providers.apiKeys` together (`credential_pool_ambiguous`), so
+a supervisor that delegates passes its key as `apiKey` today.
+
+### What a child reads from the project
+
+Because the child inherits `settingSources`, a child of a supervisor with `"project"` in it reads
+the project's files as any local agent with that setting does, including the subagents in
+`.loopzero/agents/`. Two things follow, both of them today's behaviour:
+
+- The child reads them from the process's working folder, `process.cwd()`, not from the
+  supervisor's `local.cwd`. When the two differ, the child sees a different project, or none.
+- The child gets the project's file subagents as tools of its own, even when its definition has a
+  `tools` whitelist, and it can call them. The [depth limit](/loopzero/subagents/control-delegation#limit-nesting)
+  of 3 stops that chain.
+- The child gets the tools of the MCP servers in `.loopzero/mcp.json` (and, with `"user"`, in
+  `~/.loopzero/mcp.json`), even when its definition has a `tools` whitelist. Its own `mcpServers`
+  field does nothing, and `withheldBuiltinTools` does not remove these tools.
+
+If a role must not delegate further, declare it in code on a supervisor whose `settingSources` does
+not include `"project"`.
+
+## Code and files together
+
+On a local agent whose `settingSources` includes `"project"`, the SDK also reads
+[subagent files](/loopzero/subagents/subagent-files) from `.loopzero/agents/`. A definition in
+`agents` replaces a file subagent with the same name. The SDK reads the files when the agent is
+created and again on `agent.reload()`.
+
+## Errors
+
+`Agent.create` checks each entry of `agents` and throws `ConfigurationError` from
+`loopzero-sdk/errors`:
+
+| Code | Message |
+| --- | --- |
+| `subagent_missing_description` | `Subagent "<name>" requires a non-empty description` |
+| `subagent_missing_prompt` | `Subagent "<name>" requires a non-empty prompt` |
+
+```ts title="invalid-definition.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+try {
+  await Agent.create({
+    apiKey: "test",
+    model: { id: "openai/gpt-4o-mini" },
+    agents: { reviewer: { description: "Review a change for bugs.", prompt: "" } },
+  });
+} catch (error) {
+  if (error instanceof ConfigurationError) console.log(`${error.code}: ${error.message}`);
+  else throw error;
+}
+// subagent_missing_prompt: Subagent "reviewer" requires a non-empty prompt
+```
+
+A file subagent with no `description` is not checked this way: it loads with an empty description.
+
+## Next
+
+- [Subagent files](/loopzero/subagents/subagent-files): the same definitions as Markdown files.
+- [Build a subagent tool](/loopzero/subagents/subagent-tool): `SubAgent.create`, for hooks and
+  forwarded context.
+- [Advanced](/loopzero/subagents/advanced): `agentOptionsFromDefinition` and the other building
+  blocks.
+
+## Reference
+
+- [`AgentDefinition`](/loopzero/reference/AgentDefinition) · [`CustomTool`](/loopzero/reference/CustomTool)

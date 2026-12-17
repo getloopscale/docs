@@ -1,106 +1,118 @@
 ---
 title: Overview
-description: Give a supervisor specialist subagents to delegate to — declared inline or built as tools — each inheriting the supervisor's key and model, with lifecycle hooks over every delegation.
+description: What a subagent is, how a delegation runs from the supervisor's tool call to the child's answer, what the child inherits, and when to use a subagent instead of a skill, a tool, a handoff, a squad or a workflow.
 ---
 
 # Subagents
 
-A **subagent** is a specialist agent a supervisor can delegate a sub-task to. The supervisor decides
-*when* to delegate; the child runs in isolation with its own instructions, and its answer flows back
-as the result. The child **inherits the supervisor's apiKey and model** — you don't repeat them.
+A subagent is a second agent that a supervisor agent can hand a task to. The supervisor's model sees
+it as one more tool, with a name and a description. When the model calls that tool, the SDK creates a
+fresh child agent with the subagent's own instructions, sends it the task, waits for its answer and
+returns that answer to the supervisor as the tool result.
 
-## Two ways to declare one
+Use one when part of the work needs its own instructions, its own tools or its own model, or when you
+want to keep that work out of the supervisor's context: the child starts from an empty conversation,
+and only its final answer comes back.
 
-**Declarative — `agents: { name: AgentDefinition }`** (recommended). Each entry becomes a delegation
-tool the supervisor can call:
-
-```ts
+```ts title="agent.ts"
+// Needs: OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 const supervisor = await Agent.create({
-  apiKey, model,
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Delegate every translation to the translator.",
   agents: {
     translator: {
       description: "Translate a short English phrase into French.",
       prompt: "You translate English to French. Reply with only the translation.",
-      // model?: "inherit" (default) | { id }   ·   tools?: ["read_file", …] (pick from the parent's tools)
     },
   },
 });
+
+const result = await (await supervisor.send("How do I say 'good morning' in French?")).wait();
+console.log(result.result);
+await supervisor.dispose();
 ```
 
-**Programmatic — `SubAgent.create(spec)`** (from `loopzero-sdk/a2a`). Build the delegation tool
-yourself and pass it in `tools`:
+The child runs with the supervisor's `apiKey` and model. You do not repeat them in the definition.
 
-```ts
-import { Agent } from "loopzero-sdk";
-import { SubAgent } from "loopzero-sdk/a2a";
+## How a delegation runs
 
-const translator = SubAgent.create({
-  name: "translator",
-  description: "Translate a short English phrase into French.",
-  instructions: "You translate English to French. Reply with only the translation.",
-});
-const supervisor = await Agent.create({ apiKey, model, tools: [translator] });
-```
+1. **The supervisor's model sees a tool.** Each subagent becomes a tool named after it, with its
+   `description` as the tool description. Its input is always one string, `input`: the task.
+2. **The model calls it.** It writes the task in its own words. The child never sees the user's
+   message unless the model copies it into `input`, or you forward context with
+   [`messageFilter`](/loopzero/subagents/control-delegation#forward-context-to-the-child).
+3. **The SDK creates a child agent** with the subagent's prompt as its system prompt, the
+   supervisor's key and model (or the subagent's own `model`), and the tools you allowed it.
+4. **The child runs to the end.** It may call its own tools for several rounds. Its events do not
+   appear in the supervisor's stream; the supervisor's stream shows one `tool_call` event for the
+   delegation, `running` then `completed` or `error`.
+5. **Its final text becomes the tool result.** The child agent is disposed. If the child's run ends
+   in an error, the supervisor's model gets a tool error that contains
+   `subagent "<name>" run failed:`, and the supervisor's run goes on. An error while the child is
+   being created, such as a missing key, reaches the model with its own text and no such prefix.
+6. **The supervisor's model continues**, with the answer in its context, and writes the reply.
 
-Both produce the same thing — a delegation tool the model chooses by its `description`. Use the
-declarative form for simple named specialists; reach for `SubAgent.create` when you need the lifecycle
-hooks below.
+Each delegation creates a new child. A subagent called twice in one run starts from scratch the
+second time, with no memory of the first. When the model asks for two subagents in the same turn,
+both children run at the same time.
 
-## The spec (`SubAgent.create`)
+## What the child inherits
 
-```text
-SubAgent.create({
-  name, description,       // what the supervisor sees (the tool contract)
-  instructions,           // the child's system prompt
-  model?,                 // override the child's model (else inherits the supervisor's)
-  tools?,                 // the child's own tools
-  maxDelegationDepth?,     // cap recursive delegation
-  onDelegationStart?,      // hook: reject / rewrite / cap before the child runs
-  onDelegationComplete?,   // hook: append feedback / observe after it settles
-  messageFilter?,          // forward a slice of the supervisor's transcript as context
-  includeToolResults?,     // include the child's tool results in the delegation result
-});
-```
-
-The declarative `AgentDefinition` maps onto this: `prompt` → `instructions`, plus `description`,
-`model` (or `"inherit"`), and `tools` (names picking which of the parent's own tools the child gets; omitted or empty passes
-them all, and inherited plugin tools are not filtered).
-
-## When to use which
-
-| You want | Reach for |
+| From the supervisor | Inherited? |
 | --- | --- |
-| A supervisor that *chooses* to hand a sub-task to a specialist | **Subagents** (this page). |
-| A fixed pipeline of agents in order | [Squad](/loopzero/squad). |
-| One agent to pass the latest user message to another through a `transfer_to_*` tool | [Handoffs](/loopzero/handoffs). |
-| Explicit branching / parallelism / retries | [Workflows](/loopzero/workflows). |
+| `apiKey` | Yes. A subagent cannot set its own key. A key given only in `providers.apiKeys` is not passed on, and every delegation fails with `Missing API key` ([details](/loopzero/subagents/define-subagents#the-childs-key)) |
+| The model the supervisor was created with | Yes, unless the subagent sets `model`. A `model` passed to `send()` is not passed on |
+| The supervisor's custom tools | Declared subagents (`agents`): all of them, or the ones named in `tools`. `SubAgent.create`: none, only the spec's own `tools` |
+| A `send(text, { activeTools })` restriction | Yes. The child's calls to tools not named in it are blocked ([details](/loopzero/subagents/subagent-tool#the-childs-tools)) |
+| Code plugins (`plugins: [...]`) | Yes, so permission plugins and guards apply inside the child too |
+| Shell sandbox (`local.sandboxOptions.enabled`) | Yes, unless the subagent sets `sandbox` |
+| `withheldBuiltinTools`, `builtinTools` | Yes. A subagent can withhold more builtins, never fewer |
+| `local.settingSources`, `local.compatSources` | Yes, so the child reads project files too, including the MCP servers in `mcp.json` ([see the limit](/loopzero/subagents/define-subagents#what-a-child-reads-from-the-project)) |
+| `systemPrompt`, the conversation, and the `hooks`, `skills`, `memory` and `mcpServers` options | No |
 
-## Subagents vs Skills
+## Subagents and the alternatives
 
-A [Skill](/loopzero/skills) *looks* similar (`name` / `description` / `instructions`) but is a
-different thing — don't reach for one when you want the other:
+| You want | Use |
+| --- | --- |
+| Procedures or house rules the agent follows in its own context | A [skill](/loopzero/skills). No extra agent run |
+| Code that runs when the model asks for it | A [tool](/loopzero/tools) |
+| The supervisor to hand a task to a specialist and keep the conversation | A subagent (this section) |
+| The specialist to take over the conversation from here on | A [handoff](/loopzero/handoffs) |
+| A fixed sequence of agents, each passing its output to the next | A [squad](/loopzero/squad) |
+| Branches, parallel steps and retries decided by your code, not by a model | A [workflow](/loopzero/workflows) |
+| Agents that send each other messages through a mailbox | [Agent-to-agent messaging](/loopzero/a2a) |
 
-| | **Subagent** | **[Skill](/loopzero/skills)** |
+A subagent costs at least one more model call per delegation, plus the child's tool rounds, and
+the supervisor's `result.usage` does not count them (see [Advanced](/loopzero/subagents/advanced#cost-and-usage)).
+A subagent has no `skills` field: its prompt plays that role. A supervisor can carry skills and
+delegate to subagents at the same time.
+
+## Three ways to declare one
+
+| Way | Where | Use it for |
 | --- | --- | --- |
-| What it is | A separate specialist **agent** exposed as a delegation tool | An instruction pack listed by name and description in **this** agent's prompt |
-| Runs its own LLM turn? | **Yes**: the child runs in isolation (costs at least one more call) | **No**: no separate agent; shares this agent's context |
-| Mental model | "there **is an agent** that does X" | "the agent **knows how** to do X" |
+| `agents: { name: { description, prompt } }` on `Agent.create` | Code | Most cases. The child can share the supervisor's tools |
+| A Markdown file in `.loopzero/agents/` | The project | Roles the team edits without touching code |
+| `SubAgent.create(spec)` from `loopzero-sdk/a2a`, passed in `tools` | Code | Hooks around each delegation, forwarded context, a step cap |
 
-They are **not nested** — a subagent has no `skills` field; its `prompt`/`instructions` already plays
-the skill's role. Bake the specialist's knowledge into its `prompt`. A supervisor may carry its own
-skills *and* delegate to subagents at the same time — the two live at different levels.
-
-<Callout type="warn">
-A subagent runs a real LLM turn, so it needs a working key — a fixture key (`loopzero_test_*`) that
-skips the LLM won't delegate. The child inherits the supervisor's `apiKey`/model automatically.
-</Callout>
+All three produce the same kind of delegation tool.
 
 ## Next
 
-- [Delegate to a subagent](/loopzero/subagents/delegate-to-a-subagent) — a runnable example.
-- [Advanced](/loopzero/subagents/advanced) — the delegation hooks, context forwarding, and depth control.
+- [Delegate to a subagent](/loopzero/subagents/delegate-to-a-subagent): a complete run, and what
+  each model received.
+- [Declare subagents](/loopzero/subagents/define-subagents): every field of the `agents` option
+  and what the child inherits.
+- [Subagent files](/loopzero/subagents/subagent-files): `.loopzero/agents/*.md`, its fields and its
+  errors.
+- [Build a subagent tool](/loopzero/subagents/subagent-tool): `SubAgent.create` and its spec.
+- [Control each delegation](/loopzero/subagents/control-delegation): hooks, forwarded context, tool
+  results, step caps and nesting depth.
+- [Advanced](/loopzero/subagents/advanced): streaming, cancellation, cost, cloud agents, building
+  blocks and the errors table.
 
 ## Reference
 
