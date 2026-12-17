@@ -22,15 +22,85 @@ your boundary. The rules below name the other calls that never reach the functio
 
 ## One folder per tenant
 
-The example gives two tenants their own folder under one root. `agent.send()` carries the tenant in
-`context`; the function reads it and returns a `LocalFilesystem` on that tenant's folder.
+The example gives two tenants their own folder under one root. One agent and one `write_file` tool
+serve both. Each `agent.send(message, { context })` carries the tenant, the tool passes its context to
+the function, and the function returns a `LocalFilesystem` on that tenant's folder.
+
+```ts title="tenants.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { type FilesystemProvider, LocalFilesystem } from "loopzero-sdk/filesystem";
+import { createWriteFileTool } from "loopzero-sdk-tools";
+
+const root = await mkdtemp(join(tmpdir(), "loopzero-tenants-"));
+const seen = new Set<string>();
+
+// Called on every tool call with the tool context. Its `context` is what agent.send() was given.
+const perTenant: FilesystemProvider = (ctx) => {
+  for (const key of Object.keys(ctx ?? {})) seen.add(key);
+  const tenant = (ctx as { context?: { tenant?: unknown } } | undefined)?.context?.tenant;
+  if (typeof tenant !== "string" || !/^[a-z0-9-]+$/.test(tenant)) {
+    throw new Error(`no valid tenant in the send context: ${String(tenant)}`);
+  }
+  return new LocalFilesystem({ basePath: join(root, tenant) });
+};
+
+// The tool is built once and shared by every tenant.
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  apiKey: process.env.OPENAI_API_KEY,
+  systemPrompt: "You save files with the write_file tool. Answer in one sentence.",
+  tools: [createWriteFileTool({ projectRoot: root, filesystem: perTenant })],
+});
+
+// Same message, same file name, a different tenant in each send.
+for (const tenant of ["acme", "globex"]) {
+  const run = await agent.send(`Save a file plan.md containing exactly: ${tenant} plan`, { context: { tenant } });
+  console.log(`${tenant} run:`, (await run.wait()).status);
+}
+console.log("the function received:", [...seen].sort().join(", "));
+
+// What is on disk: one folder per tenant, each with its own plan.md.
+for (const tenant of (await readdir(root)).sort()) {
+  const files = await readdir(join(root, tenant));
+  const text = await readFile(join(root, tenant, "plan.md"), "utf8");
+  console.log(`${tenant}/:`, files, "holds its own plan:", text.includes(`${tenant} plan`));
+}
+
+await agent.dispose();
+```
+
+A run against a real model printed:
+
+```text
+acme run: finished
+globex run: finished
+the function received: context, messages, signal, threadId
+acme/: [ 'plan.md' ] holds its own plan: true
+globex/: [ 'plan.md' ] holds its own plan: true
+```
+
+Both sends ask for a file with the same name, `plan.md`. The function was called on each tool call
+with that call's tenant, so each file landed in its own folder and neither tenant can see the
+other's. The function received the four fields described below. In a multi-tenant service, give each
+tenant or session its own agent, so their conversations stay apart too.
+
+## Check the function without a model
+
+A tool's `handler(input, ctx)` takes the same context an agent run passes it, so you can test the
+function with no model and no key. This example writes `plan.md` for two tenants, lists one tenant's
+folder, and sends two contexts the function refuses: one with no tenant and one with `../acme`.
 
 <include cwd lang="ts" meta='title="filesystem-tenants.ts"'>examples/filesystem-tenants.ts</include>
 
 <include cwd lang="text">components/example-outputs/filesystem-tenants.txt</include>
 
-`acme` wrote `plan.md` into `acme/`. `globex` listed its own folder, which does not exist yet, and got
-`not_found`: a `LocalFilesystem` creates its folder on the first write. Only `acme/` is on disk.
+Each tenant's `plan.md` holds its own text, and `list_dir` for acme shows only acme's file. The
+function's error reaches the caller as a thrown error; in an agent run, the model receives its
+message as a failed tool call.
 
 ## What the function receives
 

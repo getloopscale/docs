@@ -1,9 +1,9 @@
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 import { LocalFilesystem } from "loopzero-sdk/filesystem";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import {
   createListDirTool,
   createReadFileTool,
@@ -11,7 +11,6 @@ import {
   ReadTracker,
 } from "loopzero-sdk-tools";
 
-// The agent's workspace: one folder with one file in it.
 const workspace = await mkdtemp(join(tmpdir(), "loopzero-workspace-"));
 await writeFile(join(workspace, "notes.md"), "# Notes\n- draft\n");
 
@@ -24,31 +23,32 @@ const tools = [
   createWriteFileTool({ projectRoot: workspace, filesystem, readTracker, requireReadBeforeWrite: true }),
 ];
 
-// A local model that plays one tool call per step, so the output is the same on every run.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "list_dir", input: { path: "." } }] },
-    { toolCalls: [{ name: "write_file", input: { path: "notes.md", content: "# Notes\n- shipped\n" } }] },
-    { toolCalls: [{ name: "read_file", input: { path: "notes.md" } }] },
-    { toolCalls: [{ name: "write_file", input: { path: "notes.md", content: "# Notes\n- shipped\n" } }] },
-    { toolCalls: [{ name: "read_file", input: { path: "../secrets.txt" } }] },
-    { text: "notes.md now says the release shipped." },
-  ],
-});
-const agent = await Agent.create({ apiKey: "test", model: model.model, tools });
-
-const result = await (await agent.send("Mark the release as shipped in notes.md.")).wait();
-console.log("status:", result.status);
-console.log("reply:", result.result);
-
-// What each tool call returned to the model, in order.
-const lastRequest = model.requests[model.requests.length - 1];
-for (const message of lastRequest?.messages ?? []) {
-  if (message.role === "tool") console.log("tool result:", String(message.content));
+// Note which tools the model called. The model picks the order and may add list_dir, so only two names are checked.
+const called = new Set<string>();
+for (const tool of tools) {
+  const handler = tool.handler.bind(tool);
+  tool.handler = (...args: Parameters<typeof handler>) => {
+    called.add(tool.name);
+    return handler(...args);
+  };
 }
 
-console.log("notes.md on disk:", JSON.stringify(await readFile(join(workspace, "notes.md"), "utf8")));
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  apiKey: process.env.OPENAI_API_KEY,
+  systemPrompt: "You edit files in the workspace with the file tools. Answer in one sentence.",
+  tools,
+});
 
-model.assertConsumed();
-await agent.dispose?.();
-await model.close();
+const result = await (
+  await agent.send("In notes.md, replace the line '- draft' with '- shipped'. Keep the rest of the file.")
+).wait();
+console.log("status:", result.status);
+if (result.status === "error") console.log("error:", JSON.stringify(result.error));
+console.log("read_file called:", called.has("read_file"));
+console.log("write_file called:", called.has("write_file"));
+
+const onDisk = await readFile(join(workspace, "notes.md"), "utf8");
+console.log("notes.md says shipped:", onDisk.includes("- shipped") && !onDisk.includes("- draft"));
+
+await agent.dispose();

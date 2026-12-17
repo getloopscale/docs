@@ -1,53 +1,40 @@
-import { mkdtemp, readdir } from "node:fs/promises";
+import { mkdtemp, readdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent, type ToolContext } from "loopzero-sdk";
 import { type FilesystemProvider, LocalFilesystem } from "loopzero-sdk/filesystem";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { createListDirTool, createWriteFileTool } from "loopzero-sdk-tools";
 
 const root = await mkdtemp(join(tmpdir(), "loopzero-tenants-"));
 
-// Called on every tool call with the tool's context. `context` is what agent.send() was given.
+// Called on every tool call with the tool context. Its `context` is what agent.send() was given.
 const perTenant: FilesystemProvider = (ctx) => {
-  const { context } = ctx as ToolContext;
-  const tenant = (context as { tenant?: string } | undefined)?.tenant;
-  if (tenant === undefined || !/^[a-z0-9-]+$/.test(tenant)) {
+  const tenant = (ctx as { context?: { tenant?: unknown } } | undefined)?.context?.tenant;
+  if (typeof tenant !== "string" || !/^[a-z0-9-]+$/.test(tenant)) {
     throw new Error(`no valid tenant in the send context: ${String(tenant)}`);
   }
   return new LocalFilesystem({ basePath: join(root, tenant) });
 };
 
-const tools = [
-  createWriteFileTool({ projectRoot: root, filesystem: perTenant }),
-  createListDirTool({ projectRoot: root, filesystem: perTenant }),
-];
+// Built once, shared by every tenant.
+const writeTool = createWriteFileTool({ projectRoot: root, filesystem: perTenant });
+const listTool = createListDirTool({ projectRoot: root, filesystem: perTenant });
 
-// One scripted model for both runs: acme writes a file, then globex lists its own folder.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "write_file", input: { path: "plan.md", content: "acme plan" } }] },
-    { text: "Saved." },
-    { toolCalls: [{ name: "list_dir", input: { path: "." } }] },
-    { text: "You have no files yet." },
-  ],
-});
-// One agent per tenant keeps the conversations apart. The tools are built once and shared.
-const acme = await Agent.create({ apiKey: "test", model: model.model, tools });
-const globex = await Agent.create({ apiKey: "test", model: model.model, tools });
+// No model here: call each handler with the context an agent run would pass it.
+const acme = { context: { tenant: "acme" } };
+const globex = { context: { tenant: "globex" } };
+console.log("acme write:", await writeTool.handler({ path: "plan.md", content: "acme plan" }, acme));
+console.log("globex write:", await writeTool.handler({ path: "plan.md", content: "globex plan" }, globex));
+console.log("acme list:", await listTool.handler({ path: "." }, acme));
 
-await (await acme.send("Save our plan.", { context: { tenant: "acme" } })).wait();
-await (await globex.send("What files do we have?", { context: { tenant: "globex" } })).wait();
-
-for (const request of [model.requests[1], model.requests[3]]) {
-  const toolMessage = request?.messages.findLast((m) => m.role === "tool");
-  console.log("tool result:", String(toolMessage?.content));
-}
-for (const tenant of await readdir(root)) {
-  console.log(`${tenant}/:`, await readdir(join(root, tenant)));
+// A missing or unsafe tenant makes the function throw, and the tool call fails.
+for (const ctx of [{}, { context: { tenant: "../acme" } }]) {
+  try {
+    await writeTool.handler({ path: "plan.md", content: "x" }, ctx);
+  } catch (error) {
+    console.log("refused:", (error as Error).message);
+  }
 }
 
-model.assertConsumed();
-await acme.dispose?.();
-await globex.dispose?.();
-await model.close();
+for (const tenant of (await readdir(root)).sort()) {
+  console.log(`${tenant}/plan.md:`, await readFile(join(root, tenant, "plan.md"), "utf8"));
+}
