@@ -1,0 +1,277 @@
+---
+title: Keep tasks across restarts and processes
+description: The in-memory, JSON and PostgreSQL task stores, what survives a restart, cleaning up tasks of a crashed process, cancelling from another process, retention, and the loopzero-sdk tasks command.
+---
+
+# Keep tasks across restarts and processes
+
+By default the registry keeps tasks in a `Map` inside the process. A restart loses them, and no other
+process can see them. Choose a store with `Task.configure`, before the first task is submitted:
+
+| Store | Set with | Survives a restart | Other processes | Writers |
+| --- | --- | --- | --- | --- |
+| In memory (default) | nothing, or `{ store: { backend: "memory" } }` | No | No | One process |
+| JSON files | `{ store: { backend: "json", dir } }` | Yes | Read, cancel, and the `loopzero-sdk tasks` command | One process at a time |
+| PostgreSQL | `{ customStore: new PostgresTaskStore(...) }` from `loopzero-storage-postgres` | Yes | Read and cancel | Several |
+| Your own | `{ customStore }`, any object that implements `TaskStore` | Up to you | Up to you | Up to you |
+
+Passing both `store` and `customStore` throws `ConfigurationError` with the message
+`Task.configure takes store or customStore, not both`.
+
+## The JSON store
+
+```ts
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Task } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "tasks-"));
+Task.configure({ store: { backend: "json", dir } });
+
+await Task.submit("custom", () => ({ rows: 300 }), { id: "import-q1" });
+await new Promise((resolve) => setTimeout(resolve, 50));
+
+console.log("files:", readdirSync(dir).join(", "));
+const stored = JSON.parse(readFileSync(join(dir, "import-q1.json"), "utf8"));
+console.log("stored:", stored.state, JSON.stringify(stored.result));
+```
+
+```text
+files: import-q1.json
+stored: finished {"rows":300}
+```
+
+- The store writes one file per task, `<dir>/<id>.json`, holding the handle as JSON. Each write goes
+  to a temporary file that is then renamed over the old one, so a reader never sees half a file.
+- `dir` is created when missing.
+- A file that does not parse is skipped: `Task.get` returns `undefined` for it and `Task.list`
+  leaves it out, without an error.
+- `Task.list` reads every file in the folder to apply the filter, so it gets slower as the folder
+  grows. Retention keeps the folder small.
+- An update reads the file, changes it and writes it back. Two processes that update the same task
+  at the same moment can lose one of the two changes. Let one process own the tasks of a folder, and
+  let others only read and cancel. For several writers, use PostgreSQL.
+
+## What survives a restart
+
+The store keeps handles. Everything else lives in the process that submitted the task: the work
+itself, its `AbortSignal`, its slot and its event buffer. So after a restart, or from another
+process:
+
+- `Task.get` and `Task.list` return the stored tasks, with their `result` or `error`.
+- `Task.subscribe` throws `TaskNotFoundError` for them: there are no events to follow. Poll
+  `Task.get` to watch a task that another process runs.
+- Submitting an ID that the store holds returns the stored handle and does not run the work again.
+- A task that was `queued` or `running` when its process died stays that way. Nothing restarts it or
+  marks it failed.
+
+Clean up such tasks yourself when your service starts. `JsonFileTaskStore` from
+`loopzero-sdk/task-store` gives direct access to the same files:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JsonFileTaskStore } from "loopzero-sdk/task-store";
+
+const dir = mkdtempSync(join(tmpdir(), "tasks-"));
+const store = new JsonFileTaskStore(dir);
+
+// What a crash leaves behind: a task that was running when its process died.
+await store.insert({ id: "nightly-export", kind: "custom", state: "running", submittedAt: Date.now() - 60_000, startedAt: Date.now() - 59_000 });
+
+// At startup, before this process submits anything, mark the leftovers as failed.
+// list() returns at most 100 handles, so repeat until none is left.
+for (;;) {
+  const leftovers = await store.list({ state: ["queued", "running"] });
+  if (leftovers.length === 0) break;
+  for (const task of leftovers) {
+    await store.update(task.id, (handle) => ({
+      ...handle,
+      state: "error",
+      erroredAt: Date.now(),
+      error: { code: "process_restarted", message: "The process that ran this task stopped" },
+    }));
+    console.log("marked as failed:", task.id);
+  }
+}
+console.log("now:", (await store.get("nightly-export"))?.state);
+```
+
+```text
+marked as failed: nightly-export
+now: error
+```
+
+Run it only when no other live process owns tasks in the same folder, or it marks their tasks too.
+
+## Cancel from another process
+
+A process that shares the store can cancel a task. For a running task it writes `cancelRequested:
+true`, and the process that owns the task watches its folder for that flag and aborts the task's
+signal. In this program, the second `JsonFileTaskStore` plays the other process:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Task } from "loopzero-sdk";
+import { JsonFileTaskStore } from "loopzero-sdk/task-store";
+
+const dir = mkdtempSync(join(tmpdir(), "tasks-"));
+Task.configure({ store: { backend: "json", dir } });
+
+await Task.submit("custom", (ctx) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => resolve("report"), 10_000);
+  ctx.signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("stopped")); }, { once: true });
+}), { id: "weekly-report" });
+await new Promise((resolve) => setTimeout(resolve, 50));
+
+// The other process: the same write that Task.cancel and `loopzero-sdk tasks cancel` make.
+const other = new JsonFileTaskStore(dir);
+await other.update("weekly-report", (handle) => ({ ...handle, cancelRequested: true, cancelReason: "operator" }));
+
+const asked = Date.now();
+for await (const event of Task.subscribe("weekly-report")) {
+  if (event.type === "cancelled") console.log("stopped within a second:", Date.now() - asked < 1_000);
+}
+const task = await Task.get("weekly-report");
+console.log(task?.state, task?.cancelReason);
+```
+
+```text
+stopped within a second: true
+cancelled operator
+```
+
+In a real second process, `Task.cancel("weekly-report", "operator")` with the same store returns
+`{ cancelled: false, alreadyTerminal: false, requested: true }` and writes the same fields. The work
+in this example does not call `ctx.emit`; the owner hears of the request from the folder watch. When
+the watch fails, the owner falls back to checking at start and on each `ctx.emit`, and writes
+`[task] cancel request watch failed: <message>` to the
+[diagnostics sink](/loopzero/observability/diagnostics). The message is one of
+`could not watch the task store directory <dir>`, `stopped watching the task store directory <dir>:
+<message>` or `could not read task <id> in <dir>: <error>`. If you call
+`JsonFileTaskStore.subscribeCancelRequests` yourself, the first one is thrown as a
+`TaskCancelWatchError` (code `task_cancel_watch_failed`) and the other two reach your `onError`.
+
+## PostgreSQL
+
+`PostgresTaskStore` from `loopzero-storage-postgres` keeps tasks in a table, so several processes can
+submit, read and cancel tasks in one shared registry:
+
+```ts
+// Needs: a PostgreSQL database, its URL in DATABASE_URL
+import { Task } from "loopzero-sdk";
+import { PostgresTaskStore } from "loopzero-storage-postgres";
+
+const store = new PostgresTaskStore({ connectionString: process.env.DATABASE_URL! });
+Task.configure({ customStore: store });
+
+await Task.submit("custom", () => "done", { id: "pg-demo" });
+await new Promise((resolve) => setTimeout(resolve, 200));
+console.log((await Task.get("pg-demo"))?.state);
+
+await store.dispose();
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `connectionString` | `string` | none | A URL starting with `postgres://` or `postgresql://`. The store opens its own pool from it and ends that pool on `dispose()` |
+| `pool` | `PostgresPool`, such as a `pg.Pool` | none | A pool you own, shared with other stores. The store never ends it |
+| `schemaName` | `string` | `"loopzero"` | The schema that holds the table, created when missing. 1 to 63 characters from `a-z`, `0-9` and `_`, starting with a letter or `_`, and not starting with `pg_` |
+
+The constructor checks these before it connects and throws `ConfigurationError` (no `code`):
+
+| Mistake | Message |
+| --- | --- |
+| Both or neither of `connectionString` and `pool` | `PostgresTaskStore needs exactly one of connectionString and pool (got both)`, or `(got neither)` |
+| A URL with another scheme, such as `localhost:5432/db` | `PostgresTaskStore connectionString must start with postgres:// or postgresql://` |
+| A schema name such as `My-Schema` or `pg_tasks` | `invalid PostgreSQL schema name "My-Schema": use 1 to 63 lowercase letters, digits or underscores, starting with a letter or underscore, and not starting with pg_` |
+
+Each update runs in a transaction that locks the row, so two processes never lose a write. Cancel requests travel over
+`LISTEN`/`NOTIFY`, which holds one pool connection while this process owns tasks; the pool must hand
+out session-level connections. `dispose()` ends the subscriptions and the pool the store opened. This
+section is read from the package's types and code and was not run against a database here; only the
+constructor checks above were run.
+
+## Retention
+
+Ended tasks are removed `retentionMs` after they ended, one hour by default. A sweep runs every five
+minutes in each process that has submitted a task, so a task can stay up to five minutes longer, and
+a `retentionMs` below five minutes still waits for the next sweep. The sweep deletes the files of
+the JSON store too. Tasks that never end are never removed. `queued` and `running` tasks are kept
+whatever their age.
+
+```ts
+import { Task } from "loopzero-sdk";
+
+Task.configure({ retentionMs: 24 * 60 * 60 * 1000 }); // keep ended tasks for a day
+await Task.submit("custom", () => "kept for a day", { id: "daily-digest" });
+console.log((await Task.list()).length, "task in the registry");
+```
+
+```text
+1 task in the registry
+```
+
+## The `loopzero-sdk tasks` command
+
+The `loopzero-cli` package installs a `loopzero-sdk` command whose `tasks` subcommands read the JSON
+store from a terminal:
+
+```sh
+npm install -D loopzero-cli
+npx loopzero-sdk tasks list
+```
+
+It looks in `$LOOPZERO_HOME/tasks` when `LOOPZERO_HOME` is set, and in `./.loopzero/tasks` of the
+current folder otherwise. Point the SDK at the same folder, for example
+`Task.configure({ store: { backend: "json", dir: ".loopzero/tasks" } })` in a process started from
+the same folder, or the command finds no tasks.
+
+| Command | What it does |
+| --- | --- |
+| `tasks list [--state <state>] [--kind <kind>] [--json]` | The stored tasks, newest first, at most 100. The table cuts IDs to 24 characters; `--json` prints the full handles |
+| `tasks inspect <id> [--json]` | One task with its timestamps, `result`, `error` and `cancelRequested` |
+| `tasks cancel <id> [--reason <text>]` | A `queued` task becomes `cancelled`. A `running` task gets `cancelRequested: true`, and its owner stops it. An ended task is left as it is |
+
+```text
+$ npx loopzero-sdk tasks list
+ID                       KIND     STATE     AGE
+nightly-report           custom   running       1s
+
+$ npx loopzero-sdk tasks cancel nightly-report --reason "from cli"
+cancel requested for task nightly-report; the owning process will honor it at the next checkpoint
+
+$ npx loopzero-sdk tasks inspect nightly-report
+id:           nightly-report
+kind:         custom
+state:        cancelled
+submittedAt:  2026-12-17T00:49:41.300Z
+startedAt:    2026-12-17T00:49:41.310Z
+cancelledAt:  2026-12-17T00:49:44.069Z
+cancelRequested: true (awaiting owning process)
+```
+
+`inspect` prints the `cancelRequested` line whenever the flag is set, even after the owner has
+cancelled the task, as above; trust `state`. A `--state` or `--kind` value that does not exist
+matches nothing and is not an error.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success, including an empty list and a cancel of a task that had already ended |
+| `2` | The store folder could not be opened |
+| `3` | The ID breaks the ID rules (`tasks: invalid id grammar: <id>`) |
+| `4` | No task with that ID (`tasks: not found: <id>`) |
+
+## Reference
+
+- [`TaskConfigureOptions`](/loopzero/reference/TaskConfigureOptions) · [`TaskStoreOptions`](/loopzero/reference/TaskStoreOptions) · [`JsonFileTaskStore`](/loopzero/reference/JsonFileTaskStore) · [`TaskStore`](/loopzero/reference/TaskStore)
+
+## Next
+
+- [Cancel a task](/loopzero/tasks/cancel-a-task): what the owner does with a cancel request.
+- [Advanced](/loopzero/tasks/advanced): every `Task.configure` option, and writing your own store.
+- [Watch and query tasks](/loopzero/tasks/watch-and-query): filters and paging with `submittedBefore`.

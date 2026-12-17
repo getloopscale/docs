@@ -1,90 +1,245 @@
 ---
 title: Advanced
-description: The task state machine and event stream, progress emission, idempotent cancellation, custom IDs and reserved prefixes, and durable configuration.
+description: Every Task.configure option and when it applies, how the concurrency limit and nested submits behave, the task ID rules, writing your own TaskStore, and every error the task registry raises.
 ---
 
 # Advanced tasks
 
-Verified against `loopzero-sdk` (`src/task.ts`, `src/types/task.ts`).
+## Configure the registry
 
-## The state machine
+`Task.configure(options)` replaces the registry's settings. The registry lives in a module variable
+of the package build that loaded it, shared by your code and by the SDK's own task registrations.
+`loopzero-sdk` ships an ESM build (`dist/index.js`) and a CommonJS build (`dist/index.cjs`). When one
+process loads both, through `import` in one file and `require` in another, it gets two `Task`
+classes with separate registries, stores, limits and settings: a task submitted through one is
+`undefined` to `Task.get` of the other. Load the package one way only.
 
-```
-queued → running → (finished | error | cancelled)
-```
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `store` | `{ backend: "memory" }` or `{ backend: "json", dir: string }` | `{ backend: "memory" }` | One of the built-in stores ([details](/loopzero/tasks/persist-tasks)) |
+| `customStore` | `TaskStore` | none | A store you built, such as `PostgresTaskStore`. Give this or `store`, not both |
+| `maxConcurrent` | `number` | `8` | How many tasks run at once. A positive integer; anything else throws `ConfigurationError` with code `invalid_concurrency` |
+| `retentionMs` | `number` | `3600000` (one hour) | How long ended tasks stay in the store ([retention](/loopzero/tasks/persist-tasks#retention)) |
 
-Every `TaskHandle` carries the state plus timings (`submittedAt`, `startedAt`, `finishedAt`,
-`cancelledAt`, `erroredAt`), the `result` (on finish), and a typed `error` `{ code, message }` (on
-failure).
+Options you leave out go back to their defaults: each call replaces the whole configuration.
 
-## The event stream
-
-`Task.subscribe(id)` yields six `TaskEvent` types (ring buffer cap 64 — buffered events replay first):
-
-| Event | Meaning |
-| --- | --- |
-| `submitted` | The task entered the queue. |
-| `started` | Work began (a concurrency slot was acquired). |
-| `progress` | The work called `ctx.emit(payload)` — carries `{ taskId, at, payload }`. |
-| `finished` | Work resolved — terminal. |
-| `errored` | Work threw — terminal, carries the error. |
-| `cancelled` | Cancelled before/while running — terminal. |
-
-Today the iterable may not close on its own after a terminal event: if your loop is already waiting when that event arrives, it keeps waiting, so `break` on it yourself. Calling `.return()` (or `break`) cleans up
-the subscriber.
-
-## Reporting progress — `ctx.emit`
-
-The work function receives a `TaskWorkContext` — an `AbortSignal` and an `emit`:
+`Task.configure` works only until the first task of the process is submitted, by `Task.submit` or by
+the SDK (`send` with `task`, a batch, a workflow or a cron fire). A first submit that rejects, for
+example with `InvalidTaskIdError`, counts too, although nothing was stored. After that a call changes
+nothing and throws nothing. The registry reports it only to a [diagnostics sink](/loopzero/observability/diagnostics):
 
 ```ts
-await Task.submit("custom", async (ctx) => {
-  for (let i = 0; i < 100; i++) {
-    if (ctx.signal.aborted) return;      // honor cancellation
-    ctx.emit({ percent: i });            // → a "progress" event
+import { Task, setDiagnosticsSink } from "loopzero-sdk";
+
+const messages: string[] = [];
+setDiagnosticsSink((message) => messages.push(message));
+
+await Task.submit("custom", () => "first", { id: "first-task" });
+Task.configure({ maxConcurrent: 2 }); // too late: ignored
+
+console.log("reported:", messages.some((message) => message.startsWith("[task] configure() ignored")));
+```
+
+```text
+reported: true
+```
+
+The message starts with `[task] configure() ignored` and names a reset function that is meant for
+the SDK's own tests. Without a sink the call is silent. Configure the registry at startup, before anything can submit a
+task.
+
+## Concurrency
+
+At most `maxConcurrent` tasks are `running` at once in a process. The others stay `queued`, in the
+order they were submitted. The limit is per process, not per store: two processes sharing a JSON
+folder each run up to their own limit.
+
+`Task.submit` resolves only once its task has a slot. With every slot taken, `await Task.submit(...)`
+waits until a running task ends, even though the task is already stored and visible to `Task.get`:
+
+```ts
+import { Task } from "loopzero-sdk";
+
+Task.configure({ maxConcurrent: 2 });
+
+const started = Date.now();
+for (const id of ["slot-a", "slot-b", "slot-c"]) {
+  await Task.submit("custom", () => new Promise((resolve) => setTimeout(resolve, 200)), { id });
+  console.log(id, "submitted after", Date.now() - started >= 150 ? "a wait" : "no wait");
+}
+```
+
+```text
+slot-a submitted after no wait
+slot-b submitted after no wait
+slot-c submitted after a wait
+```
+
+To queue many tasks without waiting, do not await each `submit`; collect the promises, or follow the
+tasks by ID.
+
+A task submitted from inside the work of another task skips the limit and starts at once. A parent
+task that waits for its children cannot deadlock, even with `maxConcurrent: 1`. The children do not
+count against the limit, so a tree of nested tasks can run more than `maxConcurrent` tasks at once.
+
+## Task IDs
+
+An ID you pass must match `^[a-z0-9][a-z0-9_-]*$`: lowercase ASCII letters, digits, `_` and `-`,
+starting with a letter or digit. The prefixes `wf-`, `b-` and `cron-` are reserved for the IDs the SDK
+generates, and `Task.submit` refuses them. Without `id`, the task gets a random UUID.
+
+`isValidTaskId(id, allowReserved)` and `TASK_RESERVED_PREFIXES` from `loopzero-sdk` apply the same
+rules, so you can check an ID from user input before you submit:
+
+```ts
+import { InvalidTaskIdError, Task, TASK_RESERVED_PREFIXES, isValidTaskId } from "loopzero-sdk";
+
+console.log("reserved:", TASK_RESERVED_PREFIXES.join(" "));
+for (const id of ["report-2026_05", "Report", "wf-mine", "-draft"]) {
+  console.log(id, isValidTaskId(id, false));
+}
+
+try {
+  await Task.submit("custom", () => "never", { id: "Report" });
+} catch (error) {
+  if (error instanceof InvalidTaskIdError) console.log(error.code, error.message, error.taskId);
+}
+```
+
+```text
+reserved: wf- b- cron-
+report-2026_05 true
+Report false
+wf-mine false
+-draft false
+invalid_task_id invalid task id: Report Report
+```
+
+`Agent.batch` and `workflow.run` accept a reserved prefix in your own `task.id`; `Task.submit` and
+`agent.send` do not.
+
+The ID is also the file name in the JSON store and the key everywhere else. `Task.submit` with an
+ID that is already stored returns the stored handle and does not call `work`, so an ID made from
+your own key, such as `import-<upload id>`, keeps a retry that comes after the first submit has
+resolved from starting the same work twice.
+
+A retry that comes while the first submit is still waiting for a slot is safe too: the task is
+already stored as `queued`, so the second call returns that handle and `work` runs once. The gap is
+between the check and the insert, which are two separate store calls. Two `Task.submit` calls with
+the same ID that both look the ID up before either has stored it both pass the check, and the
+result is not predictable: depending on free slots, on whether the calls run inside another task
+and on how fast the store answers, `work` can run twice, or never run while the stored task stays
+`queued` or `running` for good. Calls started in the same tick can hit this. Serialize submits of
+the same ID in your own code, for example with a `Map` of pending promises keyed by ID.
+
+A reused `task.id` on `agent.send` or `workflow.run` does not stop the work from running again, and
+on `Agent.batch` it can make the call return `[]`: see
+[Reusing a task ID](/loopzero/tasks/track-agent-runs#reusing-a-task-id).
+
+## Write your own store
+
+`customStore` takes any object with the `TaskStore` methods. The registry calls them for every
+change of state:
+
+| Method | Returns | Must |
+| --- | --- | --- |
+| `insert(handle)` | `Promise<void>` | Store the handle, replacing one with the same ID. A rejection makes `Task.submit` reject |
+| `update(id, mutate)` | `Promise<TaskHandle \| undefined>` | Replace the handle with `mutate(current)` and return the new one; `undefined` when the ID is unknown |
+| `get(id)` | `Promise<TaskHandle \| undefined>` | Return the handle or `undefined` |
+| `list(filter)` | `Promise<TaskHandle[]>` | Return at most `filter.limit ?? 100` handles that match `state`, `kind`, `submittedAfter` and `submittedBefore`. Return them newest first, as the JSON store does, so that `submittedBefore` works as a paging cursor |
+| `delete(id)` | `Promise<boolean>` | Remove the handle; `false` when there was none |
+| `evictTerminalOlderThan(epochMs)` | `Promise<number>` | Remove ended tasks whose end time is before `epochMs`, and return how many |
+| `subscribeCancelRequests(listener, onError)` | `() => void`, synchronously | Optional. Call `listener(id)` when `cancelRequested` becomes `true` on a running task, from any process. Return a function that stops the subscription |
+
+The contract of `subscribeCancelRequests`, from the published `TaskStore` type:
+
+- The registry subscribes while it owns at least one task and calls the returned function when it
+  owns none, so it may subscribe and unsubscribe many times.
+- `listener` may fire more than once for one request, for example after a reconnect. The registry
+  treats a repeat as a no-op.
+- Report every failure of the subscription itself (a dead watcher, a lost connection) to `onError`.
+  The registry's `onError` does not throw; it writes `[task] cancel request watch failed: <message>`
+  to the diagnostics sink. A `subscribeCancelRequests` that throws is reported the same way, and the
+  task falls back to the checks at start and on each `ctx.emit`.
+
+The built-in stores reject an ID outside the ID rules with `InvalidTaskIdError` (message
+`store rejects invalid task id: <id>`) before they touch storage, which keeps an ID from turning into
+a path; do the same in yours. They report a missing ID as `undefined` or `false` and never throw for
+it. Without `subscribeCancelRequests`, a cancel from another process reaches a running task only when
+the work calls `ctx.emit`.
+
+`loopzero-sdk/task-store` exports the built-in stores to build on: `InMemoryTaskStore`,
+`JsonFileTaskStore(dir)`, and `getTaskStoreFor(options: TaskStoreOptions): TaskStore`, which returns
+a new `InMemoryTaskStore` for `{ backend: "memory" }` and a new `JsonFileTaskStore(dir)` for
+`{ backend: "json", dir }`, the same stores the `store` option of `Task.configure` picks.
+
+The simplest store wraps a built-in one:
+
+```ts
+import { Task, type TaskFilter, type TaskHandle, type TaskStore } from "loopzero-sdk";
+import { InMemoryTaskStore } from "loopzero-sdk/task-store";
+
+class LoggingTaskStore implements TaskStore {
+  private readonly inner = new InMemoryTaskStore();
+  async insert(handle: TaskHandle) { console.log("insert", handle.id, handle.state); await this.inner.insert(handle); }
+  async update(id: string, mutate: (h: TaskHandle) => TaskHandle) {
+    const next = await this.inner.update(id, mutate);
+    console.log("update", id, next?.state);
+    return next;
   }
-  return "done";
-});
+  get(id: string) { return this.inner.get(id); }
+  list(filter: TaskFilter) { return this.inner.list(filter); }
+  delete(id: string) { return this.inner.delete(id); }
+  evictTerminalOlderThan(epochMs: number) { return this.inner.evictTerminalOlderThan(epochMs); }
+  subscribeCancelRequests(listener: (id: string) => void, onError: (error: Error) => void) {
+    return this.inner.subscribeCancelRequests(listener, onError);
+  }
+}
+
+Task.configure({ customStore: new LoggingTaskStore() });
+await Task.submit("custom", () => "ok", { id: "logged-task" });
+await new Promise((resolve) => setTimeout(resolve, 50));
 ```
 
-## Idempotent cancellation — `Task.cancel`
-
-```ts
-const r = await Task.cancel(id, "user aborted");
-// { cancelled: true,  alreadyTerminal: false } // queued or running
-// { cancelled: false, alreadyTerminal: true  } — already terminal
-// { cancelled: false, alreadyTerminal: false } — unknown id
+```text
+insert logged-task queued
+update logged-task running
+update logged-task finished
 ```
 
-`Task.cancel` does not throw for an unknown or terminal id; it rejects only if the task store fails. For a task running in this process it aborts `ctx.signal` and returns, and the task stays `running` until its work returns or throws. Today it also returns `cancelled: true` for a task running in another process, but that process is never told to stop. Today a task cancelled while still `queued` runs its work anyway once it gets a slot, and ends as `finished` or `error`. A task can also be pre-cancelled: pass an already-aborted `signal` to
-`submit` and it short-circuits to `cancelled` without ever acquiring a slot or running the work.
+When `update` throws during a state change, the registry catches it: subscribers still get the
+event, the stored handle keeps its old state, and the failure goes only to the diagnostics sink. An
+`insert` that throws makes `Task.submit` reject.
 
-## Custom IDs and reserved prefixes
+## Errors
 
-`options.id` must match `^[a-z0-9][a-z0-9_-]*$` and **must not** start with the reserved prefixes
-`wf-` / `b-` / `cron-` (those are for SDK adapter-generated IDs). Violations throw `InvalidTaskIdError`.
-Omit `id` and a `crypto.randomUUID()` is used.
+| Error | Code | Thrown by | Message |
+| --- | --- | --- | --- |
+| `InvalidTaskIdError` | `invalid_task_id` | `Task.submit` with a bad `id`; the registration of `agent.send` with a bad `task.id`, as an unhandled rejection | `invalid task id: <id>` |
+| `InvalidTaskIdError` | `invalid_task_id` | A built-in store method given a bad ID | `store rejects invalid task id: <id>` |
+| `TaskNotFoundError` | `task_not_found` | `Task.subscribe` for an ID this process has no events for | `Task not found: <id>` |
+| `UnsupportedTaskOperationError` | `task_op_unsupported` | `send` with `task` on a cloud agent | `Task operation "send" is not supported on CloudAgent (pre-release; see ADR D370)` |
+| `TaskCancelWatchError` | `task_cancel_watch_failed` | `JsonFileTaskStore.subscribeCancelRequests` when it cannot watch the folder, for example one deleted after the store was built | `could not watch the task store directory <dir>` |
+| `TaskCancelWatchError` | `task_cancel_watch_failed` | Passed to the `onError` of `JsonFileTaskStore.subscribeCancelRequests`, not thrown | `stopped watching the task store directory <dir>: <message>` or `could not read task <id> in <dir>: <error>` |
+| `ConfigurationError` | `invalid_concurrency` | `Task.configure` with a `maxConcurrent` that is not a positive integer | `async-semaphore: permits must be a positive integer, got <value>` |
+| `ConfigurationError` | none | `Task.configure` with both `store` and `customStore` | `Task.configure takes store or customStore, not both` |
+| `LoopZeroAgentError` | `batch_task_failed` | `Agent.batch` with `task`, when the batch itself threw | `Batch task <id> failed: <message>` |
+| `LoopZeroAgentError` | `batch_task_cancelled` | `Agent.batch` with `task`, when the task was cancelled | `Batch task <id> was cancelled`, plus `: <reason>` when a `queued` batch was cancelled with one |
 
-## Configuration + durability
-
-```ts
-Task.configure({
-  maxConcurrent: 4,                        // concurrency cap
-  retentionMs: 3_600_000,                  // how long terminal handles stay queryable
-  store: { backend: "json", dir: "./.loopzero/tasks" }, // durable: survives restarts
-});
-```
-
-- **`store`** — `{ backend: "memory" }` (default, process-local) or `{ backend: "json", dir }`
-  (durable). When the JSON store is in the directory the CLI reads (`$LOOPZERO_HOME/tasks`, or `./.loopzero/tasks` in the same working directory),
-  `loopzero-sdk tasks cancel` can cancel a task running in another process, via `cancelRequested`. That process sees the request only when the work calls `ctx.emit`; a task that never emits finishes normally.
-- **`maxConcurrent`** bounds how many tasks run at once; the rest stay `queued`. Tasks submitted from inside another task's work skip this cap.
-- **`retentionMs`** controls when finished handles are evicted from queries.
-
-The five `TaskKind`s (`run` · `batch` · `workflow` · `cron` · `custom`) let you filter
-`Task.list({ kind })` to attribute background work. The SDK routes its own runs, batches and workflows
-submitted with `{ task: true }`, and cron fires, through the same registry.
+Every class is exported from `loopzero-sdk` and from `loopzero-sdk/errors`, and extends
+`LoopZeroAgentError`. When the registry itself uses a store's cancel watch, it catches every
+`TaskCancelWatchError` and writes only a string, `[task] cancel request watch failed: <message>`, to
+the [diagnostics sink](/loopzero/observability/diagnostics); there is no error object to read a
+`code` from there. `Task.get`, `Task.list` and `Task.cancel` do not throw for an unknown or
+malformed ID. The work's own failures never throw out of the registry: they become the task's
+`error`, with `code` taken from the thrown error or `work_threw`.
 
 ## Reference
 
-- [`Task`](/loopzero/reference/Task) · [`TaskHandle`](/loopzero/reference/TaskHandle) · [`TaskEvent`](/loopzero/reference/TaskEvent) · [`TaskCancelResult`](/loopzero/reference/TaskCancelResult) · [`TaskConfigureOptions`](/loopzero/reference/TaskConfigureOptions)
+- [`Task`](/loopzero/reference/Task) · [`TaskConfigureOptions`](/loopzero/reference/TaskConfigureOptions) · [`TaskStore`](/loopzero/reference/TaskStore) · [`InMemoryTaskStore`](/loopzero/reference/InMemoryTaskStore) · [`isValidTaskId`](/loopzero/reference/isValidTaskId) · [`TASK_RESERVED_PREFIXES`](/loopzero/reference/TASK_RESERVED_PREFIXES) · [`InvalidTaskIdError`](/loopzero/reference/InvalidTaskIdError) · [`TaskNotFoundError`](/loopzero/reference/TaskNotFoundError)
+
+## Next
+
+- [Overview](/loopzero/tasks): what a task is and when to use one.
+- [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): the stores this page configures.
+- [Diagnostics](/loopzero/observability/diagnostics): see the messages the registry reports.

@@ -1,0 +1,189 @@
+---
+title: Watch and query tasks
+description: Task.subscribe and its six events, the 64-event replay buffer, every TaskHandle field, Task.get, Task.list filters and order, and forwarding task events as run events.
+---
+
+# Watch and query tasks
+
+Two ways to see a task: `Task.subscribe(id)` follows one task as it changes, and `Task.get(id)` or
+`Task.list(filter)` read the stored handles at one moment.
+
+## Follow a task
+
+`Task.subscribe(id)` returns an `AsyncIterable<TaskEvent>`. It first replays the events the task has
+already had, then delivers new ones as they happen, and ends after the terminal event. Attaching late
+loses nothing as long as the task has had 64 events or fewer:
+
+```ts
+import { Task } from "loopzero-sdk";
+
+await Task.submit("custom", async (ctx) => {
+  for (const step of ["download", "parse", "save"]) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    ctx.emit({ step });
+  }
+  return "ok";
+}, { id: "sync-crm" });
+
+// Attach after the task has ended: every event is replayed, then the loop ends.
+await new Promise((resolve) => setTimeout(resolve, 100));
+for await (const event of Task.subscribe("sync-crm")) {
+  console.log(event.type, event.type === "progress" ? JSON.stringify(event.payload) : "");
+}
+```
+
+```text
+submitted 
+started 
+progress {"step":"download"}
+progress {"step":"parse"}
+progress {"step":"save"}
+finished 
+```
+
+- Any number of loops can follow the same task. Each gets every event.
+- `break`, or `return()` on the iterator, stops following and removes the listener.
+- `Task.subscribe` throws `TaskNotFoundError` (code `task_not_found`, message `Task not found: <id>`)
+  when the ID is unknown, malformed, removed by retention, or belongs to a task this process did not
+  submit, such as one read from a [shared store](/loopzero/tasks/persist-tasks). It throws when you
+  call it, not when you start the loop. A `submit` you have not awaited may not have stored the task
+  yet, so subscribing right after it can throw too.
+- A throw inside your loop ends your loop only. The task keeps running.
+
+## Events
+
+`TaskEvent` is a union on `type`. Every event has `type` and `taskId: string`, plus:
+
+| `type` | Extra fields and their types | When |
+| --- | --- | --- |
+| `submitted` | `kind: TaskKind`, `submittedAt: number`, `meta?: Record<string, unknown>`, `truncated?: boolean` | The task was stored as `queued` |
+| `started` | `startedAt: number` | The task got a slot and `work` is about to be called |
+| `progress` | `at: number`, `payload: unknown` | The work called `ctx.emit(payload)` |
+| `finished` | `finishedAt: number`, `result: unknown` | The work returned. Terminal |
+| `errored` | `erroredAt: number`, `error: { code: string; message: string }` | The work threw. Terminal |
+| `cancelled` | `cancelledAt: number`, `reason?: string` | The task was cancelled. Terminal |
+
+Check `event.type` before you read the other fields; TypeScript then narrows the event to that member.
+`payload` and `result` are `unknown`: cast them to the shape your work emits or returns.
+
+Timestamps are milliseconds since the epoch. The event is called `errored`, while the state it leads
+to is `error`. `reason` is set when a queued task was cancelled with a reason, when a signal passed to
+`submit` was already aborted (the abort reason's message, or `pre-aborted`), and when another process
+cancelled a queued task with a reason. A running task cancelled in this process gets no `reason`.
+
+A task cancelled before it started has no `started` event: `submitted` is followed by `cancelled`.
+
+### The replay buffer
+
+The registry keeps the last 64 events of each task. A task that emits more drops its oldest events,
+so a loop that attaches late starts in the middle: with 100 `progress` events, it receives the last
+63 of them and `finished`, and no `submitted`. The type declares a `truncated` flag on `submitted` for
+this case, but it is never set today, because the dropped `submitted` is the only event that would
+carry it. If late subscribers need every step, keep the steps in your own storage, or attach before
+the work emits.
+
+## Read a handle
+
+`Task.get(id)` returns the stored `TaskHandle`, or `undefined` when there is none (also for an ID
+that is not valid). Every field is read-only:
+
+| Field | Type | Set when |
+| --- | --- | --- |
+| `id` | `string` | Always |
+| `kind` | `"run" \| "batch" \| "workflow" \| "cron" \| "custom"` | Always |
+| `state` | `"queued" \| "running" \| "finished" \| "error" \| "cancelled"` | Always |
+| `submittedAt` | `number` | Always |
+| `startedAt` | `number` | The task started |
+| `finishedAt`, `result` | `number`, `unknown` | State `finished` |
+| `erroredAt`, `error` | `number`, `{ code, message }` | State `error` |
+| `cancelledAt` | `number` | State `cancelled` |
+| `meta` | `Record<string, unknown>` | `meta` was passed to `submit`, or the SDK registered the task |
+| `cancelRequested` | `boolean` | Another process asked for a running task to stop ([details](/loopzero/tasks/cancel-a-task#a-task-another-process-runs)) |
+| `cancelReason` | `string` | A reason was given when a queued task was cancelled, or with a request from another process |
+
+`result` is stored as the work returned it. With the in-memory store `Task.get` returns the same
+object; with the JSON store it is what survived `JSON.stringify`, so a `Date` comes back as a string
+and a `Map` as `{}`. Return plain JSON values from work you want to read back.
+
+## List tasks
+
+`Task.list(filter)` returns the stored handles that match every field you set:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `state` | `TaskState` or an array | any | Keep tasks in one of these states |
+| `kind` | `TaskKind` or an array | any | Keep tasks of one of these kinds |
+| `submittedAfter` | `number` | none | Keep tasks submitted strictly after this time |
+| `submittedBefore` | `number` | none | Keep tasks submitted strictly before this time |
+| `limit` | `number` | `100` | Return at most this many. Use 1 or more: with `0`, the in-memory store still returns one matching task and the JSON store returns none |
+
+```ts
+import { Task } from "loopzero-sdk";
+
+await Task.submit("custom", () => "ok", { id: "job-ok" });
+await Task.submit("custom", () => { throw new Error("bad input"); }, { id: "job-bad" });
+await Task.submit("custom", () => new Promise(() => {}), { id: "job-stuck" }); // never ends
+await new Promise((resolve) => setTimeout(resolve, 50));
+
+const failed = await Task.list({ state: ["error", "cancelled"] });
+console.log("failed:", failed.map((task) => task.id).join(", "));
+const active = await Task.list({ state: ["queued", "running"], kind: "custom" });
+console.log("active:", active.map((task) => task.id).join(", "));
+```
+
+```text
+failed: job-bad
+active: job-stuck
+```
+
+The order depends on the store. The default in-memory store returns tasks in the order they were
+submitted, oldest first, and stops at `limit`, so a limit cuts off the newest tasks. The JSON store
+and `PostgresTaskStore` return the newest first; pass the oldest `submittedAt` of a page as the next
+call's `submittedBefore` to read the next page. Tasks submitted in the same millisecond can be split
+across that boundary and skipped.
+
+## Forward task events as run events
+
+`onRunEvent` on `Task.submit` sends the task's lifecycle to a run-event sink, so code that already
+handles [run events](/loopzero/observability/run-events) can show background tasks too:
+
+```ts
+import { Task } from "loopzero-sdk";
+
+await Task.submit("custom", async (ctx) => {
+  ctx.emit({ percent: 50 });
+  return "done";
+}, {
+  id: "resize-images",
+  onRunEvent: (event) => console.log(JSON.stringify(event)),
+});
+await new Promise((resolve) => setTimeout(resolve, 50));
+```
+
+```text
+{"type":"task_started","taskId":"resize-images","description":"custom"}
+{"type":"task_updated","taskId":"resize-images","status":"progress"}
+{"type":"task_completed","taskId":"resize-images","status":"completed"}
+```
+
+| Task event | Run event |
+| --- | --- |
+| `submitted` | none |
+| `started` | `task_started` with `description` set to the task's kind |
+| `progress` | `task_updated` with `status: "progress"`. The payload is not forwarded |
+| `finished` | `task_completed` with `status: "completed"` |
+| `errored` | `task_completed` with `status: "failed"` |
+| `cancelled` | `task_completed` with `status: "stopped"` |
+
+A sink that throws does not affect the task. The `task` option of `agent.send` and `Agent.batch` has
+no `onRunEvent`; use `Task.subscribe` for those.
+
+## Reference
+
+- [`TaskEvent`](/loopzero/reference/TaskEvent) · [`TaskHandle`](/loopzero/reference/TaskHandle) · [`TaskFilter`](/loopzero/reference/TaskFilter) · [`TaskNotFoundError`](/loopzero/reference/TaskNotFoundError) · [`RunEventSink`](/loopzero/reference/RunEventSink)
+
+## Next
+
+- [Cancel a task](/loopzero/tasks/cancel-a-task): stop a task and what each state does with the request.
+- [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): the stores, and reading tasks from another process.
+- [Advanced](/loopzero/tasks/advanced): retention, configuration and errors.
