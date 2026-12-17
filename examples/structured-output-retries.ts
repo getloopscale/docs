@@ -1,3 +1,4 @@
+// Scripted model: a real model cannot be made to fail validation on cue, and this test needs every retry path.
 import { Agent, GenerateObjectError } from "loopzero-sdk";
 import { type ScriptedStep, startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
@@ -42,9 +43,20 @@ async function attempt(label: string, steps: ScriptedStep[], options: { errorStr
 
 // The default budget is one retry: an invalid first call, a valid second one.
 const retried = await attempt("retry succeeds  ", [invalid, valid]);
-const second = retried.requests[1]?.messages ?? [];
+// The whole request body, as the SDK sent it on the OpenAI wire: every message, in full, with tool calls.
+type WireMessage = {
+  role: string;
+  content: unknown;
+  tool_call_id?: string;
+  tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
+};
+const second = (retried.requests[1]?.body?.messages ?? []) as WireMessage[];
 console.log("                  the retry sends:");
-for (const m of second) console.log(`    ${m.role.padEnd(10)}${JSON.stringify(String(m.content).slice(0, 60))}`);
+for (const m of second) {
+  const answers = m.tool_call_id ? ` (result of ${m.tool_call_id})` : "";
+  console.log(`    ${m.role.padEnd(10)}${JSON.stringify(m.content)}${answers}`);
+  for (const call of m.tool_calls ?? []) console.log(`              ${call.id} calls ${call.function.name} with ${call.function.arguments}`);
+}
 await retried.close();
 
 // Both calls invalid: the three errorStrategy values.
