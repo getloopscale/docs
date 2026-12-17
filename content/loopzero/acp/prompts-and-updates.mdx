@@ -50,23 +50,35 @@ running total at that block, not the size of the whole prompt. The agent is neve
 
 ## Try it
 
-A server in the same process, a scripted model, and three prompts sent as raw JSON-RPC lines:
+A server in the same process and three prompts sent as raw JSON-RPC lines. The factory wraps the
+real agent so the program can print the exact string `agent.send` receives:
 
 ```ts title="prompts.ts"
-// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install)
+// Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install), and a model key
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { serveAcp } from "loopzero-acp";
 import { Agent } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
-
-// A local model with one scripted answer, so no key is needed.
-const model = await startScriptedModelServer({ steps: [{ text: "It starts the HTTP server." }] });
 
 const toServer = new PassThrough();
 const fromServer = new PassThrough();
 const served = serveAcp({
-  agent: (sessionId) => Agent.create({ apiKey: "test", model: model.model, agentId: sessionId }),
+  agent: async (sessionId) => {
+    const agent = await Agent.create({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+      agentId: sessionId,
+    });
+    // Same agent, with send() printing what the server passes it.
+    return {
+      agentId: agent.agentId,
+      send: (message: Parameters<typeof agent.send>[0], options?: Parameters<typeof agent.send>[1]) => {
+        console.log("the agent received:", JSON.stringify(message));
+        return agent.send(message, options);
+      },
+      dispose: () => agent.dispose(),
+    };
+  },
   permissionDefault: "auto",
   maxPromptBytes: 64,
   stdin: toServer,
@@ -74,11 +86,14 @@ const served = serveAcp({
   log: () => {},
 });
 
+const updates = new Map<string, number>();
 const waiting = new Map<number, (reply: any) => void>();
 createInterface({ input: fromServer }).on("line", (line) => {
   const message = JSON.parse(line);
-  if (message.method === "session/update") console.log("session/update:", JSON.stringify(message.params.update));
-  else if (message.id !== undefined) waiting.get(message.id)?.(message);
+  if (message.method === "session/update") {
+    const kind = message.params.update.sessionUpdate;
+    updates.set(kind, (updates.get(kind) ?? 0) + 1);
+  } else if (message.id !== undefined) waiting.get(message.id)?.(message);
 });
 let nextId = 1;
 function call(method: string, params: object): Promise<any> {
@@ -101,7 +116,7 @@ const answer = await call("session/prompt", {
   ],
 });
 console.log("prompt ->", show(answer));
-console.log("the model received:", JSON.stringify(model.requests[0].messages.at(-1)?.content));
+console.log("updates:", JSON.stringify(Object.fromEntries(updates)));
 
 // An image with no text has nothing to send.
 const imageOnly = await call("session/prompt", {
@@ -116,16 +131,23 @@ console.log("too large ->", show(tooLarge));
 
 toServer.end();
 await served;
-await model.close();
 ```
 
+A run against a real model printed this on stdout. The two refused prompts also put an
+`Error handling request` dump on stderr, written by the ACP SDK:
+
 ```text
-session/update: {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"It starts the HTTP server."}}
+the agent received: "What does this file do?\nOne sentence."
 prompt -> {"stopReason":"end_turn"}
-the model received: "What does this file do?\nOne sentence."
+updates: {"agent_message_chunk":1}
 image only -> error -32602: empty prompt
 too large -> error -32602: prompt exceeds 64 bytes (got 100)
 ```
+
+The number of `agent_message_chunk` updates is one per text block the run emits, so it can differ
+between runs. The second and third prompts never reach the agent: `the agent received:` is printed once.
+The wrapper has no `pluginManager()`, so it works only in `"auto"` mode; in `"ask"` or `"deny"`
+the server refuses it at `session/new` ([Agents that cannot be checked](/loopzero/acp/permissions#agents-that-cannot-be-checked)).
 
 ## What the editor receives
 
