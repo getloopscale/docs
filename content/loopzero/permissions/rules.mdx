@@ -1,0 +1,180 @@
+---
+title: Rules
+description: How a PermissionEngine matches a tool call by name, RegExp and argument values, why order matters, what an unmatched call gets, and the errors for an invalid rule.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Rules
+
+A `PermissionEngine` holds an ordered list of `PermissionRule`s. For each tool call it walks the
+list from the top, and the first rule that matches decides the verdict. Nothing after that rule is
+read.
+
+<RunInSandbox example="permissions-basics" title="Rules and modes" description="Six calls evaluated against four rules in each mode" />
+
+<include cwd lang="ts" meta='title="rules.ts"'>examples/permissions-basics.ts</include>
+
+`evaluate` calls no model, so this is the exact output. It is repeatable only while its inputs stay
+put: the engine reads the rules array you passed on every call, and calls function matchers as they
+are, so a rule pushed into that array or a predicate that reads changing data can give the same call
+a different verdict later. Do not cache verdicts by tool name and arguments alone when your rules do
+either.
+
+<include cwd lang="text">components/example-outputs/permissions-basics.txt</include>
+
+Read the `default` column first. `delete_file` hits the `deny` rule. `read_file` matches the
+`/^read_/` pattern. `shell git status` matches the `args` matcher on `command`; `shell npm publish`
+does not, falls through every rule and gets the default verdict, `ask`. `send_email` is in no rule
+and gets `ask` too. The other columns are the [modes](/loopzero/permissions/modes).
+
+## `PermissionRule`
+
+```text
+interface PermissionRule {
+  tool: string | RegExp;
+  args?: Record<string, ArgMatcher>;
+  action: "allow" | "deny" | "ask";
+}
+
+type ArgMatcher = string | RegExp | ((value: unknown) => boolean);
+```
+
+| Field | Type | Required | What it does |
+| --- | --- | --- | --- |
+| `tool` | `string \| RegExp` | yes | A string matches the tool name exactly, case included. A RegExp is tested against the name. |
+| `args` | `Record<string, ArgMatcher>` | no | Matchers for argument values, by argument name. Every matcher must pass for the rule to match. |
+| `action` | `"allow" \| "deny" \| "ask"` | yes | The verdict when the rule matches. |
+
+The tool name is the one the tool was registered with, after the SDK has repaired the model's
+spelling (a model that writes `REFUND_ORDER` for `refund_order` is matched as `refund_order`).
+
+## Match on arguments
+
+`args` lets one tool get different verdicts depending on what it is asked to do. Each key names an
+argument of the call, and each value is a matcher:
+
+| Matcher | Matches when |
+| --- | --- |
+| a string | the argument is that exact string. A number argument `50` does not match `"50"`. |
+| a RegExp | the pattern matches the argument converted with `String(value)`. `/^\d{1,2}$/` matches `50` and not `500`. |
+| a function | the function returns `true` for the argument value. |
+
+```ts
+import { PermissionEngine } from "loopzero-sdk";
+
+const engine = new PermissionEngine([
+  // Narrow rules first: a destructive command is denied before the broad allow below sees it.
+  { tool: "shell", args: { command: /\brm\s+-rf\b/ }, action: "deny" },
+  { tool: "shell", args: { command: (v) => String(v).startsWith("git ") }, action: "allow" },
+  { tool: "refund_order", args: { amount: (v) => Number(v) <= 50 }, action: "allow" },
+  { tool: "refund_order", action: "ask" },
+]);
+
+console.log(engine.evaluate("shell", { command: "rm -rf build" })); // deny
+console.log(engine.evaluate("shell", { command: "git status" })); // allow
+console.log(engine.evaluate("shell", { cmd: "git status" })); // ask: no "command" argument
+console.log(engine.evaluate("refund_order", { orderId: "A-1", amount: 20 })); // allow
+console.log(engine.evaluate("refund_order", { orderId: "A-1", amount: 80 })); // ask
+console.log(engine.evaluate("refund_order", { orderId: "A-1" })); // ask: amount missing
+```
+
+**A rule that names an argument the call did not supply does not match.** The matcher is not called
+with `undefined`, whatever its form, so a predicate such as `(v) => v !== "prod"` cannot turn a call
+with no `env` argument into an `allow`, and `(v) => v.includes("rm")` cannot throw on a missing
+value. The engine moves on to the next rule. A `null` value is passed to the matcher.
+
+A RegExp with the `g` or `y` flag is reset before each test, so its `lastIndex` does not change the
+verdict between calls.
+
+## Order is the policy
+
+The engine never sorts rules. A broad rule above a narrow one makes the narrow one unreachable, and
+nothing warns you:
+
+```ts
+import { PermissionEngine } from "loopzero-sdk";
+
+const wrong = new PermissionEngine([
+  { tool: /^shell$/, action: "allow" },
+  { tool: "shell", args: { command: /\brm\b/ }, action: "deny" }, // never reached
+]);
+const right = new PermissionEngine([
+  { tool: "shell", args: { command: /\brm\b/ }, action: "deny" },
+  { tool: /^shell$/, action: "allow" },
+]);
+
+console.log("wrong:", wrong.evaluate("shell", { command: "rm notes.txt" })); // allow
+console.log("right:", right.evaluate("shell", { command: "rm notes.txt" })); // deny
+```
+
+Put `deny` rules first, then `ask`, then `allow`, unless you mean a specific `allow` to win over a
+general `deny`. [Rule strings](/loopzero/permissions/rule-strings) builds the list in that order for you.
+
+The engine keeps a reference to the array you pass and reads it on every call. Pushing a rule into
+that array changes the policy of a running agent. Build a new engine and a new plugin when you mean
+to change the policy.
+
+## The default verdict
+
+A call that matches no rule gets `defaultAction`. Its default is `"ask"`, so an engine fails closed:
+a tool you did not mention reaches `canUseTool`, or the deprecated `onAsk` when only that is set,
+and is blocked when there is neither.
+
+```text
+new PermissionEngine(rules: PermissionRule[], options?: { defaultAction?: "allow" | "deny" | "ask" })
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `defaultAction` | `"allow" \| "deny" \| "ask"` | `"ask"` | The verdict for a call no rule matches. |
+
+- `"ask"`: review everything you did not allow or deny. The usual choice.
+- `"deny"`: refuse everything you did not allow. A deny default stays `deny` in every mode, `bypass` included.
+- `"allow"`: run everything you did not deny or ask about. Under `plan` mode an unmatched call is then
+  allowed too, because `plan` keeps every `allow`. Keep the default if you rely on `plan`.
+
+The constructor does not check `defaultAction`. A misspelt value such as `"Deny"` is returned as the
+verdict, and `PermissionPlugin` lets such a call run because it is neither `deny` nor `ask`. Type the
+option as `PermissionAction` and the compiler catches it.
+
+## `evaluate`
+
+```text
+engine.evaluate(toolName: string, args?: Record<string, unknown>, mode?: PermissionMode): "allow" | "deny" | "ask"
+```
+
+`mode` defaults to `"default"`. Call `evaluate` yourself to test a policy in a unit test, or to show
+a user what would happen before they run anything. In an agent, `PermissionPlugin` calls it for you
+with the run's mode.
+
+## Errors
+
+The constructor checks the rules and throws `ConfigurationError` from `loopzero-sdk/errors`:
+
+| Code | Message | Cause |
+| --- | --- | --- |
+| `permission_rules_not_array` | `PermissionEngine needs a rules array, got <type>. Use new PermissionEngine([...rules], options)` | `rules` is not an array |
+| `permission_rule_invalid` | `PermissionEngine rule at index <i> is invalid` | A rule whose `tool` is not a string or RegExp, or whose `action` is not `allow`, `deny` or `ask` |
+
+```ts
+import { PermissionEngine, type PermissionRule } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+const fromConfig = [{ tool: "deploy", action: "approve" }] as unknown as PermissionRule[];
+
+try {
+  new PermissionEngine(fromConfig);
+} catch (error) {
+  if (!(error instanceof ConfigurationError)) throw error;
+  console.log(error.code, "-", error.message);
+}
+```
+
+It prints `permission_rule_invalid - PermissionEngine rule at index 0 is invalid`.
+
+## Next
+
+- [Rule strings](/loopzero/permissions/rule-strings): write rules as `shell(git *)` strings in a config file.
+- [Modes](/loopzero/permissions/modes): how each mode changes the verdicts in the table above.
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): the rules in a running agent.
