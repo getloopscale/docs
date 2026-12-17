@@ -1,0 +1,207 @@
+---
+title: Read and list sessions
+description: Read a stored conversation to show it again after a restart, tell a missing session from an unreadable one, and list the sessions and project folders on disk.
+---
+
+# Read and list sessions
+
+A resumed agent remembers its conversation, but your interface starts empty. These functions read
+what a session holds so you can draw it again, and list the sessions that exist.
+
+| Function | From | Reads | Use it for |
+| --- | --- | --- | --- |
+| `readSessionMessages(options)` | `loopzero-sdk` | The file store | The messages of one session, without creating an agent |
+| `readSessionHistory(options)` | `loopzero-sdk` | The file store | The same, plus whether the session exists and could be read |
+| `Agent.transcript(agentId)` | `loopzero-sdk` | The agent's store | The messages of a registered local agent, from its own store |
+| `listSessions(cwd, options?)` | `loopzero-sdk/persistence` | The file store | Every session of one working folder |
+| `listProjects(options?)` | `loopzero-sdk/persistence` | The file store | Every working folder that has sessions |
+
+The first two and the listings read files. For a `sessionStore`, call `Agent.transcript` in the
+process that created or resumed the agent, or read `store.readRecords(agentId)` yourself.
+
+This program runs one turn with a tool call, then lists and reads the session:
+
+```ts title="replay.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { Agent, Tool, readSessionHistory } from "loopzero-sdk";
+import { listSessions } from "loopzero-sdk/persistence";
+import { z } from "zod";
+
+const orderStatus = Tool.create({
+  name: "order_status",
+  description: "Look up the status of an order.",
+  inputSchema: z.object({ order: z.string() }),
+  handler: async ({ order }) => `order ${order}: shipped 3 March`,
+});
+
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+
+// One turn with a tool call, then dispose: dispose waits for the transcript write.
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "support-7",
+  tools: [orderStatus],
+  local: { cwd, sessionDir },
+});
+await (await agent.send("Where is order 1042? Use order_status. My key is sk-abcdefghijklmnopqrstuvwxyz123")).wait();
+await agent.dispose();
+
+for (const session of await listSessions(cwd, { baseDir: sessionDir })) {
+  console.log(`session ${session.id} (${session.idSource}) in ${basename(session.transcript)}`);
+}
+const history = await readSessionHistory({ sessionId: "support-7", cwd, sessionDir });
+console.log(`state: ${history.state}, skipped lines: ${history.skippedLines}`);
+for (const message of history.messages) {
+  console.log(`  ${message.role.padEnd(9)} ${message.text}`);
+}
+```
+
+From a run against a real model. The reply's wording varies:
+
+```text
+session support-7 (transcript) in 08cf0221-bbff-882a-b45c-f9b2469c7333.jsonl
+state: present, skipped lines: 0
+  user      Where is order 1042? Use order_status. My key is sk-abc...z123
+  assistant [tool call] order_status
+  user      [tool result] order 1042: shipped 3 March
+  assistant Order 1042 shipped on 3 March.
+```
+
+- The session file is named by a UUID; `listSessions` reads the id `support-7` from inside it.
+- The tool call and its result are messages of their own. `text` flattens them to
+  `[tool call] order_status` and `[tool result] ...`.
+- The key in the user's message was masked before it was written. A resumed agent replays the
+  masked text.
+
+## `readSessionMessages`
+
+```text
+readSessionMessages(options: ReadSessionMessagesOptions): Promise<SessionMessage[]>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `sessionId` | `string` | required | The `agentId` the agent was created or resumed with |
+| `cwd` | `string` | `process.cwd()` | The agent's working folder. It picks the `<encoded cwd>` folder, so folders that encode to the same name read the same file: `/srv/my_app` and `/srv/my-app` both return `support-7`'s session. Check access to the id yourself ([Where sessions are stored](/loopzero/sessions/where-sessions-live)) |
+| `sessionDir` | `string` | `LOOPZERO_HOME`, else `~/.loopzero` | Where the agent wrote its sessions, if you set `local.sessionDir` |
+| `scope` | `"active-chain"` or `"all"` | `"active-chain"` | `"active-chain"` returns what a resumed agent would replay: the latest branch, from the last compaction boundary on. `"all"` returns every message in file order, before and after compaction boundaries, and keeps lines the chain reader skips |
+
+A session that was never written returns `[]`. A line that is not valid JSON costs that one line,
+not the whole read.
+
+Each `SessionMessage` has two views of one message:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `role` | `"user"` or `"assistant"` | A tool result is a `"user"` message, as the provider wire has it |
+| `text` | `string` | The text the model replay uses. A tool call reads `[tool call] <name>`, a result `[tool result] <body>` |
+| `parts` | `readonly SessionMessagePart[]`, optional | The same message unflattened, for drawing tool cards. Read-only: copy it before you change it |
+
+Every part field is `readonly`:
+
+| Part `type` | Field | Type | Required |
+| --- | --- | --- | --- |
+| `"text"` | `text` | `string` | Yes |
+| `"tool_use"` | `id` | `string` | Yes |
+| | `name` | `string` | Yes |
+| | `input` | `Record<string, unknown>` | Yes. `{}` when the call had no input |
+| `"tool_result"` | `toolUseId` | `string`, the `id` of its call | Yes |
+| | `content` | `string` or `ReadonlyArray<ToolResultContentBlock>` | Yes |
+| | `isError` | `boolean` | No. Present, as `true`, only when the tool failed |
+
+Thinking is stored in the session but is not part of `text` or `parts`.
+
+## `readSessionHistory`
+
+`readSessionHistory` takes the same options and never throws for a missing or broken file. It says
+which case you have:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `state` | `"present"`, `"absent"` or `"unreadable"` | `"absent"`: no file. `"unreadable"`: a read error other than "not found", or a file with lines and no valid record |
+| `messages` | `SessionMessage[]` | Empty unless `state` is `"present"` |
+| `skippedLines` | `number` | Lines that were not valid records. A line cut off by a crash counts as 1 |
+| `reason` | `string`, optional | Why the session is `"unreadable"`, such as `transcript could not be read (EACCES)`. Never file contents |
+
+Use it when a missing session and a damaged one need different handling, such as "start a new
+chat" against "tell the user their history could not be loaded".
+
+## `Agent.transcript`
+
+`Agent.transcript(agentId)` returns `Promise<readonly SessionMessage[]>` for a registered local
+agent, the same messages `readSessionMessages` gives. It
+reads from the agent's own store, so it also works with a `sessionStore`. Limits:
+
+- It looks the agent up in this process, then in the registry of `process.cwd()`. An unknown id,
+  or a cloud agent, throws `UnknownAgentError` with no `code`, and a message
+  that starts with `No local agent "<agentId>" registered`. Catch it by class.
+- In a new process it does not know the agent's `sessionDir` or `sessionStore`, because neither is
+  saved. It then reads the default folder and returns `[]` for an agent that wrote elsewhere.
+  Call `readSessionMessages` with `sessionDir`, or resume the agent first in that process.
+- It can miss the turn that just finished: the write runs after `run.wait()` resolves. Read after
+  `dispose()` or after the next send.
+
+## List sessions
+
+`listSessions(cwd, options?)` lists the session files of one working folder. It reads the id from
+inside each file, because the file name is a hash of the id and cannot be turned back.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `baseDir` | `string` | `LOOPZERO_HOME`, else `~/.loopzero` | The `sessionDir` to look in. `~` is not expanded |
+| `idScanBytes` | `number` | `65536` | How much of each file to read looking for the id |
+
+Each entry:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` or `undefined` | The session id, read from the first record that has one |
+| `idSource` | `"transcript"` or `"unavailable"` | `"unavailable"` when the file could not be read, was empty, or had no id in its first `idScanBytes` |
+| `cwd` | `string`, optional | The working folder recorded in the file |
+| `transcript` | `string` | Path of the file: `baseDir` joined with the rest, so it is relative when `baseDir` is. Resolve it with `path.resolve` before you hand it to deletion or archive code |
+| `modifiedAt` | `Date` | When the file last changed |
+
+A folder with no sessions returns `[]`. The order follows the file system; sort by `modifiedAt` for
+"most recent first". Before you delete anything from this list, skip entries whose `idSource` is
+`"unavailable"`: an unreadable file is not proof of an abandoned session.
+
+`listProjects(options?)` lists the folders under `<baseDir>/projects/`, one per working folder:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `encoded` | `string` | The folder name, such as `-srv-app` |
+| `cwd` | `string`, optional | The working folder, read from the newest file that records one |
+| `cwdSource` | `"transcript"` or `"unavailable"` | Whether `cwd` could be read |
+| `cwdConflict` | `true`, optional | Files in the folder name different working folders. Two paths can encode to the same name, such as `/srv/my-app` and `/srv/my_app` |
+| `sessionCount` | `number` | The `.jsonl` files in the folder |
+| `modifiedAt` | `Date` | The newest file's time, or the folder's when it has none |
+
+It takes the same `baseDir` and `idScanBytes` options. An `idScanBytes` below 1 throws:
+
+```ts title="list-projects.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { listProjects } from "loopzero-sdk/persistence";
+
+const baseDir = mkdtempSync(join(tmpdir(), "sessions-"));
+console.log(await listProjects({ baseDir })); // an empty folder: []
+
+try {
+  await listProjects({ baseDir, idScanBytes: 0 });
+} catch (error) {
+  console.log((error as { code?: string }).code);
+}
+```
+
+It prints `[]` and then `list_projects_scan_bytes_invalid`.
+
+## Next
+
+- [Fork, own and protect sessions](/loopzero/sessions/fork-and-own): act on the sessions you listed.
+- [Advanced](/loopzero/sessions/advanced): read raw records, and how the active chain is chosen.
+- [Conversations](/loopzero/agents/conversations): what the next send of a live agent sees.

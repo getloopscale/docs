@@ -1,31 +1,124 @@
 ---
 title: Resume a session
-description: Persist a conversation to the native transcript, dispose the agent, then resume the same agentId in a fresh process and recall the history.
+description: Persist a conversation, dispose the agent, resume the same agentId as a restarted process would, and recall the history. What to pass again, and what goes wrong when you do not.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Resume a session
 
-A local agent writes its conversation to a native Claude Code `.jsonl` transcript on disk. Resume the
-same `agentId` in a fresh process and the agent rehydrates the whole conversation — including tool
-history — from that transcript.
+An agent writes each turn to its session. `Agent.resume(agentId, options)` opens the same session
+in a new handle, in this process or after a restart, and the model sees the whole conversation
+again. This page plants a fact, disposes the agent, resumes it and asks for the fact back.
 
-<RunInSandbox example="sessions-basics" title="Resume a session" description="Persist, dispose, then resume the same agentId and recall the history" />
+The program calls a real model, so it needs a key. Set `LOOPZERO_API_KEY` in the environment, or pass
+`apiKey` to both `Agent.create` and `Agent.resume`. Without one, `Agent.create` throws
+`AuthenticationError`, code `missing_api_key`.
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/sessions-basics.ts</include>
 
 ## Output
 
-Verified against `openai/gpt-4o-mini` via OpenRouter:
+From a run against a real model. The two temporary folder names change on every run. The UUID is
+always the same for `support-7`. The program lowercases the reply, and the model's wording can vary,
+so the last line is `teal` or a short sentence that contains it:
 
 <include cwd lang="text">components/example-outputs/sessions-basics.txt</include>
 
 ## What it shows
 
-- **The transcript is the store**: the agent writes native records to
-  `<sessionDir>/projects/<encoded-cwd>/<uuid>.jsonl`, where the UUID is derived from the `agentId`; `dispose()` flushes them.
-- **`Agent.resume(agentId, { apiKey, local: { cwd, sessionDir } })`** rehydrates the conversation by walking the
-  transcript DAG, so the resumed agent recalls the planted fact. Pass `apiKey` again: it is not saved to disk, so a
-  fresh process needs it to reach the same provider.
-- **`sessionDir: "~/.claude"`** writes a session the Claude Code CLI can pick up with `claude --continue`.
+- **`dispose()` flushes the session.** The turn is written in the background after `run.wait()`
+  resolves. `dispose()` waits for that write, so the transcript is complete when it returns.
+- **The folder comes from `cwd`, the file name from the agent id.** `transcriptPath(sessionDir, cwd, agentId)`
+  from `loopzero-sdk/persistence` gives the path. The same id always maps to the same UUID. Agents run
+  from the same `cwd` share one folder under `projects/` and get one `.jsonl` file each.
+- **`readSessionMessages` reads the session without an agent.** It returns one message per stored
+  message, here `user, assistant` ([Read and list sessions](/loopzero/sessions/read-sessions)).
+- **`Agent.resume` rebuilds the conversation from the session.** The second send gives the model the
+  first exchange, so it can answer with the color. Here the resume runs in the same process. A
+  restarted process gets the same result as long as it passes the same `cwd` and `sessionDir`: the
+  registry file in `cwd` brings back the model and the system prompt.
+- **A `~` in `sessionDir` is expanded when the file is written, and not by `transcriptPath`.** With
+  `sessionDir: "~/.loopzero"` the agent writes under your home folder, and `transcriptPath` returns
+  the path with the `~` still in it.
+
+## What to pass to `Agent.resume`
+
+`Agent.resume` finds the agent in this process, then in the registry of `local.cwd` (or
+`process.cwd()`), then in `local.sessionStore`. In the same process it reuses the options the agent
+was opened with and lays yours over them, so leaving an option out keeps the old value. A restarted
+process only has the registry file, so it has to pass these again:
+
+| Option | Pass it again when | If a restarted process leaves it out |
+| --- | --- | --- |
+| `apiKey` | Always, unless the key is in the environment | A resume through the registry succeeds and the first send fails. A resume from the store alone rejects at once with `AuthenticationError`, code `missing_api_key` |
+| `local.cwd` | It is not `process.cwd()` | The registry of the current folder is read. When it has no entry and no store holds the session, `UnknownAgentError` (`unknown_agent`) |
+| `local.sessionDir` | You set one at creation | The default folder is read, no transcript is found, and the agent starts with an empty conversation. No error |
+| `local.sessionStore` | You set one at creation | The same: the default file store is read instead |
+| `model` | The host has no registry entry for the agent, so only the store has the session | `UnknownAgentError`. With a registry entry, the stored model is used and a `model` you pass is ignored |
+| `local.sessionOwnerId` | You set one at creation | The owner is not checked |
+
+A local agent always resumes with the model stored in its registry entry. To change model, pass
+`model` to a `send()`; the agent keeps it for later sends.
+
+## Create the first time, resume after
+
+`Agent.resume` throws `UnknownAgentError` for an id it has never seen. `Agent.getOrCreate` does both:
+it resumes when it can and creates the agent otherwise. Run this twice. The first run finds 0 stored
+messages, the second finds the 2 the first run wrote:
+
+```ts title="get-or-create.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, readSessionMessages } from "loopzero-sdk";
+
+// Fixed folders, so a second run finds what the first one wrote.
+const cwd = join(tmpdir(), "loopzero-demo-work");
+const sessionDir = join(tmpdir(), "loopzero-demo-sessions");
+mkdirSync(cwd, { recursive: true });
+
+const before = await readSessionMessages({ sessionId: "ticket-88", cwd, sessionDir });
+console.log("stored messages before:", before.length);
+
+const agent = await Agent.getOrCreate("ticket-88", {
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir },
+});
+const run = await (await agent.send("Count the messages I have sent you so far. Reply with a number.")).wait();
+console.log("reply:", run.result);
+await agent.dispose();
+```
+
+On later runs the count of stored messages grows by 2 each time. The reply is the model's count,
+and its wording varies.
+
+`getOrCreate` and `lease` look in this process's cache of open agents before they read any option.
+When a handle for the id is open, they return that handle as it is, even when you pass another
+`sessionOwnerId`, `sessionStore` or `cwd`. So the owner check does not protect a live agent: check in
+your own code that the user may open the id before you call either of them, or use `Agent.resume`,
+which checks `sessionOwnerId` each time.
+
+## When resume goes wrong
+
+| What you see | Why | Fix |
+| --- | --- | --- |
+| `UnknownAgentError` with code `unknown_agent` | No registry entry in this `cwd`, and no `sessionStore` with records plus a `model` | Pass the `cwd` the agent was created in, or `sessionStore` and `model`. Or use `Agent.getOrCreate` |
+| `UnknownAgentError` with code `agent_rehydration_failed` | The registry entry's `cwd` is missing, unreadable or not a folder | Restore the folder, or create the agent again under another `cwd` |
+| The agent has forgotten everything, no error | `sessionDir` or `sessionStore` was not passed again | Pass the same value you gave `Agent.create` |
+| `SessionBusyError` with code `session_busy` | Another live process has the session open (the file store and the PostgreSQL store take a writer lease) | Dispose the other handle, or fork the session to a new id ([Fork](/loopzero/sessions/fork-and-own)) |
+| `SessionOwnerError` with code `session_owner_mismatch` | The session belongs to another `sessionOwnerId` | Use the owner's id, or move it with `transferSession` |
+| The run ends with status `"error"` and a message about a missing key | A resume through the registry, with no `apiKey` and none in the environment | Pass `apiKey` again |
+| `AuthenticationError` with code `missing_api_key` from `Agent.resume` | A resume from the store alone, with no key. The message is `Missing API key`, a dash, then ``set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().`` | Pass `apiKey` again |
+| A store read fails, and a retry of the same id opens an empty conversation | The read that loads the conversation failed, and the SDK had already marked the session as loaded in this process. A failed existence check, in a resume with no registry entry, marks nothing and fails again on retry | After a failed load, retry in a new process ([Session stores](/loopzero/sessions/session-stores#write-your-own-store)) |
+
+A process that crashed leaves its lock file behind. On the same machine the next process takes it
+over, because the old process id is no longer alive.
+
+## Next
+
+- [Where sessions are stored](/loopzero/sessions/where-sessions-live): the files, when they are
+  written, and what is masked.
+- [Session stores](/loopzero/sessions/session-stores): keep sessions in SQLite or PostgreSQL so
+  another host can resume them.
+- [Agent lifecycle](/loopzero/agents/lifecycle): `getOrCreate`, `lease`, session pools and
+  everything a restart restores.

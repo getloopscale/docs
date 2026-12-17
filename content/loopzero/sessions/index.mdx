@@ -1,78 +1,164 @@
 ---
 title: Overview
-description: How an agent's conversation persists — the native Claude Code transcript on disk — and how to resume it in a fresh process.
+description: What a session is, what it stores, when to use it instead of memory or compaction, which store to pick, and what happens on each send and resume.
 ---
 
 # Sessions
 
-A local agent's conversation **is** a native Claude Code `.jsonl` transcript on disk. There is no
-proprietary session store; by default the transcript holds the conversation, and
-`local.sessionStore` can replace it with an external store. Every send appends the whole turn (user text, assistant text and thinking, and paired
-`tool_use` / `tool_result` blocks) as native records, append-only. Values that match known secret patterns (API keys, tokens, `password=...`) are masked before disk; a secret in plain prose is written as is.
+A session is the stored conversation of one local agent. Every send appends the turn to it: the
+user's message, the model's reply and thinking, and each tool call with its result. When an agent
+with that `agentId` is opened again, with `Agent.resume`, `Agent.getOrCreate` or `Agent.lease`, the
+session is read back and the model continues where it stopped, in this process or in another one.
+`getOrCreate` and `lease` first return a handle that is still open in this process, if there is one,
+without checking `sessionOwnerId` ([Resume a session](/loopzero/sessions/manage-sessions#create-the-first-time-resume-after)).
 
-```ts
-import { Agent } from "loopzero-sdk";
+You do not save or load anything yourself. By default the session is a JSONL file on disk, in the
+same record format the Claude Code CLI writes. `local.sessionStore` puts it in a database instead.
+
+```ts title="session.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, readSessionMessages } from "loopzero-sdk";
+
+const cwd = mkdtempSync(join(tmpdir(), "work-")); // the agent registry goes to <cwd>/.loopzero
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-")); // default: ~/.loopzero
 
 const agent = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: process.cwd() },   // sessionDir defaults to ~/.loopzero
+  agentId: "support-7",
+  local: { cwd, sessionDir },
 });
+await (await agent.send("My order number is 1042.")).wait();
+await agent.dispose(); // waits for the transcript write
 
-await (await agent.send("first message")).wait();
-await agent.dispose();
+for (const message of await readSessionMessages({ sessionId: "support-7", cwd, sessionDir })) {
+  console.log(`${message.role}: ${message.text}`);
+}
 ```
 
-The transcript lands at `<sessionDir>/projects/<encoded-cwd>/<session-uuid>.jsonl`, where the file name is a UUID derived from the agent id.
+It prints two lines: `user: My order number is 1042.` and `assistant:` followed by the model's
+reply. The file is `<sessionDir>/projects/<encoded cwd>/<uuid>.jsonl`, where the UUID is derived
+from `support-7` ([Where sessions are stored](/loopzero/sessions/where-sessions-live)).
 
-## Where it lives
+The examples in this section call a model and pass no `apiKey`. Set `LOOPZERO_API_KEY` (or pass
+`apiKey`) first; without a key, `Agent.create` and a store-only `Agent.resume` reject with
+`AuthenticationError`, code `missing_api_key`. Every example uses fresh temporary folders, because
+`Agent.create` refuses an `agentId` that the registry of its `cwd` already holds
+(`ConfigurationError`, code `agent_id_already_exists`).
 
-| Setting | Value |
-| --- | --- |
-| `local.sessionDir` | The root directory. Default `~/.loopzero` (isolates the SDK's sessions). |
-| Path | `<sessionDir>/projects/<encoded-cwd>/<session-uuid>.jsonl` |
-| Format | A `uuid` / `parentUuid` DAG of records, one JSON object per line. |
+## Sessions, memory and compaction
 
-Set `sessionDir` to `~/.claude` so the Claude Code CLI can `--continue` a session your agent wrote:
+All three keep something from earlier turns. They answer different needs.
 
-```ts
-const agent = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: process.cwd(), sessionDir: "~/.claude" },
-});
-// writes to ~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl
-```
+| | Session | [Memory](/loopzero/memory) | [Compaction](/loopzero/compaction) |
+| --- | --- | --- | --- |
+| What it keeps | The whole conversation of one agent, turn by turn, with tool calls | Facts the agent saved, such as "the user prefers metric units" | A summary that stands in for older turns of a session |
+| Who sees it | The agent with that `agentId` | Every agent that shares the memory folder or `userId` | The same agent, on its next sends |
+| Sent to the model | Replayed as messages, every send | Recalled into the prompt when relevant | Replayed in place of the turns it summarises |
+| Use it for | Continuing a chat after a restart, one conversation per user or ticket | Knowledge that outlives a conversation | Conversations that approach the context window |
 
-## Resuming
+Use a session when the next message only makes sense with the previous ones. Start a new `agentId`
+when it should not see them; the old session stays stored and can be resumed later.
 
-A fresh process reconstructs the transcript DAG — walking the most-recent leaf back to a root — so a
-resumed agent keeps its full conversation, including tool history:
+Give every conversation its own `agentId`, and never reuse one for another user. The SDK keeps an
+agent's messages in memory by `agentId`, also after `dispose()` and `Agent.delete`. When the same id
+is opened again in that process with another `cwd` or another store that holds nothing for it, the
+earlier messages can still be sent to the model. The cache has no hard size. Only a new message
+checks it: when more than 32 ids are cached, the least recently written ones are dropped until 32
+remain. Opening a stored session adds its messages without that check, so one new message can drop
+several ids at once. You cannot count on those messages being there either.
 
-```ts
-const resumed = await Agent.resume(agent.agentId, {
-  apiKey: process.env.OPENROUTER_API_KEY,
-  local: { cwd: process.cwd(), sessionDir: "~/.loopzero" },
-});
-```
+## Where the session is stored
 
-`Agent.resume` also needs the agent registry that `Agent.create` wrote to `<cwd>/.loopzero/agents/registry.json`, or a `local.sessionStore` that holds the conversation plus a `model` in the options; without either, it throws `UnknownAgentError` (code `unknown_agent`).
+| Store | Records live in | Survives a restart | Shared between hosts | One writer at a time | Owners | Fork |
+| --- | --- | --- | --- | --- | --- | --- |
+| File store (default) | `<sessionDir>/projects/<encoded cwd>/<uuid>.jsonl` | Yes | Only through a shared disk (not tested) | Yes, a lock file | Yes, a `.owner` file | Yes |
+| `InMemorySessionStore` | The store object | No | No | No | Yes | Yes |
+| `SqliteSessionStore` | One SQLite file for every agent | Yes | Processes on one machine | No | Yes | Yes |
+| `PostgresSessionStore` from `loopzero-storage-postgres` | PostgreSQL 16 or newer | Yes | Yes | Yes, an advisory lock | Yes | Yes |
+| Your own `SessionStore` | Wherever you write them | Your choice | Your choice | If you implement `acquire` | If you implement `readOwner` and `writeOwner` | If you implement `forkRecords` |
 
-Pass `apiKey` again: the registry does not store it, so a resumed agent without one uses a provider key from the environment (which can be another provider's, such as `OPENAI_API_KEY`), and with none ends its first run with status `"error"` and a message naming the missing key. Through a `sessionStore` without the registry, `Agent.resume` with no `apiKey`, no `LOOPZERO_API_KEY` and no `providers.apiKeys` entry for the model's provider throws `AuthenticationError` (code `missing_api_key`), even when a provider key such as `OPENAI_API_KEY` is in the environment.
+[Session stores](/loopzero/sessions/session-stores) covers each one and the interface for your own.
 
-## Compaction is append-only
+## What happens on each send
 
-When context is compacted, a `compact_boundary` system record (a new root) is appended — the
-transcript is **never** shrunk. A resume after a boundary replays only the post-boundary
-continuation.
+1. **The agent opens the session.** `Agent.create` or `Agent.resume` picks `local.sessionStore`, or
+   the file store under `local.sessionDir`. If the store can take a writer lease, the agent takes it,
+   and another process holding it makes the call throw `SessionBusyError`. With `local.sessionOwnerId`
+   the owner is checked. Then the records are read and turned back into messages. One exception: an
+   `Agent.resume` that finds no registry entry reads the store's records first, to see whether the
+   session exists, and only then takes the lease and checks the owner.
+2. **The model gets the history.** Each send gives the model the system prompt, the stored
+   messages and the new message. Only the latest branch is replayed, and only from the last
+   compaction boundary on.
+3. **The turn is written after the run.** When the run ends, the user message, the reply, any
+   thinking, and every tool call and result are masked for known secret formats and appended as
+   records. The write happens in the background after `run.wait()` resolves; the next send and
+   `dispose()` wait for it.
+4. **Nothing is rewritten.** [Compaction](/loopzero/compaction) appends a `compact_boundary` record.
+   Older records stay in the store; a resume starts after the boundary. A personality switch keeps
+   the history: it adds a `[persona switched to <name>]` user message. Only a switch with
+   `reset: true` starts a fresh conversation, with a boundary record when the session already has
+   records.
+5. **`dispose()` closes the session.** It waits for pending writes and calls the store's `dispose`,
+   which for the built-in stores also gives back the writer lease. It does not call the store's
+   `release`. The session stays stored.
+
+A run that fails still writes what it produced, such as the user message and the tool calls that
+finished. A process that is killed during a run writes nothing for that turn.
+
+## What a session does not store
+
+Within one process, `Agent.resume` reuses the options the agent was opened with, including
+`sessionStore`, `sessionDir` and `sessionOwnerId`, and lays the options you pass over them. A new
+process only has the registry file, `<cwd>/.loopzero/agents/registry.json`, which keeps the model,
+a string `systemPrompt` and `local.cwd`
+([What survives a restart](/loopzero/agents/lifecycle#what-survives-a-restart)). So after a restart:
+
+- The `apiKey` is gone. Pass it again, or set `LOOPZERO_API_KEY`.
+- `sessionDir` and `sessionStore` are gone. Pass them again, or the agent opens the default folder,
+  finds nothing and starts with an empty conversation, without an error.
+- `sessionOwnerId` is gone. Pass it again, or the owner is not checked.
+- Tools and other options that are not in the registry are gone.
+
+Secrets in some known formats, such as `sk-...` keys, are masked before the write. The masking has
+limits ([Secrets are masked](/loopzero/sessions/where-sessions-live#secrets-are-masked-before-the-write));
+treat a session as sensitive data.
+
+## Other copies on disk
+
+A `sessionStore` replaces the transcript files only. These files are still written under the
+agent's `cwd`, whatever the store:
+
+| File | Holds | Turn it off |
+| --- | --- | --- |
+| `<cwd>/.loopzero/agents/registry.json` | The agent's id, model, string system prompt and `cwd`. No messages | It is always written |
+| `<memory root>/sessions/<runId>.md` | One file per finished run, with the user's message and the reply as text, each masked like the session and cut to 2,000 characters | `memory: { enabled: false }` on the agent |
+
+The memory root is `<cwd>/.loopzero/memory` by default, or `memory.directory` when you set it. With
+`memory.userId`, `users/<userId>` is added to it, with the id lowercased. So in a multi-user setup
+the summaries sit in one folder per user, and `Alice` and `alice` share one. The id must be 1 to 64
+characters, start with a letter or digit and hold only letters, digits, `-` and `_`. Any other id
+fails with `ConfigurationError` code `invalid_identifier`; the send still finishes, and no summary
+is written. Set `cwd` to a folder you control, and
+turn the summaries off when conversations must live only in your database.
 
 ## Next
 
-- [Resume a session](/loopzero/sessions/manage-sessions) — a runnable resume + `--continue` example.
-- [Advanced](/loopzero/sessions/advanced) — the record shape, scoped ids, and Claude Code CLI interop.
+- [Resume a session](/loopzero/sessions/manage-sessions): persist, restart and recall, end to end.
+- [Where sessions are stored](/loopzero/sessions/where-sessions-live): the folder layout, when writes
+  happen, secret masking, the writer lock and Claude Code CLI interop.
+- [Session stores](/loopzero/sessions/session-stores): memory, SQLite, PostgreSQL and your own store.
+- [Read and list sessions](/loopzero/sessions/read-sessions): render a stored conversation, list
+  sessions on disk.
+- [Fork, own and protect sessions](/loopzero/sessions/fork-and-own): branch a conversation, record
+  who owns it, refuse to delete a live one.
+- [Advanced](/loopzero/sessions/advanced): the record format, how resume rebuilds the conversation,
+  the building blocks in `loopzero-sdk/persistence` and every error.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) — `Agent.create` / `Agent.resume`
-- [`LocalOptions`](/loopzero/reference/LocalOptions): `cwd` and `sessionDir`
-- [`scopedConversationId`](/loopzero/reference/scopedConversationId) — namespace a conversation id by scope
+- [`Agent`](/loopzero/reference/Agent): `Agent.create`, `Agent.resume`, `Agent.transcript`
+- [`LocalOptions`](/loopzero/reference/LocalOptions): `cwd`, `sessionDir`, `sessionStore`, `sessionOwnerId`

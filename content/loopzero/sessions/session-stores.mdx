@@ -1,0 +1,277 @@
+---
+title: Session stores
+description: Keep sessions in memory, in one SQLite file, in PostgreSQL or in your own store. Every option, the SessionStore interface and its contract, resuming on another host, and checking a store with the conformance cases.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Session stores
+
+`local.sessionStore` replaces the session files with another store. The records stay the same, so
+an agent behaves the same with any store: it reads the session when it starts and appends each turn.
+Use a store when the host has no lasting disk (serverless, containers), when several hosts serve the
+same conversations, or when you want sessions in a database you already back up.
+
+| Store | From | Use it for |
+| --- | --- | --- |
+| File store | Built in, the default | One machine with a disk. Readable by the Claude Code CLI |
+| `InMemorySessionStore` | `loopzero-sdk` | Tests, and short-lived agents whose history may vanish with the process |
+| `SqliteSessionStore` | `loopzero-sdk` | One file for every agent, on one machine |
+| `PostgresSessionStore` | `loopzero-storage-postgres` | Several hosts sharing sessions |
+| Your own | Implement `SessionStore` | Any other database, key-value store or queue |
+
+Pass the store to `Agent.create`, and pass it again to `Agent.resume` in a new process: it is not
+written to the registry file.
+
+A store holds the session records only. The agent still writes its registry file under
+`<cwd>/.loopzero/`, and one plain-text summary per finished run, with the user's message and the
+reply, under its memory root: `<cwd>/.loopzero/memory` or `memory.directory`, plus
+`users/<userId>` when `memory.userId` is set (the id lowercased; see
+[Other copies on disk](/loopzero/sessions#other-copies-on-disk) for the ids it accepts). Set
+`memory: { enabled: false }` on the agent when conversations must not land on that disk
+([Other copies on disk](/loopzero/sessions#other-copies-on-disk)).
+
+## `SqliteSessionStore`
+
+```ts title="sqlite.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, SqliteSessionStore } from "loopzero-sdk";
+
+const dataDir = mkdtempSync(join(tmpdir(), "sessions-db-"));
+const sessionStore = new SqliteSessionStore({ filePath: join(dataDir, "sessions.db") });
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "ticket-12",
+  local: { cwd: dataDir, sessionStore },
+});
+await (await agent.send("The printer on floor 3 is jammed.")).wait();
+await agent.dispose();
+
+const records = await sessionStore.readRecords("ticket-12");
+console.log(records.map((record) => record.type).join(", "));
+```
+
+It prints `user, assistant`: one record for the message and one for the reply.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `filePath` | `string` | required | Path of the SQLite file. Missing parent folders are created |
+
+- It uses `better-sqlite3` when that package is installed, and the built-in `node:sqlite` otherwise
+  (Node.js 22.5 or newer). With neither, the first use throws `ConfigurationError` with code
+  `sqlite_driver_unavailable`.
+- All agents share the file. Records are keyed by `agentId`, so the `cwd` plays no part: unlike the
+  file store, the same id under two folders is one session.
+- Each append is one transaction: a turn lands whole or not at all.
+- A corrupt file is not rebuilt. Opening it throws, and every read fails until you replace the file.
+- `agent.dispose()` closes the database connection. The store opens it again on its next use, so
+  one store object can serve many agents one after another.
+- It takes no writer lease. Two processes may open the same session at once.
+
+## `InMemorySessionStore`
+
+```text
+new InMemorySessionStore()
+```
+
+It has no options. Records live in the object, so they are gone when the process ends. A resume
+works while you pass the same object, and `dispose()` keeps the records for that reason. Records are
+copied on the way in and out, so changing a record you read does not change the store.
+
+## `PostgresSessionStore`
+
+```bash
+npm install loopzero-storage-postgres
+```
+
+```ts title="postgres.ts"
+// Needs: PostgreSQL 16 or newer, DATABASE_URL pointing at it, and LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { PostgresSessionStore } from "loopzero-storage-postgres";
+
+const sessionStore = new PostgresSessionStore({
+  connectionString: process.env.DATABASE_URL,
+  schemaName: "support_bot",
+});
+
+// A fresh cwd for the registry; memory off, so no run summary is written to disk.
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "ticket-12",
+  memory: { enabled: false },
+  local: { cwd, sessionStore },
+});
+await (await agent.send("The printer on floor 3 is jammed.")).wait();
+await agent.dispose();
+
+console.log("records:", (await sessionStore.readRecords("ticket-12")).length);
+await sessionStore.dispose();
+```
+
+It prints `records: 2` on the first run. The registry is new on every run, but the records stay in
+the database, so a second run continues `ticket-12` and prints `records: 4`. Not run against a
+database for this page.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `connectionString` | `string` | none | A `postgres://` or `postgresql://` URL. The store opens its own pool and ends it on `dispose()` |
+| `pool` | `PostgresPool`, such as a `pg.Pool` | none | A pool you own and share with other stores. The store never ends it |
+| `schemaName` | `string` | `"loopzero"` | The schema for the tables. Created when missing. Stores on different schemas are independent. 1 to 63 characters from `a-z`, `0-9` and `_`, not starting with a digit or with `pg_`; anything else throws `ConfigurationError` (`invalid PostgreSQL schema name ...`) |
+
+Give exactly one of `connectionString` and `pool`. A `pool` must hand out session-level
+connections. The writer lease is an advisory lock held on one checked-out connection, and a
+pooler that hands a connection to another client after each transaction (PgBouncer with
+`pool_mode = transaction`, for example) breaks that, so the lease no longer keeps a second writer out. What the package states, checked in its code and
+types but not run against a database for this page:
+
+- The first call applies the package's migrations under an advisory lock. A schema written by a
+  newer release makes every call reject with `PostgresSchemaTooNewError`.
+- Records are stored as text, so they come back exactly as written, in append order.
+- A read that cannot reach the database rejects with `PostgresStorageError` instead of returning an
+  empty session.
+- Appends to one agent are serialised by a transaction-scoped advisory lock.
+- When an agent opens a session, the store takes a writer lease: a session advisory lock on its own
+  connection. A second host that opens the same session gets `SessionBusyError`. The lease ends by
+  itself when the holder's connection drops, so a crashed host does not leave the session locked.
+- When the lease connection drops while the agent runs, the process gets a warning of type
+  `PostgresLeaseLost`, and from then on the session has no writer protection. The agent keeps
+  running; the loss surfaces as a `PostgresStorageError` from `release`.
+- `dispose()` releases every lease the store object holds, then ends the pool it opened itself.
+  `agent.dispose()` calls it. So when several open agents share one `PostgresSessionStore`, disposing
+  one of them drops the leases of the others. Give each open agent its own store object, and share a
+  `pool` between them.
+- `importSqliteSessions({ sqliteFilePath, target })` copies every session of a `SqliteSessionStore`
+  file into a `PostgresSessionStore` and resolves to `{ agents, records }`: the records copied per
+  agent id, and their total. It refuses with `PostgresTargetNotEmptyError` before copying anything
+  when one of the agents already has records in the target. Run it while nothing writes to either
+  store. Two limits:
+  - It copies records only, not owners, and it checks the target's records, not its owners. An
+    imported session is unowned unless the target already had an owner for that id, which it keeps.
+    Otherwise the first agent that opens it with a `sessionOwnerId` becomes its owner. Copy owners
+    yourself with `writeOwner`.
+  - It appends one agent at a time, each in its own transaction. A failure part way leaves the
+    agents before it copied, and a second run then refuses with `PostgresTargetNotEmptyError`.
+
+| Code | Class | When | Message |
+| --- | --- | --- | --- |
+| `postgres_storage_failed` | `PostgresStorageError` | A query failed or the database is unreachable. `isRetryable` is `true` for a connection failure | `PostgreSQL <operation> failed on schema "<schema>"<agent>: <driver error message>`, where `<agent>` is ` for agent "<id>"` on calls about one agent and empty otherwise. `<operation>` is the method, such as `migrate`, `readRecords`, `appendRecords`, `forkRecords`, `readOwner`, `writeOwner`, `acquire` or `release` |
+| `postgres_schema_too_new` | `PostgresSchemaTooNewError` | The schema was migrated by a newer release of the package | `PostgreSQL schema "<schema>" (sessions) is at version <n>, but this release of loopzero-storage-postgres supports up to version <m>. Run a release that supports it, or restore a backup taken before the upgrade.` |
+| `postgres_schema_drift` | `PostgresSchemaDriftError` | A migration recorded in the schema has another name than this release ships under that version | `PostgreSQL schema "<schema>" (sessions) records migration <n> as "<name>", but this release ships "<name>" under that version. The schema was changed outside loopzero-storage-postgres; restore it from a backup.` |
+| `postgres_target_not_empty` | `PostgresTargetNotEmptyError` | `importSqliteSessions` found records in the target | `PostgreSQL schema "<schema>" already holds data in session_records of agent "<id>"; nothing was written. Restore or import into an empty schema.` |
+| `session_busy` | `SessionBusyError` | Another connection holds the writer lease | `another process is already writing this session: postgres:<schema>/<id>. Fork it to a new id instead of appending`, a dash, then `two writers interleave lines into a sequence that parses but is not what either process wrote.` |
+
+## Resume on another host
+
+A host that did not create the agent has no registry entry for it. `Agent.resume` then calls the
+store's `readRecords`, and resumes when both of these hold:
+
+- the store has at least one record for the `agentId`, so the agent finished a turn somewhere;
+- you pass `model`, because only the registry stores it.
+
+Otherwise it throws `UnknownAgentError` (`unknown_agent`). Pass `apiKey` too, and any tools, since
+neither is stored: without a key the resume rejects with `AuthenticationError`
+(`missing_api_key`). The lease and the owner check come after that first read, so on this path a
+store sees `readRecords` before `acquire` and `readOwner`. Do not rely on the owner check to keep
+records from being read; check access before you call `Agent.resume`.
+
+A fork made with `forkRecords` and `beforeRecordIndex: 0` copies nothing, so `Agent.resume` of the
+new id throws `unknown_agent`. The example below runs two "hosts" with separate working folders over
+one store.
+
+## Write your own store
+
+A store implements `SessionStore`, exported as a type from `loopzero-sdk`. Two methods are required;
+the others add features when present.
+
+```text
+interface SessionStore {
+  readRecords(agentId: string): Promise<SessionRecord[]>;
+  appendRecords(agentId: string, records: readonly SessionRecord[]): Promise<void>;
+  acquire?(agentId: string): Promise<void>;
+  release?(agentId: string): Promise<void>;
+  dispose?(): Promise<void>;
+  forkRecords?(sourceAgentId: string, targetAgentId: string, options?: ForkRecordsOptions): Promise<ForkRecordsResult>;
+  readOwner?(agentId: string): Promise<string | undefined>;
+  writeOwner?(agentId: string, ownerId: string): Promise<void>;
+}
+```
+
+| Method | Required | When the SDK calls it | What it must do |
+| --- | --- | --- | --- |
+| `readRecords` | Yes | When an agent starts, and by `Agent.resume`, `Agent.transcript` and before each turn is written | Return every record of the agent in append order. An agent never written returns `[]`. A backend that cannot be read must throw: an empty answer would pass for "no history" |
+| `appendRecords` | Yes | After each turn, with that turn's new records | Add them at the end, in order, without changing earlier records |
+| `acquire` | No | When an agent starts, before it reads. A resume with no registry entry calls `readRecords` once before it | Take a single-writer lease. Reject with an error whose `name` is `"SessionBusyError"` when someone else holds it; that error reaches the caller. Any other rejection is ignored and the agent runs without a lease |
+| `release` | No | Only when an agent fails to start after `acquire`, such as an owner mismatch | Give the lease back |
+| `dispose` | No | Once on `agent.dispose()`, after pending writes are flushed | Give back every lease this store object holds, and close connections. `agent.dispose()` never calls `release`, so a lease must end here. The store may be used again afterwards, so reopen lazily |
+| `forkRecords` | No | Only by your code | Copy records into a new session ([Fork](/loopzero/sessions/fork-and-own)) |
+| `readOwner`, `writeOwner` | No, but together | When an agent starts with `local.sessionOwnerId`, and by `transferSession` | Keep one owner id per session. `readOwner` must throw when it cannot read |
+
+Things the contract leaves to you:
+
+- **A failed append does not fail the send.** The run still finishes, and the turn is missing from
+  the store. The SDK reports the failure only to a diagnostics sink
+  ([Advanced](/loopzero/sessions/advanced#see-failed-writes)). Retry inside `appendRecords` if a turn
+  must not be lost.
+- **A failed read fails the agent.** A `readRecords` that throws makes `Agent.create` or
+  `Agent.resume` reject with that error. What a retry in the same process does depends on which
+  read failed:
+  - The existence check of an `Agent.resume` with no registry entry: nothing is marked, and every
+    retry reads the store again and rejects again while it is down.
+  - The read that loads the conversation, in `Agent.create` or any later resume: the SDK marks the
+    session as loaded before that read. A failed `Agent.create` has also registered the id, so a
+    second create throws `agent_id_already_exists`, and an `Agent.resume` of that id and `cwd`
+    opens the agent without reading the store, with an empty conversation. Retry in a new process.
+- **Concurrency between hosts is yours.** Within one process the SDK writes one turn at a time per
+  agent. Two hosts appending to one agent are serialised only if your store does it, or if it has an
+  `acquire` that keeps the second host out.
+- **Store the records as given.** The SDK rebuilds the conversation from `uuid` and `parentUuid`,
+  so keep every field ([the record format](/loopzero/sessions/advanced#the-record-format)).
+- **`local.sessionOwnerId` needs both owner methods.** Without them, `Agent.create` throws
+  `SessionOwnerError` with code `session_owner_unsupported`.
+
+### Check a store with the conformance cases
+
+`sessionStoreConformanceCases(factory)` from `loopzero-sdk/testing` returns the contract as named
+cases. Run them in any test runner, or in a loop as below. Cases for an optional method the store
+does not have resolve without checking anything.
+
+| Factory field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `create` | `() => Promise<SessionStore>` | required | A fresh store for each case |
+| `createUnreachable` | `() => Promise<SessionStore>` | none | A store whose backend is down. Enables the case "reads must reject" |
+| `sharesBackend` | `boolean` | `false` | `true` when every `create()` opens the same backend. Enables the cases "records survive a second store" and "lease contention" |
+| `exclusiveLeases` | `boolean` | `true` | `false` when two stores may hold one lease at once. Skips the contention case |
+
+A case with `skipReason` set does not apply to your factory; map it to your runner's skip.
+
+<RunInSandbox example="sessions-custom-store" title="Write a session store" description="A Map-backed SessionStore, checked with the conformance cases and resumed from a second host" />
+
+<include cwd lang="ts" meta='title="custom-store.ts"'>examples/sessions-custom-store.ts</include>
+
+The model is scripted, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/sessions-custom-store.txt</include>
+
+- Three cases are skipped because the factory has no shared backend and no unreachable store.
+- `Agent.delete` removed host A's registration, as a separate host would not have it. Host B's
+  first resume, without `model`, throws `unknown_agent`.
+- With `model`, host B found the conversation in the store, and its request to the model starts with
+  host A's turn. The process still holds host A's messages for `chat-9`, but a store that returns
+  records replaces them, so the request shows what the store returned. A store that returns `[]`
+  would not replace them ([Overview](/loopzero/sessions#sessions-memory-and-compaction)).
+- Each turn without tools adds two records, so the store holds four.
+
+## Next
+
+- [Read and list sessions](/loopzero/sessions/read-sessions): read a session for display.
+- [Fork, own and protect sessions](/loopzero/sessions/fork-and-own): `forkRecords`, owners and
+  transfers on these stores.
+- [Advanced](/loopzero/sessions/advanced): the record format your store keeps, and every error.

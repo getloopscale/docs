@@ -1,0 +1,208 @@
+---
+title: Where sessions are stored
+description: The folder and file of a session, the options and environment variable that move it, when each turn is written, which secrets are masked, the one-writer lock, and Claude Code CLI interop.
+---
+
+# Where sessions are stored
+
+Without `local.sessionStore`, an agent keeps its session in one JSONL file per agent:
+
+```text
+<sessionDir>/projects/<encoded cwd>/<session uuid>.jsonl
+```
+
+| Part | Value |
+| --- | --- |
+| `<sessionDir>` | `local.sessionDir`. Default: `LOOPZERO_HOME` when it is set, else `~/.loopzero`. A leading `~` in `sessionDir` or `baseDir` is expanded; `LOOPZERO_HOME` is used as written |
+| `<encoded cwd>` | The agent's `local.cwd` (default `process.cwd()`; with an array, its first entry) with every character other than `a-z`, `A-Z` and `0-9` replaced by `-`. `/srv/app` becomes `-srv-app` |
+| `<session uuid>` | Derived from the `agentId`: the same id always gives the same UUID. An `agentId` that already is a UUID is used as is, in lower case |
+
+So the file store keeps sessions per working folder: the same `agentId` under another `cwd` is
+usually another file. Two folders can still share one: `/srv/my_app` and `/srv/my-app` both encode
+to `-srv-my-app`, so the same `agentId` in both is one session. A separate file is also not a
+separate conversation inside one process ([Overview](/loopzero/sessions#sessions-memory-and-compaction)).
+Use a distinct `agentId` per conversation.
+
+`loopzero-sdk/persistence` computes each part, so you never rebuild the path by hand:
+
+| Function | Returns |
+| --- | --- |
+| `transcriptPath(sessionDir, cwd, agentId)` | The full path above. It does not expand `~`: pass an absolute `sessionDir` |
+| `transcriptRoot()` | The default `sessionDir`: `LOOPZERO_HOME` exactly as set (a `~` in it is not expanded), else `~/.loopzero` with the home folder filled in |
+| `encodeProjectDir(cwd)` | The `<encoded cwd>` folder name |
+| `sessionUuidFor(agentId)` | The `<session uuid>` |
+| `legacyTranscriptPath(sessionDir, cwd, agentId)` | The name older SDK versions used: the `agentId` with every character other than letters, digits, `_` and `-` replaced by `-`, plus `.jsonl`. `a.b` gives `a-b.jsonl`. When that file exists, the agent keeps writing to it instead of starting a second file |
+
+## Options that move it
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `local.sessionDir` | `string` | `LOOPZERO_HOME`, else `~/.loopzero` | The root of the session files. It is not the working folder; that is `local.cwd` |
+| `local.baseDir` | `string` | none | Deprecated name of `sessionDir`. `sessionDir` wins when both are set |
+| `local.cwd` | `string` or `string[]` | `process.cwd()` | The working folder. It picks the `<encoded cwd>` folder and the registry `<cwd>/.loopzero/agents/registry.json`. With an array, the first entry is used for both |
+| `local.sessionStore` | `SessionStore` | the file store | Replaces the files with another store ([Session stores](/loopzero/sessions/session-stores)) |
+| `LOOPZERO_HOME` (environment) | path | unset | Moves the default `sessionDir` |
+
+Neither `sessionDir` nor `sessionStore` is written to the registry file. In the same process,
+`Agent.resume` reuses the values the agent was opened with. After a restart, pass the same value
+again, or the agent reads the default folder and finds an empty conversation.
+
+## Files next to the transcript
+
+| File | Written when | What it holds |
+| --- | --- | --- |
+| `<uuid>.jsonl` | After each turn | The session records, one JSON object per line |
+| `<uuid>.jsonl.writer.lock` | While an agent has the session open | The process id, host name and time of the writer. Removed by `dispose()` |
+| `<uuid>.jsonl.owner` | When `local.sessionOwnerId` is first recorded | The owner id ([Fork, own and protect](/loopzero/sessions/fork-and-own)) |
+| `<uuid>.jsonl.lock` | During an append, when the optional `proper-lockfile` package is installed | A short-lived lock between processes |
+
+Two more files are written away from the transcript, with any store:
+
+- `<cwd>/.loopzero/agents/registry.json`, the agent registry. It holds the model id, a string
+  system prompt and the `cwd`, and no messages.
+- `<memory root>/sessions/<runId>.md`, one per finished run, with the user's message and the reply
+  as plain text, masked and cut to 2,000 characters each. The memory root is
+  `<cwd>/.loopzero/memory`, or `memory.directory` when set, plus `users/<userId>` when
+  `memory.userId` is set. The id is lowercased, so `Alice` and `alice` share a folder. An id other
+  than 1 to 64 letters, digits, `-` and `_`, starting with a letter or digit, is rejected with
+  `invalid_identifier` and no summary is written. `memory: { enabled: false }` on the agent stops
+  these files.
+
+## When a turn is written
+
+| Moment | What is on disk |
+| --- | --- |
+| `run.wait()` resolves | Not yet the turn: the write starts in the background so `send()` is never blocked by disk I/O |
+| The next `send()` on the same agent starts | The previous turn: the send waits for it |
+| `agent.dispose()` returns | Every turn |
+| The run ended with an error | What the run produced before the error, such as the user message and the tool calls that finished |
+| The process was killed during a run | The earlier turns. The turn in flight is lost |
+
+So a reader such as `Agent.transcript()` or `readSessionMessages()` called right after `run.wait()`
+can miss the last turn. Read after `dispose()`, or after the next send.
+
+Each append adds lines to the end of the file. Nothing is rewritten: compaction appends a
+`compact_boundary` record, and a resume starts after the latest one. A line cut off by a crash is
+skipped when the file is read; the rest of the session still loads.
+
+## Secrets are masked before the write
+
+Before a turn is written, the SDK masks values that match known credential formats in the user
+text, the reply, thinking, tool inputs and tool results:
+
+- API keys with known prefixes, such as `sk-`, `sk-ant-`, `sk-proj-`, `AIza`, `AKIA`, `ghp_`,
+  `github_pat_`, `glpat-`, `xox` (Slack), `hf_`, `gsk_`, `npm_`, `sk_live_` and `whsec_` (Stripe);
+- JSON Web Tokens, PEM private keys, `Bearer` tokens and the password in a URL such as
+  `postgres://user:secret@host`;
+- the value after a parameter name such as `password=`, `api_key:`, `token=` or `client_secret=`.
+
+A key or token with a known format keeps its first 6 and last 4 characters, `sk-abc...z123`, or
+becomes `***` when it is shorter than 18 characters. A URL password becomes `***`. The last two
+rules match narrowly:
+
+- `Bearer` is masked only when at least 8 characters from `A-Z a-z 0-9 _ - . + / =` follow it.
+  `Bearer short` is stored as typed.
+- After a parameter name, only the run of characters from `A-Z a-z 0-9 _ - . + /` is masked, and the
+  rest stays. `password=hunter2` is stored as `password=***`, but `password=abc!xyz` is stored as
+  `password=***!xyz`. A value already shaped like a masked key (6 characters, `...`, 4 characters)
+  is left as it is.
+
+A secret in plain prose, such as "my password is hunter2", does not match a format and is stored as
+typed. So masking reduces what lands in a session; it does not make a session safe to share.
+Setting `LOOPZERO_REDACT_SECRETS=0` turns masking off.
+
+This program writes a key into a session and prints the stored line:
+
+```ts title="masking.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { transcriptPath } from "loopzero-sdk/persistence";
+
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "masking-demo",
+  local: { cwd, sessionDir },
+});
+await (await agent.send("Store this deploy key: sk-abcdefghijklmnopqrstuvwxyz123. Reply with OK.")).wait();
+await agent.dispose();
+
+const [userLine] = readFileSync(transcriptPath(sessionDir, cwd, "masking-demo"), "utf8").split("\n");
+console.log(JSON.parse(userLine).message.content[0].text);
+```
+
+It prints `Store this deploy key: sk-abc...z123. Reply with OK.`
+
+The model still received the key unmasked during that run. Masking protects what is stored, not
+what is sent.
+
+## One writer per session
+
+Two processes appending to one session would interleave lines into a conversation neither of them
+had. So when an agent opens a session in the file store, it takes a writer lease, the
+`.writer.lock` file, and keeps it until `dispose()`.
+
+- Another process that opens the same session gets `SessionBusyError` (code `session_busy`,
+  exported from `loopzero-sdk/persistence`) from `Agent.create`, `Agent.resume` or
+  `Agent.getOrCreate`. It does not wait. Its `sessionPath` names the transcript.
+- Handles in the same process share the lease, so a second `Agent.resume` in one process works.
+- A lock left by a process that died is taken over on the same machine, because that process id is
+  no longer alive. A lock written from another host can be taken over once it is 30 seconds old,
+  and the agent does not refresh it while it runs. So the lock does not keep a second host out of a
+  shared network folder for long; that setup has not been tested.
+- When the lock file cannot be created at all, for example in a read-only folder, the agent starts
+  without the lease.
+
+The PostgreSQL store has its own lease. `InMemorySessionStore`, `SqliteSessionStore` and stores
+without an `acquire` method take none.
+
+## Continue a session in the Claude Code CLI
+
+The records are the format the Claude Code CLI writes, and the file names are UUIDs because the CLI
+only resumes files named that way. The CLI keeps its sessions under `~/.claude`, in the same
+`projects/<encoded cwd>/` layout. This program writes a session to a temporary `sessionDir` and
+prints where the CLI would look for it, so nothing in your home folder changes:
+
+```ts title="claude-interop.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { transcriptPath } from "loopzero-sdk/persistence";
+
+const cwd = mkdtempSync(join(tmpdir(), "project-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "handoff-1",
+  local: { cwd, sessionDir },
+});
+await (await agent.send("My project is a demo. Reply with OK.")).wait();
+await agent.dispose();
+
+const file = transcriptPath(sessionDir, cwd, "handoff-1");
+console.log("written:", file);
+console.log("the CLI looks in:", join(homedir(), ".claude", relative(sessionDir, file)));
+```
+
+It prints two paths that end in the same `projects/<encoded cwd>/<uuid>.jsonl`. To hand the session
+to the CLI, pass `sessionDir: join(homedir(), ".claude")` instead (or copy the file to the second
+path), then run `claude --continue` in `cwd`.
+
+The SDK source records this as checked against CLI version 2.1.236. We have not run the CLI for
+this page. The records keep thinking blocks with their signature, unless masking changed their text;
+then the signature is dropped. The SDK itself does not send stored thinking back to the model on
+resume, and `Agent.transcript` and `readSessionMessages` leave it out.
+
+## Next
+
+- [Session stores](/loopzero/sessions/session-stores): keep sessions somewhere other than files.
+- [Read and list sessions](/loopzero/sessions/read-sessions): find and read the files described here.
+- [Advanced](/loopzero/sessions/advanced): the record format line by line.

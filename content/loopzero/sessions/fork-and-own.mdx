@@ -1,0 +1,272 @@
+---
+title: Fork, own and protect sessions
+description: Copy part of a conversation into a new session, record which user owns a session and move it under a policy, and refuse to delete a session that is still in use.
+---
+
+# Fork, own and protect sessions
+
+Three things a multi-user application needs once sessions last:
+
+- **Fork:** start a new session from part of an existing one, to try another direction or to let a
+  second process continue without writing into the first.
+- **Own:** record which user a session belongs to, so one user's id cannot open another's
+  conversation, and move it only when a rule you write allows it.
+- **Protect:** refuse to delete a session that an open agent is still writing.
+
+```ts title="fork.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, InMemorySessionStore, SessionForkError, SessionOwnerError, transferSession } from "loopzero-sdk";
+
+const sessionStore = new InMemorySessionStore();
+const cwd = mkdtempSync(join(tmpdir(), "work-")); // the agent registry goes to <cwd>/.loopzero
+const model = { id: "openai/gpt-4o-mini" };
+
+// Alice's agent: two turns. sessionOwnerId records her as the owner on first use.
+const alice = await Agent.create({ agentId: "plan-1", model, local: { cwd, sessionStore, sessionOwnerId: "alice" } });
+await (await alice.send("We ship on Friday. Reply with OK.")).wait();
+await (await alice.send("Change of plan: we ship on Monday. Reply with OK.")).wait();
+await alice.dispose();
+console.log("records in plan-1:", (await sessionStore.readRecords("plan-1")).length);
+console.log("owner of plan-1:", await sessionStore.readOwner("plan-1"));
+
+// Bob cannot open Alice's session.
+try {
+  await Agent.resume("plan-1", { model, local: { cwd, sessionStore, sessionOwnerId: "bob" } });
+} catch (error) {
+  if (!(error instanceof SessionOwnerError)) throw error;
+  console.log("bob refused:", error.code);
+}
+
+// Fork the first turn (records 0 and 1) into a new session. The source does not change.
+console.log("fork:", await sessionStore.forkRecords("plan-1", "plan-1-alt", { beforeRecordIndex: 2 }));
+console.log("owner of the fork:", await sessionStore.readOwner("plan-1-alt"));
+try {
+  await sessionStore.forkRecords("plan-1", "plan-1-alt");
+} catch (error) {
+  if (!(error instanceof SessionForkError)) throw error;
+  console.log("second fork refused:", error.code);
+}
+
+// The fork has no registry entry, so resume finds it in the store and needs the model.
+const alt = await Agent.resume("plan-1-alt", { model, local: { cwd, sessionStore, sessionOwnerId: "alice" } });
+const run = await (await alt.send("Which day do we ship? Reply with the day only.")).wait();
+console.log("the fork answers:", String(run.result).trim());
+await alt.dispose();
+
+// Move plan-1 to Bob. Without a policy, nothing moves.
+try {
+  await transferSession(sessionStore, "plan-1", "bob");
+} catch (error) {
+  if (!(error instanceof SessionOwnerError)) throw error;
+  console.log("transfer without policy:", error.code);
+}
+const moved = await transferSession(sessionStore, "plan-1", "bob", { policy: ({ from }) => from === "alice" });
+console.log("transfer:", moved);
+```
+
+From a run against a real model:
+
+```text
+records in plan-1: 4
+owner of plan-1: alice
+bob refused: session_owner_mismatch
+fork: { copied: 2 }
+owner of the fork: undefined
+second fork refused: session_fork_target_exists
+the fork answers: Friday
+transfer without policy: session_transfer_no_policy
+transfer: { from: 'alice', to: 'bob' }
+```
+
+- Two turns without tools make four records. `beforeRecordIndex: 2` keeps the first turn, so the
+  fork never saw the move to Monday and answers with the first day.
+- The fork has no owner. Alice's resume of it, with `sessionOwnerId: "alice"`, recorded her as its
+  owner; anyone else could have done the same first.
+- `transferSession` without a `policy` moves nothing; with one, it reports the old and new owner.
+
+## Fork a session
+
+`store.forkRecords(sourceAgentId, targetAgentId, options?)` copies records of one session into a
+new one. Every built-in store has it: the file store, `InMemorySessionStore`, `SqliteSessionStore`
+and `PostgresSessionStore`. The source is only read. The new session is a session like any other:
+resume it with its own id.
+
+With a `sessionStore`, call `forkRecords` on the object you pass to the agent. The default file
+store is not exported, so for default sessions copy the file with `forkTranscript` and open the copy
+with `Agent.create` under the new id ([Advanced](/loopzero/sessions/advanced#fork-a-session-file)).
+
+| Option | Type | Default | What it keeps |
+| --- | --- | --- | --- |
+| `beforeRecordIndex` | `number` | all records | Records `0` to `beforeRecordIndex - 1`, in append order. A non-negative integer |
+| `sinceLastCompaction` | `boolean` | `false` | Only records from the last `compact_boundary` on, the boundary included |
+| `filter.since` | ISO 8601 string | none | Records stamped at or after this time |
+| `filter.until` | ISO 8601 string | none | Records stamped before this time |
+| `filter.recordIds` | `readonly string[]` | none | Records whose `uuid` is listed |
+
+The options apply in that order: the index cut, then the compaction start, then the filter. When a
+kept record's parent was left out, it is linked to its nearest kept ancestor, or becomes a root
+(`parentUuid: null`) when none is kept. Each record is linked on its own, so a filter that drops a
+shared ancestor can leave several roots. A resumed fork replays only the chain that ends at its
+latest record, so records on the other chains stay stored and are not sent to the model. It
+resolves to `{ copied }`, the number of records written.
+
+A fork that copies nothing, such as `beforeRecordIndex: 0`, resolves to `{ copied: 0 }` and creates
+no session: `Agent.resume` of the new id throws `unknown_agent`.
+
+A fork does not copy the source's owner, and it does not clear an owner the target id already has:
+the emptiness check looks at records only. On `InMemorySessionStore`, a target with owner `bob` and
+no records takes the fork, resolves `{ copied: 1 }`, and `readOwner` still returns `bob`. So fork
+only into an id with no owner (`readOwner` returns `undefined`). The new session is then unowned,
+and the first agent that opens it with a `sessionOwnerId` becomes its owner. Right after a fork of
+a protected session, call `transferSession` with a policy that allows it, or
+`store.writeOwner(newId, owner)` on a store you control.
+
+| Code (`SessionForkError`) | When | Message |
+| --- | --- | --- |
+| `session_fork_target_exists` | The target already has records. Nothing is written to either session | `forkRecords: target session "<target>" already has <n> record(s); fork into a new id` |
+| `session_fork_same_session` | Source and target are the same id | `forkRecords: source and target are both "<id>"; a fork writes a new session` |
+| `session_fork_invalid_options` | `beforeRecordIndex` is not a non-negative integer | `forkRecords: beforeRecordIndex must be a non-negative integer, got <value>` |
+| `session_fork_invalid_options` | `filter.since` or `filter.until` is not a timestamp | `forkRecords: filter.since must be an ISO-8601 timestamp, got "<value>"` (or `filter.until`) |
+
+A record index counts records, not turns. A turn with one tool call is four records: the message,
+the call, the result and the reply. Read `store.readRecords(id)` to find the index you want, for
+example the position after the last `assistant` record with text.
+
+On `InMemorySessionStore`, `SqliteSessionStore` and the file store, the emptiness check and the copy
+are two steps; two processes forking into the same new id at once can both pass the check. The
+PostgreSQL store does both in one transaction.
+
+## Record an owner
+
+`local.sessionOwnerId` ties a session to an owner id, such as your user id:
+
+| When the agent starts and the session has | What happens |
+| --- | --- |
+| No owner | `sessionOwnerId` is recorded as the owner |
+| The same owner | The agent opens normally |
+| Another owner | `Agent.create` or `Agent.resume` throws `SessionOwnerError` with code `session_owner_mismatch` |
+
+Without `sessionOwnerId`, nothing is checked, even on a session that has an owner. Set it on every
+create and resume. Three limits:
+
+- `Agent.getOrCreate` and `Agent.lease` return a handle that is already open in this process
+  without looking at `sessionOwnerId`. Bob's call gets Alice's open agent. Check access in your own
+  code before you call them.
+- A resume with no registry entry reads the records before the owner check, to see whether the
+  session exists. The records do not reach the caller, but a store cannot treat the check as the
+  gate in front of its reads.
+- In the same process, `Agent.resume` without `sessionOwnerId` reuses the one the agent was opened
+  with, so it is checked; after a restart it is not.
+
+The store keeps the owner: the file store in `<transcript>.owner`, the other built-in stores in their
+own table or map. A store without `readOwner` and `writeOwner` makes the agent throw
+`session_owner_unsupported`. An empty or non-string owner id throws `session_owner_invalid`.
+
+## Move a session to another owner
+
+```text
+transferSession(store: SessionStore, agentId: string, ownerId: string, options?: { policy?: SessionTransferPolicy }): Promise<{ from: string | undefined; to: string }>
+```
+
+`policy` is called with `{ agentId, from, to }`, where `from` is the current owner or `undefined`,
+and must resolve `true` to allow the move. It has no default: without a policy every transfer is
+refused, so ownership never changes by accident.
+
+| Code (`SessionOwnerError`) | When | Message |
+| --- | --- | --- |
+| `session_owner_mismatch` | An agent opens a session owned by someone else | `session "<agentId>" belongs to another owner, not "<sessionOwnerId>"; transfer it with transferSession first` |
+| `session_transfer_no_policy` | No `policy` was passed | `transferSession: session "<agentId>" was not moved because no policy was given; pass { policy } to decide who may move sessions` |
+| `session_transfer_denied` | The policy returned anything but `true` | `transferSession: the policy refused moving session "<agentId>" to "<ownerId>"` |
+| `session_owner_unsupported` | The store has no `readOwner` and `writeOwner` | `session "<agentId>": the session store keeps no owner (it has no readOwner and writeOwner), so an owner cannot be recorded or checked` |
+| `session_owner_invalid` | The owner id is empty or not a string | `<field> must be a non-empty string, got <value as JSON>` |
+
+`transferSession` takes the store, not an agent. For default sessions there is no public handle on
+the file store; owners there are set through `sessionOwnerId` only.
+
+## Refuse to delete a live session
+
+The SDK has no call that deletes a session. `Agent.delete(agentId)` removes the registry entry and
+leaves the session, so an agent created later with that id continues the old conversation. To
+delete a session you remove its records yourself, and `guardSessionDestruction` stops you from doing
+it while an agent still writes to it.
+
+```text
+guardSessionDestruction(sessionId: string, live: readonly string[] | undefined): void
+```
+
+`live` is your list of session ids in use, for example the agents your server holds open. It throws
+`LiveSessionError` when `sessionId` is in `live`, and also when `live` is `undefined`, meaning you
+could not tell. An empty array means nothing is open. Read `error.reason`:
+`"session-is-live"` or `"liveness-undetermined"`.
+
+```ts title="delete-session.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, LiveSessionError, guardSessionDestruction } from "loopzero-sdk";
+import { legacyTranscriptPath, listSessions, sessionUuidFor, transcriptPath } from "loopzero-sdk/persistence";
+
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+const open = new Map<string, Awaited<ReturnType<typeof Agent.create>>>();
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "chat-31",
+  local: { cwd, sessionDir },
+});
+open.set("chat-31", agent);
+await (await agent.send("Hello.")).wait();
+
+// The files an id can map to. Two ids can map to one file: an id and its UUID share the UUID
+// path, and the legacy names of "a.b" and "a-b" are both "a-b.jsonl".
+const filesOf = (id: string) => [transcriptPath(sessionDir, cwd, id), legacyTranscriptPath(sessionDir, cwd, id)];
+
+async function deleteSession(id: string): Promise<void> {
+  const files = filesOf(id);
+  const liveIds = [...open.keys()];
+  const sharesAFile = liveIds.some((live) => filesOf(live).some((file) => files.includes(file)));
+  guardSessionDestruction(id, sharesAFile ? [id] : liveIds); // throws before anything is removed
+  // Remove by path. Do not select files by the id listSessions reads from them:
+  // a fork made with forkTranscript carries its source's id inside.
+  for (const file of files) {
+    rmSync(file, { force: true });
+    rmSync(`${file}.owner`, { force: true });
+  }
+}
+
+for (const id of ["chat-31", sessionUuidFor("chat-31")]) {
+  try {
+    await deleteSession(id);
+  } catch (error) {
+    if (!(error instanceof LiveSessionError)) throw error;
+    console.log(`refused ${id}:`, error.reason);
+  }
+}
+
+await agent.dispose();
+open.delete("chat-31");
+await deleteSession("chat-31");
+console.log("sessions left:", (await listSessions(cwd, { baseDir: sessionDir })).length);
+```
+
+It prints two `refused ... session-is-live` lines, for `chat-31` and for its UUID, then
+`sessions left: 0`. `guardSessionDestruction` compares ids only, so the helper checks the paths:
+without that check, deleting `chat-31`'s UUID would pass the guard and remove the live file. The registry entry stays; remove it
+with `Agent.delete("chat-31")` when the id should be gone too.
+
+| Field of `LiveSessionError` | Message |
+| --- | --- |
+| `reason: "session-is-live"` | `refusing to destroy session <id>: it is live`, a dash, then `another process is probably still appending to it. Switch to another session first.` |
+| `reason: "liveness-undetermined"` | `refusing to destroy session <id>: the set of live sessions could not be determined, so this cannot be shown to be safe. Resolve that before deleting.` |
+
+## Next
+
+- [Session stores](/loopzero/sessions/session-stores): which stores keep owners and leases.
+- [Advanced](/loopzero/sessions/advanced): `forkTranscript`, `selectForkedRecords` and the record
+  format.
+- [Agent lifecycle](/loopzero/agents/lifecycle): `Agent.delete` and the registry.

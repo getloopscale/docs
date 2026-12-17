@@ -1,70 +1,281 @@
 ---
 title: Advanced
-description: The native transcript record shape, write/read/compaction semantics, scoped conversation ids, and Claude Code CLI interop.
+description: The session record format, how resume picks the messages to replay, forking a session file, failed writes, scoped ids, the building blocks in loopzero-sdk/persistence, and every session error.
 ---
 
 # Advanced sessions
 
-Verified against the SDK. Conversation persistence is the native Claude Code `.jsonl` transcript —
-the file on disk is the store.
+## The record format
 
-## The record shape
+A session is a list of records. The file store writes one JSON object per line; other stores keep
+the same objects. This is the first line of a session, the user's message:
 
-Records are a `uuid` / `parentUuid` DAG. Each line is one record with:
+```text
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"key sk-abc...z123"}]},"uuid":"970d015b-521c-48c9-a704-a7f898c2e86f","parentUuid":null,"sessionId":"d1","timestamp":"2026-12-17T01:18:23.005Z","isSidechain":false,"userType":"external","cwd":"/tmp/w-hcBAkO","version":"1.0.0-loopzero"}
+```
 
-- a `type` — `"user"`, `"assistant"`, or `"system"`;
-- an envelope — `sessionId`, `timestamp`, `cwd`, `version`;
-- on `user` and `assistant` records, a `message.content` array of structured blocks: `text`, `thinking`, `tool_use { id, name, input }`,
-  `tool_result { tool_use_id, content, is_error }`. A `system` record has no `message`.
+The type is `SessionRecord`, exported from `loopzero-sdk`. A store must keep every field, including
+ones it does not know:
 
-A `system` record with `subtype: "compact_boundary"` is a new root (`parentUuid: null`) carrying
-`compactMetadata`.
+| Field | Type | Required | What it holds |
+| --- | --- | --- | --- |
+| `type` | `"user"`, `"assistant"` or `"system"` | Yes | A user message or tool results, a model reply, or a marker |
+| `uuid` | `string` | Yes | This record's id |
+| `parentUuid` | `string` or `null` | Yes | The record before it in the conversation. `null` starts a chain |
+| `sessionId` | `string` | Yes | The `agentId` that wrote the record |
+| `timestamp` | `string` | Yes | ISO 8601. A user message is stamped when it was sent, the reply when the run ended |
+| `message` | `TranscriptMessage` | No | On `user` and `assistant` records ([below](#transcriptmessage)) |
+| `cwd` | `string` | No | The agent's working folder |
+| `version` | `string` | No | The writer's version, `1.0.0-loopzero` |
+| `isSidechain` | `boolean` | No | Always `false` from the SDK. Part of the Claude Code format |
+| `userType` | `string` | No | `"external"` from the SDK. Part of the Claude Code format |
+| `subtype` | `string` | No | On `system` records: `"compact_boundary"` or `"deferred_tool_calls"` |
+| `compactMetadata` | `{ preTokens: number; trigger: string }` | No | On a compaction boundary. `trigger` is `"manual"`, `"auto"` or `"reset"` (a personality switch with `reset: true`) |
+| `deferredToolCalls` | `{ toolUseId: string; schemaVersion: number }[]` | No | On a `deferred_tool_calls` record: tool calls a run stopped on, waiting for an answer |
+| `memoryPartition` | `string` | No | The agent's `memory.userId`, when set |
 
-## Write / read / compaction
+### `TranscriptMessage`
 
-- **WRITE** — after each send, the whole turn (user text + assistant text/thinking + paired
-  `tool_use` / `tool_result` blocks, taken from `run.conversation()`) is appended as native records
-  under a file lock, which is cross-process only when the optional `proper-lockfile` peer is installed. Recognized credential formats, such as provider API keys and `password=...` values, are masked before disk.
-- **READ / resume** — hydration parses the lines, builds the uuid index, finds the most-recent leaf
-  (a uuid never used as a `parentUuid`), and walks `parentUuid` back to a root. Tool calls and results
-  are replayed as `tool_use` and `tool_result` blocks so a resumed agent keeps its tool history.
-- **COMPACTION** — append-only. A `compact_boundary` record is appended; the transcript is never
-  shrunk. A resume after a boundary replays only the post-boundary continuation.
-- A torn last line (a crash mid-write) is skipped on read — the rest of the DAG still reconstructs.
+| Field | Type | Required | What it holds |
+| --- | --- | --- | --- |
+| `role` | `"user"` or `"assistant"` | Yes | Matches the record's `type` |
+| `content` | `TranscriptBlock[]` | Yes | The blocks below |
+| `id` | `string` | No | The provider's message id |
+| `type` | `"message"` | No | Part of the Claude Code format |
+| `model` | `string` | No | The model id of a reply |
+
+| Block `type` | Fields and types | Appears in |
+| --- | --- | --- |
+| `"text"` | `text: string` | user and assistant messages |
+| `"thinking"` | `thinking?: string`, `signature?: string` | assistant messages, when the model returned thinking |
+| `"tool_use"` | `id: string`, `name: string`, `input: unknown` | assistant messages |
+| `"tool_result"` | `tool_use_id: string`, `content: unknown`, `is_error?: boolean` | user messages that carry tool results |
+
+`input` and `content` are typed `unknown`: narrow them before you use them. The SDK writes tool
+input as an object and tool output as a string or a list of content blocks.
+
+A turn adds: one `user` record with the message, then for each model step an `assistant` record,
+and after a step with tool calls one `user` record with all their results. Each record's
+`parentUuid` is the record before it.
+
+## How resume picks the messages
+
+When an agent opens a session, it turns the records back into messages:
+
+1. Records with the same `uuid` are kept once.
+2. The latest leaf is the last record whose `uuid` is no other record's `parentUuid`.
+3. From that leaf it follows `parentUuid` back to a record whose parent is `null` or missing. A
+   `compact_boundary` record has a `null` parent, so the walk stops there.
+4. The chain, oldest first, becomes the messages. System records are left out.
+5. Tool calls that a run deferred and nobody answered are removed, because a provider rejects a
+   history with an unanswered call.
+
+So older branches and everything before the last compaction stay stored and are not replayed.
+`readSessionMessages({ scope: "all" })` returns them all, in file order.
+
+Thinking blocks are stored, with the signature the provider gave them unless masking changed the
+text, but they are not rebuilt into messages. A resumed agent does not send stored thinking back to
+the model, and `Agent.transcript` and `readSessionMessages` leave it out. Read the records to show
+it.
+
+## Fork a session file
+
+`forkTranscript(src, dst, options?)` from `loopzero-sdk/persistence` copies a session file. Open the
+copy with `Agent.create` under the new id, with the same `cwd` and `sessionDir`:
+
+```ts title="fork-file.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { forkTranscript, transcriptPath } from "loopzero-sdk/persistence";
+
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+const options = {
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir },
+};
+
+const original = await Agent.create({ ...options, agentId: "trip" });
+await (await original.send("I want to visit Lisbon. Reply with OK.")).wait();
+await (await original.send("Actually, make it Porto. Reply with OK.")).wait();
+await original.dispose();
+
+// Keep the first turn only: the user message and the reply are records 0 and 1.
+forkTranscript(transcriptPath(sessionDir, cwd, "trip"), transcriptPath(sessionDir, cwd, "trip-lisbon"), {
+  beforeRecordIndex: 2,
+});
+
+const fork = await Agent.create({ ...options, agentId: "trip-lisbon" });
+const run = await (await fork.send("Which city did I pick? Reply with the city only.")).wait();
+console.log(run.result);
+await fork.dispose();
+```
+
+It prints the city of the first turn, Lisbon, because the fork never saw the second message.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `beforeRecordIndex` | `number` | all | Keep lines `0` to `beforeRecordIndex - 1`. Blank lines are not counted |
+| `liveSessionPaths` | `readonly string[]` | `[]` | Paths that must never be written. `dst` in this list throws `LiveTranscriptError` (`live_session_protected`) |
+| `mode` | `number` | `0o600` | File permissions of the copy |
+
+- It never overwrites: an existing `dst` throws the Node.js error `EEXIST`. Two forks to one path
+  cannot both succeed.
+- It is synchronous and does not take the writer lease. Fork a file no agent is writing.
+- The copied lines keep the source's `sessionId`. So `listSessions` reports the copy under the
+  source's id, also after the new agent writes to it, because it reads the first record. Code that
+  deletes "every listing with id X" would delete the fork too; delete by `transcriptPath` instead.
+- It copies no `.owner` file and leaves a `<dst>.owner` that already exists. Without one, the copy
+  is unowned until an agent opens it with a `sessionOwnerId`.
+- `selectForkedRecords(records, options)` from `loopzero-sdk` applies the `forkRecords` options of
+  [Fork a session](/loopzero/sessions/fork-and-own#fork-a-session) to a list of records and
+  re-links parents. Use it to write `forkRecords` for your own store.
+
+## See failed writes
+
+A turn is written after the run, and a failed write does not fail the send: the run's status is
+still `"finished"`. The SDK reports the failure only to a diagnostics sink, and with none installed
+nothing is printed. Install one with `setDiagnosticsSink` to see these and other SDK warnings:
+
+```ts title="failed-writes.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, InMemorySessionStore, setDiagnosticsSink, type SessionRecord } from "loopzero-sdk";
+
+class DownStore extends InMemorySessionStore {
+  override async appendRecords(_agentId: string, _records: readonly SessionRecord[]): Promise<void> {
+    throw new Error("database unreachable");
+  }
+}
+
+const warnings: string[] = [];
+setDiagnosticsSink((message) => warnings.push(message.trim()));
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "flaky",
+  local: { cwd: mkdtempSync(join(tmpdir(), "work-")), sessionStore: new DownStore() },
+});
+const run = await (await agent.send("Say hi.")).wait();
+await agent.dispose();
+
+console.log("status:", run.status);
+console.log(warnings.filter((warning) => warning.includes("transcript write failed")));
+```
+
+It prints `status: finished` and
+`[ '[loopzero-sdk] session transcript write failed (flaky): database unreachable' ]`.
+
+The `SessionStore` comment in the published types says a failed append "is logged to stderr". It is
+not: without a sink the message is dropped. [Diagnostics](/loopzero/observability/diagnostics)
+covers the sink.
 
 ## Scoped conversation ids
 
-A conversation id can be namespaced by scope so app-durable, user-durable, and ephemeral session
-data stay separated:
+`scopedConversationId(scope, id)` prefixes an id with its scope, `"app"`, `"user"` or `"temp"`, and
+`sessionScopePrefix(scope)` gives the prefix to match. Use the result as the `agentId` to keep, for
+example, throwaway sessions apart from lasting ones in one store:
 
-```ts
-import { scopedConversationId, sessionScopePrefix } from "loopzero-sdk";
+```ts title="scopes.ts"
+// Needs: a model key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, scopedConversationId, sessionScopePrefix } from "loopzero-sdk";
+import { listSessions } from "loopzero-sdk/persistence";
 
-scopedConversationId("user", "abc");  // → "user__abc"  (scope ∈ "app" | "user" | "temp")
-sessionScopePrefix("user");           // → "user__"
-```
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const sessionDir = mkdtempSync(join(tmpdir(), "sessions-"));
+const agentId = scopedConversationId("temp", "preview-4");
+console.log(agentId); // temp__preview-4
 
-These are pure id helpers (the `__` separator is path-safe). Scope pruning against a storage backend
-is no longer part of the SDK.
-
-## Claude Code CLI interop
-
-`local.sessionDir` controls the root. The default `~/.loopzero` isolates the SDK's sessions; set
-`~/.claude` to write sessions the Claude Code CLI can `--continue`:
-
-```ts
 const agent = await Agent.create({
-  apiKey,
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: process.cwd(), sessionDir: "~/.claude" },
+  agentId,
+  local: { cwd, sessionDir },
 });
-// writes to ~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl
+await (await agent.send("Say hi.")).wait();
+await agent.dispose();
+
+const temp = (await listSessions(cwd, { baseDir: sessionDir })).filter((s) =>
+  s.id?.startsWith(sessionScopePrefix("temp")),
+);
+console.log(temp.map((s) => s.id)); // [ 'temp__preview-4' ]
 ```
 
-Extended-thinking blocks are written with their signatures but are not replayed on resume.
+They only build strings. The SDK does not treat scopes differently and deletes nothing by scope.
+
+## Building blocks
+
+What the agent uses for sessions, exported for your own tools:
+
+| Function or class | From | What it does |
+| --- | --- | --- |
+| `transcriptPath`, `transcriptRoot`, `encodeProjectDir`, `sessionUuidFor`, `legacyTranscriptPath` | `loopzero-sdk/persistence` | Compute where the file store keeps a session ([details](/loopzero/sessions/where-sessions-live)) |
+| `listSessions`, `listProjects` | `loopzero-sdk/persistence` | List sessions and working folders on disk ([details](/loopzero/sessions/read-sessions#list-sessions)) |
+| `readSessionMessages`, `readSessionHistory` | `loopzero-sdk` | Read one session as messages |
+| `readJsonlTail(path, { maxRecords?, sinceMarker? })` | `loopzero-sdk/persistence` | The last records of a JSONL file, read backwards from the end. Only a finite `maxRecords` limits how much is read; without it the whole file is read, also with `sinceMarker`. `sinceMarker` keeps the records after the last one whose `subtype` or `type` equals it, applied after the read. Today it throws a `SyntaxError` when the last line is cut off, as it is while a write is in progress or after a crash |
+| `forkTranscript(src, dst, options?)` | `loopzero-sdk/persistence` | Copy a session file ([above](#fork-a-session-file)) |
+| `selectForkedRecords(records, options?)` | `loopzero-sdk` | The records a fork keeps, re-linked |
+| `acquireSessionWriter(sessionPath)` | `loopzero-sdk/persistence` | Take the writer lease on a session file. Resolves to `{ sessionPath, release(), renew() }`, or rejects with `SessionBusyError` |
+| `sessionHasWriter(sessionPath)` | `loopzero-sdk/persistence` | Whether a live writer holds the file now. A snapshot: someone can take it right after |
+| `guardSessionDestruction(sessionId, live)` | `loopzero-sdk` | Throw unless a session is safe to delete ([details](/loopzero/sessions/fork-and-own#refuse-to-delete-a-live-session)) |
+| `transferSession(store, agentId, ownerId, { policy })` | `loopzero-sdk` | Move a session to another owner |
+| `InMemorySessionStore`, `SqliteSessionStore` | `loopzero-sdk` | Built-in stores ([details](/loopzero/sessions/session-stores)) |
+| `sessionStoreConformanceCases(factory)` | `loopzero-sdk/testing` | The `SessionStore` contract as test cases |
+
+`acquireSessionWriter` is the lease the file store takes; the agent already takes it, so call it
+only for a tool of your own that writes session files.
+
+### Two classes named `LiveSessionError`
+
+`loopzero-sdk` exports `LiveSessionError`, thrown by `guardSessionDestruction`, with `sessionId` and
+`reason`. `loopzero-sdk/persistence` exports `LiveSessionError` as a deprecated alias of
+`LiveTranscriptError`, thrown by `forkTranscript`, with `path` and code `live_session_protected`.
+They are different classes, and `instanceof` against one does not match the other. Import
+`LiveTranscriptError` by that name.
+
+## Errors
+
+Catch by class, and branch on `code` where there is one. Placeholders in angle brackets.
+
+| Code | Class | Thrown by | Message |
+| --- | --- | --- | --- |
+| `unknown_agent` | `UnknownAgentError` | `Agent.resume` | `Agent "<id>" not found. Use Agent.create({ agentId, ... }) for first-time setup, or catch UnknownAgentError to branch resume-vs-create.` |
+| none | `UnknownAgentError` | `Agent.transcript` | `No local agent "<id>" registered`, a dash, then `transcript targets local sessions.` |
+| `agent_rehydration_failed` | `UnknownAgentError` | `Agent.resume`, `Agent.getOrCreate` | `Agent "<id>" cannot be rehydrated`, a dash, then `workspace cwd "<cwd>" is missing or inaccessible.` or `... exists but is not a directory.` |
+| `agent_id_already_exists` | `ConfigurationError` | `Agent.create` | `Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.` |
+| `missing_api_key` | `AuthenticationError` | `Agent.create`, `Agent.resume` from a store | `Missing API key`, a dash, then ``set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().`` |
+| `session_busy` | `SessionBusyError` (`loopzero-sdk/persistence`) | `Agent.create`, `Agent.resume`, `Agent.getOrCreate`, `acquireSessionWriter` | `another process is already writing this session: <path>. Fork it to a new id instead of appending`, a dash, then `two writers interleave lines into a sequence that parses but is not what either process wrote.` |
+| `session_owner_mismatch` | `SessionOwnerError` | `Agent.create`, `Agent.resume` | `session "<id>" belongs to another owner, not "<owner>"; transfer it with transferSession first` |
+| `session_owner_unsupported` | `SessionOwnerError` | `Agent.create`, `Agent.resume`, `transferSession` | `session "<id>": the session store keeps no owner (it has no readOwner and writeOwner), so an owner cannot be recorded or checked` |
+| `session_owner_invalid` | `SessionOwnerError` | `Agent.create`, `Agent.resume`, `transferSession` | `<field> must be a non-empty string, got <value>` |
+| `session_transfer_no_policy` | `SessionOwnerError` | `transferSession` | `transferSession: session "<id>" was not moved because no policy was given; pass { policy } to decide who may move sessions` |
+| `session_transfer_denied` | `SessionOwnerError` | `transferSession` | `transferSession: the policy refused moving session "<id>" to "<owner>"` |
+| `session_fork_target_exists` | `SessionForkError` | `forkRecords` | `forkRecords: target session "<id>" already has <n> record(s); fork into a new id` |
+| `session_fork_same_session` | `SessionForkError` | `forkRecords` | `forkRecords: source and target are both "<id>"; a fork writes a new session` |
+| `session_fork_invalid_options` | `SessionForkError` | `forkRecords`, `selectForkedRecords` | `forkRecords: beforeRecordIndex must be a non-negative integer, got <value>` or `forkRecords: filter.since must be an ISO-8601 timestamp, got "<value>"` |
+| `live_session_protected` | `LiveTranscriptError` (`loopzero-sdk/persistence`) | `forkTranscript` | `refusing to write over a live session transcript: <path>. Fork to a new id instead`, a dash, then `the live pointer, the most recent transcript and any active registry entry are never overwritten (audit-trail rotation, M60).` |
+| none; `reason` is `session-is-live` or `liveness-undetermined` | `LiveSessionError` | `guardSessionDestruction` | `refusing to destroy session <id>: it is live`, a dash, then `another process is probably still appending to it. Switch to another session first.` Or `refusing to destroy session <id>: the set of live sessions could not be determined, so this cannot be shown to be safe. Resolve that before deleting.` |
+| `list_projects_scan_bytes_invalid` | `ConfigurationError` | `listProjects` | `idScanBytes must be a positive integer (got <value>); a scan of zero bytes can never find a cwd.` |
+| `sqlite_driver_unavailable` | `ConfigurationError` | `SqliteSessionStore`, on first use | ``Failed to load SQLite driver. Install `better-sqlite3` or run on Node 22.5+ for built-in `node:sqlite`. better-sqlite3: <its load error>; node:sqlite: <its load error>`` |
+
+All of these classes extend `LoopZeroAgentError`. The PostgreSQL store's errors,
+`postgres_storage_failed`, `postgres_schema_too_new`, `postgres_schema_drift` and
+`postgres_target_not_empty`, are listed with their messages in
+[Session stores](/loopzero/sessions/session-stores#postgressessionstore).
+
+## Next
+
+- [Session stores](/loopzero/sessions/session-stores): write a store against this record format.
+- [Compaction](/loopzero/compaction): what writes `compact_boundary` records.
+- [Diagnostics](/loopzero/observability/diagnostics): the sink that reports failed writes.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) — `Agent.create` / `Agent.resume`
-- [`LocalOptions`](/loopzero/reference/LocalOptions): `cwd` and `sessionDir`
-- [`scopedConversationId`](/loopzero/reference/scopedConversationId) · [`sessionScopePrefix`](/loopzero/reference/sessionScopePrefix) · [`SessionScope`](/loopzero/reference/SessionScope)
+- [`Agent`](/loopzero/reference/Agent) · [`LocalOptions`](/loopzero/reference/LocalOptions) · [`scopedConversationId`](/loopzero/reference/scopedConversationId) · [`sessionScopePrefix`](/loopzero/reference/sessionScopePrefix) · [`SessionScope`](/loopzero/reference/SessionScope)
