@@ -1,0 +1,202 @@
+---
+title: Use a ChatGPT login
+description: Run agents on a ChatGPT Plus or Pro subscription with the openai-chatgpt provider. Log in once with a device code, where the login is stored, which model ids it accepts, and what fails.
+---
+
+# Use a ChatGPT login
+
+The `openai-chatgpt` provider sends turns to the ChatGPT backend that OpenAI's coding tools use,
+signed with your ChatGPT login instead of an API key. Usage counts against your subscription, not
+against an OpenAI API account.
+
+```ts title="chatgpt.ts"
+// Needs: a ChatGPT login stored as in "Log in" below
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna" });
+const result = await (await agent.send("Reply with one word: ready")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
+```
+
+With a stored login it prints `finished` and the model's one-word reply. There is no `apiKey`: `Agent.create` does not ask for
+one because the profile's `authType` is `oauth_device_code`.
+
+## How it works
+
+1. You log in once with OpenAI's device-code flow. The tokens land in a credential file.
+2. On every HTTP request, the provider reads that file. When the access token expires within the
+   next 60 seconds, it refreshes it with the stored refresh token and writes the new one back. It
+   sets `Authorization`, and `ChatGPT-Account-Id` when the stored login has an `account_id`.
+   A login that expires in the middle of a turn is refreshed without rebuilding the agent.
+3. Requests go to `https://chatgpt.com/backend-api/codex/responses` in the Responses protocol, with
+   the header `originator: loopzero`.
+
+## Log in
+
+The SDK reads the login; it does not ship a login command. `loopzero-agents` ships one, as
+`loginWithDevice` with the `CODEX_PROVIDER` description. This program saves the login in a new
+temporary folder, so it never replaces a login you already have:
+
+```ts title="login.ts"
+// Needs: a ChatGPT Plus or Pro account, and a browser to approve the device code
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { CODEX_PROVIDER, loginWithDevice } from "loopzero-agents/auth";
+
+const method = CODEX_PROVIDER.methods.find((m) => m.type === "oauth");
+if (method === undefined) throw new Error("no device-code method");
+
+const home = mkdtempSync(join(tmpdir(), "chatgpt-login-"));
+const { path, accountId } = await loginWithDevice(
+  CODEX_PROVIDER,
+  method,
+  { home, dirName: "loopzero-auth", fileName: "auth.json", homeEnvVar: "LOOPZERO_AUTH_HOME" },
+  { onPrompt: ({ userCode, verificationUri }) => console.log(`Open ${verificationUri} and enter ${userCode}`) },
+  { env: {} },
+);
+console.log(`Saved to ${path}${accountId ? ` for account ${accountId}` : ""}`);
+console.log(`Use it with: export LOOPZERO_AUTH_HOME=${dirname(path)}`);
+```
+
+It prints a URL and a code, waits until you approve them in the browser, and prints where it saved
+the login and the line that points the SDK at it. The file is written with mode `0600` in a folder
+with mode `0700`. `env: {}` keeps a `LOOPZERO_AUTH_HOME` already set in your shell from moving the
+file. To make it your default login, move `auth.json` to `~/.loopzero/auth.json`, which replaces
+the one there.
+
+### Where the login is stored
+
+| Setting | File |
+| --- | --- |
+| Default | `~/.loopzero/auth.json` |
+| `LOOPZERO_AUTH_HOME=/some/dir` | `/some/dir/auth.json` |
+
+`LOOPZERO_AUTH_HOME` moves only this file. `LOOPZERO_HOME`, which moves the SDK's other state, does
+not affect it. The file holds one credential, and the provider uses it only when it was stored for
+the provider `openai`.
+
+## Model ids
+
+The model name after `openai-chatgpt/` goes to the backend as is. The profile lists these ids:
+
+```text
+openai-chatgpt/gpt-6.3-astra
+openai-chatgpt/gpt-6.2-astra
+openai-chatgpt/gpt-6.2-sol
+openai-chatgpt/gpt-6.1-terra
+openai-chatgpt/gpt-6.1-sol
+openai-chatgpt/gpt-6-astra
+openai-chatgpt/gpt-6-sol
+openai-chatgpt/gpt-6-luna
+openai-chatgpt/gpt-5.6-luna
+```
+
+This list is a snapshot of the models the ChatGPT backend accepted on 2026-12-16, in the backend's
+order, as shipped in `loopzero-sdk` 0.10.1. The SDK does not check ids against it: any other id the
+backend accepts works when you pass it by hand, and a listed id stops working when the backend
+retires it. Read the list from code with `getProviderProfile("openai-chatgpt")?.fallbackModels`.
+
+An id the backend does not serve ends the run with `status: "error"` and code
+`model_unavailable`:
+
+```ts title="retired.ts"
+// Needs: a ChatGPT login stored as in "Log in" above
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-5.4" });
+const result = await (await agent.send("Reply with one word: ok")).wait();
+console.log(result.status, result.error?.code ?? "");
+console.log(result.error?.message ?? result.result);
+await agent.dispose();
+```
+
+On 2026-12-17 it printed:
+
+```text
+error model_unavailable
+openai-chatgpt API error: model_unavailable (HTTP 400): The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.
+```
+
+## What the provider supports
+
+| Feature | On `openai-chatgpt` |
+| --- | --- |
+| Tools, streaming, system prompts | Yes, as on any provider |
+| Reasoning effort, `params: [{ id: "thinking", value: "low" }]` | Accepted. The encrypted reasoning of a turn is carried between its model calls, so the model does not reason again from scratch at each tool step |
+| `serviceTier` | `"default"` only. `"flex"` or `"priority"` ends the run with `service_tier_unsupported` before any request |
+| Offline catalog | No entry. `resolveModelCapabilities` returns the conservative defaults (4,096 tokens, no tools) and `getModelInfo` returns `undefined`. The agent does not consult these to decide what to send, so tools still work. For compaction it budgets a 128,000-token window unless you set `model.contextWindow` |
+| Cost | `result.cost.status` is `"unknown"`: the catalog has no price for these ids |
+
+## When it fails
+
+Without a login, every run ends with `status: "error"` and code `missing_credential`:
+
+```ts title="no-login.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+// Point the provider at an empty folder, as on a machine where nobody has logged in.
+process.env.LOOPZERO_AUTH_HOME = mkdtempSync(join(tmpdir(), "no-login-"));
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna" });
+const result = await (await agent.send("hello")).wait();
+console.log(result.status, result.error?.code);
+console.log(result.error?.message);
+await agent.dispose();
+```
+
+```text
+error missing_credential
+openai-chatgpt: no ChatGPT credential found — run the OpenAI device login (e.g. "/login openai") first.
+```
+
+The cause is an `AuthenticationError`, so `result.error.cause instanceof AuthenticationError` is
+true. The `"/login openai"` in the message refers to a command of applications built on the SDK;
+in your own code, run the login above.
+
+A stored login can also fail before its refresh token runs out:
+
+| What is wrong | `result.error.code` | Cause and message | Fix |
+| --- | --- | --- | --- |
+| The access token expired and the file has no refresh token | `oauth_refresh_token_missing` | `AuthCallbackError`: `the openai oauth credential expired and has no refresh token; sign in again` | Log in again |
+| The file can be read by group or others (mode such as `0644`) | absent | `CredentialError`: `<path> is readable by other users (mode 644). A credential file must not be. Fix it with:  chmod 600 <path>` | Run the `chmod` it names |
+| The folder can be written by group or others | absent | `CredentialError`: `<dir> is writable by other users (mode 777), so the credential file inside it can be replaced. Fix it with:  chmod 700 <dir>` | Run the `chmod` it names |
+
+The two permission checks run on Linux and macOS, not on Windows. `CredentialError` extends
+`AuthenticationError` and carries no `code`, so branch on `result.error.cause` or the message.
+This program writes an expired login without a refresh token into a temporary folder:
+
+```ts title="expired-login.ts"
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "expired-login-"));
+const expired = { type: "oauth", provider: "openai", access: "old-token", expires: Date.now() - 1000 };
+writeFileSync(join(dir, "auth.json"), JSON.stringify(expired), { mode: 0o600 });
+process.env.LOOPZERO_AUTH_HOME = dir;
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna" });
+const result = await (await agent.send("hello")).wait();
+console.log(result.status, result.error?.code);
+console.log(result.error?.message);
+await agent.dispose();
+```
+
+```text
+error oauth_refresh_token_missing
+the openai oauth credential expired and has no refresh token; sign in again
+```
+
+## Next
+
+- [Model settings](/loopzero/providers-models/model-settings): reasoning effort, context window and
+  the per-send model.
+- [Custom providers](/loopzero/providers-models/custom-providers): wrap this provider's `fetch` to
+  trace each request.
+- [Built-in providers](/loopzero/providers-models/providers): the other 53.
