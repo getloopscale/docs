@@ -1,81 +1,255 @@
 ---
-title: Providers
-description: The four provider types — useClass, useFactory, useValue, useExisting.
+title: Providers and tokens
+description: Tokens, and the four provider kinds (useClass, useFactory, useValue, useExisting) with every field, its default, its scope rules and whether the container tears it down.
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# Providers and tokens
 
-A **provider** tells the container how to materialize a value for a token. Exactly one of
-`useClass`, `useFactory`, `useValue`, or `useExisting` must be set. Every provider has a
-`provide` token: a class or a string.
+A **token** is the key you resolve. A **provider** says how to build the value for a token. The
+container keeps one provider per token.
+
+## Tokens
+
+```text
+type Token<T = unknown> = ClassConstructor<T> | string;
+type ClassConstructor<T = unknown> = new (...args: any[]) => T;
+```
+
+- **A class.** The class itself is the key, so two classes with the same name are two tokens.
+  `resolve(SomeClass)` is typed as `SomeClass`.
+- **A non-empty string.** For values that have no class: configuration, primitives, interfaces,
+  and a second name for a class. `resolve("APP_NAME")` is typed `unknown` unless you pass a type:
+  `resolve<string>("APP_NAME")`.
+
+The `Token` type does not accept symbols. An abstract class is not assignable to `ClassConstructor`, so use a string
+token for an interface or an abstract type. Keep string tokens in constants, so a typo is a compile
+error instead of a `TokenNotFoundError`.
+
+## The four kinds
+
+| Kind | Builds the value by | Scope | Torn down by the container |
+| --- | --- | --- | --- |
+| `useClass` (or a bare class) | `new` with resolved constructor parameters, then `@PostConstruct` | From the provider, else from `@Injectable()`, else singleton | Yes, for singleton and request scope |
+| `useFactory` | Calling your function with the resolved `inject` tokens | From the provider, else singleton | Yes, what the function returns, for singleton and request scope |
+| `useValue` | Returning the value you gave | Always singleton | No. You built it, you close it |
+| `useExisting` | Resolving another token | The target's | No. The target's provider owns the instance |
+
+A transient instance is never torn down by the container, whatever its kind.
 
 ## useClass
 
-Instantiate a class, resolving its constructor dependencies. The class must be
-`@Injectable()`. A bare class is shorthand for `{ provide: X, useClass: X }`.
-
-```ts
-[
-  { provide: UserService, useClass: UserService },
-  // or just: UserService
-
-  // Swap an implementation behind an interface token:
-  { provide: "PaymentGateway", useClass: StripeGateway, scope: Scope.SINGLETON },
-]
-```
-
-## useFactory
-
-Compute the value with a function. List its dependencies in `inject` — they are resolved
-and passed as positional arguments. The factory may be async (return a Promise), in which
-case consumers must use `resolveAsync`.
-
-```ts
-{
-  provide: "DB",
-  useFactory: (config: AppConfig) => createPool(config.databaseUrl),
-  inject: [AppConfig],
-  scope: Scope.SINGLETON,
+```text
+interface ClassProvider<T> {
+  provide: Token<T>;
+  useClass: ClassConstructor<T>;
+  scope?: Scope;
 }
 ```
 
-<Callout type="info">
-  If a SINGLETON or REQUEST factory returns a Promise, the container caches the in-flight Promise so concurrent
-  async resolves share one instance rather than running the factory twice.
-</Callout>
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provide` | `Token<T>` | required | The token to resolve |
+| `useClass` | `ClassConstructor<T>` | required | The class to construct. It must carry its own `@Injectable()`, or `register()` throws `MissingInjectableError` |
+| `scope` | `Scope` | the `scope` of `@Injectable()`, else `Scope.SINGLETON` | Overrides the scope set on the decorator |
+
+A bare class in `providers` or `register()` is short for `{ provide: X, useClass: X }`. Use the
+full form to put an implementation behind a token:
+
+```ts
+import "reflect-metadata";
+import { Container, Injectable } from "loopzero-di";
+
+interface Mailer {
+  send(to: string): string;
+}
+
+@Injectable()
+class SmtpMailer implements Mailer {
+  send(to: string): string {
+    return `smtp -> ${to}`;
+  }
+}
+
+@Injectable()
+class FakeMailer implements Mailer {
+  send(to: string): string {
+    return `fake -> ${to}`;
+  }
+}
+
+const MAILER = "Mailer";
+const useFake = true;
+
+const container = new Container({
+  providers: [{ provide: MAILER, useClass: useFake ? FakeMailer : SmtpMailer }],
+});
+
+console.log(container.resolve<Mailer>(MAILER).send("ada@example.com")); // fake -> ada@example.com
+```
+
+How the container fills constructor parameters is on
+[Constructor injection](/loopzero/di/concepts/injection).
+
+## useFactory
+
+```text
+interface FactoryProvider<T> {
+  provide: Token<T>;
+  useFactory: (...deps: any[]) => T | Promise<T>;
+  inject?: ReadonlyArray<Token>;
+  scope?: Scope;
+}
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provide` | `Token<T>` | required | The token to resolve |
+| `useFactory` | `(...deps) => T \| Promise<T>` | required | Called with one argument per `inject` token, in the same order |
+| `inject` | `ReadonlyArray<Token>` | `[]` | The tokens to resolve and pass in. Each one is required: a missing one throws `TokenNotFoundError` |
+| `scope` | `Scope` | `Scope.SINGLETON` | How long the returned value is cached |
+
+Reach for a factory when building the value takes more than `new`: a client that connects, a value
+read from configuration, a class from a library you cannot decorate, or a class that needs no
+decorator metadata.
+
+```ts
+import "reflect-metadata";
+import { Container, Scope } from "loopzero-di";
+
+interface Config {
+  databaseUrl: string;
+  poolSize: number;
+}
+
+class Pool {
+  constructor(readonly url: string, readonly size: number) {}
+}
+
+let built = 0;
+
+const container = new Container({
+  providers: [
+    { provide: "CONFIG", useValue: { databaseUrl: "postgres://localhost/app", poolSize: 5 } },
+    {
+      provide: Pool,
+      useFactory: (config: Config) => {
+        built += 1;
+        return new Pool(config.databaseUrl, config.poolSize);
+      },
+      inject: ["CONFIG"],
+    },
+    { provide: "REQUEST_ID", scope: Scope.TRANSIENT, useFactory: () => `req-${built++}` },
+  ],
+});
+
+const pool = container.resolve(Pool);
+console.log(pool.url, pool.size, container.resolve(Pool) === pool, `built ${built} time(s)`);
+console.log(container.resolve("REQUEST_ID"), container.resolve("REQUEST_ID"));
+```
+
+```text
+postgres://localhost/app 5 true built 1 time(s)
+req-1 req-2
+```
+
+The factory tries to resolve its `inject` tokens synchronously. If one of them is async, it
+resolves all of them with `resolveAsync()` and then calls the function, so a factory never sees a
+Promise in its arguments. A factory that returns a Promise makes its token async: see
+[Async providers](/loopzero/di/concepts/async).
+
+A factory cannot mark a dependency optional. To accept a missing one, inject something that is
+always registered, or check `container.has()` inside the function.
 
 ## useValue
 
-Provide an already-constructed value — config objects, constants, pre-built clients. Always
-`SINGLETON`; no dependencies.
+```text
+interface ValueProvider<T> {
+  provide: Token<T>;
+  useValue: T;
+}
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provide` | `Token<T>` | required | The token to resolve |
+| `useValue` | `T` | required | Returned as given, to every caller |
+
+The type has no `scope`. An object literal can still carry one: `Scope.SINGLETON` is accepted, and
+`Scope.REQUEST` or `Scope.TRANSIENT` makes `register()` throw a `TypeError`, because one object
+cannot be fresh per request. Use a factory for that.
+
+The container does not tear down a value, even one with a `dispose()` method: you created it and
+you still hold it. A Promise given as `useValue` behaves like an async factory: `resolve()` throws
+`AsyncProviderInSyncResolveError` and `resolveAsync()` returns the settled value.
 
 ```ts
-[
-  { provide: "APP_NAME", useValue: "loopscale" },
-  { provide: AppConfig, useValue: { databaseUrl: process.env.DATABASE_URL! } },
-]
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const pool = {
+  closed: false,
+  dispose() {
+    this.closed = true;
+  },
+};
+
+const container = new Container({ providers: [{ provide: "POOL", useValue: pool }] });
+console.log(container.resolve("POOL") === pool); // true: the same object, not a copy
+
+await container.dispose();
+console.log(`closed by the container: ${pool.closed}`); // closed by the container: false
 ```
 
 ## useExisting
 
-Alias one token to another. Resolving the alias resolves the target — useful for exposing
-one implementation under multiple tokens. Today an alias is always cached as a SINGLETON, so it keeps
-the first instance of a TRANSIENT or REQUEST target, and `resolveAsync` on an alias of an async target
-throws unless the target was already resolved: `AsyncProviderInSyncResolveError`, or
-`AsyncPostConstructInSyncResolveError` for a class with an async `@PostConstruct`.
-
-```ts
-[
-  { provide: StripeGateway, useClass: StripeGateway },
-  { provide: "PaymentGateway", useExisting: StripeGateway }, // alias
-]
+```text
+interface ExistingProvider<T> {
+  provide: Token<T>;
+  useExisting: Token<T>;
+}
 ```
 
-## Summary
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provide` | `Token<T>` | required | The alias |
+| `useExisting` | `Token<T>` | required | The token the alias stands for |
 
-| Provider | Field | Async? | Scope | Deps |
-| --- | --- | --- | --- | --- |
-| Class | `useClass` | via async deps or an async `@PostConstruct` | configurable | constructor (metadata) |
-| Factory | `useFactory` | yes | configurable | explicit `inject` list |
-| Value | `useValue` | a Promise value needs `resolveAsync` | always SINGLETON | none |
-| Existing | `useExisting` | no | always SINGLETON | the aliased token |
+An alias resolves its target on every call, so it returns whatever the target returns: the same
+singleton, the current request's instance, or a new transient. An alias of an alias works. An
+alias whose target is not registered throws `TokenNotFoundError` for the target, with the alias in
+the path. The instance is torn down once, by the target's provider, however many aliases point at
+it.
+
+```ts
+import "reflect-metadata";
+import { Container, Injectable } from "loopzero-di";
+
+@Injectable()
+class StripePayments {
+  dispose(): void {
+    console.log("StripePayments closed once");
+  }
+}
+
+const container = new Container({
+  providers: [
+    StripePayments,
+    { provide: "payments.stripe", useExisting: StripePayments },
+    { provide: "Payments", useExisting: "payments.stripe" },
+  ],
+});
+
+console.log(container.resolve("Payments") === container.resolve(StripePayments)); // true
+await container.dispose(); // StripePayments closed once
+```
+
+Use an alias to pick a default among several implementations, each registered under its own token.
+That is the working way to choose an implementation; `@Primary` and `@Qualifier` do not do it
+([details](/loopzero/di/concepts/injection#primary-and-qualifier)).
+
+## Next
+
+- [Constructor injection](/loopzero/di/concepts/injection): what the container passes to a class
+  constructor.
+- [Scopes and requests](/loopzero/di/concepts/scopes): what each `scope` value means.
+- [Async providers](/loopzero/di/concepts/async): factories that return a Promise.

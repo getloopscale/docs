@@ -1,110 +1,176 @@
 ---
-title: The Container
-description: Registering providers, resolving tokens, request scopes, freezing, and dependency analysis.
+title: The container
+description: Create a container, register providers, resolve tokens, and know when it freezes. Every Container option and method, with what each one throws.
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# The container
 
-The `Container` is the DI runtime. It holds a registry of providers, resolves tokens to
-values (honouring scope), detects cycles, and disposes instances when it shuts down.
+A `Container` holds one provider per token, builds instances on demand, caches them per scope and
+tears them down. You can create as many containers as you like. They share nothing.
 
-## Creating a container
-
-Seed providers declaratively, or register them imperatively — both go through the same
-validation path:
+## Create a container
 
 ```ts
 import "reflect-metadata";
 import { Container, Injectable } from "loopzero-di";
 
 @Injectable()
-class UserService {}
+class Clock {
+  now(): string {
+    return "12:00";
+  }
+}
 
-// Declarative
-const container = new Container({ providers: [UserService] });
+// Seed providers in the constructor...
+const container = new Container({ providers: [Clock, { provide: "APP_NAME", useValue: "shop" }] });
 
-// Imperative
-const c2 = new Container();
-c2.register(UserService);
-c2.register({ provide: "API_URL", useValue: "https://api.example.com" });
+// ...or register them one by one. Both run the same checks.
+const other = new Container();
+other.register(Clock);
+other.register({ provide: "APP_NAME", useValue: "shop" });
+
+console.log(container.resolve(Clock).now(), other.resolve<string>("APP_NAME")); // 12:00 shop
 ```
 
-`register()` accepts a full `Provider` or a bare class (shorthand for
-`{ provide: X, useClass: X }`). Registering the same token twice replaces the previous
-registration (NestJS "last write wins") and emits a single stderr warning.
+### Options
 
-## Resolving
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `providers` | `ReadonlyArray<Provider \| ClassConstructor>` | `[]` | Registered in order, the same as calling `register()` for each entry. A bare class is short for `{ provide: X, useClass: X }` |
+| `allowDynamicRegistration` | `boolean` | `false` | When `true`, `register()` and `registerModule()` keep working after the first resolve |
 
-Use `resolve()` for synchronous graphs and `resolveAsync()` when any factory in the chain
-returns a Promise:
+## Methods
+
+| Method | Returns | What it does | Throws |
+| --- | --- | --- | --- |
+| `register(providerOrClass)` | `void` | Adds a provider. Replaces an earlier provider for the same token | `ContainerFrozenError`, `ContainerDisposedError`, `MissingInjectableError`, `TypeError` |
+| `registerModule(moduleClass)` | `void` | Registers the providers of a `@Module()` class and of every module it imports ([Modules](/loopzero/di/concepts/modules)) | The errors of `register()`, plus `InvalidModuleError`, `InvalidExportError`, `CyclicModuleImportError` |
+| `has(token)` | `boolean` | Whether a provider is registered for the token. Builds nothing | Nothing |
+| `resolve<T>(token)` | `T` | Returns the instance for the token, building it and its dependencies if needed | `TokenNotFoundError`, `CyclicDependencyError`, `AsyncProviderInSyncResolveError`, `AsyncPostConstructInSyncResolveError`, `ScopeViolationError`, `ContainerDisposedError`, and whatever a constructor or factory throws |
+| `resolveAsync<T>(token)` | `Promise<T>` | The same, waiting for async factories, async dependencies and async `@PostConstruct` methods | The same, except `AsyncProviderInSyncResolveError`. Today it can still throw `AsyncPostConstructInSyncResolveError` when an unresolved dependency has an async `@PostConstruct`, depending on where that dependency sits in the list ([details](/loopzero/di/concepts/async#async-postconstruct)) |
+| `runInRequest(callback, options?)` | `Promise<R>` | Runs `callback` in a new request scope and tears that scope down when it settles ([Scopes](/loopzero/di/concepts/scopes#request)) | `ContainerDisposedError`, what the callback throws, or an `AggregateError` from teardown |
+| `requestSeed<T>()` | `T` | The `seed` passed to the current `runInRequest()` | `ScopeViolationError`, `MissingRequestSeedError` |
+| `analyze()` | `{ nodes, edges, cycles }` | A snapshot of the registered providers and their dependencies, without building anything ([Advanced](/loopzero/di/advanced#check-the-graph-before-the-first-resolve)) | Nothing |
+| `dispose()` | `Promise<void>` | Tears down every singleton the container built, newest first. A second call does nothing | `AggregateError` when a teardown fails |
+| `[Symbol.asyncDispose]()` | `Promise<void>` | Calls `dispose()`, so `await using container = new Container()` works | The same as `dispose()` |
+
+`resolve<T>()` infers `T` from a class token. For a string token, pass the type yourself:
+`container.resolve<string>("APP_NAME")`. The container does not check that the value has that
+type.
+
+## What `register()` checks
+
+| Provider | Error | Message |
+| --- | --- | --- |
+| A token that is `undefined`, `null` or `""` | `TypeError` | `Provider.provide must be a class or non-empty string token, got: ` followed by the value |
+| A class (bare or `useClass`) without its own `@Injectable()` | `MissingInjectableError` | `Class Plain has no @Injectable() decorator. Add @Injectable() above the class declaration before registering it.` |
+| `useClass` that is not a function | `TypeError` | `ClassProvider.useClass must be a class constructor, got undefined.` |
+| `useValue` with `scope: Scope.REQUEST` or `Scope.TRANSIENT` | `TypeError` | `Provider "V" uses useValue with scope "request", but a ready-made value is one shared object and cannot be scoped per request or per resolve. Use useFactory to build a new value for each scope, or drop the scope.` |
+
+A subclass of an `@Injectable()` class needs `@Injectable()` itself. Without it, registering the
+subclass throws `MissingInjectableError`.
+
+Nothing else is checked at registration. A missing dependency or a cycle shows up when you resolve,
+or earlier with [`analyze()`](/loopzero/di/advanced#check-the-graph-before-the-first-resolve).
+
+## Registering a token twice
+
+The last registration wins. The container writes one line to stderr each time it replaces a
+provider:
 
 ```ts
-const user = container.resolve(UserService);
-const db: Database = await container.resolveAsync("DB");
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const container = new Container();
+container.register({ provide: "GREETING", useValue: "hello" });
+container.register({ provide: "GREETING", useValue: "hi" }); // stderr: [loopzero-di] Warning: provider for token "GREETING" replaced.
+
+console.log(container.resolve<string>("GREETING")); // hi
 ```
 
-Calling `resolve()` on a chain whose async provider has not resolved yet throws
-`AsyncProviderInSyncResolveError`, so switch that call to `resolveAsync()`. A `useExisting` alias of an
-async provider throws that error even from `resolveAsync()`, until its target has been resolved and cached in the current scope. An alias is always a singleton, so an alias of a request-scoped provider keeps returning the instance from the first request it resolved in.
+This is how a test swaps a real provider for a fake: register the application's providers, then the
+fakes, then resolve.
 
-## Freeze after first resolve
+## The container freezes on the first resolve
 
-To prevent the subtle class of bug where a singleton is built against one set of
-registrations and a different set is added later, the container **freezes on first
-resolve**. Late `register()` / `registerModule()` calls throw `ContainerFrozenError`.
+The first call to `resolve()` or `resolveAsync()` freezes the container, even when that call
+throws. After that, `register()` throws `ContainerFrozenError`, and so does `registerModule()`
+as soon as it reaches a provider to register. A module with no providers, in itself or its imports,
+still loads. A singleton
+built before a late registration would otherwise keep a dependency the late registration meant to
+replace.
 
 ```ts
-const container = new Container({ providers: [UserService] });
-container.resolve(UserService);
-container.register(OtherService); // throws ContainerFrozenError
+import "reflect-metadata";
+import { Container, ContainerFrozenError } from "loopzero-di";
+
+const container = new Container({ providers: [{ provide: "APP_NAME", useValue: "shop" }] });
+container.resolve("APP_NAME");
+
+try {
+  container.register({ provide: "REGION", useValue: "eu" });
+} catch (error) {
+  if (error instanceof ContainerFrozenError) console.log(error.message);
+}
 ```
 
-Need late registration (e.g. in tests)? Opt in explicitly:
+```text
+Container is frozen — cannot register "REGION" after first resolve(). Pass { allowDynamicRegistration: true } to the Container constructor to opt out (recommended for tests only).
+```
+
+`has()` and `analyze()` do not freeze the container.
+
+### `allowDynamicRegistration`
+
+With `allowDynamicRegistration: true`, registration keeps working after the first resolve. Adding a
+new token is safe. Replacing a token that was already resolved is not: today the container keeps
+returning the instance it cached before the replacement.
 
 ```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
 const container = new Container({ allowDynamicRegistration: true });
+container.register({ provide: "GREETING", useValue: "hello" });
+console.log(container.resolve<string>("GREETING")); // hello
+
+container.register({ provide: "REGION", useValue: "eu" });
+console.log(container.resolve<string>("REGION")); // eu
+
+container.register({ provide: "GREETING", useValue: "hi" });
+console.log(container.resolve<string>("GREETING")); // still hello: the cached value wins
 ```
 
-## Request scopes
+To replace a provider that has been used, build a new container.
 
-`runInRequest(callback)` opens a fresh `REQUEST` scope. Every `REQUEST`-scoped provider
-resolved inside the callback (or any async continuation) shares one per-request cache, and
-those instances are disposed when the callback settles — even if it throws.
+## After `dispose()`
+
+`dispose()` marks the container as disposed. Then `resolve()`, `resolveAsync()`, `register()`,
+`registerModule()` and `runInRequest()` all throw `ContainerDisposedError`
+(`Container has been disposed; subsequent resolves are not allowed.`). `has()` and `analyze()`
+still answer.
 
 ```ts
-await container.runInRequest(async () => {
-  const ctx = container.resolve(RequestContext); // one per request
-  await handle(ctx);
-});
+import "reflect-metadata";
+import { Container, ContainerDisposedError } from "loopzero-di";
+
+const container = new Container({ providers: [{ provide: "APP_NAME", useValue: "shop" }] });
+await container.dispose();
+await container.dispose(); // a second call does nothing
+
+try {
+  container.resolve("APP_NAME");
+} catch (error) {
+  if (error instanceof ContainerDisposedError) console.log(error.message);
+}
+console.log(container.has("APP_NAME")); // true
 ```
 
-See [Scopes](/loopzero/di/concepts/scopes) for the full model.
+## Next
 
-## Analyzing the graph
-
-`analyze()` returns a snapshot of nodes, edges, and cycles — including cycles in providers
-you never resolve. Resolve-time detection only fires for paths you actually traverse, so
-`analyze()` is the way to surface latent cycles proactively in a test or dev boot check.
-
-```ts
-const { nodes, edges, cycles } = container.analyze();
-if (cycles.length > 0) throw new Error("DI cycle detected at boot");
-```
-
-## Disposal
-
-`dispose()` runs any `@PreDestroy` hook and then `dispose()` (or `[Symbol.asyncDispose]`) on every singleton instance it
-constructed, in reverse construction order, then clears the cache. It is idempotent; resolving after
-disposal throws `ContainerDisposedError`. The container is itself an async-disposable, so
-`await using` works:
-
-```ts
-await using container = new Container({ providers: [Db] });
-// container.dispose() runs automatically on scope exit
-```
-
-<Callout type="info">
-  Disposal keys off the `Disposable` shape (`dispose()`), `Symbol.asyncDispose`, or a `@PreDestroy` hook. See
-  [Lifecycle](/loopzero/di/concepts/lifecycle) for how request-scoped and singleton
-  instances are torn down.
-</Callout>
+- [Providers and tokens](/loopzero/di/concepts/providers): the four ways to tell the container how
+  to build a value.
+- [Scopes and requests](/loopzero/di/concepts/scopes): how long each instance lives.
+- [Lifecycle and teardown](/loopzero/di/concepts/lifecycle): what `dispose()` calls, and in which
+  order.

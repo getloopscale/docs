@@ -1,0 +1,248 @@
+---
+title: Advanced
+description: Check the dependency graph with analyze(), use the container when your compiler writes no decorator metadata, read decorator metadata, test with containers, every export, and every error with its exact message.
+---
+
+# Advanced
+
+## Check the graph before the first resolve
+
+The container finds a missing provider or a cycle only when a resolve walks into it. `analyze()`
+looks at every registration at once, without building anything and without freezing the container,
+so a startup check or a test can catch both before the first request.
+
+```text
+analyze(): {
+  nodes: Array<{ token: Token; scope: Scope; isAsync: boolean }>;
+  edges: Array<{ from: Token; to: Token }>;
+  cycles: ReadonlyArray<ReadonlyArray<Token>>;
+}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `nodes` | One entry per registered token, in registration order, with its scope |
+| `edges` | One entry per dependency: a factory's `inject` tokens, an alias's target, and a class's constructor parameters (its `@Inject()` tokens, else its emitted class types). Edges to tokens that are not registered are included |
+| `cycles` | Cycles as paths that start and end with the same token, including cycles among providers nothing has resolved yet. An empty list means the graph has no cycle. When cycles overlap, some are not listed: with `A` injecting `B` and `C`, `B` injecting `A` and `C` injecting `B`, it returns only `A → B → A`, not `A → C → B → A` |
+
+This example registers a missing dependency and a cycle, finds both, and shows that the container
+still accepts registrations afterwards:
+
+<include cwd lang="ts" meta='title="graph-check.ts"'>examples/di-graph-check.ts</include>
+
+The example calls no model, so this is its exact output:
+
+<include cwd lang="text">components/example-outputs/di-graph-check.txt</include>
+
+Read the result with these limits in mind:
+
+- **`isAsync` is always `false` today**, even for `"DB"`, whose factory is async. Do not use it to
+  find async providers.
+- **An alias reports scope `transient`.** It is resolved again on each call and returns whatever
+  its target's scope gives.
+- **An edge to a missing token is not always an error.** A parameter marked `@Optional()` produces
+  the same edge. Skip those tokens in your check.
+- **Class edges come from decorator metadata.** Under a compiler that writes none, such as `tsx`, a
+  class with constructor parameters shows no edges.
+
+## Use the container without decorator metadata
+
+The decorators are plain functions. When your compiler cannot write `design:paramtypes`, or cannot
+compile parameter decorators at all, call them yourself and write the parameter types with
+`Reflect.defineMetadata`. This is what `tsc` generates for you. This block runs under `tsx`:
+
+```ts
+import "reflect-metadata";
+import { Container, Inject, Injectable, METADATA_KEYS, PostConstruct, PreDestroy } from "loopzero-di";
+
+class Clock {
+  now(): string {
+    return "12:00";
+  }
+}
+
+class Greeter {
+  ready = false;
+
+  constructor(
+    private readonly clock: Clock,
+    private readonly appName: string,
+  ) {}
+
+  start(): void {
+    this.ready = true;
+  }
+
+  stop(): void {
+    console.log("Greeter stopped");
+  }
+
+  greet(name: string): string {
+    return `[${this.appName} ${this.clock.now()}] Hello, ${name}!`;
+  }
+}
+
+Injectable()(Clock);
+Injectable()(Greeter);
+Reflect.defineMetadata(METADATA_KEYS.DESIGN_PARAMTYPES, [Clock, String], Greeter); // one entry per parameter
+Inject("APP_NAME")(Greeter, undefined, 1); // parameter 1 gets the "APP_NAME" token
+PostConstruct(Greeter.prototype, "start");
+PreDestroy(Greeter.prototype, "stop");
+
+const container = new Container({ providers: [Clock, Greeter, { provide: "APP_NAME", useValue: "shop" }] });
+const greeter = container.resolve(Greeter);
+console.log(greeter.greet("Ada"), `ready=${greeter.ready}`);
+await container.dispose();
+```
+
+```text
+[shop 12:00] Hello, Ada! ready=true
+Greeter stopped
+```
+
+The `design:paramtypes` array needs one entry per constructor parameter: the class for a class
+token, or `String` (or any other value) where `@Inject()` names the token. For most code,
+`useFactory` with an `inject` list is shorter and needs no metadata at all
+([Wire an application](/loopzero/di/wire-an-app#the-code)).
+
+## Read decorator metadata
+
+`METADATA_KEYS` holds the keys the decorators write, for tooling that reads them with
+`Reflect.getMetadata`:
+
+| Key | Value | Written by |
+| --- | --- | --- |
+| `INJECTABLE` | `{ scope?: Scope }` | `@Injectable()`. The container reads it with `Reflect.getOwnMetadata`, so a subclass does not inherit it |
+| `INJECT_TOKENS` | `Map<number, Token>` | `@Inject(token)`, keyed by parameter index |
+| `OPTIONAL_FLAGS` | `Set<number>` | `@Optional()`, parameter indexes |
+| `DESIGN_PARAMTYPES` | `unknown[]` | `tsc` with `emitDecoratorMetadata`. The key is `"design:paramtypes"` |
+| `QUALIFIER_NAMES` | `Map<number, string>` | `@Qualifier(name)`. The container does not read it |
+| `PRIMARY` | `true` | `@Primary`. The container does not read it |
+| `POST_CONSTRUCT` | `string \| symbol` | `@PostConstruct`, the method name |
+| `PRE_DESTROY` | `string \| symbol` | `@PreDestroy`, the method name |
+
+`METADATA_KEYS` also has 16 keys for agent decorators, from `SANDBOX` to `MEMORY_SCOPE`. They are
+deprecated, the container does not read them, and `loopzero-di-agent` owns them as
+`AGENT_METADATA_KEYS` ([`loopzero-di-agent`](/loopzero/di-agent)).
+
+`describeToken(token)` renders a token the way error messages do: a class as its name, a string in
+double quotes, and anything else, including an anonymous class, as `<unknown token>`.
+`describeClassName(target, fallback)` returns a class's name, or `fallback` when the name is empty.
+
+```ts
+import { describeClassName, describeToken } from "loopzero-di";
+
+class Mailer {}
+const anonymous = (() => class {})();
+
+console.log(describeToken(Mailer), describeToken("APP_NAME"), describeToken(anonymous));
+console.log(describeClassName(anonymous, "<anonymous>"));
+```
+
+```text
+Mailer "APP_NAME" <unknown token>
+<anonymous>
+```
+
+## Test with containers
+
+- **One container per test.** Containers share nothing, so a new one per test isolates singletons
+  and avoids `ContainerFrozenError`.
+- **Replace before the first resolve.** Register the real providers (or the module), then the
+  fakes under the same tokens, then resolve. The last registration wins, with one warning on
+  stderr per replaced token.
+- **Avoid replacing after a resolve.** With `allowDynamicRegistration: true` the container accepts
+  it, but a token already resolved keeps its cached instance
+  ([details](/loopzero/di/concepts/container#allowdynamicregistration)).
+- **Test request code inside `runInRequest()`.** A request-scoped provider, or a singleton that
+  depends on one, throws `ScopeViolationError` outside it.
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+interface Mailer {
+  send(to: string): string;
+}
+
+function appProviders() {
+  return [
+    { provide: "Mailer", useFactory: (): Mailer => ({ send: (to) => `smtp -> ${to}` }) },
+    { provide: "Signup", useFactory: (mailer: Mailer) => ({ run: (to: string) => mailer.send(to) }), inject: ["Mailer"] },
+  ];
+}
+
+const sent: string[] = [];
+const fake: Mailer = { send: (to) => { sent.push(to); return `fake -> ${to}`; } };
+
+const container = new Container({ providers: [...appProviders(), { provide: "Mailer", useValue: fake }] });
+console.log(container.resolve<{ run(to: string): string }>("Signup").run("ada@example.com"));
+console.log(sent);
+```
+
+```text
+fake -> ada@example.com
+[ 'ada@example.com' ]
+```
+
+The replacement also writes `[loopzero-di] Warning: provider for token "Mailer" replaced.` to
+stderr.
+
+## Every export
+
+| Export | Kind | Covered in |
+| --- | --- | --- |
+| `Container` | class | [The container](/loopzero/di/concepts/container) |
+| `ContainerOptions` | type | [The container](/loopzero/di/concepts/container#options) |
+| `Injectable`, `InjectableOptions` | decorator, type | [Constructor injection](/loopzero/di/concepts/injection#injectableoptions) |
+| `Inject`, `Optional` | parameter decorators | [Constructor injection](/loopzero/di/concepts/injection) |
+| `Primary`, `Qualifier` | decorators that only record metadata | [Constructor injection](/loopzero/di/concepts/injection#primary-and-qualifier) |
+| `PostConstruct`, `PreDestroy` | method decorators | [Lifecycle and teardown](/loopzero/di/concepts/lifecycle) |
+| `Module`, `ModuleMetadata` | decorator, type | [Modules](/loopzero/di/concepts/modules) |
+| `Scope` | constant and type | [Scopes and requests](/loopzero/di/concepts/scopes) |
+| `Provider`, `ClassProvider`, `FactoryProvider`, `ValueProvider`, `ExistingProvider`, `Token`, `ClassConstructor` | types | [Providers and tokens](/loopzero/di/concepts/providers) |
+| `Disposable` | type, `{ dispose(): void \| Promise<void> }` | [Lifecycle and teardown](/loopzero/di/concepts/lifecycle) |
+| `DependencyGraph` | type, the shape `analyze()` returns | [Check the graph](#check-the-graph-before-the-first-resolve) |
+| `ResolutionContext` | type | Not passed to your code by any public API. A factory receives only its `inject` values; to resolve more inside it, use the container in scope |
+| `METADATA_KEYS`, `describeToken`, `describeClassName` | constant, functions | [Read decorator metadata](#read-decorator-metadata) |
+| The 13 error classes | classes | [Errors](#errors) |
+
+## Errors
+
+Every error class extends `Error` and sets `name` to its class name, so both `instanceof` and
+`error.name` work. Messages render a class token as its name and a string token in double quotes.
+
+| Error | Thrown by | Cause | Message | Fields |
+| --- | --- | --- | --- | --- |
+| `TokenNotFoundError` | `resolve`, `resolveAsync` | No provider for a token | `No provider registered for token: "DB"` and, on a second line, `Resolution path: Repo` (or `(top-level)`) | `token`, `resolutionPath` |
+| `CyclicDependencyError` | `resolve`, `resolveAsync` | A token depends on itself through its dependencies | `Cyclic dependency detected: A → "B" → A` | `cycle` |
+| `AsyncProviderInSyncResolveError` | `resolve` | The token or a dependency is async | `Provider for token "DB" is async (factory returned a Promise). Use container.resolveAsync() instead of container.resolve().` | `token` |
+| `AsyncPostConstructInSyncResolveError` | `resolve`; `resolveAsync` for a dependency not yet resolved | A `@PostConstruct` method returned a Promise | `@PostConstruct PriceCache.load() returned a Promise, and container.resolve() cannot await it. Use container.resolveAsync() instead, or make load() synchronous.` | `className`, `methodName` |
+| `ScopeViolationError` | `resolve`, `resolveAsync`, `requestSeed` | A request provider, or a singleton that depends on one, outside `runInRequest()`; `requestSeed()` outside a request | `Scope violation for token RequestLog: REQUEST scope requires container.runInRequest(...) to be active.` | `token` (`"requestSeed"` for `requestSeed()`) |
+| `MissingRequestSeedError` | `requestSeed` | The request was opened without `{ seed }` | `The active request scope has no seed. Pass { seed } to runInRequest: container.runInRequest(cb, { seed }).` | none |
+| `MissingInjectableError` | `register`, `registerModule`, `new Container` | A class provider without its own `@Injectable()` | `Class Plain has no @Injectable() decorator. Add @Injectable() above the class declaration before registering it.` | `target` |
+| `ContainerFrozenError` | `register`, `registerModule`, after the first resolve | Late registration without `allowDynamicRegistration` | `Container is frozen — cannot register "REGION" after first resolve(). Pass { allowDynamicRegistration: true } to the Container constructor to opt out (recommended for tests only).` | `token` |
+| `ContainerDisposedError` | `resolve`, `resolveAsync`, `register`, `registerModule`, `runInRequest` | The container was disposed | `Container has been disposed; subsequent resolves are not allowed.` | none |
+| `ReflectMetadataMissingError` | every decorator; the first build of a class | `reflect-metadata` is not loaded | ``reflect-metadata is not loaded. Import 'reflect-metadata' ONCE at your application entry point (e.g., the top of `src/main.ts`) and ensure your tsconfig has `"experimentalDecorators": true` and `"emitDecoratorMetadata": true`.`` | none |
+| `InvalidModuleError` | `registerModule` | A class without `@Module()` | `Class NotModule has no @Module() decorator. Add @Module({ providers: [...], imports: [...], exports: [...] }) above the class declaration.` | `target` |
+| `InvalidExportError` | `registerModule` | An exported token is not in the module's own `providers` | `Module NotificationsModule exports token Mailer but it is not in providers[]. Add it to providers[] or remove it from exports[].` | `moduleName`, `token` |
+| `CyclicModuleImportError` | `registerModule` | A module imports itself through other modules | `Cyclic module imports detected: M2 → M1 → M2` | `cycle` |
+
+`MissingInjectableError` and `InvalidModuleError` name an anonymous class `<anonymous>`.
+
+Other failures use built-in classes:
+
+| Error | Thrown by | Cause |
+| --- | --- | --- |
+| `TypeError` | `register` | An empty, `null` or `undefined` token; a `useClass` that is not a function; a `useValue` with `Scope.REQUEST` or `Scope.TRANSIENT` ([messages](/loopzero/di/concepts/container#what-register-checks)) |
+| `TypeError` | `resolve`, `resolveAsync` | A class with constructor parameters and no `design:paramtypes`; a primitive or interface parameter without `@Inject()` or `@Optional()` ([messages](/loopzero/di/getting-started#what-each-setup-mistake-looks-like)) |
+| `AggregateError` | `dispose`, `runInRequest` | One or more teardown methods threw. Message: `One or more instances failed to dispose.` ([details](/loopzero/di/concepts/lifecycle#when-teardown-fails)) |
+
+## Next
+
+- [Overview](/loopzero/di): how a token becomes an instance, step by step.
+- [API reference](/loopzero/di/reference): one page per export, generated from the published types.
+  `AsyncPostConstructInSyncResolveError`, `MissingRequestSeedError` and `describeClassName` have no
+  page there; they are covered in [Errors](#errors) and [Read decorator metadata](#read-decorator-metadata).
+- [`loopzero-di-agent`](/loopzero/di-agent): agents, tools and workflows as providers.
+- [`loopzero-orm`](/loopzero/orm): repositories and transactions on this container.

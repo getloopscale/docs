@@ -1,0 +1,238 @@
+---
+title: Async providers
+description: Factories that return a Promise, resolveAsync versus resolve, shared in-flight builds, failed builds, async @PostConstruct, and warming up async providers at startup.
+---
+
+# Async providers
+
+A token is async when building it involves a Promise. Resolve async tokens with
+`container.resolveAsync()`. `container.resolve()` cannot wait, so it throws instead of handing you a
+Promise or a half-built object.
+
+## What makes a token async
+
+| Case | `resolve()` throws |
+| --- | --- |
+| A `useFactory` that returns a Promise (an `async` function, or one that returns `Promise.resolve(...)`) | `AsyncProviderInSyncResolveError` for that token |
+| A `useValue` that is a Promise | `AsyncProviderInSyncResolveError` for that token |
+| A class or factory with an async dependency, at any depth | `AsyncProviderInSyncResolveError` for the token you asked for |
+| A class whose `@PostConstruct` method returns a Promise | `AsyncPostConstructInSyncResolveError` |
+
+```text
+Provider for token "DB" is async (factory returned a Promise). Use container.resolveAsync() instead of container.resolve().
+```
+
+`resolveAsync()` works for every token, sync or async, and always returns a Promise. If you are not
+sure, use it.
+
+## Resolve an async factory
+
+```ts
+import "reflect-metadata";
+import { AsyncProviderInSyncResolveError, Container } from "loopzero-di";
+
+let connections = 0;
+
+class Database {
+  static async connect(url: string): Promise<Database> {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    connections += 1;
+    return new Database(url);
+  }
+
+  constructor(readonly url: string) {}
+}
+
+const container = new Container({
+  providers: [
+    { provide: "DATABASE_URL", useValue: "postgres://localhost/app" },
+    { provide: Database, useFactory: (url: string) => Database.connect(url), inject: ["DATABASE_URL"] },
+    { provide: "Users", useFactory: (db: Database) => ({ db }), inject: [Database] },
+  ],
+});
+
+try {
+  container.resolve("Users");
+} catch (error) {
+  if (error instanceof AsyncProviderInSyncResolveError) console.log(`resolve() refused: ${String(error.token)}`);
+}
+
+const [a, b] = await Promise.all([container.resolveAsync(Database), container.resolveAsync(Database)]);
+console.log(`same instance: ${a === b}, connections: ${connections}`);
+
+const users = await container.resolveAsync<{ db: Database }>("Users");
+console.log(users.db.url);
+```
+
+```text
+resolve() refused: Users
+same instance: true, connections: 1
+postgres://localhost/app
+```
+
+Three things happen here:
+
+- **`resolve()` already started the build.** Before it throws, it calls the factory. For a
+  singleton or request token, the container caches the pending Promise, and the next
+  `resolveAsync()` waits for that same Promise instead of calling the factory again. So
+  `connections` is 1, not 2. For a transient token, the factory runs and its result is dropped.
+- **Callers share one build.** Concurrent `resolveAsync()` calls for a singleton or request token
+  share one factory call and get the same instance. Each call returns its own Promise, so compare
+  the awaited instances: `a === b` above is `true`, while the two Promises are not equal.
+- **Part of a dependent's list can be resolved twice.** To build a class or factory, the container
+  first resolves its dependencies synchronously, in order. At the first one that is async and not
+  yet settled, it stops and resolves the whole list again with `resolveAsync()`. Cached tokens cost
+  nothing the second time. A transient dependency reached before that stop is built twice and its
+  first instance is dropped; one listed after it is built once (see
+  [Scopes](/loopzero/di/concepts/scopes#transient)).
+- **Dependents wait.** A factory or class that depends on an async token is built once the token
+  settles. Its function or constructor receives the instance, never a Promise.
+
+## When the build fails
+
+If the Promise rejects, `resolveAsync()` rejects with the same error, and the container removes the
+pending entry from its cache. The next call runs the factory again, so a failed connection can be
+retried:
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+let attempts = 0;
+
+const container = new Container({
+  providers: [
+    {
+      provide: "Client",
+      useFactory: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("connection refused");
+        return { connected: true };
+      },
+    },
+  ],
+});
+
+try {
+  await container.resolveAsync("Client");
+} catch (error) {
+  console.log(`attempt 1: ${(error as Error).message}`);
+}
+console.log("attempt 2:", await container.resolveAsync("Client"));
+```
+
+```text
+attempt 1: connection refused
+attempt 2: { connected: true }
+```
+
+The container does not retry for you, and sets no timeout. A factory that never settles leaves
+every caller waiting.
+
+## Warm up at startup, then use `resolve()`
+
+Once an async singleton has settled, the container caches the instance itself. From then on
+`resolve()` returns it, and sync dependents resolve with `resolve()` too. A common pattern is to
+resolve every async provider once at startup:
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const container = new Container({
+  providers: [
+    { provide: "DB", useFactory: async () => ({ name: "main-db" }) },
+    { provide: "Repo", useFactory: (db: { name: string }) => ({ db }), inject: ["DB"] },
+  ],
+});
+
+await container.resolveAsync("DB"); // at startup
+
+const repo = container.resolve<{ db: { name: string } }>("Repo"); // later, synchronously
+console.log(repo.db.name); // main-db
+```
+
+This works for singletons. A transient async token builds again on every resolve, and a request
+token is cached only for its request.
+
+## Async `@PostConstruct`
+
+A `@PostConstruct` method may return a Promise. `resolveAsync()` waits for it before it returns the
+instance, so you never get an object whose setup is still running.
+
+```ts
+import "reflect-metadata";
+import { AsyncPostConstructInSyncResolveError, Container, Injectable, PostConstruct } from "loopzero-di";
+
+class PriceCache {
+  ready = false;
+
+  async load(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    this.ready = true;
+  }
+}
+
+class Checkout {
+  constructor(readonly prices: PriceCache) {}
+}
+
+Injectable()(PriceCache); // @Injectable()
+PostConstruct(PriceCache.prototype, "load"); // @PostConstruct on load()
+Injectable()(Checkout); // @Injectable()
+Reflect.defineMetadata("design:paramtypes", [PriceCache], Checkout); // written by tsc's emitDecoratorMetadata
+
+const container = new Container({ providers: [PriceCache, Checkout] });
+
+try {
+  container.resolve(PriceCache);
+} catch (error) {
+  if (error instanceof AsyncPostConstructInSyncResolveError) console.log(`${error.className}.${error.methodName}: use resolveAsync`);
+}
+
+try {
+  await container.resolveAsync(Checkout);
+} catch (error) {
+  if (error instanceof AsyncPostConstructInSyncResolveError) console.log("resolveAsync(Checkout) threw it too");
+}
+
+await container.resolveAsync(PriceCache);
+console.log(`ready after resolving PriceCache first: ${(await container.resolveAsync(Checkout)).prices.ready}`);
+```
+
+```text
+PriceCache.load: use resolveAsync
+resolveAsync(Checkout) threw it too
+ready after resolving PriceCache first: true
+```
+
+- `resolve()` throws `AsyncPostConstructInSyncResolveError`, but only after it has built an instance
+  and called the method. That instance is dropped, so the method's work runs again on the instance
+  `resolveAsync()` builds.
+- Today `resolveAsync()` can also throw `AsyncPostConstructInSyncResolveError` when the class with
+  the async `@PostConstruct` is a dependency (of a class or a factory) and has not been resolved
+  yet. The container first tries the dependency list synchronously, in order, and switches to async
+  resolution only when a dependency is async and not yet settled. If the sync attempt builds the
+  class from dependencies that are all available synchronously, as when `PriceCache` is the only
+  dependency of `Checkout`, it calls the hook and throws. The hook is awaited instead, and the
+  dependent resolves, when an unsettled async provider comes earlier in the list, or when the
+  class's own constructor needs an unsettled async provider. A settled async singleton returns
+  synchronously, so it does not trigger the switch: with `inject: ["DB", PriceCache]`, the
+  dependent resolves while `DB` is cold and throws once `await container.resolveAsync("DB")` has
+  run. A settled value of `undefined` is treated as not cached, so an async factory that returns
+  `undefined` (a `Promise<void>` initializer) runs again on the next lookup and keeps triggering
+  the switch. Do not rely on the order: resolve such classes with
+  `resolveAsync()` first, as the last line does, or at startup.
+
+## Teardown of async instances
+
+An async instance is recorded for teardown when its Promise settles, not when the build starts.
+`container.dispose()` tears down in the reverse of that order, so an instance that took longer to
+build is torn down earlier. See [Lifecycle and teardown](/loopzero/di/concepts/lifecycle).
+
+## Next
+
+- [Lifecycle and teardown](/loopzero/di/concepts/lifecycle): `@PostConstruct`, `@PreDestroy` and
+  disposal.
+- [Scopes and requests](/loopzero/di/concepts/scopes): async factories in a request scope.
+- [Advanced](/loopzero/di/advanced#errors): every error and its message.

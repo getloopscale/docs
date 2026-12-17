@@ -1,0 +1,272 @@
+---
+title: Constructor injection
+description: How the container fills a class constructor, which parameter types it can inject, @Injectable, @Inject and @Optional, inheritance, and why @Primary and @Qualifier choose nothing.
+---
+
+# Constructor injection
+
+When the container builds a class provider, it fills every constructor parameter for you. It reads
+the parameter types from `design:paramtypes`, the metadata `tsc` writes when
+`emitDecoratorMetadata` is on, and the tokens you set with `@Inject()`. Everything on this page
+needs that metadata. So that each block runs with `npx tsx`, which writes no metadata, the blocks
+call the decorators as functions and write `design:paramtypes` themselves; a comment shows the
+decorator you write with `tsc` (see
+[Set up a project](/loopzero/di/getting-started#which-compilers-work)).
+
+## How a parameter is filled
+
+For each parameter, in order:
+
+1. If the parameter has `@Inject(token)`, the container resolves `token`.
+2. Otherwise, if its emitted type is `String`, `Number`, `Boolean`, `Object`, `Array` or `Function`,
+   there is nothing to look up. With `@Optional()` the parameter gets `undefined`. Without it, the
+   container throws a `TypeError`.
+3. Otherwise the emitted type is a class, and the container resolves that class as the token.
+
+If any parameter turns out to be async, `resolve()` throws `AsyncProviderInSyncResolveError`.
+Under `resolveAsync()`, the container resolves them all asynchronously and constructs the class
+once they settle. Then it calls the `@PostConstruct` method, if there is one.
+
+## What TypeScript emits
+
+The emitted type decides step 2 or 3. It is not always the type you wrote:
+
+| Parameter written as | Emitted as | What the container does |
+| --- | --- | --- |
+| `clock: Clock` or `clock?: Clock` | `Clock` | Resolves `Clock` |
+| `logger: Logger`, where `Logger` is an interface or type alias | `Object` | `TypeError` unless `@Inject()` or `@Optional()` |
+| `clock: Clock \| null`, `clock: Clock \| undefined`, or a union whose members emit different types, such as `Clock \| string` | `Object` | The same. TypeScript drops `never` members first, so `Clock \| never` emits `Clock` |
+| A union whose members all emit the same type: `string[] \| number[]`, `(() => string) \| (() => number)`, `Promise<A> \| Promise<B>` | That type: `Array`, `Function`, `Promise` | As for that type in the rows below |
+| `mode: "a" \| "b"` (string literals only) | `String` | The same |
+| `level: 1 \| 2` (number literals only) | `Number` | The same |
+| `name: string`, or a string enum | `String` | The same |
+| `tags: string[]` or `Clock[]` | `Array` | The same |
+| `onDone: () => void` | `Function` | The same |
+| `ready: Promise<Clock>` | `Promise` | Resolves the token `Promise`, which is not registered: `TokenNotFoundError` |
+| `value: unknown` or `any` | `Object` | `TypeError` unless `@Inject()` or `@Optional()` |
+
+The `TypeError` names the class, the index and the emitted type:
+
+```text
+Class V has a primitive/interface constructor parameter at index 0 (emitted as Object). Primitives and interfaces cannot be auto-resolved — use `@Inject('SOME_STRING_TOKEN')` to provide an explicit token.
+```
+
+## `@Injectable(options?)`
+
+Marks a class as one the container may build. `register()` refuses a class without it.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `scope` | `Scope` | `Scope.SINGLETON` | The scope used when a provider for this class sets none. A `scope` on the provider wins |
+
+`@Injectable()` only marks the class. It does not register it anywhere: you still list the class in
+`providers`, `register()` or a module.
+
+## `@Inject(token)`
+
+Names the token for one constructor parameter. Use it for every parameter whose emitted type is not
+a class: interfaces, primitives, unions, and a class registered under a string token.
+
+```ts
+import "reflect-metadata";
+import { Container, Inject, Injectable } from "loopzero-di";
+
+interface Logger {
+  log(message: string): void;
+}
+
+const LOGGER = "Logger";
+const DATABASE_URL = "DATABASE_URL";
+
+class UserService {
+  constructor(
+    private readonly url: string, // with tsc: @Inject(DATABASE_URL) private readonly url: string
+    private readonly logger: Logger, // with tsc: @Inject(LOGGER) private readonly logger: Logger
+  ) {}
+
+  start(): void {
+    this.logger.log(`users: connecting to ${this.url}`);
+  }
+}
+
+Injectable()(UserService); // @Injectable()
+Reflect.defineMetadata("design:paramtypes", [String, Object], UserService); // what tsc emits for string and an interface
+Inject(DATABASE_URL)(UserService, undefined, 0);
+Inject(LOGGER)(UserService, undefined, 1);
+
+const container = new Container({
+  providers: [
+    UserService,
+    { provide: DATABASE_URL, useValue: "postgres://localhost/app" },
+    { provide: LOGGER, useValue: { log: (message: string) => console.log(message) } },
+  ],
+});
+
+container.resolve(UserService).start(); // users: connecting to postgres://localhost/app
+```
+
+## `@Optional()`
+
+Lets a parameter be missing. If its token has no provider, the parameter gets `undefined` instead of
+the container throwing `TokenNotFoundError`. It also turns the primitive and interface `TypeError`
+of step 2 into `undefined`.
+
+```ts
+import "reflect-metadata";
+import { Container, Inject, Injectable, Optional } from "loopzero-di";
+
+interface Logger {
+  log(message: string): void;
+}
+
+class Metrics {
+  // with tsc: constructor(@Optional() @Inject("Logger") private readonly logger?: Logger)
+  constructor(private readonly logger?: Logger) {}
+
+  record(name: string): string {
+    this.logger?.log(name);
+    return this.logger ? "logged" : "no logger";
+  }
+}
+
+Injectable()(Metrics);
+Reflect.defineMetadata("design:paramtypes", [Object], Metrics);
+Inject("Logger")(Metrics, undefined, 0);
+Optional()(Metrics, undefined, 0);
+
+const container = new Container({ providers: [Metrics] });
+console.log(container.resolve(Metrics).record("signup")); // no logger
+```
+
+Every other error still propagates: a factory that throws, a cycle, an async dependency under
+`resolve()`.
+
+Today `@Optional()` also hides a missing dependency further down. If the optional dependency is
+registered but one of its own dependencies is not, the parameter gets `undefined` and nothing
+reports the missing provider:
+
+```ts
+import "reflect-metadata";
+import { Container, Inject, Injectable, Optional } from "loopzero-di";
+
+class Logger {
+  constructor(readonly sink: unknown) {} // with tsc: @Inject("LOG_SINK") readonly sink: unknown
+}
+
+class Metrics {
+  constructor(readonly logger?: Logger) {} // with tsc: @Optional() readonly logger?: Logger
+}
+
+Injectable()(Logger);
+Reflect.defineMetadata("design:paramtypes", [Object], Logger);
+Inject("LOG_SINK")(Logger, undefined, 0);
+Injectable()(Metrics);
+Reflect.defineMetadata("design:paramtypes", [Logger], Metrics);
+Optional()(Metrics, undefined, 0);
+
+// Logger is registered, but "LOG_SINK" is not.
+const container = new Container({ providers: [Logger, Metrics] });
+console.log(container.resolve(Metrics).logger); // undefined
+```
+
+Run [`analyze()`](/loopzero/di/advanced#check-the-graph-before-the-first-resolve) at startup to
+find such missing tokens.
+
+## Declaration order
+
+`tsc` writes the parameter types when the class is defined. If a parameter's class is declared
+later in the same file, loading the file throws
+`ReferenceError: Cannot access 'Late' before initialization`. Declare dependencies first, or put
+each class in its own module.
+
+The same rule makes a cycle between two classes impossible to write with class-typed parameters.
+Give one side a string token with `@Inject()`, and the container reports the cycle when you resolve
+it ([`CyclicDependencyError`](/loopzero/di/advanced#errors)).
+
+## Inheritance
+
+A subclass needs its own `@Injectable()`. A decorated parent does not make its subclasses
+injectable: registering an undecorated subclass throws `MissingInjectableError`.
+
+A decorated subclass without a constructor of its own inherits the parent's parameter types and
+`@Inject()` tokens:
+
+```ts
+import "reflect-metadata";
+import { Container, Inject, Injectable } from "loopzero-di";
+
+class Clock {
+  now(): string {
+    return "12:00";
+  }
+}
+
+class BaseReport {
+  constructor(
+    protected readonly clock: Clock,
+    protected readonly title: string, // with tsc: @Inject("TITLE") protected readonly title: string
+  ) {}
+}
+
+class DailyReport extends BaseReport {
+  render(): string {
+    return `${this.title} at ${this.clock.now()}`;
+  }
+}
+
+Injectable()(Clock);
+Injectable()(BaseReport);
+Reflect.defineMetadata("design:paramtypes", [Clock, String], BaseReport);
+Inject("TITLE")(BaseReport, undefined, 1);
+Injectable()(DailyReport); // its own @Injectable(); tsc writes no paramtypes for a class without a constructor
+
+const container = new Container({ providers: [Clock, DailyReport, { provide: "TITLE", useValue: "Daily" }] });
+console.log(container.resolve(DailyReport).render()); // Daily at 12:00
+```
+
+## `@Primary` and `@Qualifier`
+
+The container does not read either decorator. They record metadata and nothing else:
+
+- `@Primary` marks a class as the preferred implementation and stores `true` under
+  `METADATA_KEYS.PRIMARY`.
+- `@Qualifier(name)` names the implementation a constructor parameter wants and stores the name
+  under `METADATA_KEYS.QUALIFIER_NAMES`, a `Map` from parameter index to name.
+
+The container keeps one provider per token, so there is nothing for them to choose between.
+Registering a second provider for a token replaces the first, `@Primary` or not. To choose an
+implementation, decide at registration ([`useClass`](/loopzero/di/concepts/providers#useclass)),
+give each implementation its own token and `@Inject()` that token, or point an alias at the default
+([`useExisting`](/loopzero/di/concepts/providers#useexisting)).
+
+Your own wiring code can read the marks. `@Primary` is a class decorator, so this runs under `tsx`
+too:
+
+```ts
+import "reflect-metadata";
+import { Container, Injectable, METADATA_KEYS, Primary } from "loopzero-di";
+
+@Primary
+@Injectable()
+class StripePayments {
+  name = "stripe";
+}
+
+@Injectable()
+class PayPalPayments {
+  name = "paypal";
+}
+
+const candidates = [PayPalPayments, StripePayments];
+const preferred = candidates.find((cls) => Reflect.getMetadata(METADATA_KEYS.PRIMARY, cls) === true) ?? candidates[0];
+
+const container = new Container({ providers: [{ provide: "Payments", useClass: preferred }] });
+console.log(container.resolve<{ name: string }>("Payments").name); // stripe
+```
+
+## Next
+
+- [Providers and tokens](/loopzero/di/concepts/providers): factories need no metadata at all.
+- [Lifecycle and teardown](/loopzero/di/concepts/lifecycle): `@PostConstruct` and `@PreDestroy`.
+- [Advanced](/loopzero/di/advanced#use-the-container-without-decorator-metadata): write the
+  metadata yourself when your compiler cannot.

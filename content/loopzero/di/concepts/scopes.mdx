@@ -1,77 +1,319 @@
 ---
-title: Scopes
-description: SINGLETON, TRANSIENT, and REQUEST — the three lifecycle scopes and when to use each.
+title: Scopes and requests
+description: SINGLETON, TRANSIENT and REQUEST, runInRequest and its seed, singletons that depend on request data, nested and parallel requests, and the errors each one raises.
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# Scopes and requests
 
-Every provider resolves under one of three scopes. Scope is set on the `@Injectable`
-decorator or on a `useClass` or `useFactory` provider entry, and defaults to `SINGLETON`.
+A provider's scope decides how long the container keeps an instance.
 
-```ts
-import { Scope } from "loopzero-di";
-
-Scope.SINGLETON; // "singleton" — one instance per container (default)
-Scope.TRANSIENT; // "transient" — a fresh instance every resolve
-Scope.REQUEST;   // "request"   — one instance per runInRequest(...) boundary
+```text
+Scope.SINGLETON  // "singleton": one per container (the default)
+Scope.TRANSIENT  // "transient": a new one on every resolve
+Scope.REQUEST    // "request":   one per runInRequest() call
 ```
+
+Set it on `@Injectable({ scope })`, or on a `useClass` or `useFactory` provider, where it wins
+over the decorator. A `useValue` is always a singleton, and a `useExisting` alias takes the scope of
+its target.
+
+| Scope | Instances | Built | Torn down | Use for |
+| --- | --- | --- | --- | --- |
+| `SINGLETON` | One per container | On the first resolve | By `container.dispose()` | Clients, pools, configuration, stateless services |
+| `TRANSIENT` | One per resolve | On every resolve | Never, by the container | Small objects that must not be shared |
+| `REQUEST` | One per `runInRequest()` | On the first resolve in that request | When the `runInRequest()` callback settles | The current user, tenant, transaction or agent |
 
 ## SINGLETON
 
-One shared instance for the container's lifetime. Constructed lazily on first resolve,
-cached thereafter, and disposed when the container disposes, unless it was registered with `useValue`. This is the default and the
-right choice for stateless services, clients, and configuration.
+The default. The container builds the instance the first time it is resolved and returns the same
+one after that. Nothing is built at registration.
 
-```ts
-@Injectable() // scope defaults to SINGLETON
-class MetricsClient {}
-```
+One exception keeps request data from leaking: a singleton that depends on a `REQUEST` provider,
+directly or through other providers, is built and cached once per request. See
+[Singletons that depend on request data](#singletons-that-depend-on-request-data).
 
 ## TRANSIENT
 
-A new instance on every `resolve()`. Never cached. Use for lightweight, stateful helpers
-that must not be shared.
+Every resolve builds a new instance and nothing is cached. The container never tears a transient
+instance down, even if it has a `dispose()` method; close it yourself.
+
+A singleton that receives a transient in its constructor or factory keeps that one instance for
+its whole life. "A new one per resolve" applies to resolves, not to method calls on the holder.
 
 ```ts
-@Injectable({ scope: Scope.TRANSIENT })
-class RequestId {
-  readonly value = crypto.randomUUID();
-}
+import "reflect-metadata";
+import { Container, Scope } from "loopzero-di";
+
+let next = 0;
+
+const container = new Container({
+  providers: [
+    { provide: "ID", scope: Scope.TRANSIENT, useFactory: () => `id-${++next}` },
+    { provide: "Holder", useFactory: (id: string) => ({ id }), inject: ["ID"] },
+  ],
+});
+
+console.log(container.resolve("ID"), container.resolve("ID")); // id-1 id-2
+console.log(container.resolve<{ id: string }>("Holder").id); // id-3
+console.log(container.resolve<{ id: string }>("Holder").id); // id-3: the singleton kept its first one
 ```
+
+### A transient can be built twice for one dependent
+
+When a class or factory has an async dependency, `resolveAsync()` resolves its dependency list
+in two passes: first synchronously, in order, stopping at the first async provider that has not
+settled, then the whole list again asynchronously. A transient dependency the first pass reached
+runs its factory both times, and the dependent gets the second instance. The first one is dropped
+without teardown. An async transient factory that stops the first pass also runs twice. A transient
+listed after the stopping dependency runs once: with `inject: ["DB", "RequestId"]` below, the
+factory would run once.
+
+```ts
+import "reflect-metadata";
+import { Container, Scope } from "loopzero-di";
+
+let built = 0;
+
+const container = new Container({
+  providers: [
+    { provide: "RequestId", scope: Scope.TRANSIENT, useFactory: () => `req-${++built}` },
+    { provide: "DB", useFactory: async () => ({ name: "main-db" }) },
+    { provide: "Handler", useFactory: (id: string) => ({ id }), inject: ["RequestId", "DB"] },
+  ],
+});
+
+const handler = await container.resolveAsync<{ id: string }>("Handler");
+console.log(`handler got ${handler.id}, factory ran ${built} times`);
+```
+
+```text
+handler got req-2, factory ran 2 times
+```
+
+Keep side effects such as opening a connection out of transient factories that sit next to async
+dependencies, or resolve the async dependencies once at startup so the first pass succeeds
+([warm up](/loopzero/di/concepts/async#warm-up-at-startup-then-use-resolve)).
 
 ## REQUEST
 
-One instance per `runInRequest(...)` boundary, backed by Node's `AsyncLocalStorage`. Every
-`REQUEST`-scoped provider resolved within the same request — across any `await` — shares a
-single cache, and is disposed when the request settles.
+`runInRequest()` opens a request scope for one unit of work: an HTTP request, a queue message, a
+job. Every `REQUEST` provider resolved inside the callback, including after any `await`, shares one
+cache for that call.
 
-```ts
-@Injectable({ scope: Scope.REQUEST })
-class RequestContext {
-  user?: User;
-}
-
-await container.runInRequest(async () => {
-  const a = container.resolve(RequestContext);
-  const b = container.resolve(RequestContext);
-  console.log(a === b); // true — same instance within the request
-});
+```text
+runInRequest<R>(callback: () => R | Promise<R>, options?: { seed?: unknown }): Promise<R>
 ```
 
-Resolving a `REQUEST`-scoped provider **outside** an active `runInRequest` throws
-`ScopeViolationError`. The guard does not cover a `SINGLETON` that depends on a `REQUEST`-scoped
-provider: built inside a request, it keeps that request's instance.
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `seed` | `unknown` | none | A value for this request, read with `container.requestSeed()`. Passing the key, even as `{ seed: undefined }`, counts as a seed |
 
-<Callout type="info">
-  `REQUEST` scope is the wedge behind per-request isolation. `loopzero-di-agent` uses it to
-  give every HTTP request its own isolated `loopzero-sdk` Agent — see
-  [InjectAgent](/loopzero/di-agent/concepts/inject-agent).
-</Callout>
+It returns a Promise of the callback's return value, even for a synchronous callback.
 
-## Choosing a scope
+```ts
+import "reflect-metadata";
+import { Container, Scope } from "loopzero-di";
 
-| Scope | Instances | Cached | Disposed | Use for |
-| --- | --- | --- | --- | --- |
-| `SINGLETON` | one per container | yes | on `container.dispose()`, except `useValue` | stateless services, clients, config |
-| `TRANSIENT` | one per resolve | no | not tracked | short-lived stateful helpers |
-| `REQUEST` | one per request boundary | per request | on request settle | per-request context, tenant, agent |
+let built = 0;
+
+class RequestLog {
+  readonly id = ++built;
+  readonly lines: string[] = [];
+
+  dispose(): void {
+    console.log(`log ${this.id} closed with ${this.lines.length} line(s)`);
+  }
+}
+
+const container = new Container({
+  providers: [{ provide: RequestLog, scope: Scope.REQUEST, useFactory: () => new RequestLog() }],
+});
+
+const result = await container.runInRequest(async () => {
+  const first = container.resolve(RequestLog);
+  first.lines.push("start");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const second = container.resolve(RequestLog);
+  second.lines.push("end");
+  return `same instance after await: ${first === second}`;
+});
+console.log(result);
+
+try {
+  container.resolve(RequestLog);
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+```text
+log 1 closed with 2 line(s)
+same instance after await: true
+ScopeViolationError
+```
+
+The instance is torn down before `runInRequest()` returns, so its line comes first. Outside a
+request, resolving a `REQUEST` provider throws `ScopeViolationError`:
+
+```text
+Scope violation for token RequestLog: REQUEST scope requires container.runInRequest(...) to be active.
+```
+
+### When the callback or the teardown fails
+
+Request instances are torn down when the callback settles, whether it returned or threw. Then:
+
+| Callback | Teardown | `runInRequest()` |
+| --- | --- | --- |
+| Returns | Succeeds | Resolves with the callback's value |
+| Throws | Succeeds | Rejects with the callback's error |
+| Returns | A `dispose()` or `@PreDestroy` throws | Rejects with `AggregateError` (`One or more instances failed to dispose.`). The value is lost |
+| Throws | A `dispose()` or `@PreDestroy` throws | Rejects with the `AggregateError`. Today the callback's error is lost too: it is not in `errors` |
+
+Keep `dispose()` methods of request objects from throwing, or catch inside them, so a teardown
+problem does not hide the error that matters.
+
+## Pass a value into the request
+
+The seed is how request data reaches request-scoped providers: the incoming HTTP request, the
+message, the user ID. A `REQUEST` factory reads it with `container.requestSeed<T>()`.
+
+```ts
+import "reflect-metadata";
+import { Container, MissingRequestSeedError, Scope, ScopeViolationError } from "loopzero-di";
+
+interface Session {
+  userId: string;
+}
+
+const container = new Container({
+  providers: [
+    {
+      provide: "Session",
+      scope: Scope.REQUEST,
+      useFactory: (): Session => ({ userId: container.requestSeed<string>() }),
+    },
+  ],
+});
+
+const userId = await container.runInRequest(() => container.resolve<Session>("Session").userId, { seed: "user-42" });
+console.log(userId); // user-42
+
+try {
+  await container.runInRequest(() => container.requestSeed());
+} catch (error) {
+  if (error instanceof MissingRequestSeedError) console.log(error.message);
+}
+
+try {
+  container.requestSeed();
+} catch (error) {
+  if (error instanceof ScopeViolationError) console.log(error.message);
+}
+```
+
+```text
+user-42
+The active request scope has no seed. Pass { seed } to runInRequest: container.runInRequest(cb, { seed }).
+Scope violation for token "requestSeed": requestSeed() requires container.runInRequest(...) to be active.
+```
+
+`requestSeed<T>()` returns the seed as `T` without checking it. Validate it where you open the
+request.
+
+## Parallel and nested requests
+
+Requests that run at the same time are isolated: each `runInRequest()` call has its own cache and
+its own seed, and `AsyncLocalStorage` keeps them apart across `await`.
+
+A `runInRequest()` inside another one opens a new, separate scope. It does not see the outer
+request's instances, and it does not inherit the outer seed: `requestSeed()` inside it throws
+`MissingRequestSeedError` unless you pass a seed again. Its instances are torn down when the inner
+callback settles.
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const container = new Container();
+
+const [a, b] = await Promise.all([
+  container.runInRequest(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return container.requestSeed<string>();
+  }, { seed: "a" }),
+  container.runInRequest(() => container.requestSeed<string>(), { seed: "b" }),
+]);
+console.log(a, b); // a b
+
+const inner = await container.runInRequest(
+  () => container.runInRequest(() => container.requestSeed<string>(), { seed: "inner" }),
+  { seed: "outer" },
+);
+console.log(inner); // inner
+```
+
+## Singletons that depend on request data
+
+A singleton that depends on a `REQUEST` provider, directly or through other providers, is cached per
+request instead of once. Caching it once would keep the first request's data, which that request
+tears down when it ends. The container decides this from the registrations: constructor parameter
+types and `@Inject()` tokens, factory `inject` lists and alias targets.
+
+Such a singleton:
+
+- throws `ScopeViolationError` when resolved outside a request, like the request provider it needs;
+- is built once per request and shared within it;
+- is torn down at the end of each request, not by `container.dispose()`.
+
+```ts
+import "reflect-metadata";
+import { Container, Scope } from "loopzero-di";
+
+class Greeter {
+  constructor(private readonly user: string) {}
+
+  greet(): string {
+    return `hello ${this.user}`;
+  }
+
+  dispose(): void {
+    console.log(`greeter for ${this.user} closed`);
+  }
+}
+
+const container = new Container({
+  providers: [
+    { provide: "USER", scope: Scope.REQUEST, useFactory: () => container.requestSeed<string>() },
+    { provide: Greeter, useFactory: (user: string) => new Greeter(user), inject: ["USER"] }, // default scope: singleton
+  ],
+});
+
+console.log(await container.runInRequest(() => container.resolve(Greeter).greet(), { seed: "ada" }));
+console.log(await container.runInRequest(() => container.resolve(Greeter).greet(), { seed: "grace" }));
+
+try {
+  container.resolve(Greeter);
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+```text
+greeter for ada closed
+hello ada
+greeter for grace closed
+hello grace
+ScopeViolationError
+```
+
+A `TRANSIENT` provider that depends on a `REQUEST` provider stays transient. Outside a request,
+resolving it throws `ScopeViolationError` for the request token it needs.
+
+## Next
+
+- [Lifecycle and teardown](/loopzero/di/concepts/lifecycle): what runs when a scope ends.
+- [Async providers](/loopzero/di/concepts/async): request-scoped factories that return a Promise.
+- [Wire an application](/loopzero/di/wire-an-app): a request scope in a complete service.
+- [`InjectAgent`](/loopzero/di-agent/concepts/inject-agent): one LoopZero agent per request, built on
+  the request scope.

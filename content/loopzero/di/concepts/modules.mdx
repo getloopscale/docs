@@ -1,60 +1,162 @@
 ---
 title: Modules
-description: Group providers, import other modules, and declare exports.
+description: Group providers with @Module, import other modules, the order registerModule registers them in, what exports check and what they do not, configurable modules, and the three module errors.
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# Modules
 
-A `@Module` groups related providers and declares which of them it exports. The module class is never instantiated. The decorator only attaches metadata
-that `Container.registerModule()` reads.
+A module is a class decorated with `@Module()` that lists providers and the modules it imports.
+`container.registerModule(AppModule)` registers the providers of `AppModule` and of every module it
+imports. The module class is never constructed: the decorator only attaches the lists.
+
+Modules organise registration. They do not create separate namespaces: every provider of every
+loaded module ends up in the one container, and any of them can be resolved from anywhere.
+
+## `@Module(metadata)`
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `providers` | `ReadonlyArray<Provider \| ClassConstructor>` | `[]` | Registered when the module loads. A bare class is short for `{ provide: X, useClass: X }` |
+| `imports` | `ReadonlyArray<ClassConstructor>` | `[]` | Other `@Module()` classes to load first. All their providers are registered, exported or not |
+| `exports` | `ReadonlyArray<Token>` | none | Tokens this module means to offer. Each one must be a token of this module's own `providers`, or loading throws `InvalidExportError`. Nothing else is enforced |
 
 ```ts
-import { Module, Injectable } from "loopzero-di";
+import "reflect-metadata";
+import { Container, Injectable, Module } from "loopzero-di";
 
 @Injectable()
-class LoggerService {}
+class Mailer {
+  send(to: string): string {
+    return `mail to ${to}`;
+  }
+}
 
-@Module({
-  providers: [LoggerService],
-  exports: [LoggerService],
-})
-class LoggingModule {}
+@Injectable()
+class MailerInternals {}
 
-@Module({
-  providers: [UserService, { provide: "DB_URL", useValue: process.env.DB_URL }],
-  imports: [LoggingModule],
-  exports: [UserService],
-})
+@Module({ providers: [Mailer, MailerInternals], exports: [Mailer] })
+class MailModule {}
+
+@Module({ imports: [MailModule], providers: [{ provide: "APP_NAME", useValue: "shop" }] })
 class AppModule {}
-```
 
-## The three fields
-
-- **`providers`** — providers registered into the container when the module loads. Bare
-  classes expand to `ClassProvider` shorthand.
-- **`imports`**: other `@Module()` classes loaded along with this module. All of their
-  providers are registered, not only the exported ones.
-- **`exports`**: the subset of this module's own `providers` that it exposes. Exports are
-  checked when the module loads, but not enforced: any registered provider can be resolved.
-
-## Loading a module
-
-`registerModule()` walks the import graph depth-first, registers every provider, and
-validates exports:
-
-```ts
 const container = new Container();
 container.registerModule(AppModule);
-container.resolve(UserService);
+
+console.log(container.resolve(Mailer).send("ada@example.com")); // mail to ada@example.com
+console.log(container.has(MailerInternals)); // true: exports do not hide providers
 ```
 
-<Callout type="warn">
-  Passing a class that isn't decorated with `@Module()` throws `InvalidModuleError`.
-  Exporting a token that is not in the module's own `providers` throws `InvalidExportError`. A cycle in
-  the module import graph throws `CyclicModuleImportError`.
-</Callout>
+## How `registerModule()` loads
 
-## Modules vs. flat providers
+1. It walks `imports` depth first, starting at the module you pass. Each module is loaded once per
+   call, even when several modules import it.
+2. It registers the providers of each module after the providers of the modules it imports. The
+   module you pass comes last.
+3. After registering a module's providers, it checks that module's `exports`.
 
-For small apps, a flat `new Container({ providers: [...] })` is enough. Reach for modules
-when you want to group providers and declare a small, deliberate surface through `exports`.
+Because imported modules register first, a provider in the importing module replaces an imported
+provider with the same token, and the container writes its replacement warning to stderr. Use this
+to override one provider of a shared module in an application or a test:
+
+```ts
+import "reflect-metadata";
+import { Container, Module } from "loopzero-di";
+
+@Module({ providers: [{ provide: "LOG_LEVEL", useValue: "debug" }] })
+class LoggingModule {}
+
+@Module({ imports: [LoggingModule], providers: [{ provide: "LOG_LEVEL", useValue: "warn" }] })
+class AppModule {}
+
+const container = new Container();
+container.registerModule(AppModule); // stderr: [loopzero-di] Warning: provider for token "LOG_LEVEL" replaced.
+console.log(container.resolve("LOG_LEVEL")); // warn
+```
+
+Calling `registerModule()` again with a module already loaded registers its providers again, with
+one warning per token. Loading a module after the first resolve throws `ContainerFrozenError` at
+its first provider, like `register()`. A module with no providers, in itself or its imports, has
+nothing to register and loads without an error.
+
+## Exports are checked, not enforced
+
+`exports` documents what a module offers to the modules that import it. The container checks one
+thing: each exported token is in the module's own `providers`. It does not hide unexported
+providers, and it does not let a module export a token it imported. Re-exporting an imported token
+throws `InvalidExportError`:
+
+```ts
+import "reflect-metadata";
+import { Container, Injectable, InvalidExportError, Module } from "loopzero-di";
+
+@Injectable()
+class Mailer {}
+
+@Module({ providers: [Mailer], exports: [Mailer] })
+class MailModule {}
+
+@Module({ imports: [MailModule], exports: [Mailer] })
+class NotificationsModule {}
+
+try {
+  new Container().registerModule(NotificationsModule);
+} catch (error) {
+  if (error instanceof InvalidExportError) console.log(error.message);
+}
+```
+
+```text
+Module NotificationsModule exports token Mailer but it is not in providers[]. Add it to providers[] or remove it from exports[].
+```
+
+The check runs after the module's providers are registered, so the providers of the modules
+loaded before the failing one stay registered in the container.
+
+## Configurable modules
+
+There is no API for a module that takes options. A function that declares and returns a decorated
+class does the job: each call makes a new module class with its own providers.
+
+```ts
+import "reflect-metadata";
+import { Container, Module } from "loopzero-di";
+
+function DatabaseModule(url: string) {
+  @Module({ providers: [{ provide: "DATABASE_URL", useValue: url }], exports: ["DATABASE_URL"] })
+  class ConfiguredDatabaseModule {}
+  return ConfiguredDatabaseModule;
+}
+
+@Module({ imports: [DatabaseModule("postgres://localhost/app")] })
+class AppModule {}
+
+const container = new Container();
+container.registerModule(AppModule);
+console.log(container.resolve("DATABASE_URL")); // postgres://localhost/app
+```
+
+Two calls make two different modules, so importing `DatabaseModule(...)` twice registers the token
+twice and the last one wins.
+
+## Errors
+
+| Error | When | Message |
+| --- | --- | --- |
+| `InvalidModuleError` | The class passed to `registerModule()`, or one of its `imports`, has no `@Module()` | `Class NotModule has no @Module() decorator. Add @Module({ providers: [...], imports: [...], exports: [...] }) above the class declaration.` |
+| `InvalidExportError` | A module exports a token that is not in its own `providers` | `Module NotificationsModule exports token Mailer but it is not in providers[]. Add it to providers[] or remove it from exports[].` |
+| `CyclicModuleImportError` | A module appears in its own chain of imports | `Cyclic module imports detected: M2 → M1 → M2` |
+
+`InvalidModuleError` has a `target` field with the class, `InvalidExportError` has `moduleName` and
+`token`, and `CyclicModuleImportError` has `cycle`, the module names in order.
+
+## Modules or a flat list
+
+For a small application, `new Container({ providers: [...] })` is enough. Modules help when
+providers belong to features that several applications or tests load in different combinations.
+
+## Next
+
+- [Wire an application](/loopzero/di/wire-an-app): two modules in a complete service.
+- [The container](/loopzero/di/concepts/container): `register()`, freezing and replacement.
+- [Advanced](/loopzero/di/advanced): inspect what a module registered with `analyze()`.

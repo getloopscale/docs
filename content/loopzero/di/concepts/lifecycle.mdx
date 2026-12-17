@@ -1,74 +1,284 @@
 ---
-title: Lifecycle & disposal
-description: Tearing down instances with dispose() and Symbol.asyncDispose, and the @PostConstruct / @PreDestroy hooks.
+title: Lifecycle and teardown
+description: "@PostConstruct and @PreDestroy, dispose() and Symbol.asyncDispose, which instances the container tears down, in which order, and what happens when teardown fails."
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# Lifecycle and teardown
 
-## Disposal (works today)
+The container runs code at two moments of an instance's life: right after it builds the instance,
+and when the instance's scope ends. You hook into the first with `@PostConstruct`. For the second,
+give the class a `dispose()` method, a `[Symbol.asyncDispose]()` method or a `@PreDestroy` method.
 
-The container tracks every singleton and request-scoped instance it builds (not a `useValue`)
-that implements the `Disposable` shape (a `dispose()` method) or Node's `[Symbol.asyncDispose]`.
-When the container (or a request scope) ends, those instances are torn down in **reverse construction order**, so dependents are disposed
-before the dependencies they rely on.
+## `@PostConstruct`
+
+Marks the method the container calls once a class instance is built and every constructor
+parameter is injected. Use it for setup that needs the injected dependencies, which a constructor
+body can also do, or that is async, which a constructor cannot do.
+
+The blocks on this page call the hooks as functions, `PostConstruct(FeatureFlags.prototype, "load")`,
+so that they run under `tsx`. With `tsc`, write `@PostConstruct` or `@PreDestroy` above the method
+instead ([Hooks need TypeScript's decorators](#hooks-need-typescripts-decorators)).
 
 ```ts
-import { Container, Injectable } from 'loopzero-di';
+import "reflect-metadata";
+import { Container, Inject, Injectable, PostConstruct } from "loopzero-di";
 
-@Injectable()
-class DbConnection {
-  private pool = { end: async () => console.log('pool closed') };
+class FeatureFlags {
+  private flags = new Map<string, boolean>();
 
-  async dispose() {
-    await this.pool.end();
+  // with tsc: constructor(@Inject("FLAG_SOURCE") private readonly source: Record<string, boolean>)
+  constructor(private readonly source: Record<string, boolean>) {}
+
+  load(): void {
+    this.flags = new Map(Object.entries(this.source));
+    console.log(`loaded ${this.flags.size} flags`);
+  }
+
+  isOn(name: string): boolean {
+    return this.flags.get(name) ?? false;
   }
 }
 
-await using container = new Container({ providers: [DbConnection] });
-container.resolve(DbConnection);
-// on scope exit: container.dispose() → DbConnection.dispose() awaited
-```
+Injectable()(FeatureFlags); // @Injectable()
+Reflect.defineMetadata("design:paramtypes", [Object], FeatureFlags);
+Inject("FLAG_SOURCE")(FeatureFlags, undefined, 0);
+PostConstruct(FeatureFlags.prototype, "load"); // @PostConstruct on load()
 
-- **Singletons** are disposed on `container.dispose()`.
-- **Request-scoped** instances are disposed when their `runInRequest(...)` callback settles
-  — even if it throws.
-- Disposal is idempotent; if several instances throw while disposing, the errors are
-  collected and re-thrown as an `AggregateError` rather than silently dropped.
-
-```ts
-await container.runInRequest(async () => {
-  container.resolve(RequestScopedResource); // disposed when this callback returns
+const container = new Container({
+  providers: [FeatureFlags, { provide: "FLAG_SOURCE", useValue: { checkout: true, search: false } }],
 });
+
+const flags = container.resolve(FeatureFlags);
+container.resolve(FeatureFlags); // a singleton: load() does not run again
+console.log(flags.isOn("checkout")); // true
 ```
 
-## @PostConstruct & @PreDestroy
+```text
+loaded 2 flags
+true
+```
 
-These decorators mark a method to run after construction (`@PostConstruct`) or before
-teardown (`@PreDestroy`):
+| Behaviour | Detail |
+| --- | --- |
+| How often | Once per instance: once for a singleton, once per request for a request instance, on every resolve for a transient |
+| Async | A method that returns a Promise needs `resolveAsync()`. `resolve()` throws `AsyncPostConstructInSyncResolveError` ([Async providers](/loopzero/di/concepts/async#async-postconstruct)) |
+| Errors | An error thrown by the method propagates from `resolve()` or `resolveAsync()`. The instance is not cached, so the next resolve builds a new one |
+| One per class | Only one method counts. If two methods carry `@PostConstruct`, only the one declared last runs |
+| Class providers only | The container calls it for instances it builds from a class. It does not call it on what a `useFactory` returns, nor on a `useValue` |
+
+## Teardown methods
+
+When a singleton or request instance's scope ends, the container tears it down if it has any of:
+
+| Method | Called |
+| --- | --- |
+| A method marked `@PreDestroy` | First, and awaited if it returns a Promise |
+| `[Symbol.asyncDispose]()` | Next, if present, and awaited |
+| `dispose()` | Next, only if there is no `[Symbol.asyncDispose]()`, and awaited if it returns a Promise |
+
+A class with both `[Symbol.asyncDispose]()` and `dispose()` gets only the first. A class needs no
+`dispose()` to be torn down: `@PreDestroy` alone is enough. If the `@PreDestroy` method throws or
+rejects, the container skips that instance's `[Symbol.asyncDispose]()` or `dispose()` and moves on
+to the next instance ([When teardown fails](#when-teardown-fails)).
+
+`@PreDestroy` is read from the instance's class, so it also runs on an object a `useFactory`
+returned, if that object is an instance of a class with a `@PreDestroy` method.
 
 ```ts
-import { Injectable, PostConstruct, PreDestroy } from 'loopzero-di';
+import "reflect-metadata";
+import { Container, Injectable, PreDestroy } from "loopzero-di";
 
-@Injectable()
-class CacheService {
-  private cache!: Map<string, unknown>;
+class Queue {
+  pending = ["a", "b"];
 
-  @PostConstruct
-  async init() {
-    this.cache = await loadCacheFromRedis();
+  async drain(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    console.log(`drained ${this.pending.length} jobs`);
+    this.pending = [];
   }
 
-  @PreDestroy
-  async close() {
-    await this.flush();
+  async [Symbol.asyncDispose](): Promise<void> {
+    console.log("connection closed");
   }
 
-  private async flush() {}
+  dispose(): void {
+    console.log("never called: [Symbol.asyncDispose] takes precedence");
+  }
+}
+
+Injectable()(Queue); // @Injectable()
+PreDestroy(Queue.prototype, "drain"); // @PreDestroy on drain()
+
+const container = new Container({ providers: [Queue] });
+container.resolve(Queue);
+await container.dispose();
+```
+
+```text
+drained 2 jobs
+connection closed
+```
+
+## What the container tears down
+
+The rule is ownership: the container tears down what it built, and leaves alone what you handed it.
+
+| Provider | Singleton | Request | Transient |
+| --- | --- | --- | --- |
+| `useClass` | On `container.dispose()` | When the request ends | Never |
+| `useFactory` (what it returns) | On `container.dispose()` | When the request ends | Never |
+| `useValue` | Never: you built it, you close it | Not allowed | Not allowed |
+| `useExisting` | Through the target only, once, however many aliases point at it | The same | The same |
+
+A singleton that depends on request data is cached per request, so it is torn down when each
+request ends ([details](/loopzero/di/concepts/scopes#singletons-that-depend-on-request-data)).
+
+## Order
+
+Instances are torn down in the reverse of the order in which they finished building. A class
+finishes building after its dependencies, so it is torn down before them: a repository closes
+before the database client it uses. An async instance finishes when its Promise settles, so a slow
+connection that settled last is torn down first.
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const closing = (name: string) => ({ dispose: () => console.log(`close ${name}`) });
+
+const container = new Container({
+  providers: [
+    { provide: "Pool", useFactory: () => closing("Pool") },
+    { provide: "Repo", useFactory: () => closing("Repo"), inject: ["Pool"] },
+    { provide: "Service", useFactory: () => closing("Service"), inject: ["Repo"] },
+  ],
+});
+
+container.resolve("Service");
+await container.dispose();
+```
+
+```text
+close Service
+close Repo
+close Pool
+```
+
+## When teardown fails
+
+One failing instance does not stop the others. The container tears down every instance, collects
+the errors, and then throws one `AggregateError` with the message
+`One or more instances failed to dispose.`. Its `errors` array holds the errors in teardown order.
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+const container = new Container({
+  providers: [
+    { provide: "Cache", useFactory: () => ({ dispose: () => { throw new Error("cache flush failed"); } }) },
+    { provide: "Mailer", useFactory: () => ({ dispose: () => console.log("mailer closed") }) },
+    { provide: "Db", useFactory: () => ({ dispose: () => { throw new Error("db close failed"); } }) },
+  ],
+});
+
+container.resolve("Cache");
+container.resolve("Mailer");
+container.resolve("Db");
+
+try {
+  await container.dispose();
+} catch (error) {
+  if (error instanceof AggregateError) {
+    console.log(error.message);
+    for (const cause of error.errors) console.log(`- ${(cause as Error).message}`);
+  }
 }
 ```
 
-<Callout type="info">
-  The container calls `@PostConstruct` on each instance it builds from a class, and `@PreDestroy`
-  at teardown, before `dispose()`. An async `@PostConstruct` needs `container.resolveAsync()`:
-  `container.resolve()` throws `AsyncPostConstructInSyncResolveError`.
-</Callout>
+```text
+mailer closed
+One or more instances failed to dispose.
+- db close failed
+- cache flush failed
+```
+
+Each instance gets one attempt. If its `@PreDestroy` method throws, its `dispose()` or
+`[Symbol.asyncDispose]()` does not run, so do not put the only copy of essential cleanup in a method
+that runs after a hook that can fail:
+
+```ts
+import "reflect-metadata";
+import { Container, Injectable, PreDestroy } from "loopzero-di";
+
+class Connection {
+  flush(): void {
+    throw new Error("flush failed");
+  }
+
+  dispose(): void {
+    console.log("never printed: the failed hook skips dispose()");
+  }
+}
+
+Injectable()(Connection); // @Injectable()
+PreDestroy(Connection.prototype, "flush"); // @PreDestroy on flush()
+
+const container = new Container({ providers: [Connection] });
+container.resolve(Connection);
+
+try {
+  await container.dispose();
+} catch (error) {
+  if (error instanceof AggregateError) console.log(error.message, (error.errors as Error[]).map((e) => e.message));
+}
+```
+
+```text
+One or more instances failed to dispose. [ 'flush failed' ]
+```
+
+The container counts as disposed even when `dispose()` throws. A second call does nothing.
+
+At the end of a request the same `AggregateError` rejects `runInRequest()` and replaces the
+callback's result or error ([details](/loopzero/di/concepts/scopes#when-the-callback-or-the-teardown-fails)).
+
+## `await using`
+
+A container is itself async-disposable. Declared with `await using`, it is disposed when the block
+ends, including when the block throws:
+
+```ts
+import "reflect-metadata";
+import { Container } from "loopzero-di";
+
+async function main(): Promise<void> {
+  await using container = new Container({
+    providers: [{ provide: "Db", useFactory: () => ({ dispose: () => console.log("db closed") }) }],
+  });
+  container.resolve("Db");
+  console.log("work done");
+}
+
+await main();
+console.log("after main");
+```
+
+```text
+work done
+db closed
+after main
+```
+
+## Hooks need TypeScript's decorators
+
+`@PostConstruct` and `@PreDestroy` are method decorators written for `experimentalDecorators`.
+Compiled as standard decorators (no `experimentalDecorators` in `tsconfig.json`), they record
+nothing and the container never calls them, without an error. `dispose()` and
+`[Symbol.asyncDispose]()` work with any compiler, because they are plain methods.
+
+## Next
+
+- [Scopes and requests](/loopzero/di/concepts/scopes): when each scope ends.
+- [Async providers](/loopzero/di/concepts/async): async `@PostConstruct` and async teardown order.
+- [Modules](/loopzero/di/concepts/modules): group providers into modules.
