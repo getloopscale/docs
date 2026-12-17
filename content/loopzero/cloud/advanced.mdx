@@ -1,56 +1,216 @@
 ---
 title: Advanced
-description: The full CloudOptions surface, cloud-only agent operations, the secret-handling boundary, and the typed cloud client.
+description: Write code that runs on local and cloud agents, the operations a cloud handle refuses, how generate and concurrent sends behave, known limits, and every error a cloud agent raises.
 ---
 
 # Advanced cloud
 
-Verified against `loopzero-sdk` (`types/agent.ts`, cloud config serializer). The cloud runtime is
-**pre-release** — this documents the contract.
+## Write code for both runtimes
 
-## `CloudOptions`
+`Agent.create` returns the same `SDKAgent` type for both runtimes, but some members exist on the type
+and throw on one of them. `agent.supports(operation)` says whether the agent's runtime performs an
+operation, and `agent.unsupportedReason(operation)` says why not. On a cloud agent the answer comes
+from a fixed list of operations the runtime never performs. It does not look at the key or the base
+URL, so `supports("listArtifacts")` is `true` on every cloud agent, while `listArtifacts()` works
+only in fixture mode and rejects with `cloud_runtime_pre_release` otherwise.
 
-```text
-cloud: {
-  env: { type: "cloud" | "pool" | "machine", name?: string }, // which cloud environment runs the agent
-  repos: [{ url, startingRef?, prUrl? }],  // repositories the agent works on
-  workOnCurrentBranch: false,               // commit on the current branch vs a fresh one
-  autoCreatePR: true,                        // open a PR when the agent finishes
-  skipReviewerRequest: false,                // don't auto-request a reviewer on the PR
-  envVars: { API_TOKEN: "…" },               // short-lived, agent-scoped secrets (names must not start with LOOPZERO_)
+The agent id does not tell the runtimes apart either: an `agentId` you pass is used as given. Keep
+track of which agent is which where you create them:
+
+```ts
+// Needs: a key for openai/gpt-4o-mini in OPENAI_API_KEY, for the local agent
+// Scripted model: only the cloud agent is simulated, with a loopzero_test_ key, because the LoopScale service is not live yet.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type SDKAgent } from "loopzero-sdk";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+delete process.env.LOOPZERO_API_BASE_URL; // with a base URL set, even a loopzero_test_ key posts to it
+
+async function ask(agent: SDKAgent, text: string): Promise<string> {
+  const result = await (await agent.send(text)).wait();
+  return `${result.status}: ${result.result ?? ""}`;
 }
+
+const local = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+});
+const cloud = await Agent.create({ apiKey: "loopzero_test_both", model: { id: "openai/gpt-4o-mini" }, cloud: { repos: [] } });
+
+for (const [kind, agent] of [["local", local], ["cloud", cloud]] as const) {
+  console.log(kind, "|", await ask(agent, "Reply with the word ready."));
+  console.log(kind, "| fork:", agent.supports("fork"), "| artifacts:", agent.supports("listArtifacts"));
+  if (!agent.supports("fork")) console.log(kind, "|", agent.unsupportedReason("fork"));
+  await agent.dispose();
+}
+process.exit(0); // a cloud send keeps Node alive for 5 minutes otherwise
 ```
 
-When the agent is created, the SDK sends the whole `cloud` object, `envVars` included, to the cloud endpoint. Each run's
-payload then carries only `repos` (`url` and `startingRef`) and `autoCreatePR`.
+The local agent calls the model, so its line shows `finished:` and the model's short reply, then
+`fork: true | artifacts: false`. The cloud agent prints `finished: Cloud run completed.`,
+`fork: false | artifacts: true` and `Operation "fork" is not available on a cloud agent.`
 
-## Cloud-only operations
+| Operation | Local agent | Cloud agent |
+| --- | --- | --- |
+| `send`, `generate` | Yes | Yes |
+| `listArtifacts`, `downloadArtifact` | No: `listArtifacts()` returns `[]`, `downloadArtifact()` throws `UnsupportedRunOperationError` | In fixture mode only; elsewhere `cloud_runtime_pre_release`, though `supports` says `true` |
+| `fork`, `runUntil`, `runToCompletion`, `streamToCompletion` | Yes | No: each throws `UnsupportedRunOperationError` as soon as it is called |
+| `usePersonality` | Yes | No: the promise rejects with `UnsupportedRunOperationError` |
+| `invalidateCache` | Yes | No: it exists and resolves without doing anything |
 
-A **local** agent does not have these. On a local agent `downloadArtifact` throws `UnsupportedRunOperationError` and `listArtifacts` returns `[]`:
+`UnsupportedRunOperationError` has `code` `unsupported_run_operation` and an `operation` field with
+the method name. Its message names the runtime, for example `Agent.fork() is not supported on cloud
+agents. Fork inheritance requires local credential + system-prompt access. Use a local agent.`
 
-- **`agent.listArtifacts()` / `agent.downloadArtifact(path)`** — files a run produced in the cloud
-  workspace. Today they work only in fixture mode (`loopzero_test_*` keys) and otherwise reject with `ConfigurationError` code `cloud_runtime_pre_release`.
-- **`autoCreatePR`** + `git` metadata on the result (repo url, branch, PR url). In fixture mode `git` holds fixture values; against a real endpoint it holds what the server reports.
-- **`cloud.envVars`**, agent-scoped secrets (sent once, when the agent is created).
+## `generate` on a cloud agent
 
-Conversely, some surfaces are **local-only** and throw on cloud (e.g. `usePersonality`, `fork`,
-`runUntil`, `runToCompletion`) — the cloud runtime manages those server-side.
+`agent.generate(message, { output })` sends the message as a normal cloud run, then turns the reply
+into your schema with a second call made in your process: a short-lived local agent with the cloud
+agent's `model` and `apiKey`, in the current directory. That second call needs a key the model
+provider accepts, which a LoopScale key is not. In fixture mode the local step gets text instead of
+a tool call and throws `GenerateObjectError` `no_tool_call`. To get structured data from a cloud
+agent today, ask for JSON in the message and parse `result.result` yourself.
 
-## Secret handling
+## Concurrent sends
 
-The `cloudPayload` you can inspect is **redacted by design** — it never carries `envVars` or the raw
-`env` selector. They are sent only in the agent-creation request. Never put a secret anywhere it would land in the per-run payload.
+Sends to one agent run one after another within a process. A second `agent.send()` resolves only
+when the first run has settled, or after `LOOPZERO_CLOUD_SEND_MUTEX_TIMEOUT_MS` milliseconds (default
+`300000`, 5 minutes) if it has not. Different agents run in parallel. To run several tasks at once,
+create one agent per task.
 
-## The typed client
+## Limits
 
-`LoopZeroClient` from `loopzero-sdk/client` is deprecated. See
-[Use the client](/loopzero/cloud/use-the-client) for what replaces it.
+- **The process stays alive after a send.** The wait above starts a timer of
+  `LOOPZERO_CLOUD_SEND_MUTEX_TIMEOUT_MS` that is not cleared when the run ends, so Node exits only
+  when it fires, up to 5 minutes after the last send. End scripts with `process.exit()`, or set the
+  variable lower; a lower value also shortens the wait between concurrent sends.
+- **No artifact route.** Outside fixture mode `listArtifacts()` and `downloadArtifact()` reject with
+  `cloud_runtime_pre_release`, and `Agent.getRun(runId, { runtime: "cloud", agentId })` throws the
+  same code. `Agent.listRuns(agentId)` returns no runs for a cloud agent.
+- **Fixture values are fixed.** Fixture mode always replies `Cloud run completed.`, reports the
+  `getloopscale/example` branch and pull request, and lists `dist/report.txt`. It does not look at
+  your message, repositories or options beyond the checks in `Agent.create`.
+- **The registry is local.** `Agent.archive`, `unarchive`, `rename` and `delete` change
+  `.loopzero/agents/registry.json` only ([Manage cloud agents](/loopzero/cloud/manage-cloud-agents)).
+- **`throwOnError` misses errors the service reports.** A `result` event with status `ERROR` ends the
+  run as `"error"` without `result.error`, so `throwOnError: true` does not reject. Check
+  `result.status`.
+- **A request that never got an answer is an `UnknownAgentError`.** With `throwOnError: true`, a
+  refused connection rejects with `UnknownAgentError` and no `code`, not `NetworkError`. Catch
+  `LoopZeroAgentError` to cover both.
+- **Most send options are ignored.** Only `tools`, `toolDecisions`, `task`, `systemPrompt`, `model`
+  and `mcpServers` are read; `signal`, the callbacks and the rest do nothing
+  ([Send options](/loopzero/cloud/configure#send-options)).
 
-## Runtime detection
+## The legacy HTTP client
 
-`Agent.resume(id)` picks the runtime the agent was registered with. `Agent.get(id)` reports the `runtime` the agent was registered with
-(generated cloud ids start with `bc-`, local ids with `agent-`). `Agent.list({ runtime: "cloud" })` scopes a listing to the cloud registry.
+`LoopZeroClient` from `loopzero-sdk/client` is not a cloud client. It calls `POST <basePath>/send` and
+`GET <basePath>/stream` on a server you run (default `basePath` `/agent`), a contract that current
+LoopZero servers no longer expose. It is deprecated and will be removed in the next major version.
+Use the `Agent` class in your process, and the HTTP routes of a [LoopZero server](/loopzero/server)
+from a browser or another service.
+
+## Errors
+
+Error classes come from `loopzero-sdk/errors`. All of them extend `LoopZeroAgentError`. Most carry a
+`code`; the exceptions are the `UnknownAgentError` for a run request that got no answer, and an error
+mapped from an HTTP response whose body names no `code` (see [On the create request](#on-the-create-request)). Messages are quoted as
+the SDK writes them; `<name>`, `<key>` and similar stand for your values.
+
+### At `Agent.create`
+
+Each of these throws before any request is sent.
+
+| Code | Class | Cause | Message |
+| --- | --- | --- | --- |
+| `runtime_exclusive` | `ConfigurationError` | `local` and `cloud` both set | `Pass either local or cloud — they are mutually exclusive runtimes` |
+| `reserved_env_prefix` | `ConfigurationError` | An `envVars` name starts with `LOOPZERO_` | `Cloud envVars cannot use the reserved LOOPZERO_ prefix (got "<key>")` |
+| `cloud_custom_tools_rejected` | `ConfigurationError` | `tools` is not empty (also from `send`) | `Custom inline tools are local-only in SDK v1.0 — cloud agents cannot serialize handler functions` |
+| `cloud_incompatible_function_resolver` | `ConfigurationError` | `systemPrompt` is a function | `Cloud agents require systemPrompt as a serializable string. SystemPromptResolver functions can't run on PaaS — resolve to a string before Agent.create() or move the dynamic logic into a hook rule.` |
+| `cloud_incompatible_function_resolver` | `ConfigurationError` | `skills` is a function | `Cloud agents require skills as a static settings object. SkillsResolver functions can't run on PaaS — resolve to a SkillsSettings object before Agent.create() or move the dynamic logic into a hook rule.` |
+| `cloud_incompatible_function_resolver` | `ConfigurationError` | `inputProcessors` or `outputProcessors` is not empty | `Cloud agents can't run guardrail processors — a Processor carries function handlers that don't survive serialization to PaaS. Run processors on a local agent, or move the guardrail into a server-side gateway in front of LoopScaleCloud.` |
+| `cloud_incompatible_skills_setting` | `ConfigurationError` | `autoInject: false`, a non-empty `inline` or `bundledDirs`, or any `skillsDir` or `userDir` | `Cloud agents send only skills.enabled to the platform, so skills.<settings> would be lost. Install those skills where the cloud agent runs and name them in skills.enabled, or run the agent locally.` `<settings>` lists each offending setting, joined by `, skills.` |
+| `cloud_on_demand_catalog_rejected` | `ConfigurationError` | A valid `toolSearch` or `skills.search` is set | `<option> is local-only: a cloud agent's tool catalog and skills are assembled on the platform, which does not search them on demand. Remove the option or run the agent locally.` |
+| `invalid_decision_settings` | `ConfigurationError` | `decisions` is set to an object | `decisions is local-only: a cloud agent cannot run its tool` |
+| `invalid_decision_settings` | `ConfigurationError` | `decisions` is not an object | `decisions must be an object: { model?, maxRetries? }` |
+| `cloud_incompatible_mcp_stdio_local` | `ConfigurationError` | A stdio MCP `command` starts with `/`, `~/`, `./` or `../` | `MCP server "<name>" uses a local-FS command path (<command>). Cloud agents can't reach local binaries — use a bare command (npx, uvx, node, …) that the PaaS VM image provides, or switch to an HTTP MCP server.` |
+| `cloud_stdio_cwd_rejected` | `ConfigurationError` | A stdio MCP server sets `cwd` | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` |
+| `cloud_incompatible_mcp_transport` | `ConfigurationError` | A URL MCP server's `type` is not `"http"` | `MCP server "<name>" uses transport "<type>", which a cloud agent cannot send. Use type "http" (Streamable HTTP) or run the agent locally.` |
+| `mcp_auth_unsupported` | `ConfigurationError` | An MCP server sets `auth.oauth` | `MCP server "<name>" declares auth.oauth, which the SDK cannot run for a cloud agent` |
+| `mcp_auth_unsupported` | `ConfigurationError` | An MCP server sets `auth` without `oauth` | `MCP server "<name>" declares auth without auth.oauth, which the SDK cannot honour; use auth.oauth or set an Authorization header` |
+| `invalid_mcp_tool_filter` | `ConfigurationError` | An MCP server's `tools` is not an object | `MCP server "<name>": tools must be an object` |
+| `invalid_mcp_tool_filter` | `ConfigurationError` | `tools.include` or `tools.exclude` is not an array of non-empty strings | `MCP server "<name>": tools.include must be an array of non-empty strings` (or `tools.exclude`) |
+| `cloud_plugin_path_rejected` | `ConfigurationError` | `plugins.paths` is not empty | `Cloud agents require committed plugin manifests; local plugin paths are not supported` |
+| `programmatic_hooks_rejected` | `ConfigurationError` | `hooks` is set | `Programmatic hooks are not supported — hooks are file-based only (.loopzero/hooks.json)` |
+| `subagent_missing_description` | `ConfigurationError` | An `agents` entry without a `description` | `Subagent "<name>" requires a non-empty description` |
+| `subagent_missing_prompt` | `ConfigurationError` | An `agents` entry without a `prompt` | `Subagent "<name>" requires a non-empty prompt` |
+| `credential_pool_ambiguous` | `ConfigurationError` | A non-empty `apiKey`, and a `providers.apiKeys` list with at least one non-empty string | ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.`` |
+| `memory_path_traversal` | `ConfigurationError` | `memory.storePath` leaves the workspace | `Memory storePath must stay inside the workspace; got "<path>"` |
+| `agent_id_already_exists` | `ConfigurationError` | The `agentId` you passed is already in the registry | `Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.` |
+| `invalid_model_selection` | `ConfigurationError` | `model` is an empty or blank string | `model must be a non-empty "provider/model" id string or a ModelSelection object` |
+| `invalid_service_tier` | `ConfigurationError` | `model.serviceTier` is not `"default"`, `"flex"` or `"priority"` | `model.serviceTier "<tier>" is not a service tier; use "default", "flex" or "priority", or leave it out to send no tier` |
+| `invalid_model_param` | `ConfigurationError` | A `"thinking"` param without a non-blank string value | `model.params "thinking" needs a non-empty reasoning effort (for example "low" or "high"); leave the param out to request no reasoning` |
+| `invalid_memory_ceiling` | `ConfigurationError` | `memory.maxFacts` is not a positive integer | `memory.maxFacts must be a positive integer, got <value>.` |
+| `tool_search_invalid` | `ConfigurationError` | A `toolSearch` field is invalid | `toolSearch: <problem>`, where `<problem>` is one of `expected an object, got <value>`, `mode must be "auto" or "always", got <value as JSON>`, `alwaysLoaded must be an array of names`, `threshold must be a non-negative integer, got <value>`, `maxResults must be a positive integer, got <value>` |
+| `skill_search_invalid` | `ConfigurationError` | A `skills.search` field is invalid | `skills.search: <problem>`, with the same problems as `toolSearch` and `alwaysListed` in place of `alwaysLoaded`, for example `skills.search: mode must be "auto" or "always", got "x"` |
+| `invalid_prune_tool_results` | `ConfigurationError` | `sendDefaults.pruneToolResults.olderThanRounds` is not an integer of 1 or more | `SendOptions.pruneToolResults.olderThanRounds must be an integer of at least 1, got <value>` |
+| `invalid_current_time` | `ConfigurationError` | `sendDefaults.currentTime` is invalid | `SendOptions.currentTime.precision must be one of minute, hour, day, got <value>`, `SendOptions.currentTime.timeZones must name at least one time zone`, or `SendOptions.currentTime.timeZones holds "<zone>", which is not an IANA time zone` |
+| `invalid_prompt_cache` | `ConfigurationError` | `sendDefaults.promptCache` is invalid | `SendOptions.promptCache.ttl must be one of 5m, 1h, got <value>` or `SendOptions.promptCache.scope must be one of conversation, system, got <value>` |
+| `missing_api_key` | `ConfigurationError` | No `apiKey`, or `apiKey: ""`, and no `LOOPZERO_API_KEY` | `Missing API key for cloud agent` |
+| `malformed_api_key` | `AuthenticationError` | A key of only whitespace | `API key contains only whitespace.` |
+| `malformed_api_key` | `AuthenticationError` | A key under 4 characters | `API key must be at least 4 chars (got <n>).` |
+| `malformed_api_key` | `AuthenticationError` | A key other than `loopzero_test_...` or `local` under 16 characters | `API key must be at least 16 chars (got <n>).` |
+| `malformed_api_key` | `AuthenticationError` | A key other than `loopzero_test_...` or `local` with whitespace inside | `API key contains embedded whitespace.` |
+A callback you pass as `onBeforeCreate` runs after the option checks and before the API key checks
+(`missing_api_key`, `malformed_api_key`), so its side effects happen even when the key is then
+refused. Whatever it throws rejects `Agent.create` as is.
+
+### On the create request
+
+With `LOOPZERO_API_BASE_URL` set, these come from `POST /v1/agents`, after every check above passed:
+
+| Code | Class | Cause | Message |
+| --- | --- | --- | --- |
+| `network_error` | `NetworkError` | The create request got no answer | `HTTP request failed` |
+| the body's `code`, or none | by status, see [Connect](/loopzero/cloud/connect-to-the-service#when-a-run-fails) | The create request answered an error | The body's `message`, or `HTTP <status>` when the body has none |
+
+The code and message are read from a JSON body, at the top level or under `error`. A body without
+them, such as plain text, gives an error with no `code` and the message `HTTP <status>`. A 408 is the
+one status with a fallback code: `NetworkError` with code `timeout`.
+
+### On the agent and the run
+
+| Code | Class | Raised by | Cause | Message |
+| --- | --- | --- | --- | --- |
+| `cloud_base_url_missing` | `ConfigurationError` | `send` | A key other than `loopzero_test_...` and no `LOOPZERO_API_BASE_URL` | `A cloud agent needs LOOPZERO_API_BASE_URL, the address of the service that runs it. Only a loopzero_test_ key gets a simulated run without it.` |
+| `cloud_tool_decisions_rejected` | `ConfigurationError` | `send` | `toolDecisions` passed | `toolDecisions resumes local deferred tool calls only` |
+| `task_op_unsupported` | `UnsupportedTaskOperationError` | `send` | `task` passed | `Task operation "send" is not supported on CloudAgent (pre-release; see ADR D370)` |
+| `agent_disposed` | `AgentDisposedError` | `send` | The agent was disposed | `Agent "<id>" has been disposed. Create a new agent or use Agent.resume().` |
+| `cloud_run_http_error` | `NetworkError`, in `result.error` | the run | The run request answered a non-2xx status | `Cloud Run endpoint returned <status>: <first 200 characters of the body>` |
+| `invalid_model_selection`, `invalid_service_tier`, `invalid_model_param` | `ConfigurationError` | `send` | An invalid `model` send option | As at `Agent.create` |
+| `cloud_run_unknown_status` | `NetworkError`, in `result.error` | the run | The stream sent a status token the SDK does not know | `Cloud Run stream reported an unrecognised status "<token>"; expected one of CREATING, RUNNING, FINISHED, ERROR, CANCELLED, EXPIRED (case-insensitive)` |
+| none | `UnknownAgentError`, in `result.error.cause` | the run | The run request got no answer | The `fetch` error's message, such as `fetch failed` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `listArtifacts` | Outside fixture mode | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `downloadArtifact` | Outside fixture mode | `Cloud runtime is pre-release. downloadArtifact() will fetch real PaaS artifacts when the cloud runtime ships; today it is only available in fixture mode (loopzero_test_* keys).` |
+| `cloud_runtime_pre_release` | `ConfigurationError` | `Agent.getRun` | `runtime: "cloud"` | `Cloud runtime is pre-release. LoopScale PaaS endpoints are not wired yet — getRun({ runtime: 'cloud' }) will be enabled when the PaaS ships.` |
+| `artifact_path_traversal` | `ConfigurationError` | `downloadArtifact` | The path leaves the workspace | `Artifact path must stay inside the workspace: <path>` |
+| `unknown_artifact` | `UnknownAgentError` | `downloadArtifact` | No artifact has that path | `Artifact <path> not found` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `fork` | Not available on a cloud agent | `Agent.fork() is not supported on cloud agents. Fork inheritance requires local credential + system-prompt access. Use a local agent.` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `runUntil` | Not available on a cloud agent | `Agent.runUntil() is not supported on cloud agents. Cloud runtime manages goal loops server-side. Use a local agent for autonomous Ralph loops.` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `runToCompletion` | Not available on a cloud agent | `Agent.runToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `streamToCompletion` | Not available on a cloud agent | `Agent.streamToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` |
+| `unsupported_run_operation` | `UnsupportedRunOperationError` | `usePersonality` | Not available on a cloud agent | `Agent.usePersonality() is not supported on cloud agents (pre-release). Use a local agent or wait for cloud GA.` |
+| `unknown_agent` | `UnknownAgentError` | `Agent.get`, `Agent.resume`, `Agent.rename`, `Agent.archive`, `Agent.unarchive`, `Agent.listRuns` | The id is not in this process or the registry | `Agent <id> not found` |
+
+## Next
+
+- [Overview](/loopzero/cloud): the modes and when to use a cloud agent.
+- [Configure a cloud agent](/loopzero/cloud/configure): the create-time checks in detail.
+- [Connect to the service](/loopzero/cloud/connect-to-the-service): the HTTP errors in detail.
 
 ## Reference
 
-- [`CloudOptions`](/loopzero/reference/CloudOptions) · [`CloudEnv`](/loopzero/reference/CloudEnv) · [`CloudRepo`](/loopzero/reference/CloudRepo) · [`LoopZeroClient`](/loopzero/reference/LoopZeroClient) · [`ClientOptions`](/loopzero/reference/ClientOptions)
+- [`SDKAgent`](/loopzero/reference/SDKAgent) · [`UnsupportedRunOperationError`](/loopzero/reference/UnsupportedRunOperationError) · [`ConfigurationError`](/loopzero/reference/ConfigurationError) · [`LoopZeroClient`](/loopzero/reference/LoopZeroClient)

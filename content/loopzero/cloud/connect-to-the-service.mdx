@@ -1,0 +1,245 @@
+---
+title: Connect to the service
+description: The two HTTP requests a cloud agent makes when LOOPZERO_API_BASE_URL is set, the server-sent events it reads back, how each failure surfaces, and a stand-in server to try it.
+---
+
+# Connect to the service
+
+With `LOOPZERO_API_BASE_URL` set and a key that does not start with `loopzero_test_`, a cloud agent
+talks HTTP to that address: one request when the agent is created, one per run. This page describes
+both as the SDK sends and reads them. LoopScale does not serve them yet, so the examples run against a
+small stand-in server in the same file, and nothing here has been tested against the real service.
+
+```text
+LOOPZERO_API_BASE_URL=https://<service address>
+LOOPZERO_API_KEY=<your key>      # or apiKey on Agent.create
+```
+
+## Create: `POST /v1/agents`
+
+`Agent.create` posts JSON with the header `Authorization: Bearer <key>`:
+
+```text
+{ model, name, cloud, mcpServers, agents }    // absent ones are left out
+```
+
+`model` is always an object. A string id you passed is turned into `{ id }` first. An object is
+sent as you wrote it, with every `ModelSelection` field you set: `id`, `params`, `serviceTier`,
+`contextWindow` and `url`. A `url` you set for a custom endpoint therefore reaches the service too.
+The other four are sent as you passed them.
+
+The service answers `{ agentId, model? }`. The SDK uses that `agentId` for the agent instead of
+generating one, and the returned `model`, when present, replaces yours. The `cloud` object includes
+`envVars`, and `mcpServers` include their `headers` and `env`.
+
+## Run: `POST /v1/agents/<agentId>/runs`
+
+`agent.send(message)` posts JSON with `Authorization: Bearer <key>` and
+`Accept: text/event-stream`:
+
+```text
+{
+  message: string,          // the text of the message
+  systemPrompt?: string,    // send option, or the agent's string prompt
+  mcpServers?: object,      // the send option, as given
+  agentConfig: object       // cloudPayload
+}
+```
+
+The service answers with server-sent events. The SDK reads three event names and ignores any other,
+and skips a `data` line that is not JSON:
+
+| Event | `data` | What the SDK does |
+| --- | --- | --- |
+| `status` | `{ "status": "CREATING" }` | Emits a `status` event. The token is matched without regard to case against `CREATING`, `RUNNING`, `FINISHED`, `ERROR`, `CANCELLED`, `EXPIRED` |
+| `assistant` | `{ "text": "..." }` | Emits an `assistant` event and replaces the text. No `text` replaces it with `""` |
+| `result` | `{ "status": "FINISHED", "result": "...", "git": { "branches": [...] } }` | Sets the final status and `run.git`, and replaces the text when `result` is a string. Every field is optional; no `status` means finished |
+
+When the stream ends, the run settles from the status of the last `result` event, or `finished` when
+there was none. The text is whatever the last `assistant` event or the last string `result` set,
+whichever came later in the stream: an `assistant` event after a `FINISHED` result replaces the
+result's text. An empty text counts as no text, so `"result": ""` leaves `RunResult.result` unset.
+Whether a non-empty text reaches `RunResult.result` depends on the status:
+
+| Last `result` status | `RunResult.status` | `RunResult.result` |
+| --- | --- | --- |
+| none, or no `result` event | `"finished"` | The text |
+| `FINISHED` | `"finished"` | The text |
+| `ERROR` or `EXPIRED` | `"error"` | The text |
+| `CANCELLED` | `"cancelled"` | Not set; the text is dropped |
+| `CREATING` or `RUNNING` | `"finished"` | Not set; the text is dropped |
+
+The last row means a service that closes the stream while it still reports the run as running
+produces a `finished` result with no text, and no error. `git` is kept only when `branches` is an array whose entries all have a string
+`repoUrl`. `run.cancel()` aborts the request and the run ends `cancelled`.
+
+## Try it against a stand-in
+
+This program starts a server that answers both routes the way the table above describes, points the
+SDK at it, and prints what the SDK sent and what the run returned. The server is a stand-in written
+for this page, not the LoopScale service:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+
+// A stand-in for the LoopScale service, which is not live yet.
+const requests: string[] = [];
+const server = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const json = JSON.parse(body);
+  requests.push(`${req.method} ${req.url} keys=${Object.keys(json).join(",")}`);
+  if (req.url === "/v1/agents") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ agentId: "bc-standin-1" }));
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.write(`event: status\ndata: {"status":"CREATING"}\n\n`);
+  res.write(`event: status\ndata: {"status":"RUNNING"}\n\n`);
+  res.write(`event: assistant\ndata: {"text":"Updated CHANGELOG.md and package.json."}\n\n`);
+  res.end(`event: result\ndata: {"status":"FINISHED","result":"Released 1.2.0.","git":{"branches":[{"repoUrl":"https://github.com/acme/widget","branch":"release/1.2.0","prUrl":"https://github.com/acme/widget/pull/7"}]}}\n\n`);
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const { port } = server.address() as { port: number };
+process.env.LOOPZERO_API_BASE_URL = `http://127.0.0.1:${port}`;
+
+const agent = await Agent.create({
+  apiKey: "lz_standin_0123456789",
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You maintain this repository.",
+  cloud: { repos: [{ url: "https://github.com/acme/widget" }], autoCreatePR: true, envVars: { NPM_TOKEN: "npm-secret" } },
+});
+console.log("agentId:", agent.agentId);
+
+const run = await agent.send("Release 1.2.0");
+for await (const event of run.stream()) {
+  if (event.type === "status") console.log("status:", event.status);
+}
+const result = await run.wait();
+console.log("result:", result.status, "|", result.result);
+console.log("pull request:", result.git?.branches[0]?.prUrl);
+for (const line of requests) console.log(line);
+
+await agent.dispose();
+server.close();
+process.exit(0); // a cloud send keeps Node alive for 5 minutes otherwise
+```
+
+```text
+agentId: bc-standin-1
+status: CREATING
+status: RUNNING
+result: finished | Released 1.2.0.
+pull request: https://github.com/acme/widget/pull/7
+POST /v1/agents keys=model,cloud
+POST /v1/agents/bc-standin-1/runs keys=message,systemPrompt,agentConfig
+```
+
+The SDK emits a `status` event for each `status` event on the wire, so this stream has no
+`FINISHED`: the run ended on the `result` event. One more `status` event comes from the SDK itself:
+when a run ends in error, `run.stream()` ends with `{ type: "status", status: "ERROR" }`, with a
+`message` when the SDK failed the run. A failed local run ends its stream the same way. The create request has no `name`, `mcpServers` or
+`agents` key because the agent sets none.
+
+## When a run fails
+
+Errors on the create request throw from `Agent.create`. The SDK reads a `code` and `message` from a
+JSON body shaped `{ "error": { "code", "message" } }` or `{ "code", "message" }`, and picks the class
+from the status:
+
+| Response | Thrown by `Agent.create` |
+| --- | --- |
+| 401 or 403 | `AuthenticationError` |
+| 429 | `RateLimitError` |
+| 408 | `NetworkError`, code `timeout` unless the body names one |
+| Other 4xx | `ConfigurationError` |
+| 5xx | `NetworkError` |
+| Body code `integration_not_connected` | `IntegrationNotConnectedError`, whatever the status |
+| No answer (refused, DNS) | `NetworkError` `network_error`, message `HTTP request failed` |
+
+Errors on the run request do not throw from `send`. The run settles with `status: "error"` and
+`result.error` set:
+
+| What happened | `result.error.code` | Message |
+| --- | --- | --- |
+| The run request answered a non-2xx status | `cloud_run_http_error` | `Cloud Run endpoint returned <status>: <first 200 characters of the body>` |
+| A `status` event or a `result` status is not one of the six tokens | `cloud_run_unknown_status` | `Cloud Run stream reported an unrecognised status "<token>"; expected one of ...` |
+| The request failed before an answer (refused, DNS, reset) | none | The `fetch` error's message, such as `fetch failed` |
+
+With `throwOnError: true`, `run.wait()` rejects with the error in `result.error.cause` instead: a
+`NetworkError` with `cloud_run_http_error` or `cloud_run_unknown_status`, and an `UnknownAgentError`
+with no `code` when the request failed before an answer. To catch every run failure, catch
+`LoopZeroAgentError`, the base class of both.
+
+A `result` event with `"status": "ERROR"` also ends the run with `status: "error"`, but today it
+leaves `result.error` unset, so `throwOnError: true` does not reject. Check `result.status`
+yourself:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+
+// A stand-in for the LoopScale service that fails each run in a different way.
+let mode = "";
+const server = createServer(async (req, res) => {
+  for await (const _ of req) { /* drain the body */ }
+  if (req.url === "/v1/agents") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ agentId: `bc-standin-${mode}` }));
+    return;
+  }
+  if (mode === "http-503") {
+    res.writeHead(503);
+    res.end("maintenance");
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  if (mode === "unknown-status") res.end(`event: status\ndata: {"status":"PAUSED"}\n\n`);
+  else res.end(`event: result\ndata: {"status":"ERROR","result":"Tests failed on main."}\n\n`);
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+process.env.LOOPZERO_API_BASE_URL = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+for (mode of ["http-503", "unknown-status", "service-error"]) {
+  const agent = await Agent.create({ apiKey: "lz_standin_0123456789", model: { id: "openai/gpt-4o-mini" }, cloud: {} });
+  const result = await (await agent.send("Run the tests")).wait();
+  console.log(`${mode}: status=${result.status} code=${result.error?.code ?? "none"} result=${result.result}`);
+  await agent.dispose();
+}
+
+server.close();
+process.exit(0); // a cloud send keeps Node alive for 5 minutes otherwise
+```
+
+```text
+http-503: status=error code=cloud_run_http_error result=Cloud Run endpoint returned 503: maintenance
+unknown-status: status=error code=cloud_run_unknown_status result=Cloud Run stream reported an unrecognised status "PAUSED"; expected one of CREATING, RUNNING, FINISHED, ERROR, CANCELLED, EXPIRED (case-insensitive)
+service-error: status=error code=none result=Tests failed on main.
+```
+
+When the SDK fails a run, it also puts the message in `result.result` and in a final `assistant`
+event, so code that prints the reply shows the error text.
+
+## Next
+
+- [Inspect the cloud payload](/loopzero/cloud/inspect-the-cloud-payload): the `agentConfig` of the
+  run request.
+- [Manage cloud agents](/loopzero/cloud/manage-cloud-agents): which calls stay local even with a
+  base URL.
+- [Advanced](/loopzero/cloud/advanced): the full errors table.
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult) · [`RunGitInfo`](/loopzero/reference/RunGitInfo)

@@ -1,22 +1,38 @@
+// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key builds it locally.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
+// Work in a fresh temporary directory: Agent.create writes .loopzero/agents/registry.json under the current one.
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-")));
+// Fixture mode needs no base URL. With LOOPZERO_API_BASE_URL set, even a loopzero_test_ key posts the agent to it.
+delete process.env.LOOPZERO_API_BASE_URL;
+
 const agent = await Agent.create({
-  apiKey: process.env.LOOPZERO_API_KEY ?? "loopzero_test_cloud",
+  apiKey: "loopzero_test_cloud_payload",
   model: { id: "openai/gpt-4o-mini" },
   systemPrompt: "You are a release bot.",
+  mcpServers: {
+    docs: { url: "https://mcp.example.com/mcp", headers: { Authorization: "Bearer mcp-secret" } },
+    github: { command: "npx", args: ["-y", "github-mcp"], env: { GITHUB_TOKEN: "gh-secret" } },
+  },
   cloud: {
-    env: { type: "cloud" },
-    autoCreatePR: true,
+    env: { type: "pool", name: "linux-large" },
     repos: [{ url: "https://github.com/acme/widget", startingRef: "main" }],
+    autoCreatePR: true,
+    envVars: { NPM_TOKEN: "npm-secret" },
   },
 });
 
-const payload = (agent as unknown as { cloudPayload: any }).cloudPayload;
+// cloudPayload is public on the cloud agent class but not declared on SDKAgent, hence the cast.
+const payload = (agent as unknown as { cloudPayload: Record<string, unknown> }).cloudPayload;
+const json = JSON.stringify(payload);
 
-console.log("agentId prefix:", agent.agentId.slice(0, 3));   // bc- for cloud, agent- for local
-console.log("schemaVersion: ", payload.schemaVersion);
-console.log("autoCreatePR:  ", payload.cloud.autoCreatePR);
-console.log("repo:          ", payload.cloud.repos[0].url);
-console.log("model:         ", payload.model.id);
+console.log("agentId prefix:", agent.agentId.slice(0, 3));
+console.log("payload keys:  ", Object.keys(payload).join(", "));
+console.log("cloud:         ", JSON.stringify(payload.cloud));
+console.log("mcpServers:    ", JSON.stringify(payload.mcpServers));
+console.log("secrets inside:", ["mcp-secret", "gh-secret", "npm-secret", "linux-large"].filter((s) => json.includes(s)).length);
 
-await agent.dispose?.();
+await agent.dispose();

@@ -1,41 +1,133 @@
 ---
 title: Inspect the cloud payload
-description: Passing cloud:{} builds a cloud agent whose redacted cloudPayload is serialized locally — inspect the exact contract sent to LoopScale. Deterministic, no network.
+description: Read agent.cloudPayload, the filtered configuration a cloud agent sends with every run, see each field it can hold, and check that your secrets are not in it. Runs locally, with no network.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Inspect the cloud payload
 
-Passing `cloud: {...}` to `Agent.create` selects the **cloud runtime** — the agent id is prefixed
-`bc-` and its config is serialized into a redacted `cloudPayload`. That serialization happens
-**locally** (no network), so you can inspect the exact contract the SDK would send to LoopScale today,
-even though the runtime itself is pre-release.
+Every run request a cloud agent makes carries `cloudPayload`: a copy of the agent's configuration
+built from an allow list, so that only fields known to be safe leave your process on each run. The
+SDK builds it in `Agent.create`, locally, so you can read it and test it before the service exists.
 
-<RunInSandbox example="cloud-payload" title="Inspect the cloud payload" description="Build a cloud agent and read its redacted cloudPayload" />
+<RunInSandbox example="cloud-payload" title="Inspect the cloud payload" description="Build a cloud agent and read its cloudPayload" />
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/cloud-payload.ts</include>
+<include cwd lang="ts" meta='title="cloud-payload.ts"'>examples/cloud-payload.ts</include>
 
 ## Output
 
-Deterministic — the payload is built locally from your config:
+The payload is built from your options with no network, so this is the exact output:
 
 <include cwd lang="text">components/example-outputs/cloud-payload.txt</include>
 
 ## What it shows
 
-- **`cloud: {...}` picks the cloud runtime** — the id is `bc-…` (vs `agent-…` for local), and
-  `Agent.resume` reopens the agent on the runtime it was created with.
-- **`cloudPayload`** is the redacted config the SDK sends to PaaS with each run: repos, `autoCreatePR`, model,
-  system prompt and MCP servers. `cloud.envVars`, the `env` selector and MCP `env` and `headers` are not in it. Today a URL server
-  is included only with an explicit `type: "http"`; one with no `type` or with `type: "sse"` is left out. Included URLs and
-  `args` are copied as given, so keep credentials out of them. When `LOOPZERO_API_BASE_URL` is set, `Agent.create` posts
-  `cloud` and `mcpServers` as given, `envVars`, `env` and `headers` included.
-- **No network**: while `LOOPZERO_API_BASE_URL` is unset, building the agent and reading the payload is local. When it is set,
-  `Agent.create` calls that endpoint, and `send()` does too unless the key starts with `loopzero_test_`
-  (like the example's default key), in which case the run is simulated locally (pre-release).
+- **`cloudPayload` is a property of the cloud agent.** The `SDKAgent` type does not declare it, so
+  TypeScript needs the cast. A local agent has no `cloudPayload`.
+- **Secrets stay out.** The MCP `Authorization` header, the stdio server's `env`, `envVars` and the
+  `env` selector are all missing from the payload. `secrets inside: 0` checks the serialized JSON for
+  each of those values.
+- **MCP servers are rewritten.** The URL server, which had no `type`, is sent as `"http"` with its
+  `url` only. The stdio server keeps `command` and `args`.
+- **`autoCreatePR` is the only cloud flag in it.** `workOnCurrentBranch` and `skipReviewerRequest`
+  are not in the payload; they reach the service only in the create request
+  ([Configure](/loopzero/cloud/configure#the-cloud-object)).
 
-<Callout type="warn">
-The cloud runtime depends on **LoopScale**, which is not yet a live endpoint. This inspects the
-contract; sending against cloud is enabled when PaaS ships.
+## Every field
+
+`cloudPayload` has this shape. A field is present only when the agent option behind it is set.
+
+| Field | Type | Built from |
+| --- | --- | --- |
+| `schemaVersion` | `"1.0"` | Always present |
+| `cloud.repos` | `{ url, startingRef? }[]` | `cloud.repos`, without `prUrl`. `[]` when not set |
+| `cloud.autoCreatePR` | `true` | `cloud.autoCreatePR` when it is `true` |
+| `agentId` | `string` | The agent's id, generated or returned by the service |
+| `model` | `{ id }` | `model`, without its params |
+| `systemPrompt` | `string` | `systemPrompt` |
+| `skills` | `{ enabled: string[] }` | `skills.enabled`. An empty list is sent and enables no skill |
+| `plugins` | `{ enabled: string[] }` | The names of the enabled plugins, when there is at least one |
+| `mcpServers` | `Record<string, McpServer>` | See below. Left out when no server qualifies |
+| `agents` | `Record<string, { description?, systemPrompt?, model? }>` | `agents`: each subagent's `description`, its `prompt` as `systemPrompt`, and `model.id` unless it is `"inherit"` |
+| `providers` | `{ routes?, fallback? }` | `providers.routes` as `{ provider, model? }` and `providers.fallback`. No keys |
+| `memory` | `{ enabled, index? }` | `memory`. `enabled` is `false` unless set to `true`. `index` is `{ backend, embedding? }` when `index.backend` or `index.embedding` is set, with `backend` defaulting to `"sqlite-vec"` |
+
+An MCP server becomes one of two shapes:
+
+| Server | In the payload |
+| --- | --- |
+| A `url`, with `type: "http"` or no `type` | `{ type: "http", url, tools? }` |
+| A `command`, with `type: "stdio"` or no `type` | `{ type: "stdio", command, args?, tools? }`, every arg turned into a string |
+
+`tools` keeps only the `include` and `exclude` lists of the server's tool filter. `headers`, `env`,
+`cwd` and every other field are dropped. A URL server of any other type is refused at `Agent.create`
+with `cloud_incompatible_mcp_transport`.
+
+<Callout type="warn" title="The allow list does not read your strings">
+  Whatever you put in a field that is sent is sent as written. A token inside an MCP `url` query
+  string, a stdio `args` entry or the system prompt reaches the service on every run. Keep
+  credentials in `headers`, MCP `env` or `envVars`.
 </Callout>
+
+## Use it in a test
+
+Because building the payload needs no network, a unit test can pin down what your agent would send.
+This one fails if a header value ever reaches the payload:
+
+```ts
+// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key builds it locally.
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+delete process.env.LOOPZERO_API_BASE_URL; // with a base URL set, even a loopzero_test_ key posts to it
+
+const agent = await Agent.create({
+  apiKey: "loopzero_test_payload_check",
+  model: { id: "openai/gpt-4o-mini" },
+  mcpServers: { search: { type: "http", url: "https://mcp.example.com/mcp", headers: { "x-api-key": "sk-search-123" } } },
+  cloud: { repos: [{ url: "https://github.com/acme/widget" }] },
+});
+
+const payload = (agent as unknown as { cloudPayload: unknown }).cloudPayload;
+assert.ok(!JSON.stringify(payload).includes("sk-search-123"), "a header reached the payload");
+assert.deepEqual((payload as { mcpServers: unknown }).mcpServers, {
+  search: { type: "http", url: "https://mcp.example.com/mcp" },
+});
+console.log("payload is clean");
+
+await agent.dispose();
+```
+
+It prints `payload is clean`.
+
+## When the payload is built
+
+The SDK builds `cloudPayload` once, in `Agent.create`, and again on `agent.reload()`. Both read the
+options the agent was created with, so `reload()` gives the same payload. A `send(message, { model })`
+changes `agent.model` and `RunResult.model` without rebuilding the payload, so the run request
+still carries the original `model`: the service never sees the override. A
+`send(message, { systemPrompt })` goes in the run request's own `systemPrompt` field and leaves
+`cloudPayload.systemPrompt` unchanged. A `send(message, { mcpServers })` goes in the run request's
+own `mcpServers` field exactly as you wrote it, `headers` and `env` included, without the filtering
+`cloudPayload` gets: a token in a per-send MCP header reaches the service. No other send option
+changes the payload or the request ([Send options](/loopzero/cloud/configure#send-options)).
+
+An agent reopened with `Agent.resume` in another process rebuilds the payload from the local registry,
+which does not keep `mcpServers`. Its payload has no MCP servers until you create the agent again
+([Manage cloud agents](/loopzero/cloud/manage-cloud-agents#what-the-registry-keeps)).
+
+## Next
+
+- [Connect to the service](/loopzero/cloud/connect-to-the-service): the run request that carries
+  this payload.
+- [Configure a cloud agent](/loopzero/cloud/configure): what the create request sends besides it.
+- [Advanced](/loopzero/cloud/advanced): the errors table.
+
+## Reference
+
+- [`CloudOptions`](/loopzero/reference/CloudOptions) · [`CloudRepo`](/loopzero/reference/CloudRepo) · [`Agent`](/loopzero/reference/Agent)
