@@ -1,28 +1,20 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent, Tool, listProjectHooks } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
-import { z } from "zod";
+import { listProjectHooks } from "loopzero-sdk";
 
-// A throwaway project folder with a .loopzero/hooks.json.
+// A throwaway project with the hooks.json and policy.mjs from "Add a file-based hook".
 const project = mkdtempSync(join(tmpdir(), "hooks-file-policy-"));
 mkdirSync(join(project, ".loopzero"));
 writeFileSync(
   join(project, ".loopzero", "hooks.json"),
-  JSON.stringify(
-    {
-      hooks: {
-        PreToolUse: [{ matcher: "^write_file$", hooks: [{ type: "command", command: "node .loopzero/policy.mjs", timeout: 10 }] }],
-        PostToolUse: [{ hooks: [{ type: "command", command: "node .loopzero/audit.mjs" }] }],
-      },
+  JSON.stringify({
+    hooks: {
+      PreToolUse: [{ matcher: "^write_file$", hooks: [{ type: "command", command: "node .loopzero/policy.mjs", timeout: 10 }] }],
     },
-    null,
-    2,
-  ),
+  }),
 );
-
-// PreToolUse: refuse writes to .env files. The payload arrives as JSON on stdin.
 writeFileSync(
   join(project, ".loopzero", "policy.mjs"),
   `let raw = "";
@@ -33,65 +25,28 @@ process.stdin.on("end", () => {
   if (path.endsWith(".env")) {
     console.log(JSON.stringify({ decision: "deny", reason: "secrets live in .env; write config.json instead" }));
   }
-  // Printing nothing and exiting 0 allows the call.
 });
 `,
 );
 
-// PostToolUse: append one line per finished tool call.
-writeFileSync(
-  join(project, ".loopzero", "audit.mjs"),
-  `import { appendFileSync } from "node:fs";
-let raw = "";
-process.stdin.on("data", (chunk) => (raw += chunk));
-process.stdin.on("end", () => {
-  const p = JSON.parse(raw);
-  appendFileSync("audit.log", p.hook_event_name + " " + p.tool_name + " " + JSON.stringify(p.tool_input) + " exit=" + p.tool_response.exitCode + "\\n");
-});
-`,
-);
+// No model is called: run the declared command the way the SDK does (sh -c in the project folder,
+// the payload on stdin) and read its answer. A quick test for a hook script before an agent uses it.
+const [hook] = await listProjectHooks(project);
+console.log(`${hook.sourceEvent} ${hook.matcher} "${hook.command}" timeout ${hook.timeoutMs} ms`);
 
-const writeFile = Tool.create({
-  name: "write_file",
-  description: "Write a file in the project.",
-  inputSchema: z.object({ path: z.string(), content: z.string() }),
-  handler: ({ path }) => `wrote ${path}`,
-});
-
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "write_file", input: { path: ".env", content: "TOKEN=abc" } }] },
-    { toolCalls: [{ name: "write_file", input: { path: "config.json", content: "{}" } }] },
-    { text: "Saved the setting in config.json." },
-  ],
-});
-
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [writeFile],
-  local: { cwd: project, settingSources: ["project"] }, // "project" turns hooks.json on
-});
-const result = await (await agent.send("Store the API token.")).wait();
-
-console.log("What the model read back:");
-for (const message of model.requests[2]?.messages ?? []) {
-  if (message.role === "tool") console.log(`- ${String(message.content)}`);
+for (const path of [".env", "config.json"]) {
+  const payload = {
+    event: "preToolUse",
+    tool: "write_file",
+    input: { path, content: "TOKEN=abc" },
+    agentId: "test",
+    runId: "test",
+    cwd: project,
+    hook_event_name: "PreToolUse",
+    tool_name: "write_file",
+    tool_input: { path, content: "TOKEN=abc" },
+  };
+  const run = spawnSync("sh", ["-c", hook.command], { cwd: project, input: JSON.stringify(payload), encoding: "utf8" });
+  const answer = run.stdout.trim();
+  console.log(`write_file ${path.padEnd(11)} exit ${run.status} ${answer === "" ? "(no output: allowed)" : answer}`);
 }
-console.log("\nstatus:", result.status);
-
-// PostToolUse runs in the background: wait until the audit line is there.
-for (let i = 0; i < 50 && !existsSync(join(project, "audit.log")); i++) {
-  await new Promise((resolve) => setTimeout(resolve, 100));
-}
-console.log("\naudit.log:");
-console.log(readFileSync(join(project, "audit.log"), "utf8").trim());
-
-console.log("\nHooks this project declares:");
-for (const hook of await listProjectHooks(project)) {
-  console.log(`- ${hook.sourceEvent} ${hook.matcher ?? "(any tool)"} "${hook.command}" ${hook.timeoutMs}ms ${hook.fingerprint.slice(0, 12)}…`);
-}
-
-model.assertConsumed();
-await agent.dispose();
-await model.close();

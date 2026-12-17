@@ -1,9 +1,7 @@
 ---
 title: Block a tool call
-description: Write a plugin whose pre_tool_call hook refuses a dangerous tool call, see what the model reads back, and watch the denial as a run event. Runs locally with a scripted model.
+description: Write a plugin whose pre_tool_call hook refuses a dangerous tool call, see what the model reads back, and watch the denial as a run event.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Block a tool call
 
@@ -103,14 +101,92 @@ to do instead.
 
 ## Try it
 
-A local scripted model asks for four deletes in one step. The guard lets `tmp/cache.json` through
-and refuses the other three, including `tmp/../data/customers.db` and `tmp\..\data\customers.db`. No real model is called.
+The model is asked to delete four files. The guard lets `tmp/cache.json` through and refuses the
+other three, including `tmp/../data/customers.db` and `tmp\..\data\customers.db`. A
+`transform_tool_result` hook in the same plugin prints each result as the model reads it. The
+output below is from a real run; the wording of the reply changes from run to run.
 
-<RunInSandbox example="hooks-veto" title="Block a tool call" description="A pre_tool_call plugin refuses three of four calls" />
+```ts title="protect-data-agent.ts"
+import { posix } from "node:path";
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-<include cwd lang="ts" meta='title="hooks-veto.ts"'>examples/hooks-veto.ts</include>
+// The tool to protect. In a real app this would delete the file.
+const deleteFile = Tool.create({
+  name: "delete_file",
+  description: "Delete a file in the workspace.",
+  inputSchema: z.object({ path: z.string() }),
+  handler: ({ path }) => `deleted ${path}`,
+});
 
-<include cwd lang="text">components/example-outputs/hooks-veto.txt</include>
+// The guard: deletes are allowed under tmp/ only.
+const protectData = Plugin.create({
+  kind: "general",
+  name: "protect-data",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) => {
+      if (call.name !== "delete_file") return undefined;
+      // args come from the model: check the type before you trust a value.
+      const raw = typeof call.args.path === "string" ? call.args.path : "";
+      // A "\" separates folders on Windows, so "tmp/..\data\x" would leave tmp/ there: refuse it.
+      // Then resolve "." and "..", so "tmp/../data/x" is checked as "data/x".
+      const path = raw.includes("\\") ? "" : posix.normalize(raw);
+      if (path.startsWith("tmp/")) return undefined;
+      return { block: true, message: `Only files under tmp/ may be deleted, not "${raw}". Ask the user instead.` };
+    });
+    // Sees the tool results of a step as the model will read them, refusals included.
+    ctx.on("transform_tool_result", (results) => {
+      for (const block of results as Array<{ content: unknown }>) readBack.push(String(block.content));
+      return undefined; // keep the results unchanged
+    });
+  },
+});
+
+const readBack: string[] = [];
+const ran: string[] = [];
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Call delete_file exactly once per path the user lists, with the path exactly as written. Do not retry.",
+  tools: [deleteFile],
+  plugins: [protectData],
+  onToolEnd: ({ toolName, args }) => void ran.push(`${toolName} ${JSON.stringify(args)}`),
+});
+
+const run = await agent.send(
+  "Delete these four files: data/customers.db, tmp/cache.json, tmp/../data/customers.db, tmp\\..\\data\\customers.db",
+  {
+    onRunEvent: (event) => {
+      if (event.type === "permission_denied") console.log(`denied by ${event.source}: ${event.toolName}`);
+    },
+  },
+);
+const result = await run.wait();
+
+console.log("handlers that ran:", ran);
+console.log("\nWhat the model read back:");
+for (const line of readBack.sort()) console.log(`- ${line}`);
+console.log("\nstatus:", result.status);
+console.log("reply: ", result.result);
+
+await agent.dispose();
+```
+
+```text
+denied by plugin: delete_file
+denied by plugin: delete_file
+denied by plugin: delete_file
+handlers that ran: [ 'delete_file {"path":"tmp/cache.json"}' ]
+
+What the model read back:
+- Plugin blocked this tool call: Only files under tmp/ may be deleted, not "data/customers.db". Ask the user instead.
+- Plugin blocked this tool call: Only files under tmp/ may be deleted, not "tmp/../data/customers.db". Ask the user instead.
+- Plugin blocked this tool call: Only files under tmp/ may be deleted, not "tmp\..\data\customers.db". Ask the user instead.
+- deleted tmp/cache.json
+
+status: finished
+reply:  Deleted `tmp/cache.json`. The other three deletion requests were blocked because they resolve outside the permitted `tmp/` directory.
+```
 
 ## What it shows
 
@@ -119,6 +195,18 @@ and refuses the other three, including `tmp/../data/customers.db` and `tmp\..\da
 - The other calls of the same step still run. Each call is checked on its own.
 - `onRunEvent` received a `permission_denied` event with `source: "plugin"`, the tool name and your
   message. Use it to count or alert on refusals without parsing tool results.
+
+## Test the policy without a model
+
+A `pre_tool_call` handler is a plain function. To test it, call `register` with a context that only
+records the handler, then call the handler with the arguments a model could send. This program calls
+no model, so it prints the same every time:
+
+<include cwd lang="ts" meta='title="hooks-veto.ts"'>examples/hooks-veto.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-veto.txt</include>
+
+A result of `undefined` lets the call run. The two `..` tricks are refused like the plain path.
 
 ## Several plugins
 
@@ -138,7 +226,6 @@ errors and return a block:
 
 ```ts
 import { Agent, Plugin, Tool } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
 // Stands in for a policy service that is down.
@@ -160,6 +247,11 @@ const guard = Plugin.create({
         return { block: true, message: "The policy service is unavailable, so this call was not run." };
       }
     });
+    // Prints each tool result as the model reads it.
+    ctx.on("transform_tool_result", (results) => {
+      for (const block of results as Array<{ content: unknown }>) console.log("model read:", String(block.content));
+      return undefined;
+    });
   },
 });
 
@@ -170,19 +262,15 @@ const deleteFile = Tool.create({
   handler: ({ path }) => `deleted ${path}`,
 });
 
-// A local model that asks for one delete, then answers.
-const model = await startScriptedModelServer({
-  steps: [{ toolCalls: [{ name: "delete_file", input: { path: "tmp/a.txt" } }] }, { text: "I could not delete it." }],
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Use delete_file to delete files. Never retry a refused call.",
+  tools: [deleteFile],
+  plugins: [guard],
 });
-const agent = await Agent.create({ apiKey: "test", model: model.model, tools: [deleteFile], plugins: [guard] });
 const result = await (await agent.send("Delete tmp/a.txt.")).wait();
-
-for (const message of model.requests[1]?.messages ?? []) {
-  if (message.role === "tool") console.log("model read:", String(message.content));
-}
 console.log("status:", result.status);
 await agent.dispose();
-await model.close();
 ```
 
 It prints `model read: Plugin blocked this tool call: The policy service is unavailable, so this call was not run.`

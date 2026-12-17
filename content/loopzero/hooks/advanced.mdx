@@ -11,10 +11,11 @@ description: Typed hook handlers and reusable plugin factories, the order in whi
 type it with `TypedHookHandler`:
 
 ```ts
-import { Plugin, type TypedHookHandler } from "loopzero-sdk";
+import { Agent, Plugin, Tool, type TypedHookHandler } from "loopzero-sdk";
+import { z } from "zod";
 
 const logCall: TypedHookHandler<"post_tool_call"> = (call) => {
-  console.log(call.name, call.result.exitCode);
+  console.log("tool:", call.name, "exit", call.result.exitCode);
 };
 
 const redact: TypedHookHandler<"transform_llm_output"> = (text) =>
@@ -29,7 +30,27 @@ const plugin = Plugin.create({
     ctx.on("transform_llm_output", redact);
   },
 });
+
+const dbHost = Tool.create({
+  name: "get_db_host",
+  description: "The host name of the orders database.",
+  inputSchema: z.object({}),
+  handler: () => "db.internal.example.com",
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Call get_db_host, then answer with the host name it returns, written out in full.",
+  tools: [dbHost],
+  plugins: [plugin],
+});
+const result = await (await agent.send("Which host runs the orders database?")).wait();
+console.log("reply:", result.result);
+await agent.dispose();
 ```
+
+It prints `tool: get_db_host exit 0`, then a reply that names `[internal host]` where the model
+wrote the real host name.
 
 | Type | What it is |
 | --- | --- |
@@ -55,7 +76,8 @@ The context types are exported by name too: `PreToolCallContext`, `PostToolCallC
 Return the plugin from a function to ship a hook that takes options, as the SDK's own plugins do:
 
 ```ts
-import { Plugin, type GeneralPlugin } from "loopzero-sdk";
+import { Agent, Plugin, Tool, type GeneralPlugin } from "loopzero-sdk";
+import { z } from "zod";
 
 export function denyTools(names: readonly string[], reason = "This tool is disabled here."): GeneralPlugin {
   const denied = new Set(names);
@@ -69,11 +91,41 @@ export function denyTools(names: readonly string[], reason = "This tool is disab
   });
 }
 
-// plugins: [denyTools(["shell", "delete_file"])]
+const deleteFile = Tool.create({
+  name: "delete_file",
+  description: "Delete a file.",
+  inputSchema: z.object({ path: z.string() }),
+  handler: ({ path }) => `deleted ${path}`,
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Call delete_file once for each path the user names. Do not retry.",
+  tools: [deleteFile],
+  plugins: [denyTools(["shell", "delete_file"])],
+  onToolStart: ({ toolName }) => console.log("ran:", toolName),
+});
+const run = await agent.send("Delete notes.txt", {
+  onRunEvent: (event) => {
+    if (event.type === "permission_denied") console.log(`denied by ${event.source}: ${event.message}`);
+  },
+});
+console.log("status:", (await run.wait()).status);
+await agent.dispose();
 ```
+
+It prints `denied by plugin: This tool is disabled here.` and `status: finished`. No `ran:` line
+appears: the handler never runs.
 
 Each agent calls `register` once with its own context, so one plugin object can be passed to many
 agents. State kept in the closure, like `denied` here, is shared by all of them.
+
+This program passes one plugin to two agents and calls no model. `register` runs during
+`Agent.create`, once per agent, and `ctx.on` returns a disposer function:
+
+<include cwd lang="ts" meta='title="hooks-plugin-lifecycle.ts"'>examples/hooks-plugin-lifecycle.ts</include>
+
+<include cwd lang="text">components/example-outputs/hooks-plugin-lifecycle.txt</include>
 
 ## The order of refusals
 
@@ -105,10 +157,28 @@ screen. Failures of your own hooks go to a diagnostics sink, and without one the
 - a leftover `.loopzero/hooks/*.md` folder, which is no longer read.
 
 ```ts
-import { setDiagnosticsSink } from "loopzero-sdk";
+import { Agent, Plugin, setDiagnosticsSink } from "loopzero-sdk";
 
-setDiagnosticsSink((message) => logger.warn(message.trimEnd()));
+// Send SDK diagnostics to your own log. Here they are printed.
+setDiagnosticsSink((message) => console.log("diagnostic:", message.trimEnd()));
+
+const broken = Plugin.create({
+  kind: "general",
+  name: "broken",
+  version: "1.0.0",
+  register(ctx) {
+    // A mistake the SDK reports to the sink: the handler is not a function.
+    ctx.on("post_tool_call", "log it" as unknown as () => void);
+  },
+});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, plugins: [broken] });
+await agent.dispose();
+setDiagnosticsSink(undefined);
 ```
+
+It prints `diagnostic: [loopzero-sdk] ignoring non-function handler for hook "post_tool_call"`.
+A sink that throws is caught by the SDK, and that message is lost.
 
 The sink is process-wide and receives every SDK diagnostic, not only hook ones. Pass `undefined` to
 remove it.
