@@ -7,7 +7,8 @@ const shipSkill = Skill.create({
 });
 
 const agent = await Agent.create({
-  apiKey: "loopzero_test_skills",              // fixture key — no LLM
+  // Nothing below calls the model, so the key is never sent. It must still be at least 16 characters.
+  apiKey: "sk-or-v1-never-sent",
   model: { id: "openai/gpt-4o-mini" },
   skills: { inline: [shipSkill] },
 });

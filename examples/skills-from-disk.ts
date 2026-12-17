@@ -1,11 +1,10 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent } from "loopzero-sdk";
-import { explainSkills } from "loopzero-sdk/skills";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { buildSkillsBlock, discoverSkills, explainSkills } from "loopzero-sdk/skills";
 
-// Write four skills into .loopzero/skills/ of the current folder.
-const cwd = process.cwd();
+// Write four skills into .loopzero/skills/ of a new temporary project folder.
+const cwd = mkdtempSync(join(tmpdir(), "skills-from-disk-"));
 function writeSkill(name: string, skillMd: string) {
   mkdirSync(join(cwd, ".loopzero", "skills", name), { recursive: true });
   writeFileSync(join(cwd, ".loopzero", "skills", name, "SKILL.md"), skillMd);
@@ -23,28 +22,15 @@ writeSkill("pdf-report", "---\nname: pdf-report\ndescription: Turn a table of re
 writeSkill("internal-audit", "---\nname: internal-audit\ndescription: Only the application runs this one.\ndisable-model-invocation: true\n---\nBody.\n");
 writeSkill("broken", "---\nname: broken\n---\nThis skill has no description.\n");
 
-// A local model that answers once, so the run is offline and we can read the request it got.
-const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
-const agent = await Agent.create({
-  apiKey: "offline-scripted-model",
-  model: model.model,
-  local: { cwd, settingSources: ["project"] },
-});
-
-console.log("agent.skills.list():", (await agent.skills?.list())?.map((s) => s.name).join(", "));
-const run = await agent.send("Prepare the release notes.");
-await run.wait();
-
-const systemPrompt = String(model.requests[0]?.messages.find((m) => m.role === "system")?.content);
-console.log("\nThe model saw:");
-console.log(systemPrompt.match(/<skills>[\s\S]*?<\/skills>/)?.[0]);
-
+// explainSkills runs the same walk as agent.skills.list() on an agent created with these options.
 const report = await explainSkills({ cwd, settingSources: ["project"] });
-console.log("\nexplainSkills():");
+console.log("explainSkills():");
 console.log("  roots:  ", report.roots.map((r) => `${r.kind} ${r.dir.replace(cwd, ".")}`).join(", "));
 console.log("  loaded: ", report.loaded.map((s) => s.name).join(", "));
 for (const bad of report.invalid) console.log(`  invalid: ${bad.name} (${bad.code}) ${bad.message}`);
 
-model.assertConsumed();
-await agent.dispose?.();
-await model.close();
+// The <skills> block of the system prompt lists only the skills the model may invoke.
+console.log("\nThe model's catalog:");
+const skills = await discoverSkills(join(cwd, ".loopzero", "skills"));
+const visible = skills.filter((s) => !s.disableModelInvocation).sort((a, b) => a.name.localeCompare(b.name));
+console.log(buildSkillsBlock(visible));
