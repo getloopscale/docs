@@ -67,6 +67,13 @@ Two targets in one plugin that end up with the same tool name make `Agent.create
 `HandoffNameCollisionError`. `"billing EU"` and `"billing (EU)"` collide; `"billing-EU"` does not. Set
 `toolName` on one of them.
 
+The example below checks the names, the collision and the target check of `Handoff.create`. It sends
+no message, so it calls no model and prints the same output on every run:
+
+<include cwd lang="ts" meta='title="names.ts"'>examples/handoffs-names.ts</include>
+
+<include cwd lang="text">components/example-outputs/handoffs-names.txt</include>
+
 Neither package checks the name against the rule for custom tool names
 (`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`). A `toolName` with a space, or an agent name long enough to make the
 tool name pass 64 characters, is accepted by `Agent.create`. Whether the model provider accepts it was
@@ -81,25 +88,26 @@ arguments still reach the sender's tool hooks: `onToolStart` on the sender recei
 want to log. `onHandoff` receives the parsed value:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX, handoffTo } from "loopzero-sdk-handoff";
 import { z } from "zod";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({
-  steps: [
-    // The first call leaves out orderId, so the input fails the schema.
-    { toolCalls: [{ name: "escalate_to_billing", input: { reason: "refund" } }] },
-    { toolCalls: [{ name: "escalate_to_billing", input: { reason: "refund", orderId: "42" } }] },
-    { text: "Order 42 is refunded." },
-  ],
-});
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+const inputType = z.object({ reason: z.string(), orderId: z.string() });
 
-const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const billing = await Agent.create({ apiKey, local, model, name: "billing", systemPrompt: "You are billing." });
 const support = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Escalate every refund request to billing.`,
   plugins: [
     Handoff.asPlugin({
       parentAgentId: "support",
@@ -107,10 +115,11 @@ const support = await Agent.create({
         Handoff.create(billing, {
           toolName: "escalate_to_billing",
           toolDescription: "Billing and refunds. Give the order ID.",
-          inputType: z.object({ reason: z.string(), orderId: z.string() }),
+          inputType,
           onHandoff: (ctx, parsed) => {
-            console.log("handoff:", ctx.senderAgentId, "->", ctx.chain.at(-1), "depth", ctx.currentDepth);
-            console.log("input:", JSON.stringify(parsed));
+            const input = inputType.parse(parsed); // parsed is typed unknown
+            console.log("handoff:", ctx.senderAgentId, "-> billing, depth", ctx.currentDepth);
+            console.log("orderId:", input.orderId, "| reason given:", input.reason.length > 0);
           },
         }),
       ],
@@ -118,23 +127,27 @@ const support = await Agent.create({
   ],
 });
 
-const result = await (await support.send("Refund order 42.")).wait();
-const failed = model.requests[1]?.messages.find((message) => message.role === "tool");
-console.log("first call's tool result:", JSON.stringify(failed?.content));
-console.log("reply:", result.result);
+const result = await (await support.send("Please refund order 42.")).wait();
+console.log("status:", result.status);
+
+// handoffTo checks the same schema against {}, so the required fields are missing.
+try {
+  await handoffTo(support, billing, "Refund order 42.", { inputType });
+} catch (error) {
+  console.log((error as Error).message);
+}
 
 await support.dispose();
 await billing.dispose();
-await model.close();
 ```
 
-It prints the input check failing once, then the transfer (the receiver ID is generated):
+It printed:
 
 ```text
-handoff: support -> agent-3acdaf78-… depth 1
-input: {"reason":"refund","orderId":"42"}
-first call's tool result: "[stderr]\nHandoff input validation failed: Invalid input: expected string, received undefined"
-reply: Order 42 is refunded.
+handoff: support -> billing, depth 1
+orderId: 42 | reason given: true
+status: finished
+Handoff input validation failed: Invalid input: expected string, received undefined
 ```
 
 - `parsed` is typed `unknown`, even with a schema. Narrow it, or parse it again with your schema,
@@ -167,24 +180,26 @@ Each message is the SDK's `ToolContextMessage`, `{ role, content }`, with `role`
 runs checked. The receiver is sent the last user message that is left after the filter:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
-    { text: "I'll look up the card ending in 1111." },
-  ],
-});
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-filter-")) };
 
 const maskCards = (text: string) => text.replace(/\b(?:\d[ -]?){12}(\d{4})\b/g, "**** $1");
 
-const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const billing = await Agent.create({ apiKey, model, local, name: "billing", systemPrompt: "You are billing." });
 const support = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing.`,
   plugins: [
     Handoff.asPlugin({
       parentAgentId: "support",
@@ -203,14 +218,15 @@ const support = await Agent.create({
 });
 
 await (await support.send("Refund the charge on card 4111 1111 1111 1111.")).wait();
-const sent = model.requests[1]?.messages.find((message) => message.role === "user");
-console.log("billing received:", sent?.content);
-// billing received: Refund the charge on card **** 1111.
-
 await support.dispose();
 await billing.dispose();
-await model.close();
+
+// billing's stored conversation starts with the message it was sent.
+const [received] = await Agent.transcript(billing.agentId);
+console.log("billing received:", received?.text);
 ```
+
+It prints `billing received: Refund the charge on card **** 1111.`
 
 - `messages` is typed `ReadonlyArray<unknown>`. Cast each entry, as above.
 - **A filter that throws fails open.** The transfer goes on with the unfiltered messages, and the first
@@ -228,32 +244,43 @@ await model.close();
 tools when you call it directly.
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent, Tool } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
-    { toolCalls: [{ name: "issue_refund", input: {} }] },
-    { text: "I can't issue refunds from here. A colleague will follow up." },
-  ],
-});
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-tools-")) };
 
 const tool = (name: string) =>
-  Tool.create({ name, description: name, inputSchema: z.object({}), handler: async () => `${name} done` });
+  Tool.create({
+    name,
+    description: `${name.replace("_", " ")} for an order`,
+    inputSchema: z.object({ orderId: z.string() }),
+    handler: async ({ orderId }) => {
+      console.log(`${name} ran for order ${orderId}`);
+      return `${name} done`;
+    },
+  });
 
 const billing = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "billing",
+  systemPrompt: "You are billing. For a refund request, call issue_refund first, then reply in one sentence.",
   tools: [tool("read_invoice"), tool("issue_refund")],
 });
 const support = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing.`,
   plugins: [
     Handoff.asPlugin({
       parentAgentId: "support",
@@ -263,22 +290,29 @@ const support = await Agent.create({
 });
 
 const result = await (await support.send("Refund order 42.")).wait();
-const offered = (model.requests[1]?.tools ?? []) as Array<{ function: { name: string } }>;
-const refused = model.requests[2]?.messages.find((message) => message.role === "tool");
-console.log("billing's model was offered:", offered.map((t) => t.function.name).join(", "));
-console.log("issue_refund returned:", refused?.content);
-console.log("reply:", result.result);
-
+console.log("status:", result.status);
 await support.dispose();
 await billing.dispose();
-await model.close();
+
+// The result billing's model got for each tool call during the transfer.
+for (const message of await Agent.transcript(billing.agentId)) {
+  for (const part of message.parts ?? []) {
+    if (part.type === "tool_use") console.log("billing called:", part.name);
+    if (part.type === "tool_result") console.log("it returned:", JSON.stringify(part.content));
+  }
+}
 ```
 
+The `issue_refund` handler never ran. A run printed:
+
 ```text
-billing's model was offered: read_invoice, issue_refund
-issue_refund returned: Tool blocked by fork whitelist: Tool "issue_refund" not available in this fork context
-reply: I can't issue refunds from here. A colleague will follow up.
+status: finished
+billing called: issue_refund
+it returned: "Tool blocked by fork whitelist: Tool \"issue_refund\" not available in this fork context"
 ```
+
+What `billing` says after that varies: in runs it told the customer it could not issue the refund.
+
 
 - **The model still sees every tool.** The list is enforced when a tool is called: a call outside it
   is refused and the model gets the message above. Tell the receiver in its prompt what it may do.
@@ -301,25 +335,29 @@ reply: I can't issue refunds from here. A colleague will follow up.
 transfer, so it can read a feature flag, the time of day or the receiver's load:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
-    { text: "Billing opens at 9:00. I have noted your request." },
-  ],
-});
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
 
 // Read at every transfer. Unset here, so billing counts as closed.
 const billingOpen = () => process.env.BILLING_OPEN === "true";
 
-const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const billing = await Agent.create({ apiKey, local, model, name: "billing", systemPrompt: "Start every reply with 'Billing:'." });
 const support = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "support",
+  systemPrompt:
+    `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing. ` +
+    "If the transfer fails, do not try again: say billing is closed, in one sentence.",
   plugins: [
     Handoff.asPlugin({
       parentAgentId: "support",
@@ -328,16 +366,19 @@ const support = await Agent.create({
   ],
 });
 
-const result = await (await support.send("Refund order 42.")).wait();
-console.log("offered:", JSON.stringify(model.requests[0]?.tools).includes("transfer_to_billing"));
-console.log("reply:", result.result);
-// offered: true
-// reply: Billing opens at 9:00. I have noted your request.
+const run = await support.send("Refund order 42.");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.status === "error") console.log(`${event.name}: error`);
+}
+const result = await run.wait();
+console.log("status:", result.status, "| answered by billing:", result.result?.startsWith("Billing:") ? "yes" : "no");
 
 await support.dispose();
 await billing.dispose();
-await model.close();
 ```
+
+It prints `transfer_to_billing: error`, then `status: finished | answered by billing: no`: the model
+called the tool it was offered, the call failed, and `support` answered.
 
 The tool stays in the model's list when `isEnabled` is false, and each call costs a round trip that
 fails with `Handoff to <agentId> is disabled (isEnabled returned false)`. To hide a target, create the

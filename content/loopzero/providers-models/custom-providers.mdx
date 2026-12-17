@@ -1,0 +1,225 @@
+---
+title: Custom providers
+description: Put your own endpoint behind the same model string with Provider.create, covering every ProviderProfile field, the four protocols, auth types, per-request headers and fetch, overriding a built-in, and provider plugins loaded from disk.
+---
+
+# Custom providers
+
+A provider is data: a name, the protocol its endpoint speaks, how it authenticates and where it
+lives. `Provider.create(profile)` wraps that data in a plugin. Pass the plugin to `Agent.create`, and
+model ids that start with the profile's name go to your endpoint, with the same `send()`, tools,
+streaming and fallback as a built-in provider.
+
+```ts title="self-hosted.ts"
+// Needs: an OpenAI-compatible server (vLLM, a gateway) at http://localhost:8000/v1 serving qwen2.5-coder, and INHOUSE_API_KEY set to its key
+import { Agent, Provider } from "loopzero-sdk";
+
+const inHouse = Provider.create({
+  name: "inhouse",
+  apiMode: "chat_completions",
+  authType: "api_key",
+  envVars: ["INHOUSE_API_KEY"],
+  baseUrl: "http://localhost:8000/v1",
+  fallbackModels: [],
+});
+
+const agent = await Agent.create({
+  apiKey: process.env.INHOUSE_API_KEY,
+  model: "inhouse/qwen2.5-coder",
+  plugins: [inHouse],
+});
+const result = await (await agent.send("Write a haiku about caches.")).wait();
+console.log(result.status, result.result ?? result.error?.message);
+await agent.dispose();
+```
+
+The run posts to `http://localhost:8000/v1/chat/completions` with `model: "qwen2.5-coder"` and the
+key as a bearer token.
+
+Use a custom provider when the endpoint is not one of the [54 built in](/loopzero/providers-models/providers),
+or when you want different settings for one that is. For a different host of a built-in provider,
+`model.url` is simpler ([Model settings](/loopzero/providers-models/model-settings#reach-a-different-endpoint)).
+
+## How it is registered
+
+1. `Provider.create(profile, { version? })` returns `{ name, version, kind: "model-provider", profile }`.
+   It checks nothing. `version` defaults to `"1.0.0"` and appears only in diagnostics.
+2. `Agent.create` already knows the plugin: an `authType` other than `"api_key"` lets it skip the key
+   check, as for a built-in provider. Before the first `send()` it finds the plugin only by the id's
+   prefix exactly as written matching the lowercased `name`.
+3. At the first `send()`, the profile is added to the process-wide registry. From then on
+   `getProviderProfile`, `listProviders` and every agent in the process see it.
+4. The name and aliases are stored in lowercase, and once registered the router looks prefixes up
+   in lowercase, so `Inhouse/qwen` and an alias `ih/qwen` reach `inhouse`.
+
+Step 2 and step 4 differ for a keyless provider. In a fresh process, a plugin named `inhouse` with
+`authType: "none"` and the alias `ih` made `Agent.create` throw `missing_api_key` for `Inhouse/qwen`
+and `ih/qwen`, while `inhouse/qwen` worked; after one send on `inhouse/qwen`, all three worked. Write
+the first id with the lowercase name, or pass any `apiKey`, which is not checked for a provider you
+registered.
+
+Registering a name a provider already has replaces that provider for the whole process, and the SDK
+writes `[loopzero-sdk] Provider "<name>" overridden by user plugin.` to the diagnostics channel. An
+alias already used by another provider moves to yours with a similar line.
+
+A key passed to a provider you registered is not checked for a vendor's key shape, and a key's
+prefix never overrules your provider's prefix ([Model ids](/loopzero/providers-models/model-ids#which-provider-a-run-reaches)).
+
+## `ProviderProfile`
+
+| Field | Type | Required | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | yes | The model id prefix |
+| `apiMode` | `ApiMode` | yes | The protocol. See [Protocols](#protocols) |
+| `authType` | `AuthType` | yes | The kind of credential. See [Auth types](#auth-types) |
+| `envVars` | `string[]` | yes | Variables the router reads for the key when no `apiKey` is passed; the first one set wins. May be `[]` |
+| `baseUrl` | `string` | yes | The endpoint. `model.url` overrides it per model |
+| `fallbackModels` | `string[]` | yes | Model ids this provider serves, for your own listings. The router does not read it. May be `[]` |
+| `aliases` | `string[]` | no | Other prefixes for the same provider |
+| `displayName`, `description`, `signupUrl` | `string` | no | Labels for your own UI |
+| `modelsUrl` | `string` | no | Kept on the profile; read only for `requesty` by `LoopZero.models.list` |
+| `hostname` | `string` | no | Used to tell a server on this machine (`localhost`, `127.0.0.1`) from a remote one |
+| `extraHeaders` | `Record<string, string>` | no | Static headers on every request (`chat_completions`, `anthropic_messages`, `responses_api`) |
+| `chatCompletionsPath` | `string` | no | The path after `baseUrl`. Without it, a `baseUrl` ending in a version segment (`/v1`) gets `/chat/completions`, a host-only one gets `/v1/chat/completions` |
+| `bodyOverrides` | `Record<string, unknown>` | no | Kept on the profile; the request builders of 0.10.1 do not read it |
+| `transform` | `{ headers?, fetch? }` | no | Per-request headers and `fetch`. See [Per-request headers and fetch](#per-request-headers-and-fetch) |
+| `extractToolCallsFromContent` | `boolean` | no | Recovers tool calls a `chat_completions` model wrote as text in the `<function=…>` format. Default `false` |
+| `encryptedReasoning` | `boolean` | no | `responses_api` only: carries the model's encrypted reasoning between the model calls of a turn. Turn it on only for a backend that accepts `reasoning.context`, or it answers HTTP 400 |
+| `replayReasoningContent` | `boolean` | no | `chat_completions` only: sends each earlier assistant turn's reasoning back as `reasoning_content`. A strict OpenAI-compatible endpoint rejects the field |
+
+### Protocols
+
+| `apiMode` | Speaks | Built-in examples |
+| --- | --- | --- |
+| `chat_completions` | OpenAI chat completions | `openai`, `groq`, `mistral`, `ollama` |
+| `anthropic_messages` | Anthropic Messages, at `baseUrl` + `/v1/messages` | `anthropic` |
+| `responses_api` | OpenAI Responses, at `baseUrl` + `/responses` | `openai-chatgpt` |
+| `bedrock_anthropic` | Anthropic models through Bedrock `InvokeModel` | `bedrock` |
+
+The type also lists `"bedrock"`, which has no transport: a run on such a profile fails with
+`transport_unavailable`. Transports are built in; a plugin cannot add one.
+
+### Auth types
+
+| `authType` | Key at `Agent.create` | What is sent |
+| --- | --- | --- |
+| `api_key` | Required (`apiKey`, `LOOPZERO_API_KEY` or `providers.apiKeys`) | The key as `Authorization: Bearer` (`x-api-key` on `anthropic_messages`) |
+| `none` | Not needed | The first variable of `envVars` that is set, else the provider's name as a placeholder. An `apiKey` or `providers.apiKeys` entry is never sent and stops `envVars` from being read |
+| `oauth_device_code`, `oauth_external` | Not needed | Nothing by itself: `transform.fetch` or `transform.headers.authorization` must supply the credential, or the run fails with a `ConfigurationError` that says so |
+| `aws_bearer`, `gcp_oauth` | Not needed | Resolved by the Bedrock and Vertex clients at request time |
+| `aws_sdk` | Not needed | Nothing: the router has no credential source for it. Without a key in `apiKey`, `providers.apiKeys` or `envVars`, the provider is left out of the chain. When a fallback provider remains, the turn goes to it. When none remains, the run ends with `build_inputs_failed`, `cause.code` `provider_unresolved` and `No provider client could be resolved (primary=<name>).` followed by `Set <VAR> or <VAR>.` from `envVars`, or `` Pass the provider's key as `apiKey`. `` when `envVars` is empty. With a key, the key is sent as for `api_key`. Use `aws_bearer` for Bedrock |
+
+## Per-request headers and fetch
+
+`transform` is for a provider whose credential changes over time or that needs request-level
+control. It applies to `chat_completions`, `anthropic_messages` and `responses_api`.
+
+| Member | Signature | Effect |
+| --- | --- | --- |
+| `headers` | `(ctx: { apiKey }) => Record<string, string>` | Merged over `extraHeaders`, and applied after the transport's own `authorization` and `content-type`: returning either key replaces it |
+| `fetch` | `(ctx: { apiKey }) => typeof fetch` | Returns the `fetch` the transport uses. It can add headers, trace, retry or refresh a token |
+
+Both functions run when the SDK builds the transport, not per request. That happens once per
+`send()`, and again each time a key pool picks a key. Every request of that send reuses the headers:
+in a captured send that got HTTP 503 three times, `headers` ran once and the three requests carried
+the same value. The `fetch` that the `fetch` member returns runs for every request. Compute anything
+that must change per request, such as a signature or a token close to expiry, inside that returned
+function.
+
+`ctx.apiKey` is the key the router resolved when it built the transport.
+
+This example copies the built-in ChatGPT profile under a new name and wraps its `fetch` to log each
+request. The built-in `fetch` still adds the login, so nothing else changes:
+
+```ts title="traced.ts"
+// Needs: a ChatGPT login (see Use a ChatGPT login)
+import { Agent, Provider, type ProviderProfile } from "loopzero-sdk";
+import { getProviderProfile } from "loopzero-sdk/providers";
+
+const base = getProviderProfile("openai-chatgpt");
+if (base === undefined) throw new Error("openai-chatgpt is not registered");
+
+const traced: ProviderProfile = {
+  ...base,
+  name: "traced-chatgpt",
+  transform: {
+    fetch: (ctx) => {
+      const inner = base.transform?.fetch?.(ctx) ?? fetch;
+      return (async (input, init) => {
+        const started = Date.now();
+        const response = await inner(input, init);
+        console.log(`[trace] ${init?.method ?? "GET"} ${String(input)} -> ${response.status} in ${Date.now() - started} ms`);
+        return response;
+      }) as typeof fetch;
+    },
+  },
+};
+
+const agent = await Agent.create({
+  model: "traced-chatgpt/gpt-6-luna",
+  plugins: [Provider.create(traced)],
+});
+const result = await (await agent.send("Reply with one word: ready")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
+```
+
+With a stored [ChatGPT login](/loopzero/providers-models/chatgpt-login), it prints one trace line
+such as `[trace] POST https://chatgpt.com/backend-api/codex/responses -> 200 in 550 ms`, then
+`finished` and the model's one-word reply. The time varies. A turn with tool calls prints one line
+per model call.
+
+## Provider plugins on disk
+
+An operator can install a provider without changing your code. At each `Agent.create`, the SDK
+looks in `~/.loopzero/plugins/model-providers/`. For each folder there:
+
+1. The folder name must be trusted: listed in `~/.loopzero/plugins/trusted-providers.json` (a JSON
+   array of names) or in `LOOPZERO_TRUSTED_PROVIDERS` (comma-separated). An untrusted folder is never
+   imported, and the SDK writes one diagnostic naming it and both ways to trust it.
+2. The SDK imports `index.mjs`, else `index.js`. Its default export (or an export named like the
+   folder) must be a plugin object with `kind: "model-provider"` and a `profile`, the shape
+   `Provider.create` returns.
+3. The profile is registered. A folder is imported at most once per process.
+
+```js title="~/.loopzero/plugins/model-providers/inhouse/index.mjs"
+// The same object Provider.create returns, written out so the file needs no import:
+// a module in this folder cannot resolve your application's node_modules.
+export default {
+  name: "inhouse",
+  version: "1.0.0",
+  kind: "model-provider",
+  profile: {
+    name: "inhouse",
+    apiMode: "chat_completions",
+    authType: "api_key",
+    envVars: ["INHOUSE_API_KEY"],
+    baseUrl: "https://llm.internal.example.com/v1",
+    fallbackModels: [],
+  },
+};
+```
+
+```json title="~/.loopzero/plugins/trusted-providers.json"
+["inhouse"]
+```
+
+The trust list is read on every `Agent.create`, so a name added while the process runs takes effect
+on the next agent. A malformed trust file trusts nothing.
+
+## Built-in providers as plugins
+
+`Provider.builtins()` returns every registered profile as a plugin, and `Provider.forModel(id)` the
+one an id's prefix names. `forModel` matches profile names, not aliases: `forModel("grok/x")` returns
+`undefined` today although `getProviderProfile("grok")` resolves to `xai`. Resolve the prefix with
+`getProviderProfile` first when an id may use an alias. They are for runtimes that
+resolve models from plugins of their own; an agent of `loopzero-sdk` already knows the built-in
+providers.
+
+## Next
+
+- [Advanced](/loopzero/providers-models/advanced#credentials): `resolveCredential` and the other
+  pieces behind the ChatGPT provider's `fetch`.
+- [Routing and fallback](/loopzero/providers-models/routing-and-fallback): put your provider in a
+  fallback chain.
+- [Model catalog](/loopzero/providers-models/model-catalog#the-provider-registry): read the registry.

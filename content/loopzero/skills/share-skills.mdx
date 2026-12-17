@@ -22,11 +22,19 @@ registry: the URL is always one you run.
 ## Install a skill
 
 ```ts
+// Needs: the registry from "Run a registry" below, at http://127.0.0.1:8787, holding pdf-report (see "Publish a skill")
+import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { downloadSkill, installSkill } from "loopzero-skills-registry";
 
-const registry = "https://skills.example.com";
-const pkg = await downloadSkill(registry, "pdf-report");        // or "pdf-report@1.2.0"
-await installSkill(".loopzero/skills", pkg, { registry });
+const registry = "http://127.0.0.1:8787";
+const skillsDir = join(mkdtempSync(join(tmpdir(), "project-")), ".loopzero", "skills");
+
+const pkg = await downloadSkill(registry, "pdf-report");        // or "pdf-report@1.0.0"
+const { dir } = await installSkill(skillsDir, pkg, { registry });
+console.log(readdirSync(dir)); // [ '.origin.json', 'SKILL.md', 'references' ]
+console.log(readFileSync(join(dir, ".origin.json"), "utf8")); // the .origin.json shown below
 ```
 
 `downloadSkill` picks the version, downloads the package, checks its sha256 against the one the
@@ -41,7 +49,7 @@ The installed folder holds the skill's files plus `.origin.json`, which records 
 
 ```json title=".loopzero/skills/pdf-report/.origin.json"
 {
-  "registry": "https://skills.example.com",
+  "registry": "http://127.0.0.1:8787",
   "name": "pdf-report",
   "version": "1.0.0",
   "sha256": "…"
@@ -56,10 +64,12 @@ agent created after the install loads the new version.
 ## Search a registry
 
 ```ts
+// Needs: the registry from "Run a registry" below, at http://127.0.0.1:8787, holding pdf-report (see "Publish a skill")
 import { searchSkills } from "loopzero-skills-registry";
 
-const hits = await searchSkills("https://skills.example.com", "pdf");
-// [{ name: "pdf-report", description: "Turn a table of results into a PDF report.", latest: "1.0.0", versions: ["1.0.0"] }]
+const hits = await searchSkills("http://127.0.0.1:8787", "pdf");
+console.log(hits);
+// [ { name: "pdf-report", description: "Turn a table of results into a PDF report.", latest: "1.0.0", versions: ["1.0.0"] } ]
 ```
 
 Entries the registry returns malformed are dropped. This `searchSkills` searches a registry over
@@ -81,10 +91,24 @@ Render the table with references/template.md, then export it as PDF.
 ```
 
 ```ts
+// Needs: the registry from "Run a registry" below, at http://127.0.0.1:8787, and its token in SKILLS_REGISTRY_TOKEN
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildSkillPackage, publishSkill } from "loopzero-skills-registry";
 
-const pkg = await buildSkillPackage("./pdf-report");
-await publishSkill("https://skills.example.com", pkg, { token: process.env.SKILLS_REGISTRY_TOKEN! });
+// The skill folder above, with its template.
+const dir = join(mkdtempSync(join(tmpdir(), "publish-")), "pdf-report");
+mkdirSync(join(dir, "references"), { recursive: true });
+writeFileSync(
+  join(dir, "SKILL.md"),
+  "---\nname: pdf-report\ndescription: Turn a table of results into a PDF report.\nversion: 1.0.0\n---\nRender the table with references/template.md, then export it as PDF.\n",
+);
+writeFileSync(join(dir, "references", "template.md"), "# Weekly report\n| metric | value |\n");
+
+const pkg = await buildSkillPackage(dir);
+console.log(await publishSkill("http://127.0.0.1:8787", pkg, { token: process.env.SKILLS_REGISTRY_TOKEN! }));
+// { name: 'pdf-report', version: '1.0.0' }
 ```
 
 `buildSkillPackage` reads every file of the folder, `references/` and scripts included, into one JSON
@@ -110,20 +134,51 @@ It prints `skills-registry listening on http://127.0.0.1:8787`. Options: `--dir`
 `127.0.0.1`). Without `SKILLS_REGISTRY_TOKEN` it refuses to start and exits with code 1.
 
 To mount the registry in your own server, use the handler. It takes a web `Request` and returns a
-`Response`, so it fits any fetch-style server:
+`Response`, so it fits any fetch-style server. Here it runs in Node's own `http` server:
 
 ```ts
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 import { createSkillsRegistryHandler } from "loopzero-skills-registry";
 
 const handler = createSkillsRegistryHandler({
-  dir: "/var/lib/skills",                       // created with mode 0700
-  token: process.env.SKILLS_REGISTRY_TOKEN!,    // protects publish only
-  maxPackageBytes: 512 * 1024,                  // optional, can only lower the 1 MiB ceiling
+  dir: join(tmpdir(), "skills-registry"),             // created with mode 0700
+  token: process.env.SKILLS_REGISTRY_TOKEN ?? "change-me", // protects publish only
+  maxPackageBytes: 512 * 1024,                         // optional, can only lower the 1 MiB ceiling
   onError: (error, { method, path }) => console.error(method, path, error),
 });
 
-export default { fetch: handler };
+// Node's http server, adapted to the handler's Request and Response.
+const server = createServer(async (req, res) => {
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const request = new Request(`http://${req.headers.host}${req.url}`, {
+    method: req.method,
+    headers: req.headers as Record<string, string>,
+    body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+    duplex: "half",
+  } as RequestInit);
+  const response = await handler(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+
+// Port 8787, or a free port when 8787 is taken (by the command above, for example).
+server.once("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE") throw error;
+  server.listen(0, "127.0.0.1");
+});
+server.on("listening", () => {
+  const { port } = server.address() as { port: number };
+  console.log(`registry on http://127.0.0.1:${port}`);
+});
+server.listen(8787, "127.0.0.1");
 ```
+
+It prints `registry on http://127.0.0.1:8787`. When port 8787 is already taken, it listens on a free
+port and prints that address instead; use it in place of `http://127.0.0.1:8787` in the other examples.
 
 | Route | What it does |
 | --- | --- |
@@ -139,7 +194,7 @@ export default { fetch: handler };
 </Callout>
 
 Publish answers 201 on success, 409 for an existing version, 401 with `www-authenticate: Bearer` for
-a wrong token, 413 for a body over `maxPackageBytes` (`publishSkill` reports it as `unreachable`), and 400 for an invalid package. A failure inside
+a wrong token, 413 for a body over `maxPackageBytes` (`publishSkill` reports it as `too_large`), and 400 for an invalid package. A failure inside
 the handler answers 500 and calls `onError`; the default writes the error and its stack to stderr
 with the token redacted.
 
@@ -158,28 +213,34 @@ with the token redacted.
 
 ## Errors
 
-The package's own errors are a `SkillsRegistryError` with a `code`. Filesystem errors, such as a missing
-folder or an unwritable destination, are thrown as plain Node errors (`ENOENT`, `EEXIST`, ...).
+The package's own errors are a `SkillsRegistryError` with a `code`. Most filesystem errors are wrapped
+too, with the Node error as `cause`: a folder `buildSkillPackage` cannot find is `not_found`, and a skills
+folder `installSkill` cannot create is `install_failed` (`cause.code` is `EEXIST` when the path is a regular
+file). A failure while writing the skill's files into the temporary folder, such as a full disk, is thrown
+as a plain Node error.
 
 | Code | When |
 | --- | --- |
 | `invalid_name` | The name is not lowercase letters, digits and single hyphens, up to 64 characters |
 | `invalid_version` | The version is not SemVer 2.0.0 |
-| `not_found` | The registry has no such skill or version |
-| `unreachable` | Network error, timeout, or a publish answered with another status than 201, 400, 401 or 409 (413 included) |
-| `too_large` | The package or the folder is over 1 MiB |
+| `not_found` | The registry has no such skill or version, or the folder given to `buildSkillPackage` does not exist |
+| `unreachable` | Network error, timeout, or a publish answered with another status than 201, 400, 401, 409 or 413 |
+| `too_large` | The package or the folder is over 1 MiB, or the registry answered 413 to a publish |
 | `digest_mismatch` | The downloaded bytes do not match the listed sha256 |
 | `unsafe_path` | A file path in the package or folder is not allowed |
 | `invalid_skill_md` | `SKILL.md` is missing or its frontmatter is invalid or does not match the package name |
-| `invalid_package` | The package JSON does not have the expected shape |
+| `invalid_package` | The package JSON does not have the expected shape, or `buildSkillPackage` cannot read the folder |
 | `insecure_url` | The registry URL is not `https:` or loopback `http:` |
-| `install_failed` | Moving the new skill folder into place failed |
+| `install_failed` | Creating the skills folder or the temporary folder in it failed, or moving the new skill folder into place failed |
 | `unauthorized` | Publish with a missing or wrong token |
 | `version_exists` | Publish of a version that is already stored |
 | `rejected` | The registry answered 400; the error carries the registry's message |
 
 ```ts
+// Needs: the registry from "Run a registry" above, at http://127.0.0.1:8787
 import { SkillsRegistryError, downloadSkill } from "loopzero-skills-registry";
+
+const registry = "http://127.0.0.1:8787";
 
 try {
   await downloadSkill(registry, "pdf-report@9.9.9");

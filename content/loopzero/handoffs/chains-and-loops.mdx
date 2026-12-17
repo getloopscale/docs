@@ -1,6 +1,6 @@
 ---
 title: Chains and loops
-description: Receivers that hand off again, how maxHandoffDepth and the pair check count a chain, why parentAgentId should match the agentId, several transfers in one step, and the cycle that is not caught.
+description: Receivers that hand off again, how maxHandoffDepth and the pair check count a chain, a transfer back to a waiting agent, why parentAgentId should match the agentId, and several transfers in one step.
 ---
 
 # Chains and loops
@@ -28,12 +28,96 @@ The plugin is named `handoff-<parentAgentId>`. Its tools exist when `Agent.creat
 `triage` hands off to `billing`, and `billing` hands off to `refunds`. The second run gives `triage` a
 `maxHandoffDepth` of 1:
 
-<include cwd lang="ts" meta='title="chain.ts"'>examples/handoffs-chain.ts</include>
+```ts title="chain.ts"
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME.
+import { Agent } from "loopzero-sdk";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX, type HandoffOptions } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-<include cwd lang="text">components/example-outputs/handoffs-chain.txt</include>
+// The ChatGPT login in LOOPZERO_AUTH_HOME signs the model calls, so no apiKey is passed.
+const model = { id: "openai-chatgpt/gpt-6-luna" };
+const log: HandoffOptions = {
+  onHandoff: (ctx) => console.log(`  hop ${ctx.currentDepth}: ${ctx.chain.join(" -> ")}`),
+};
+
+// Triage hands off to billing, and billing hands off to refunds: a chain of two hops.
+async function chain(label: string, triageDepth: number) {
+  // Each agent gets an explicit agentId, and the same string is its parentAgentId.
+  // A fixed agentId resumes its stored conversation, so each scenario gets an empty session folder.
+  const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-chain-")) };
+  const base = { model, local };
+  const refunds = await Agent.create({
+    ...base,
+    agentId: "refunds",
+    name: "refunds",
+    systemPrompt: "You process refunds. Start every reply with 'Refunds:'. One sentence.",
+  });
+  const billing = await Agent.create({
+    ...base,
+    agentId: "billing",
+    name: "billing",
+    systemPrompt:
+      `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are billing. Transfer every refund request to refunds. ` +
+      "If a transfer fails, do not try again: answer yourself in one sentence that starts with 'Billing:'.",
+    plugins: [Handoff.asPlugin({ parentAgentId: "billing", targets: [Handoff.create(refunds, log)] })],
+  });
+  const triage = await Agent.create({
+    ...base,
+    agentId: "triage",
+    name: "triage",
+    systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are triage. Transfer every money question to billing.`,
+    plugins: [
+      Handoff.asPlugin({
+        parentAgentId: "triage",
+        maxHandoffDepth: triageDepth,
+        targets: [Handoff.create(billing, log)],
+      }),
+    ],
+  });
+
+  console.log(`[${label}]`);
+  const result = await (await triage.send("Please refund order 42.")).wait();
+  console.log("  status:", result.status);
+  console.log("  answered by:", result.result?.split(":")[0]);
+
+  for (const agent of [triage, billing, refunds]) await agent.dispose();
+  // billing's stored history shows the tool result its model got for its own transfer.
+  for (const message of await Agent.transcript("billing")) {
+    for (const part of message.parts ?? []) {
+      if (part.type !== "tool_result") continue;
+      const content = String(part.content);
+      // A successful transfer returns refunds' reply, whose wording varies. A refused one returns the error.
+      console.log("  billing's tool result:", content.startsWith("Refunds:") ? "refunds' reply" : JSON.stringify(content));
+    }
+  }
+  // Free the IDs, so the next run of this program starts clean.
+  for (const agent of [triage, billing, refunds]) await Agent.delete(agent.agentId);
+}
+
+await chain("maxHandoffDepth 5 (default)", 5);
+await chain("maxHandoffDepth 1 on triage", 1);
+```
+
+```text
+[maxHandoffDepth 5 (default)]
+  hop 1: triage -> billing
+  hop 2: triage -> billing -> refunds
+  status: finished
+  answered by: Refunds
+  billing's tool result: refunds' reply
+[maxHandoffDepth 1 on triage]
+  hop 1: triage -> billing
+  hop 2: triage -> billing -> refunds
+  status: finished
+  answered by: Billing
+  billing's tool result: "[stderr]\nHandoff loop exceeded max depth 1. Chain: triage -> billing -> refunds. Use Agent.create({ maxHandoffDepth: N }) to raise the cap."
+```
 
 - **The last receiver's reply goes all the way back.** `refunds` answered `billing`'s transfer, which
-  ended `billing`'s run, which answered `triage`'s transfer. Each sender's model was called once.
+  ended `billing`'s run, which answered `triage`'s transfer. `billing`'s stored history shows
+  `refunds`' reply as its tool result.
 - **The smallest limit in the chain wins.** `billing` has the default of 5, but the chain started at
   `triage` with 1, so `billing`'s transfer was refused. `billing`'s model got the error and answered
   itself, and that answer became `triage`'s reply.
@@ -58,6 +142,11 @@ The plugin is named `handoff-<parentAgentId>`. Its tools exist when `Agent.creat
 - **The pair check.** The same `sender -> receiver` pair may appear once per chain. A repeat fails with
   `HandoffPairLoopError`:
   `Handoff loop: <sender> -> <receiver> already invoked in this send() call. Likely a ping-pong loop; revisit your handoff conditions.`
+- **No transfer back to a waiting agent.** Every agent already in the chain is still running the
+  `send()` that started it, and an agent runs one `send()` at a time. A transfer to one of them also
+  fails with `HandoffPairLoopError`, with a different message and the chain in `waitingChain`
+  ([below](#a-transfer-back-to-a-waiting-agent)). The pair check runs first, so when the return
+  repeats a pair already recorded, the error is the pair-repeat one and `waitingChain` is undefined.
 
 ## Give each agent an ID and use it as `parentAgentId`
 
@@ -79,59 +168,93 @@ as `parentAgentId`, so the chain reads `triage -> billing -> refunds`. An agent 
 [Sessions](/loopzero/sessions). The example uses a fresh `sessionDir` for that reason, and
 `Agent.delete` frees the IDs at the end.
 
-## A transfer back to a running agent never returns
+## A transfer back to a waiting agent
 
 Plugins are built in `Agent.create`, and a target must exist first, so two agents cannot list each
 other through `Handoff.asPlugin`. A cycle is still possible in other ways, for example a receiver's
-tool that calls [`handoffTo`](/loopzero/handoffs/hand-off-from-code) back to the sender. Today that
-transfer waits forever: the sender's run is waiting for the receiver, and neither the depth limit nor
-the pair check stops a first return to an earlier agent. Keep handoffs flowing one way, from general
-agents to more specific ones, and put a timeout around `wait()` if a cycle is possible in your setup.
+tool that calls [`handoffTo`](/loopzero/handoffs/hand-off-from-code) back to the sender. That transfer
+is refused with `HandoffPairLoopError`:
+`Handoff loop: <sender> -> <receiver> goes back to an agent still waiting in this chain (<chain>), which runs one send at a time. Answer here or transfer to an agent outside the chain.`
+Its `waitingChain` field holds the chain. Through a transfer tool, the receiver's model gets the
+message as a failed tool result and can answer by itself.
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
+import { Agent, Tool, type SDKAgent } from "loopzero-sdk";
+import { Handoff, HandoffPairLoopError, RECOMMENDED_HANDOFF_PROMPT_PREFIX, handoffTo } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-cycle-")) };
+
+// billing's tool sends a question back to support, which is still waiting for billing.
+let support: SDKAgent | undefined;
+const askSupport = Tool.create({
+  name: "ask_support",
+  description: "Ask front-line support a question about the customer.",
+  inputSchema: z.object({ question: z.string() }),
+  handler: async ({ question }) => {
+    try {
+      return await handoffTo(billing, support!, question);
+    } catch (error) {
+      if (error instanceof HandoffPairLoopError) console.log("refused:", error.waitingChain?.join(" -> "));
+      throw error; // billing's model gets the message as a failed tool result
+    }
+  },
+});
+
+const billing = await Agent.create({
+  apiKey,
+  model,
+  local,
+  name: "billing",
+  systemPrompt:
+    "You are billing. Before you answer, call ask_support once to ask for the customer's account type. " +
+    "If that call fails, answer anyway in one sentence that starts with 'Billing:'.",
+  tools: [askSupport],
+});
+support = await Agent.create({
+  apiKey,
+  model,
+  local,
+  agentId: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing.`,
+  // parentAgentId matches the agentId, so the chain starts with "support".
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing] })],
+});
+
+const result = await (await support.send("Refund order 42.")).wait();
+console.log("status:", result.status, "| answered by billing:", result.result?.startsWith("Billing:") ? "yes" : "no");
+
+await support.dispose();
+await billing.dispose();
+await Agent.delete("support"); // so the ID is free the next time this program runs
+```
+
+It prints `refused: support -> agent-…` with `billing`'s generated ID, then
+`status: finished | answered by billing: yes`.
+
+**The check compares agent IDs with the chain.** The chain starts with the first sender's
+`parentAgentId`. When that is not the sender's `agentId`, or is left at `"anonymous"`, a transfer back
+to the first sender is not recognised. If the transfer passes the depth limit it still fails at once
+with `HandoffLoopError`; within the limit it waits forever today: in a run where `support`'s
+`parentAgentId` was `"PA"`, the program was still waiting after 15 seconds. Set `parentAgentId` to the
+agent's `agentId`, as above, and put a timeout around `wait()` if a cycle is possible in your setup.
+Receivers are added under their own `agentId` whatever their `parentAgentId`, so a transfer back to
+any of them is always refused.
 
 ## Several transfers in one step
 
 A model can call two transfer tools in the same response. The SDK runs the tool calls of one step
 concurrently, up to four at a time, so both receivers run at once and either one can act first. The
 sender's run ends with the reply of the first successful transfer in call order, not the first to
-finish. With a 160 ms delay in `billing`'s `onHandoff`, `shipping`'s model was called first and
+finish. In a run with a scripted model that called `transfer_to_billing` then `transfer_to_shipping`
+in one response, and a 160 ms delay in `billing`'s `onHandoff`, `shipping`'s model was called first and
 `billing`'s reply was still the result. Do not rely on transfer order to sequence side effects.
-
-```ts
-import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
-
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "transfer_to_billing", input: {} },
-        { name: "transfer_to_shipping", input: {} },
-      ],
-    },
-    { text: "Billing: the refund is issued." },
-    { text: "Shipping: the parcel arrives Friday." },
-  ],
-});
-
-const base = { apiKey: "test", model: model.model };
-const billing = await Agent.create({ ...base, name: "billing" });
-const shipping = await Agent.create({ ...base, name: "shipping" });
-const support = await Agent.create({
-  ...base,
-  name: "support",
-  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing, shipping] })],
-});
-
-const result = await (await support.send("Refund my order, and where is my parcel?")).wait();
-console.log("reply:", result.result);
-console.log("model requests:", model.requests.length);
-// reply: Billing: the refund is issued.
-// model requests: 3
-
-for (const agent of [support, billing, shipping]) await agent.dispose();
-await model.close();
-```
 
 The user never sees `shipping`'s answer, although `shipping` ran. It stays in `support`'s history as a
 tool result. If a question can need two specialists, use [subagents](/loopzero/subagents) so the first

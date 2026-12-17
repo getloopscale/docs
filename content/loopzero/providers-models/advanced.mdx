@@ -1,80 +1,240 @@
 ---
 title: Advanced
-description: Model catalog and capability helpers, per-send model override, provider routing and fallback, resilience error codes, and custom providers.
+description: The diagnostics channel, the credential helpers behind the ChatGPT provider, retries, the circuit breaker and stream timeouts, and every error code of providers and models.
 ---
 
-# Advanced providers & models
+# Advanced providers and models
 
-## The model catalog
+## Diagnostics
 
-`LoopZero.models.list()` returns the canonical catalog. An agent created with an explicit `local` option requires a `model`; an agent created without `local`, `cloud` or `model` uses `claude-sonnet-4-6`. Offline, inspect a model id with the helpers
-from `loopzero-sdk/models`:
+The SDK reports routing decisions it made on your behalf on a diagnostics channel. The channel is
+silent until you install a sink with `setDiagnosticsSink` from `loopzero-sdk`; pass `undefined` to
+remove it. The sink receives every SDK diagnostic, not only provider ones.
 
-```ts
-import { parseModelId, humanizeModelName, resolveModelCapabilities } from "loopzero-sdk/models";
+```ts title="diagnostics.ts"
+// Needs: a ChatGPT login (see Use a ChatGPT login)
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
-parseModelId("anthropic/claude-3-5-sonnet");      // { provider, name }
-humanizeModelName("claude-3-5-sonnet");            // "Claude 3 5 Sonnet"
-resolveModelCapabilities("anthropic/claude-3-5-sonnet"); // { supportsVision, supportsToolUse, maxContextTokens, … }
+const lines: string[] = [];
+setDiagnosticsSink((message) => lines.push(message.trim()));
+
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  // Ask for LM Studio first, which is not running here, then fall back.
+  providers: { routes: [{ capability: "chat", provider: "lmstudio" }], fallback: ["openai-chatgpt"] },
+});
+const result = await (await agent.send("Reply with one word: up")).wait();
+setDiagnosticsSink(undefined);
+
+console.log(result.status, result.result);
+for (const line of lines) console.log("diag:", line);
+await agent.dispose();
 ```
 
-## The `LoopZero` namespace
+On a machine without LM Studio it printed `finished` and the model's one-word reply, then these
+lines (the retry waits are random):
 
-`LoopZero` is the static namespace for account- and catalog-level calls (against the PaaS control
-plane, where configured):
+```text
+diag: [loopzero-sdk] model id names provider "openai-chatgpt", but "lmstudio" was used — an explicit `providers.routes[0]` or the API key's own prefix outranks the model id's prefix. Pass `providers.routes` to choose deliberately.
+diag: retry 1/3 in 423ms — NetworkError
+diag: retry 2/3 in 237ms — NetworkError
+diag: [loopzero-sdk] provider openai failed (transport_failure): falling back
+```
 
-| Call | Returns |
+The last line says `openai` because it names the transport, which is the same for every
+chat-completions provider; the provider that failed was LM Studio.
+
+Lines about providers and models:
+
+| Line starts with | When |
 | --- | --- |
-| `LoopZero.me()` | The current user (`SDKUser`). |
-| `LoopZero.models.*` | The model catalog (`list`, `capabilities`), including locally-served models. |
-| `LoopZero.providers.*` | The provider catalog. |
-| `LoopZero.repositories.*` | Repositories (for the cloud/coding surfaces). |
-| `LoopZero.inspect.*` | List the SDK's built-in providers and embedding adapters, offline. |
+| `model id names provider "X", but "Y" was used` | A route or the key's prefix overruled the id's prefix. Once per pair |
+| `retry N/3 in Mms` | A transient failure is retried before any output |
+| `provider X failed (code): falling back` | A provider of `providers.fallback` takes over |
+| `Provider "X" overridden by user plugin.` | A custom provider replaced a registered one |
+| `Alias "A" collision` | A custom provider took an alias another provider had |
+| `provider plugin "X" is present but NOT trusted` | A folder in `~/.loopzero/plugins/model-providers/` is not on the trust list |
+| `registered N plugin provider profile(s)` | Custom providers were registered, once per process |
+| `llm usage missing from X` | The provider's response had no token counts, so budgets may undercount |
 
-## Per-send model override (sticky)
+## Credentials
 
-`send()` takes a per-call `model`. It's **sticky**: a send that passes a `model` updates `agent.model`, so the
-next send reuses it unless overridden again.
+`loopzero-sdk/auth` holds the pieces the `openai-chatgpt` provider is built from. Use them to build
+an OAuth provider of your own or to inspect a login.
 
-```ts
-await agent.send("…", { model: { id: "openai/gpt-4o-mini" } });
-```
-
-## Provider routing & fallback
-
-The same provider routing and fallback applies to `agent.send`, `Agent.generateObject` and `Agent.streamObject`. Configure it with
-the `providers` option; another provider is tried when it is listed in `providers.fallback`, or when routing resolves a model in the agent's `modelFallback.models` to it. Keys in `providers.apiKeys` are pooled per provider; the pool inserts a full-jitter
-backoff before retrying a rate-limited (429) key.
-
-## Resilience error codes
-
-The runtime surfaces typed `NetworkError` codes so your retry / fallback logic can route them:
-
-| Code | Meaning |
+| Export | What it does |
 | --- | --- |
-| `circuit_open` | A provider's circuit breaker is open after N consecutive failures and fails fast until a cooldown elapses. |
-| `stream_idle_timeout` | An SSE stream produced no bytes within the idle bound (default 60s) and was cancelled. |
-| `stream_truncated` | A stream ended without a finish reason / `[DONE]` sentinel, so the run ends with an error instead of a clean finish. Today a `responses_api` stream that ends early still finishes cleanly with the partial text. |
-| `mcp_disconnected` | An MCP tool server dropped mid-run. Today the run does not end with this code: the model receives the disconnect as a failed tool result and the run can still finish. |
+| `providerFromApiKeyPrefix(key)` | The provider a key's prefix belongs to: `sk-or-` openrouter, `sk-ant-` anthropic, `sk-bf-` bifrost, `nt_live_` neon, `sk-` openai; `undefined` otherwise |
+| `resolveCredential({ provider, store, env?, oauth?, deps? })` | Reads the stored credential for `provider` and, given an OAuth config, refreshes it when it expires within 60 seconds. `undefined` when nothing is stored. `env` defaults to `{}`, not `process.env`: pass `env: process.env` or the store's `homeEnvVar` (such as `LOOPZERO_AUTH_HOME`) is not read and a relocated login resolves as absent. `deps: { fetch?, now? }` replaces the refresh request's `fetch` and the clock |
+| `resolveProviderCredential({ env, model?, store?, providers?, pinnedEnvVar? })` | Picks a provider and its key before you create an agent. See [Pick a credential](#pick-a-credential) |
+| `DEFAULT_PROVIDER_CANDIDATES` | The order `resolveProviderCredential` tries for a bare model id: `openrouter` (`OPENROUTER_API_KEY`), `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`) |
+| `ProviderCredentialError` | What `resolveProviderCredential` throws; a `ConfigurationError` with one of four codes |
+| `readStoredOAuth(store, env)` | The stored OAuth record, including `account_id`, without refreshing |
+| `authFilePath(store, env)` | Where the credential file of a store is |
+| `codexFetch()` | The `fetch` of `openai-chatgpt`: resolves the login on every call and sets `Authorization`, and `ChatGPT-Account-Id` when the stored login has an `account_id`. Throws `AuthenticationError` `missing_credential` without a login |
+| `CHATGPT_CODEX_BASE_URL` | `https://chatgpt.com/backend-api/codex` |
+| `openaiDeviceLogin`, `deviceLogin`, `persistOAuthTokens` | The device-code login steps that `loopzero-agents`' `loginWithDevice` combines |
 
-## Custom providers — `Provider.create`
+```ts title="key-prefix.ts"
+import { providerFromApiKeyPrefix } from "loopzero-sdk/auth";
 
-Bring a provider the catalog doesn't ship by building a provider plugin with `Provider.create`. It returns a `Plugin` you add to the agent, so a bespoke or
-self-hosted endpoint speaks the same `agent.send` contract as a built-in provider.
-
-```ts
-import { Agent, Provider } from "loopzero-sdk";
-
-const myProvider = Provider.create(profile, options); // returns a Plugin
-await Agent.create({ /* … */ plugins: [myProvider] });
+for (const key of ["sk-or-v1-abc", "sk-ant-api03-abc", "sk-proj-abc", "gsk_abc"]) {
+  console.log(key.padEnd(18), providerFromApiKeyPrefix(key) ?? "(unknown)");
+}
 ```
 
-## Injectable `fetch`
+```text
+sk-or-v1-abc       openrouter
+sk-ant-api03-abc   anthropic
+sk-proj-abc        openai
+gsk_abc            (unknown)
+```
 
-A provider profile's `transform.fetch` returns the `fetch` its `chat_completions`, `anthropic_messages`
-or `responses_api` requests use, so you can add tracing, a proxy, or a custom retry layer without
-patching globals.
+### Pick a credential
+
+`resolveProviderCredential` answers "which provider, and which key?" from an environment map you
+pass, without creating an agent or sending anything. Agent routing does not call it; use it to choose
+the `model` and `apiKey` you then pass to `Agent.create`. Its rules, in order:
+
+1. `pinnedEnvVar` set: use that variable. Its provider is the one that owns the variable (such as
+   `openai` for `OPENAI_API_KEY`), else the provider the model names, else the provider of the key's
+   prefix. A variable owned by one provider with a model naming another is refused. When none of the
+   three gives a provider, the call throws even though the variable holds a key: name the provider in
+   the model id, as in `groq/llama-3.3-70b`, to fix it. The name must be a registered provider:
+   `madeup/foo` with a populated variable still throws `pinned_credential_missing`.
+2. The model names a provider: use that provider's key, from `env` and then from `store`. It never
+   falls back to another provider.
+3. A bare model id or none: the first of `providers` (default `DEFAULT_PROVIDER_CANDIDATES`), lowest
+   `priority` first, that has a key.
+4. A key whose prefix proves another vendor than the provider it was found for is refused.
+
+| Code | Message |
+| --- | --- |
+| `pinned_credential_missing` | `The pinned credential variable <VAR> is empty or not set.` |
+| `pinned_credential_missing` | `The provider for the pinned credential variable <VAR> cannot be determined; name it in the model id.` The variable holds a key, but neither it, the model nor the key's prefix names a provider |
+| `pinned_credential_missing` | `Provider "<name>" has no provider profile, so its base URL is unknown.` The variable holds a key, but the provider found for it (here from the model id) is not registered |
+| `credential_provider_mismatch` | `The pinned credential variable <VAR> belongs to provider "<owner>" but the model names provider "<name>"; refusing to send it to the wrong vendor.` |
+| `model_provider_without_credential` | `Model provider "<name>" has no credential (checked <VARS>); not falling back to another provider.` |
+| `model_provider_without_credential` | `Provider "<name>" has no provider profile, so its base URL is unknown.` Without `pinnedEnvVar`: a key was found for a provider that is not registered, such as a `providers` entry `{ name: "madeup", envVar: "MADE_KEY", priority: 1 }` |
+| `no_provider_credential` | `No provider credential found (checked <VARS>).` |
+| `credential_provider_mismatch` | `The credential in <VAR> looks like a <vendor> key but was found for provider "<name>"; refusing to send it to the wrong vendor.` |
+
+```ts title="pick-credential.ts"
+import { ProviderCredentialError, resolveProviderCredential } from "loopzero-sdk/auth";
+
+// Example values. Nothing is sent: the resolver only reads this map.
+const env = { OPENAI_API_KEY: "sk-proj-example-0000000000", PERPLEXITY_API_KEY: "sk-ant-api03-example-0000" };
+
+for (const model of ["gpt-4o-mini", "perplexity/sonar", "cohere/command-r"]) {
+  try {
+    const picked = await resolveProviderCredential({ env, model });
+    console.log(`${model} -> ${picked.provider}, key from ${JSON.stringify(picked.origin)}, ${picked.baseUrl}`);
+  } catch (error) {
+    if (!(error instanceof ProviderCredentialError)) throw error;
+    console.log(`${model} -> ${error.code}`);
+  }
+}
+```
+
+```text
+gpt-4o-mini -> openai, key from {"kind":"env","envVar":"OPENAI_API_KEY"}, https://api.openai.com
+perplexity/sonar -> credential_provider_mismatch
+cohere/command-r -> model_provider_without_credential
+```
+
+The bare id found no OpenRouter or Anthropic key and took the OpenAI one. The Perplexity variable
+holds an Anthropic-shaped key, so it was refused. Cohere has no key in `env`, and no `store` was
+given.
+
+## Resilience
+
+Every provider client gets the retry and, with a key pool, the circuit breaker. The three stream
+checks belong to the chat completions, Anthropic Messages and Responses transports:
+
+| Mechanism | Default | Applies to |
+| --- | --- | --- |
+| Retry | 3 attempts in all. It waits a random time up to `min(32 s, 500 ms × 2^attempt)`. Only a `RateLimitError` with a positive `Retry-After` waits that hint instead, clamped to between 500 ms and 32 s whatever the attempt, so a first retry after a 429 can wait far longer than 500 ms. A `NetworkError` ignores `Retry-After`: an HTTP 503 with `Retry-After: 20` was retried after 141 ms and 754 ms. A key pool also ignores it on its first retry after a 429 (up to 500 ms, then it uses the hint as the key's rest time when it sets the key aside): three keys and a 429 with `Retry-After: 20` were retried after about 270 ms | Transient errors (`NetworkError`, `RateLimitError`) that happen before the first streamed event. Not after output has started, not on HTTP 402, not on `circuit_open` |
+| Response headers deadline | 30 s | A request whose response headers do not arrive in time fails with `NetworkError` `response_headers_timeout` before any stream starts, and is retried. The message is `no response headers within 30000ms — upstream stalled` |
+| Stream idle timeout | 60 s without a byte | Streaming responses. The stream is cancelled with `NetworkError` `stream_idle_timeout`. The message is `SSE stream idle for 60000ms — upstream stalled` |
+| Truncated stream | | A stream that ends without its finish event or `[DONE]` fails with `NetworkError` `stream_truncated`, so partial text never arrives as a finished answer |
+| Circuit breaker | Opens after 3 consecutive failed attempts, for 60 s | Key pools only (two or more keys, [Routing and fallback](/loopzero/providers-models/routing-and-fallback#key-pools)). It is shared by the whole process and keyed by provider, endpoint and keys. While open, calls fail at once with `NetworkError` `circuit_open` |
+
+Ollama uses its own transport and has none of the three stream checks today. A captured Ollama
+response that ended after one chunk with `done: false` finished the run with `status: "finished"` and
+the partial text as `result`. With Ollama, treat a short answer as possibly cut off.
+
+After these, a failure moves to the next provider of `providers.fallback`, then to the next model
+of `modelFallback` ([Routing and fallback](/loopzero/providers-models/routing-and-fallback)). For
+retrying whole calls in your own code, see [Resilience](/loopzero/resilience).
+
+## Errors
+
+Errors thrown by `Agent.create` or `send()` arrive as exceptions. Errors of a run arrive as
+`result.error` with `status: "error"`: `result.error.code` is the code below, unless noted, and
+`result.error.cause` the typed error. The classes are exported from `loopzero-sdk/errors`, and all
+but `CredentialPoolExhaustedError` from `loopzero-sdk` too. `AuthCallbackError` is not exported:
+check its `code`. `CredentialError` comes from `loopzero-sdk/auth`.
+
+HTTP errors from a provider read `<provider> API error: <code> (HTTP <status>)`, followed by
+`: <provider's text>` when the body carries a message (cut at 512 characters, secrets masked), as in
+`openai API error: quota_exceeded (HTTP 402): Insufficient credits`. An HTTP 402 with the body `{}`
+reads `openai API error: quota_exceeded (HTTP 402)`. The table names the OpenAI-compatible mapping;
+Anthropic, Bedrock and Vertex have their own mappers.
+
+The short code and the class are chosen separately. `result.error.code` comes from the body's
+`error.code` (or `error.type`) first: one containing `context_length`, `content_filter`,
+`model_not_found`, `insufficient_quota` or `quota_exceeded` (and their variants) sets
+`context_too_long`, `content_filtered`, `model_unavailable` or `quota_exceeded`, whatever the
+status. The class comes from the HTTP status, and so does `cause.code`, with two exceptions: a 404 with
+`model_unavailable` gives `<provider>_model_unavailable`, and an HTTP 400 gives `<provider>_<short code>`.
+An HTTP 400 with `context_length_exceeded` gave `ConfigurationError` `openai_context_too_long`, and one
+with `insufficient_quota` gave `ConfigurationError` `openai_quota_exceeded`, the same `cause.code` that
+an HTTP 402 gives on an `UnknownAgentError`. Both are not retried. So an HTTP 429 whose body says
+`insufficient_quota` gives `result.error.code` `quota_exceeded` but a retryable `RateLimitError`
+with `cause.code` `openai_rate_limit`, and is retried. Branch on the class or `cause.code` to decide
+on retrying, and on `result.error.code` to explain the failure.
+
+| Code | Class | Where | Cause and message |
+| --- | --- | --- | --- |
+| `missing_api_key` | `AuthenticationError` | `Agent.create` | A provider that takes a key, and no `apiKey` (an empty one counts as none), `LOOPZERO_API_KEY` or `providers.apiKeys` pool under the id's provider. The message starts `Missing API key` and tells you to set `LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create()`. When a provider variable such as `OPENAI_API_KEY` is set, it adds that the variable is not read automatically |
+| `malformed_api_key` | `AuthenticationError` | `Agent.create` | A whitespace-only key: `API key contains only whitespace.` For a built-in provider that takes a key, also `API key must be at least 4 chars (got N).` for 1 to 3 characters, `API key must be at least 16 chars (got N).`, `API key contains embedded whitespace.` or `API key for provider "openai" expected to start with "sk-".` |
+| `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` | `apiKey` and a non-empty `providers.apiKeys` given together: ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.`` |
+| `invalid_model_selection` | `ConfigurationError` | `Agent.create`, `send` | `model` is a blank string: `model must be a non-empty "provider/model" id string or a ModelSelection object` |
+| `invalid_model_param` | `ConfigurationError` | `Agent.create`, `send` | A `thinking` param with an empty value: `model.params "thinking" needs a non-empty reasoning effort (for example "low" or "high"); leave the param out to request no reasoning` |
+| `invalid_service_tier` | `ConfigurationError` | `Agent.create`, `send` | `serviceTier` other than `default`, `flex`, `priority`: `model.serviceTier "<value>" is not a service tier; use "default", "flex" or "priority", or leave it out to send no tier` |
+| `service_tier_unsupported` | `ConfigurationError` | run | The provider has no such tier; nothing was sent: `provider "<name>" has no "<tier>" service tier; the request was not sent. Use a provider that offers it ...` |
+| `provider_unresolved` | `ConfigurationError` | run, as `cause.code`; `result.error.code` is `build_inputs_failed` | No provider of the chain could be built. With an unregistered `routes[0].provider` and no usable fallback: `No provider client could be resolved: "<name>" is not a known provider. Registered providers: ...`. With no key for the provider: `No provider client could be resolved (primary=<name>). Set <VAR> or <VAR>.`, or `` Pass the provider's key as `apiKey`. `` when the profile lists no variables. A usable fallback provider takes over instead |
+| `provider_base_url_missing` | `ConfigurationError` | run, as `cause.code` of `build_inputs_failed` | A provider without a default endpoint, such as `neon`, and no endpoint variable or `model.url`: ``Provider "<name>" has no default endpoint. Set <VAR>, or pass the endpoint as the model's `url` (ModelSelection.url).`` |
+| `transport_unavailable` | `ConfigurationError` | run, as `cause.code` of `build_inputs_failed` | A profile whose `apiMode` has no transport (`"bedrock"`): `Provider "<name>" declares apiMode "bedrock", which this SDK has no transport for. ...` |
+| `auth_failed` | `AuthenticationError`, cause code `<provider>_auth_failed` | run | The provider refused the key (HTTP 401 or 403): `<provider> API error: auth_failed (HTTP 401): <provider's text>` |
+| `auth_failed` | `ConfigurationError`, cause code `auth_failed` | run | Bedrock found no token before sending: `Bedrock requires AWS_BEARER_TOKEN_BEDROCK env var, ...` |
+| `rate_limit` | `RateLimitError` | run | HTTP 429 after retries and key rotation: `<provider> API error: rate_limit (HTTP 429): <provider's text>`. A body code such as `insufficient_quota` makes `result.error.code` `quota_exceeded` with the same class |
+| `quota_exceeded` | `UnknownAgentError` | run | HTTP 402. Not retried, not rotated, no fallback provider: `<provider> API error: quota_exceeded (HTTP 402)`, plus `: <provider's text>` when the body has a message |
+| `server_error` | `NetworkError` | run | HTTP 5xx after retries: `<provider> API error: server_error (HTTP <status>): <provider's text>` |
+| `timeout` | `NetworkError` | run | HTTP 408 after retries: `<provider> API error: timeout (HTTP 408): <provider's text>` |
+| `model_unavailable` | `ConfigurationError` | run | The provider does not serve that model name (the provider's error code contains `model_not_found`, `model_unavailable` or `invalid_model`, or OpenRouter answers HTTP 404 `No endpoints found`): `<provider> API error: model_unavailable (HTTP <status>): <provider's text>` |
+| `missing_credential` | `AuthenticationError` | run | `openai-chatgpt` without a stored login. The message starts `openai-chatgpt: no ChatGPT credential found` and asks you to run the OpenAI device login |
+| `oauth_refresh_token_missing` | `AuthCallbackError` | run | An expired login with no refresh token: `the openai oauth credential expired and has no refresh token; sign in again` |
+| `transport_failure` | `NetworkError` | run | The request could not be sent or answered (connection refused, DNS, reset): `<provider> transport failure on <path>: <reason>` |
+| `response_headers_timeout` | `NetworkError` | run | No response headers within 30 s, before any stream starts: `no response headers within 30000ms — upstream stalled` |
+| `network` | `ConfigurationError` | run; `cause.code` is `ollama_unreachable` | Ollama is not reachable |
+| `credential_pool_exhausted` | `CredentialPoolExhaustedError` | run | Every key of a pool is resting: `All <provider> credentials exhausted; next retry available at <epoch ms>` |
+| `circuit_open` | `NetworkError` | run | The key pool's breaker is open: `<provider> circuit open — failing fast` |
+| `stream_idle_timeout` | `NetworkError` | run | No bytes for 60 s after the stream started: `SSE stream idle for 60000ms — upstream stalled` |
+| `stream_truncated` | `NetworkError` | run | The stream ended without a finish event: `SSE stream truncated (no finish_reason / [DONE])` on chat completions, `Anthropic SSE stream truncated (no stop_reason)`, `Responses API stream truncated (no response.completed / [DONE])` |
+| `model_fallback_exhausted` | `ModelFallbackExhaustedError` | run | Every model of `modelFallback` failed before output: `Every model failed before producing output: <model> (<code>), ...` |
+
+`isTransientError(error)` from `loopzero-sdk` is `true` for the retryable ones (`NetworkError`,
+`RateLimitError`) and `false` for configuration and authentication errors.
 
 ## Reference
 
-- [`Provider`](/loopzero/reference/Provider) · [`LoopZero`](/loopzero/reference/LoopZero) · [`NetworkError`](/loopzero/reference/NetworkError)
+- [`Provider`](/loopzero/reference/Provider) · [`ProviderProfile`](/loopzero/reference/ProviderProfile) · [`ProviderRoutingSettings`](/loopzero/reference/ProviderRoutingSettings) · [`ModelSelection`](/loopzero/reference/ModelSelection) · [`NetworkError`](/loopzero/reference/NetworkError) · [`LoopZero`](/loopzero/reference/LoopZero)
+
+## Next
+
+- [Routing and fallback](/loopzero/providers-models/routing-and-fallback): the settings these
+  mechanisms serve.
+- [Custom providers](/loopzero/providers-models/custom-providers): use `transform.fetch` with
+  `resolveCredential` for your own OAuth provider.
+- [Errors](/loopzero/errors): the error classes of the whole SDK.

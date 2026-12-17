@@ -1,0 +1,180 @@
+---
+title: Model settings
+description: Every field of ModelSelection (reasoning effort, service tier, context window and a per-model endpoint) and how a model passed to send() replaces the agent's model.
+---
+
+# Model settings
+
+`model` takes a string or a `ModelSelection` object. The string is shorthand for `{ id }`:
+
+```text
+model: "openai/gpt-4o-mini"
+model: { id: "openai/gpt-4o-mini" }          // the same
+model: { id: "openai/gpt-4o-mini", params: [{ id: "thinking", value: "high" }], serviceTier: "flex" }
+```
+
+## Fields
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | `claude-sonnet-4-6` when `model` is absent | The model id, `provider/model` ([Model ids](/loopzero/providers-models/model-ids)). A blank string given as `model: ""` throws `invalid_model_selection`. A blank `id` inside the object is not checked today: `{ id: "" }` passes `Agent.create` and the request goes out with an empty model name |
+| `params` | `{ id: string; value: string }[]` | none | Per-model parameters. The one the SDK reads is `thinking`, the reasoning effort, such as `"low"` or `"high"`. Without it no reasoning is requested |
+| `serviceTier` | `"default" \| "flex" \| "priority"` | none | The processing tier every request of the run asks for. See [Service tier](#service-tier) |
+| `contextWindow` | `number` | the catalog's value, else 128,000 | The window, in tokens, that compaction budgets against. See [Context window](#context-window) |
+| `url` | `string` | the provider's endpoint variable, else its default endpoint | The endpoint for this model only. See [Reach a different endpoint](#reach-a-different-endpoint) |
+
+`Agent.create` checks the string form, `params` and `serviceTier` before anything runs:
+
+| Code | Message |
+| --- | --- |
+| `invalid_model_selection` | `model must be a non-empty "provider/model" id string or a ModelSelection object` |
+| `invalid_model_param` | `model.params "thinking" needs a non-empty reasoning effort (for example "low" or "high"); leave the param out to request no reasoning` |
+| `invalid_service_tier` | `model.serviceTier "turbo" is not a service tier; use "default", "flex" or "priority", or leave it out to send no tier` |
+
+All three are `ConfigurationError`, and a model passed to `send()` is checked the same way.
+
+## Reasoning effort
+
+```ts title="thinking.ts"
+// Needs: ANTHROPIC_API_KEY set to an Anthropic key
+import { Agent } from "loopzero-sdk";
+import { getModelInfo } from "loopzero-sdk/models";
+
+const id = "anthropic/claude-sonnet-4-6";
+console.log("catalog says reasoning:", getModelInfo(id)?.reasoning);
+
+const agent = await Agent.create({
+  apiKey: process.env.ANTHROPIC_API_KEY,
+  model: { id, params: [{ id: "thinking", value: "low" }] },
+});
+const result = await (await agent.send("Is 221 a prime number? Answer yes or no, then one reason.")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
+```
+
+It prints `catalog says reasoning: true`, then `finished` and the answer. The run against Anthropic is
+untested live here; a captured request showed what the SDK sends: `thinking: { type: "enabled",
+budget_tokens: 1024 }` for `"low"` and a budget of 16,384 for `"high"`.
+
+The SDK checks only that the value is not empty and passes it on. It does not consult the catalog:
+`openai/gpt-4o-mini`, which the catalog marks `reasoning: false`, still gets `reasoning_effort: "low"`
+in its request, and whether the provider accepts that is the provider's rule. Check
+`getModelInfo(id)?.reasoning` first when you let users pick an effort.
+[Reasoning](/loopzero/reasoning) covers what each provider does with it and how to read the
+model's reasoning.
+
+## Service tier
+
+A tier asks the provider for faster or cheaper processing of the same model. Each provider maps it
+to its own field, and a provider without that tier refuses it before the request is sent:
+
+| Provider | `"default"` | `"flex"` | `"priority"` |
+| --- | --- | --- | --- |
+| `openai`, `openrouter`, `gemini` | sends `service_tier: "default"` | sends `service_tier: "flex"` | sends `service_tier: "priority"` |
+| `google` | sends nothing (the endpoint's standard tier) | sends `service_tier: "flex"` | sends `service_tier: "priority"` |
+| `anthropic` | sends nothing | refused | sends `speed: "fast"`, Anthropic's fast mode |
+| every other provider | sends nothing | refused | refused |
+
+A refusal ends the run with `status: "error"` and code `service_tier_unsupported`. The model is never
+swapped for one that has the tier:
+
+```ts title="tier-refused.ts"
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai-chatgpt/gpt-6-luna", serviceTier: "priority" } });
+const result = await (await agent.send("hello")).wait();
+console.log(result.status, result.error?.code);
+console.log(result.error?.message);
+await agent.dispose();
+```
+
+```text
+error service_tier_unsupported
+provider "openai-chatgpt" has no "priority" service tier; the request was not sent. Use a provider that offers it (openai, openrouter, google, or anthropic for "priority"), or leave model.serviceTier out
+```
+
+`result.servedServiceTier` holds the tier the provider says it served, when it says one. Anthropic's
+`fast` is reported as `"priority"` and `standard` as `"default"`.
+
+## Context window
+
+The agent compares each run's token count with the model's context window to decide when to
+[compact](/loopzero/compaction) the conversation. It takes the window from:
+
+1. `model.contextWindow`, when it is a positive number. It is capped at the catalog's value for the
+   model, or at 10,000,000 tokens when the catalog has none.
+2. Otherwise the catalog's value for the model.
+3. Otherwise 128,000 tokens.
+
+It budgets 95% of that number. Set `contextWindow` for a model the offline catalog does not know,
+such as a local model or an `openai-chatgpt/` id; check with
+`resolveModelCapabilities(id).maxContextTokens`, which returns 4,096 for an unknown id
+([Model catalog](/loopzero/providers-models/model-catalog)). A zero or negative value is ignored.
+
+## Reach a different endpoint
+
+`url` sends this model's requests to another endpoint of the same protocol: a second Ollama host, a
+self-hosted OpenAI-compatible server, a corporate proxy.
+
+```ts title="url.ts"
+// Needs: an OpenAI-compatible server at http://localhost:8000/v1, and OPENAI_API_KEY set to the key it expects
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini", url: "http://localhost:8000/v1" },
+});
+const result = await (await agent.send("Say hello.")).wait();
+console.log(result.status, result.result ?? result.error?.message);
+await agent.dispose();
+```
+
+- `url` outranks the provider's endpoint variable (`OPENAI_API_BASE_URL`, `OLLAMA_HOST` and the
+  others on [Built-in providers](/loopzero/providers-models/providers)), and the variable outranks
+  the profile's default.
+- It reaches only the provider the run picked first. A [fallback provider](/loopzero/providers-models/routing-and-fallback)
+  uses its own endpoint, and a [fallback model](/loopzero/providers-models/routing-and-fallback#rerun-a-turn-on-another-model)
+  given as a string has no `url`.
+- `vertex` and `meta` ignore it.
+- Path rule for chat completions: the profile's `chatCompletionsPath` wins when it has one
+  (`perplexity` appends `/chat/completions` to any `url`). Otherwise a URL whose path contains a
+  version segment anywhere (`/v1`, `/v1/openai`) gets `/chat/completions`, and any other URL gets
+  `/v1/chat/completions`. Captured requests: `https://proxy.test` became
+  `https://proxy.test/v1/chat/completions`, and `https://proxy.test/v1/openai` became
+  `https://proxy.test/v1/openai/chat/completions`.
+
+## Change the model per send
+
+`send()` takes a `model` too, as a string or a `ModelSelection`. The agent keeps it: later sends
+without `model` use the new one, and `agent.model` reports it.
+
+```ts title="per-send.ts"
+// Needs: ANTHROPIC_API_KEY set to an Anthropic key
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.ANTHROPIC_API_KEY, model: "anthropic/claude-sonnet-4-6" });
+console.log("before:", JSON.stringify(agent.model));
+
+const first = await (await agent.send("Reply with one word: ok", {
+  model: { id: "anthropic/claude-sonnet-4-6", params: [{ id: "thinking", value: "low" }] },
+})).wait();
+console.log("turn 1:", first.status, JSON.stringify(first.model));
+
+const second = await (await agent.send("Reply with one word: again")).wait();
+console.log("turn 2:", second.status, JSON.stringify(second.model));
+console.log("after: ", JSON.stringify(agent.model));
+await agent.dispose();
+```
+
+`before` shows the model without `params`. Turn 1, turn 2 and `after` all show the model with the
+`thinking` param: the second send did not pass a model and still ran on the one the first send set.
+Pass the old model again to switch back. A live Anthropic run is untested here; with the requests
+captured, the second turn's request still carried `thinking: { type: "enabled", budget_tokens: 1024 }`.
+
+## Next
+
+- [Routing and fallback](/loopzero/providers-models/routing-and-fallback): what happens when the
+  provider or the model fails.
+- [Model catalog](/loopzero/providers-models/model-catalog): context windows and capabilities
+  offline.
+- [Reasoning](/loopzero/reasoning): reasoning effort and reasoning output.

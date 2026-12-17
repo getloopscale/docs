@@ -1,0 +1,222 @@
+---
+title: Model ids and routing
+description: The model id grammar, provider aliases, the four steps that decide which provider a run reaches, what model name it receives, and the warnings that tell you when your prefix was overruled.
+---
+
+# Model ids and routing
+
+A model id is a string. The SDK reads two things from it, the provider and the model name, and
+combines them with the key you passed to decide where each request goes.
+
+## The grammar
+
+The first `/` splits the id. Everything after it is the model name, slashes and `:tag` included.
+
+| Id | Provider | Model name |
+| --- | --- | --- |
+| `openai/gpt-4o-mini` | `openai` | `gpt-4o-mini` |
+| `openrouter/meta-llama/llama-3` | `openrouter` | `meta-llama/llama-3` |
+| `ollama/llama3.2:3b` | `ollama` | `llama3.2:3b` (the tag stays, Ollama needs it) |
+| `LM-Studio/qwen2.5` | `lmstudio` (lowercased, then the alias applied) | `qwen2.5` |
+| `claude-sonnet-4-6` | none | `claude-sonnet-4-6` |
+
+`parseModelId` from `loopzero-sdk/models` applies the same rule, offline:
+
+```ts title="parse.ts"
+import { parseModelId } from "loopzero-sdk/models";
+
+for (const id of ["openrouter/meta-llama/llama-3", "llama.cpp/qwen2.5-coder", "claude-sonnet-4-6", "/oops"]) {
+  console.log(id, "->", JSON.stringify(parseModelId(id)));
+}
+```
+
+```text
+openrouter/meta-llama/llama-3 -> {"provider":"openrouter","name":"meta-llama/llama-3"}
+llama.cpp/qwen2.5-coder -> {"provider":"llamacpp","name":"qwen2.5-coder"}
+claude-sonnet-4-6 -> {"name":"claude-sonnet-4-6"}
+/oops -> {"name":"/oops"}
+```
+
+`parseModelId` never throws. An id with nothing before or after the slash has no provider and keeps
+the whole string as its name. An empty id gives an empty name.
+
+### Provider aliases
+
+Some providers answer to more than one prefix. The router looks names up in lowercase.
+
+| Prefix | Provider |
+| --- | --- |
+| `lm-studio`, `lm_studio` | `lmstudio` |
+| `llama-cpp`, `llama.cpp` | `llamacpp` |
+| `or` | `openrouter` |
+| `grok` | `xai` |
+| `togetherai` | `together` |
+| `dashscope` | `qwen` |
+| `glm`, `z-ai` | `zhipu` |
+| `muse` | `meta` |
+
+`getProviderProfile(name)` from `loopzero-sdk/providers` resolves an alias to its provider.
+
+## Which provider a run reaches
+
+Every `send()` decides the provider again, from four sources. The first one that gives an answer
+wins:
+
+| Step | Source | Example |
+| --- | --- | --- |
+| 1 | `providers.routes[0].provider` | `routes: [{ capability: "chat", provider: "groq" }]` sends every turn to Groq, whatever the id says, once `Agent.create` has accepted the key ([see below](#route-to-a-provider-the-id-does-not-name)) |
+| 2 | The key's prefix, when it settles the question | an `sk-or-` key with `anthropic/claude-sonnet-4-6` goes to OpenRouter |
+| 3 | The id's prefix, when it names a registered provider | `mistral/mistral-large-latest` goes to Mistral |
+| 4 | The environment | `ANTHROPIC_API_KEY` set: Anthropic; else `OPENAI_API_KEY`: OpenAI; else `OPENROUTER_API_KEY`: OpenRouter; else OpenAI |
+
+Step 2 applies in two cases only:
+
+- The key starts with `sk-or-` (OpenRouter) or `sk-ant-` (Anthropic) and the id names another vendor
+  the SDK ships that takes an API key and is not on your machine. A plain `sk-` key never overrules a
+  prefix, because OpenAI and many compatible services share it, and a provider you registered
+  yourself is never overruled.
+- The id has no prefix the registry knows. Then any recognised key prefix decides: `sk-or-`
+  OpenRouter, `sk-ant-` Anthropic, `sk-bf-` Bifrost, `nt_live_` Neon, `sk-` OpenAI.
+
+With no `model` at all, a local agent sends `claude-sonnet-4-6` to the provider steps 1 to 4 pick.
+
+### Route to a provider the id does not name
+
+The steps above decide where a run goes. `Agent.create` runs its key check earlier, and that check
+reads the id's prefix, not the route:
+
+- A pool in `providers.apiKeys` counts only under the id's provider name.
+- An explicit `apiKey` is checked for the key shape of the id's provider. An `sk-or-` or `sk-ant-`
+  key is checked for its own vendor instead, when there is no route or the route names that vendor.
+
+So `model: "openai/foo"` with `routes: [{ capability: "chat", provider: "groq" }]` fails before any
+run, whichever way you pass the Groq key:
+
+```text
+providers.apiKeys: { groq: [groqKey] }  ->  AuthenticationError missing_api_key
+apiKey: groqKey                         ->  AuthenticationError malformed_api_key
+                                            API key for provider "openai" expected to start with "sk-".
+```
+
+Two ways work. Name the provider in the id, `groq/llama-3.3-70b-versatile` with `apiKey`, which needs
+no route. Or keep the route and give an id with no prefix, `llama-3.3-70b-versatile`: the key is
+then not shape-checked, and the route sends the id whole to Groq. Both were checked by capturing the
+request: it went to `https://api.groq.com/openai/v1/chat/completions` with the model name
+`llama-3.3-70b-versatile` and the key as the bearer.
+
+### The model name the provider receives
+
+When the chosen provider is the one the id names, the prefix is removed. Otherwise the id goes out
+whole, which is what an aggregator such as OpenRouter expects:
+
+| Id | Key | Provider | Model name sent |
+| --- | --- | --- | --- |
+| `openai/gpt-4o-mini` | `sk-...` | `openai` | `gpt-4o-mini` |
+| `openai/gpt-4o-mini` | `sk-or-...` | `openrouter` | `openai/gpt-4o-mini` |
+| `openrouter/anthropic/claude-sonnet-4-6` | `sk-or-...` | `openrouter` | `anthropic/claude-sonnet-4-6` |
+| `anthropic/claude-sonnet-4-6` | `sk-or-...` | `openrouter` | `anthropic/claude-sonnet-4-6` |
+
+### See when your prefix was overruled
+
+When step 1 or 2 picks a provider other than the one your id names, the SDK writes one line, once
+per pair, to its diagnostics channel. The channel is silent until you install a sink:
+
+```ts title="overruled.ts"
+// Needs: OPENROUTER_API_KEY set to an OpenRouter key
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => process.stderr.write(message));
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "anthropic/claude-sonnet-4-6",
+});
+const result = await (await agent.send("Say hello in three words.")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
+```
+
+With an OpenRouter key it writes this line to stderr, then prints `finished` and the reply:
+
+```text
+[loopzero-sdk] model id names provider "anthropic", but "openrouter" was used — an explicit `providers.routes[0]` or the API key's own prefix outranks the model id's prefix. Pass `providers.routes` to choose deliberately.
+```
+
+The sink receives every diagnostic of the SDK, so other lines can appear too, such as a note that
+the optional `proper-lockfile` package is not installed.
+
+<Callout type="warn" title="A misspelled prefix goes to OpenAI">
+  A prefix the registry does not know is not an error. `antropic/claude-sonnet-4-6` falls through to
+  step 4, so with a plain key and no provider variable set the run goes to OpenAI, with your key and
+  the model name `antropic/claude-sonnet-4-6`, and fails there with `auth_failed`. No diagnostic is
+  written. Check prefixes against `getProviderProfile(prefix)` before you accept an id from a user.
+</Callout>
+
+```ts title="check-prefix.ts"
+import { getProviderProfile } from "loopzero-sdk/providers";
+import { parseModelId } from "loopzero-sdk/models";
+
+for (const id of ["antropic/claude-sonnet-4-6", "anthropic/claude-sonnet-4-6"]) {
+  const { provider } = parseModelId(id);
+  const known = provider !== undefined && getProviderProfile(provider) !== undefined;
+  console.log(id, known ? "ok" : `unknown provider "${provider}"`);
+}
+```
+
+```text
+antropic/claude-sonnet-4-6 unknown provider "antropic"
+anthropic/claude-sonnet-4-6 ok
+```
+
+## Where the key comes from
+
+`Agent.create` checks for a key before the first run. For a provider whose profile says
+`authType: "api_key"`, and for an id with no known prefix, one of these must be present:
+
+1. `apiKey` in `Agent.create`,
+2. `LOOPZERO_API_KEY` in the environment,
+3. a non-empty pool in `providers.apiKeys[provider]`, where `provider` is the id's prefix as written.
+
+An empty `apiKey: ""` counts as no key.
+
+Otherwise it throws `AuthenticationError` with code `missing_api_key`. Providers with
+`authType: "none"` (Ollama, LM Studio, llama.cpp and other local servers), the ChatGPT login,
+Bedrock and Vertex pass without one.
+
+At run time, the explicit `apiKey` is used for the provider the run reaches. Without one, the router
+reads the provider's own variables (`OPENAI_API_KEY` for `openai`, and so on, listed on
+[Built-in providers](/loopzero/providers-models/providers)). `LOOPZERO_API_KEY` satisfies the check
+in `Agent.create`, and is checked for the provider's key shape, but it is not sent to a model
+provider: with only `LOOPZERO_API_KEY` set and an `openai/` id, the run ends with `status: "error"`
+and the message `No provider client could be resolved (primary=openai). Set OPENAI_API_KEY.`
+
+```ts title="missing-key.ts"
+import { Agent } from "loopzero-sdk";
+
+try {
+  await Agent.create({ model: "mistral/mistral-large-latest", apiKey: "" });
+} catch (error) {
+  const e = error as { name: string; code?: string; message: string };
+  console.log(e.name, e.code);
+  console.log(e.message);
+}
+```
+
+Run without `LOOPZERO_API_KEY` set, it prints:
+
+```text
+AuthenticationError missing_api_key
+Missing API key — set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().
+```
+
+When a provider variable such as `OPENAI_API_KEY` is set, the message adds that it was seen and is
+not read automatically, and shows `apiKey: process.env.OPENAI_API_KEY`.
+
+## Next
+
+- [Built-in providers](/loopzero/providers-models/providers): every prefix, its key variable and its
+  endpoint.
+- [Routing and fallback](/loopzero/providers-models/routing-and-fallback): `providers.routes`, key
+  pools and fallback providers.
+- [Advanced](/loopzero/providers-models/advanced#diagnostics): the diagnostics channel and the other
+  lines it carries.

@@ -12,16 +12,18 @@ forwarded context, the child's tool results or a step cap, all on
 [Control each delegation](/loopzero/subagents/control-delegation).
 
 ```ts title="subagent-tool.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent, type CustomTool } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const stock: CustomTool = {
   name: "stock_level",
   description: "Units in stock for a product id.",
   inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-  handler: async (input) => (input.id === "A-100" ? "12" : "0"),
+  handler: async (input) => {
+    console.log(`stock_level ran for ${String(input.id)}`);
+    return input.id === "A-100" ? "12" : "0";
+  },
 };
 
 const inventory = SubAgent.create({
@@ -31,28 +33,29 @@ const inventory = SubAgent.create({
   tools: [stock], // the child's only tool; the supervisor does not get it
 });
 
-// Turn 1: supervisor delegates. Turns 2 and 3: the child. Turn 4: supervisor.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "inventory", input: { input: "How many A-100 are in stock?" } }] },
-    { toolCalls: [{ name: "stock_level", input: { id: "A-100" } }] },
-    { text: "There are 12 units of A-100." },
-    { text: "We have 12 units of A-100 in stock." },
-  ],
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Answer stock questions by delegating to the inventory subagent.",
+  tools: [inventory],
 });
-
-const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [inventory] });
 const result = await (await supervisor.send("Is A-100 in stock?")).wait();
+console.log("Status:", result.status);
+console.log("Reply: ", result.result);
 
-const toolNames = (i: number) => (model.requests[i]?.tools as { function: { name: string } }[]).map((t) => t.function.name);
-console.log("supervisor tools:", toolNames(0).join(", ")); // inventory
-console.log("child tools:     ", toolNames(1).join(", ")); // stock_level
-console.log(result.status, result.result); // finished We have 12 units of A-100 in stock.
-
-model.assertConsumed();
 await supervisor.dispose();
-await model.close();
 ```
+
+One run printed:
+
+```text
+stock_level ran for A-100
+Status: finished
+Reply:  Yes—A-100 is in stock, with 12 units available.
+```
+
+The `stock_level` line comes from the child: the supervisor does not have that tool. The reply's
+wording is the model's and varies.
 
 ## `SubAgentSpec`
 
@@ -90,18 +93,16 @@ with a `ConfigurationError`:
 | `tool_reserved_name` | `name` is `shell`, `memory_search` or `memory_get` (unless the agent withholds that builtin), or starts with `mcp_` | `Custom tool name "shell" collides with a reserved SDK tool name` |
 
 ```ts title="tool-name.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
 import { ConfigurationError } from "loopzero-sdk/errors";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const model = await startScriptedModelServer({ steps: [] });
 for (const name of ["1st-pass", "mcp_reviewer", "reviewer"]) {
   try {
     const agent = await Agent.create({
-      apiKey: "test",
-      model: model.model,
+      apiKey: process.env.OPENROUTER_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
       tools: [SubAgent.create({ name, description: "Review a change.", instructions: "You review code." })],
     });
     console.log(`${name}: ok`);
@@ -111,12 +112,10 @@ for (const name of ["1st-pass", "mcp_reviewer", "reviewer"]) {
     else throw error;
   }
 }
-// 1st-pass: tool_invalid_name
-// mcp_reviewer: tool_reserved_name
-// reviewer: ok
-
-await model.close();
 ```
+
+It prints `1st-pass: tool_invalid_name`, `mcp_reviewer: tool_reserved_name` and `reviewer: ok`. The
+check runs in `Agent.create`, before any model call.
 
 The keys of the [`agents` option](/loopzero/subagents/define-subagents#name-a-subagent) are not
 checked this way. Keep them to the same pattern so a role can move between the two forms.
@@ -162,16 +161,17 @@ The child's catalog has five parts:
   without those setting sources, or restrict the run with `activeTools` as below.
 
 A supervisor run restricted with `send(text, { activeTools })` passes that restriction to the child.
-The child's model still sees its own tools, and every call to one not named in `activeTools` fails
-with `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`. To restrict
-the supervisor to delegating and keep the child working, name the child's tools in `activeTools` as
-well:
+The child's model still sees its own tools, and every call to one not named in `activeTools` is
+blocked. The child's model reads `Tool blocked by fork whitelist: Tool "<name>" not available in
+this fork context`, and the run's `tool_call` event ends with that reason in `stderr` and
+`exitCode` 126. To restrict the supervisor to delegating and keep the child working, name the
+child's tools in `activeTools` as well. The example turns on `includeToolResults` so the child's
+call shows in the delegation's result:
 
 ```ts title="active-tools.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent, type CustomTool } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const stock: CustomTool = {
   name: "stock_level",
@@ -181,29 +181,40 @@ const stock: CustomTool = {
 };
 const inventory = SubAgent.create({
   name: "inventory",
-  description: "Answer stock questions.",
-  instructions: "You answer stock questions.",
+  description: "Answer stock questions about a product id.",
+  instructions: "You answer stock questions. Always call stock_level first, then answer in one sentence.",
   tools: [stock],
+  includeToolResults: true, // returns the child's tool results, so the blocked call shows
+});
+
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Answer stock questions by delegating to the inventory subagent.",
+  tools: [inventory],
 });
 
 for (const activeTools of [["inventory"], ["inventory", "stock_level"]]) {
-  const model = await startScriptedModelServer({
-    steps: [
-      { toolCalls: [{ name: "inventory", input: { input: "Stock of A-100?" } }] },
-      { toolCalls: [{ name: "stock_level", input: { id: "A-100" } }] },
-      { text: "12 units." },
-      { text: "We have 12 units." },
-    ],
-  });
-  const supervisor = await Agent.create({ apiKey: "test", model: model.model, tools: [inventory] });
-  await (await supervisor.send("Is A-100 in stock?", { activeTools })).wait();
-  // The child's second model call carries the result of its stock_level call.
-  console.log(activeTools.join(" + "), "->", String(model.requests[2]?.messages.at(-1)?.content));
-  await supervisor.dispose();
-  await model.close();
+  const run = await supervisor.send("Is A-100 in stock?", { activeTools });
+  for await (const event of run.stream()) {
+    if (event.type !== "tool_call" || event.status === "running") continue;
+    const stdout = (event.result as { stdout?: string } | undefined)?.stdout ?? "";
+    const childCalls = stdout.match(/^stock_level: .*$/m)?.[0] ?? "(the child called no tool)";
+    console.log(`activeTools ${JSON.stringify(activeTools)}\n  ${childCalls}`);
+  }
+  await run.wait();
 }
-// inventory -> Tool blocked by fork whitelist: Tool "stock_level" not available in this fork context
-// inventory + stock_level -> 12
+
+await supervisor.dispose();
+```
+
+One run printed:
+
+```text
+activeTools ["inventory"]
+  stock_level: {"stdout":"","stderr":"Tool \"stock_level\" not available in this fork context","exitCode":126}
+activeTools ["inventory","stock_level"]
+  stock_level: {"stdout":"12","stderr":"","exitCode":0}
 ```
 
 The same applies to a subagent declared in `agents`, with or without a `tools` whitelist.
@@ -226,51 +237,53 @@ thrown while the child is being created, before it runs, such as a missing key o
 reaches the model with its own message and without that prefix.
 
 ```ts title="child-failure.ts"
-// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
 import { Agent } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// Turn 2 is the child's model call, and it fails with HTTP 400.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "inventory", input: { input: "Stock of A-100?" } }] },
-    { error: { status: 400, body: { error: { message: "context too long" } } } },
-    { text: "The inventory service failed, please try again later." },
-  ],
+// The hook gives the child a step budget of 0, which its send() rejects, so the child's run fails.
+const inventory = SubAgent.create({
+  name: "inventory",
+  description: "Answer stock questions.",
+  instructions: "You answer stock questions.",
+  onDelegationStart: () => ({ modifiedMaxSteps: 0 }),
 });
 
 const supervisor = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  tools: [SubAgent.create({ name: "inventory", description: "Answer stock questions.", instructions: "You answer stock questions." })],
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Answer stock questions by delegating to the inventory subagent. If it fails, say so in one sentence.",
+  tools: [inventory],
 });
 
 const run = await supervisor.send("Is A-100 in stock?");
 for await (const event of run.stream()) {
-  if (event.type === "tool_call" && event.status === "error") console.log("tool_call", event.name, event.status);
+  if (event.type === "tool_call" && event.status === "error") {
+    console.log(`tool_call ${event.name} error:`, (event.result as { stderr?: string }).stderr);
+  }
 }
 const result = await run.wait();
-
-console.log(String(model.requests[2]?.messages.at(-1)?.content));
-console.log(result.status, result.result);
+console.log("Status:", result.status);
+console.log("Reply: ", result.result);
 
 await supervisor.dispose();
-await model.close();
 ```
 
-It prints:
+The example makes the child fail on purpose: its `onDelegationStart` hook sets a step budget of 0,
+which the child's `send()` rejects ([details](/loopzero/subagents/control-delegation#what-a-step-cap-does)).
+One run printed:
 
 ```text
-tool_call inventory error
-[stderr]
-subagent "inventory" run failed: lmstudio API error: invalid_request (HTTP 400): context too long
-finished The inventory service failed, please try again later.
+tool_call inventory error: subagent "inventory" run failed: SendOptions.maxIterations must be a positive integer, got 0
+Status: finished
+Reply:  I couldn’t check whether A-100 is in stock because the inventory lookup failed.
 ```
 
-The provider name in the message is the one the child used; here the scripted server presents
-itself as a local `lmstudio` provider. A child that finishes with no text returns `(no response)`.
-When the supervisor's run is cancelled, the child's run is cancelled with it.
+The supervisor's run finished, and its model explained the failure in its own words. A child whose
+model call fails, for example with an HTTP 400 from the provider, fails the same way, with the
+provider's error after the prefix. A child that finishes with no text returns `(no response)`.
+When the supervisor's run is cancelled, the child's run is cancelled with it
+([example](/loopzero/subagents/advanced#cancel-a-delegation)).
 
 ## Next
 
