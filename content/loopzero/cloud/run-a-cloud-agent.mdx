@@ -1,0 +1,130 @@
+---
+title: Run a cloud agent
+description: Create a cloud agent for a repository, send it a task, follow its status events, then read the branch, the pull request and the files it produced. Runs in fixture mode, with no network.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Run a cloud agent
+
+This page goes through one task from start to finish: an agent that works on a repository, opens a
+pull request, and leaves a file behind. The example uses a `loopzero_test_` key, so the SDK
+simulates the service in your process and prints the same lines on every run.
+
+<RunInSandbox example="cloud-run" title="Run a cloud agent" description="Create, send, stream, read git and artifacts in fixture mode" />
+
+<include cwd lang="ts" meta='title="cloud-run.ts"'>examples/cloud-run.ts</include>
+
+## Output
+
+Fixture mode plays a fixed run, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/cloud-run.txt</include>
+
+## What it shows
+
+- **`cloud: { repos }` makes it a cloud agent.** `repos` lists the repositories the service clones,
+  each with an optional `startingRef`. `autoCreatePR: true` asks the service to open a pull request
+  when the run ends. [Configure a cloud agent](/loopzero/cloud/configure) has every option.
+- **`agent.send()` returns a `Run` right away.** `run.stream()` yields the events as they come and
+  `run.wait()` resolves with the `RunResult` when the run settles. You can use either or both.
+- **Status events show the run's progress.** A cloud run emits `{ type: "status", status }` with
+  `CREATING`, `RUNNING`, then `FINISHED`, `ERROR`, `CANCELLED` or `EXPIRED`, as the service reports
+  them. The text arrives as `assistant` events. In fixture mode the stream also starts with a
+  `system` and a `user` event; from the service, the SDK emits only `status` and `assistant` events.
+  When any run ends in error, local or cloud, the SDK adds a last `status` event with `ERROR`
+  ([details](/loopzero/cloud/connect-to-the-service#run-post-v1agentsagentidruns)).
+- **`result.git` names the branches.** Each entry has `repoUrl`, and `branch` and `prUrl` when the
+  service reports them. The same value is on `run.git`. In fixture mode it is always the
+  `getloopscale/example` values shown above, whatever repositories you passed.
+- **Artifacts are files the run produced.** `listArtifacts()` returns `{ path, sizeBytes, updatedAt }`
+  for each file, and `downloadArtifact(path)` returns its bytes as a `Buffer`. Both are on the agent,
+  not on the run. In fixture mode the list is always `dist/report.txt`, listed at 42 bytes while the
+fixture content it returns is 45.
+
+## The result
+
+`run.wait()` resolves with a `RunResult`. These are the fields a cloud run fills:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | The run id, `run-<uuid>`, made by the SDK |
+| `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | How the run ended. A cloud run ends `"finished"`, `"error"` or `"cancelled"`; the service's `EXPIRED` becomes `"error"`, and a stream that ends on `CREATING` or `RUNNING` becomes `"finished"` |
+| `result` | `string \| undefined` | The final text: the text of whichever came last in the stream, an `assistant` event or a `result` event with a string `result`. Left out when that text is empty, when the run is `"cancelled"`, or when the stream ended on `CREATING` or `RUNNING` ([table](/loopzero/cloud/connect-to-the-service#run-post-v1agentsagentidruns)) |
+| `model` | `{ id }` | The agent's model, or `google/gemini-2.0-flash-001` when you set none |
+| `durationMs` | `number` | Time from `send` to the end of the run, measured in your process |
+| `git` | `{ branches: { repoUrl, branch?, prUrl? }[] } \| undefined` | Branches and pull requests the service reported |
+| `error` | `{ message, code?, cause? } \| undefined` | Set when the SDK itself failed the run, for example on an HTTP error ([codes](/loopzero/cloud/connect-to-the-service#when-a-run-fails)) |
+
+`run.wait()` resolves with `status: "error"` and does not throw. Pass `throwOnError: true` to
+`Agent.create` to make it reject with the error in `result.error.cause` instead.
+
+## Files the run produced
+
+`downloadArtifact` checks the path before anything else. A path with a `..` segment (also encoded
+as `%2e%2e`), an absolute path, a leading `~/`, a drive letter or a NUL byte is refused with
+`ConfigurationError` `artifact_path_traversal`. A path that is not in the list fails with
+`UnknownAgentError` `unknown_artifact`. Paths are matched exactly, so `./dist/report.txt` is not
+`dist/report.txt`:
+
+```ts
+// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key simulates it locally.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { LoopZeroAgentError } from "loopzero-sdk/errors";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+delete process.env.LOOPZERO_API_BASE_URL; // fixture mode: with a base URL set, even a loopzero_test_ key posts to it
+
+const agent = await Agent.create({
+  apiKey: "loopzero_test_artifacts",
+  model: { id: "openai/gpt-4o-mini" },
+  cloud: { repos: [{ url: "https://github.com/acme/widget" }] },
+});
+
+for (const path of ["dist/report.txt", "../.env", "dist/missing.txt"]) {
+  try {
+    const bytes = await agent.downloadArtifact(path);
+    console.log(path, "->", bytes.length, "bytes");
+  } catch (error) {
+    if (!(error instanceof LoopZeroAgentError)) throw error;
+    console.log(path, "->", error.name, error.code);
+  }
+}
+
+await agent.dispose();
+```
+
+```text
+dist/report.txt -> 45 bytes
+../.env -> ConfigurationError artifact_path_traversal
+dist/missing.txt -> UnknownAgentError unknown_artifact
+```
+
+Outside fixture mode both methods reject with `ConfigurationError` `cloud_runtime_pre_release`: the
+SDK has no artifact route for the service yet. On a local agent `listArtifacts()` returns `[]` and
+`downloadArtifact()` throws `UnsupportedRunOperationError`.
+
+## Before you ship this
+
+- The process does not exit on its own after a cloud send: a timer the send leaves behind keeps
+  Node alive for up to 5 minutes. End a script with `process.exit()`, as the example does, until
+  this is fixed ([details](/loopzero/cloud/advanced#limits)).
+- Each `Agent.create` writes the agent to `.loopzero/agents/registry.json` in the current directory.
+  The examples on these pages move into a temporary directory first so they leave nothing behind.
+  [Manage cloud agents](/loopzero/cloud/manage-cloud-agents) covers what is kept there and how to
+  remove it.
+
+## Next
+
+- [Configure a cloud agent](/loopzero/cloud/configure): `env`, `envVars`, repositories, and the
+  options a cloud agent refuses.
+- [Connect to the service](/loopzero/cloud/connect-to-the-service): the same run over HTTP.
+- [Manage cloud agents](/loopzero/cloud/manage-cloud-agents): reopen this agent from another
+  process.
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult) · [`RunGitInfo`](/loopzero/reference/RunGitInfo) · [`SDKArtifact`](/loopzero/reference/SDKArtifact)
