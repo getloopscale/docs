@@ -1,58 +1,259 @@
 ---
 title: Advanced
-description: Lower-level streaming — per-token onDelta/onStep callbacks, the InteractionUpdate union, backpressure, and per-send toolChoice.
+description: Stream across continuation rounds with streamToCompletion, runtime events beside the stream, steering a run while it streams, model fallback, cloud agents, diagnostics, and the errors table.
 ---
 
 # Advanced streaming
 
-`run.stream()` yields **normalized `SDKMessage` events** (full messages). For **lower-level**
-updates (per-token text, tool-call start and completion, thinking deltas, step boundaries), pass
-`onDelta` and `onStep` callbacks to `send()` instead (local runtime).
+## Stream across continuation rounds
 
-## Token-level callbacks — `onDelta` / `onStep`
+A run is cut off when the model is still calling tools after `maxIterations` rounds and the one
+extra round. `RunResult.stoppedAtIterationLimit` is then `true`. If the model wrote no text, the run
+also ends with `error.code: "iteration_limit_reached"`. If it wrote some text first, such as a
+preamble, the run ends `finished` with that text as `result` and no error.
+`agent.streamToCompletion(message, options)` sends the message, and when a run is cut off either
+way it sends a short continuation prompt on the same agent, until the work is done. It
+yields the `SDKMessage` values of every round as they arrive.
 
 ```ts
-const run = await agent.send("Refactor the utils module", {
-  onDelta: ({ update }) => {
-    if (update.type === "text-delta") process.stdout.write(update.text);
-    if (update.type === "thinking-delta") process.stdout.write(update.text);
-  },
-  onStep: ({ step }) => {
-    console.log(`[step] ${step.type}`);
-  },
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+
+const rounds = agent.streamToCompletion?.("Migrate every file in src/ to ESM.", {
+  maxRounds: 3,
+  sendOptions: { maxIterations: 20 },
+  onTruncated: ({ round }) => console.log(`round ${round} hit the step limit, continuing`),
 });
+if (!rounds) throw new Error("This agent cannot continue runs");
+
+let next = await rounds.next();
+while (!next.done) {
+  const message = next.value;
+  if (message.type === "assistant") for (const b of message.message.content) if (b.type === "text") console.log(b.text);
+  next = await rounds.next();
+}
+console.log(next.value.terminal, next.value.rounds, next.value.lastResult.status);
 ```
 
-- **`onDelta({ update })`** fires per raw `InteractionUpdate`.
-- **`onStep({ step })`** fires after each completed conversation step: `assistantMessage`, `toolCall`, or `toolResult`.
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxRounds` | `number` | `5` | Continuation sends allowed after the first one. The first send is round 0 |
+| `continuationPrompt` | `string` | `"Continue from where you left off and finish the task. If it is already complete, give the final answer."` | The message sent for each continuation round |
+| `onTruncated` | `(event: { round: number }) => void \| Promise<void>` | none | Called after a round that hit the step limit, before the next one. `round` starts at 0 |
+| `signal` | `AbortSignal` | none | Checked between rounds. Once aborted, no new round starts |
+| `sendOptions` | `SendOptions` | none | Passed to each `send()`, for example `maxIterations` or `onDelta` |
 
-## The `InteractionUpdate` union
+The generator's return value is the result. A `for await` loop drops it, so read it with
+`next()` as above:
 
-`update.type` is one of: `text-delta`, `thinking-delta`, `thinking-completed`, `tool-call-started`,
-`partial-tool-call`, `tool-call-completed`, `token-delta`, `step-started`, `step-completed`,
-`turn-ended`, `user-message-appended`, plus a handful of summary and shell-output variants. Discriminate on `type` and read the
-fields that variant carries (e.g. `text` on `text-delta`, tool name/args on the tool-call updates).
-
-## Backpressure
-
-`onStep` is **awaited before the run continues**, so an async `onStep` applies backpressure.
-Today `onDelta` is not awaited: an async `onDelta` does not slow the run, and the run can finish before its calls settle.
-
-## `run.stream()` vs `onDelta` — which to use
-
-| You want | Use |
+| Field | What it holds |
 | --- | --- |
-| Full messages to render or react to (chat UI, tool-call reactions) | `run.stream()` (the [Overview](/loopzero/streaming)). |
-| Per-token text / thinking deltas, tool-call start and completion | `onDelta` / `onStep` on `send()`. |
+| `terminal` | `"done"`, `"step_limit"` (the last allowed round also hit the limit, or `signal` was aborted between rounds) or `"no_progress"` (two rounds in a row ended at the limit with no text, or the doom-loop guard stopped the run) |
+| `rounds` | Index of the last round. `0` means the first send was enough |
+| `lastResult` | The `RunResult` of the last round |
+| `usage` | `TokenUsage \| undefined`: token usage summed over all rounds |
 
-Both can run on the same send; they are additive.
+What the stream shows:
 
-## Related per-send controls
+- Each round yields its own `system` and `user` messages. From round 1 on, the `user` message is the
+  continuation prompt.
+- A round that hit the limit with no text ends with its `status` message with `status: "ERROR"` and
+  the iteration-limit text, and the next round follows. Do not treat that message as the end of the
+  work. A round cut off after a preamble has no `ERROR` message and is continued too.
+- On an agent with `throwOnError: true`, the generator throws the `iteration_limit_reached` error
+  after the first no-text round's `ERROR` message, and sends no continuation. Use an agent without
+  `throwOnError` for `streamToCompletion`.
+- An aborted `signal` stops before the next round and returns `terminal: "step_limit"`, even with
+  rounds left. Check `signal.aborted` to tell a stop from a real limit.
+- `terminal: "done"` means the last round did not stop at the step limit. It can still have failed
+  for another reason, so check `lastResult.status`.
 
-- **`toolChoice: "auto" \| "none" \| "required"`** — a per-call tool gate. `"none"` forces a text
-  answer even when tools are registered (e.g. a closing summary at a step ceiling); `"required"`
-  forces a tool call. OpenAI-compatible providers, local runtime.
+`streamToCompletion` is optional on the `SDKAgent` type and exists on local agents only.
+`agent.supports("streamToCompletion")` is `false` on a cloud agent, where calling it throws
+`UnsupportedRunOperationError`. `agent.runToCompletion` runs the same loop and returns only the
+result.
+
+## Runtime events beside the stream
+
+`onRunEvent` receives signals about the run that are not part of the conversation. A status line in
+a chat UI can show them: "rate limited, retrying", "tool denied", "MCP server failed".
+
+```ts
+import { Agent, type RunEvent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+
+const onRunEvent = (event: RunEvent) => {
+  if (event.type === "rate_limit") console.log(`rate limited, retry ${event.attempt} in ${event.retryAfterMs ?? "?"} ms`);
+  if (event.type === "permission_denied") console.log(`${event.toolName} denied: ${event.message}`);
+  if (event.type === "mcp_server_failed") console.log(`MCP server ${event.serverName} failed: ${event.message}`);
+};
+
+const run = await agent.send("Fetch the open issues", { onRunEvent });
+await run.wait();
+```
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `tool_progress` | `toolName: string`, `toolCallId: string` | A tool call passed every check and is about to run |
+| `permission_denied` | `toolName: string`, `toolCallId: string`, `source: "plugin" \| "file_hook" \| "fork_whitelist" \| "floor"`, `message: string` | A plugin, a file hook, a fork whitelist (also `activeTools`) or a protected-path floor blocked a call |
+| `rate_limit` | `attempt: number`, `retryAfterMs?: number` | The provider answered 429 and the SDK will retry |
+| `mcp_server_ready` | `serverName: string`, `tools: readonly string[]` | An MCP server listed its tools |
+| `mcp_server_failed` | `serverName: string`, `message: string` | An MCP server failed to start or list its tools; none of them exist for this run, and the run goes on |
+| `memory_degraded` | `stage: string`, `message: string` | A memory stage failed and the run went on without it |
+| `compact_boundary` | `trigger: "manual" \| "auto"`, `preTokens?: number` | The conversation was compacted |
+| `compaction_fallback` | `model: string`, `window: number` | The model's context window is unknown, so compaction uses a fallback size |
+| `tripwire` | `reason: string`, `processorId: string` | A guardrail stopped the run |
+| `completion_check` | `complete: boolean`, `reason: string` | The `completionCheck` judge gave its verdict, after `wait()` was called |
+| `task_started` | `taskId: string`, `description?: string` | A task submitted with its own `onRunEvent` started |
+| `task_updated` | `taskId: string`, `status: string` | The task reported progress (one event per progress report). `status` is always `"progress"`; lifecycle changes arrive as `task_started` and `task_completed` |
+| `task_completed` | `taskId: string`, `status: "completed" \| "failed" \| "stopped"` | That task ended |
+
+The three task events reach only the sink passed to the task itself:
+`Task.submit(kind, work, { onRunEvent })`. The `onRunEvent` of `send()` does not receive them, even
+with `task: true` on the send. With the scripted model, `send(…, { task: true, onRunEvent })`
+received only `compaction_fallback`.
+
+The sink is synchronous. A promise it returns is not awaited, and an error it throws is dropped
+without a report. With the scripted test model, a run with one tool call produced `tool_progress` and
+`compaction_fallback`. [Subscribe to run events](/loopzero/observability/subscribe-to-run-events) has
+a runnable example.
+
+## Send a message while a run streams
+
+A second `send()` on an agent that is running a turn waits by default and runs as its own turn
+afterwards. `queueMode` changes that on a local agent:
+
+| `queueMode` | What happens |
+| --- | --- |
+| `"followup"` (default) | The message runs as a new turn after the current one. Its `Run` streams separately |
+| `"steer"` | The text joins the running turn and reaches the model on its next call, after the current tool round. `send()` resolves to the running turn's `Run`. If the turn ends first, the text runs as a followup turn |
+| `"collect"` | Every `"collect"` message sent during the turn is joined into one followup turn |
+
+A steered message reaches the model, and the stream you are reading does not show it as a `user`
+message. If your UI shows what the user typed, add it yourself.
+
+## Model fallback
+
+With `modelFallback: { models: [...] }` on the agent, a turn whose model fails before it produces any
+output runs again on the next model. While an attempt has produced no assistant text and no tool
+call, its messages and deltas are held back. A failed attempt's held-back events are dropped, so
+`stream()` and `events()` show only the model that answered. The `system` and `user` messages of
+the turn therefore arrive together with the first output.
+
+Not every failure falls over to the next model:
+
+| Failure | What happens |
+| --- | --- |
+| A transient error, such as HTTP 503 or a dropped connection | The next model is tried. Each failed attempt is added to `RunResult.modelFallbackAttempts` as `{ model, errorCode?, message? }` |
+| A `ConfigurationError`, such as HTTP 400 (`invalid_request`) | No fallback. The run fails at once with that error, and its `system`, `user` and `ERROR` messages stream as usual |
+| A cancel or an aborted `signal` | No fallback |
+| A failure after the attempt produced text or a tool call | No fallback: the output was already shown |
+
+When every eligible model fails, the run ends with `error.code: "model_fallback_exhausted"` and
+`error.cause` a `ModelFallbackExhaustedError` with an `attempts` list. Its stream holds only a
+`status: "ERROR"` message with the text `Every model failed before producing output: <model>
+(<code>), …`. This was run against the scripted server, with the fallback list pointing at the same
+server.
+
+## Cloud agents
+
+A cloud agent's run streams what the platform sends over its own SSE connection. The SDK turns that
+into two message types:
+
+| Message | Source |
+| --- | --- |
+| `status` with `CREATING`, `RUNNING`, `FINISHED`, `ERROR`, `CANCELLED` or `EXPIRED` | Each `status` record the platform sends |
+| `assistant` with one text block | Each `assistant` record the platform sends, and the error text when the SDK's own request fails |
+
+The run's final status comes from the platform's `result` record (`finished`, `error`,
+`cancelled`; `expired` counts as `error`), or `finished` when the stream ends without one. A
+`result` record with `status: "error"` adds no `assistant` text and no `error` detail: the stream
+shows the platform's `status` messages, then the SDK's closing `status: "ERROR"` with no text. Read
+the failure from `wait()` and that last `status` message, not from an `assistant` message.
+
+When the SDK's own request fails, the run ends `error` with an `assistant` message holding the error
+text, then a `status: "ERROR"` message with the same text:
+
+| `error.code` | Message |
+| --- | --- |
+| `cloud_run_http_error` | `Cloud Run endpoint returned <status>: <first 200 characters of the body>` |
+| `cloud_run_unknown_status` | For an unknown token on a `status` event: `Cloud Run stream reported an unrecognised status "<token>"; expected one of CREATING, RUNNING, FINISHED, ERROR, CANCELLED, EXPIRED (case-insensitive)`. For an unknown `status` on the `result` event: the same text ending `expected one of creating, running, finished, error, cancelled, expired (case-insensitive)` |
+
+On a cloud agent:
+
+- `run.events()` yields only the closing `status: "ERROR"` message of a failed run, and nothing for
+  a run that succeeds. Use `run.stream()`.
+- `onDelta` and `onStep` are not called. There are no token deltas.
+- `cancel()` aborts the connection to the platform.
+- `streamToCompletion` throws `UnsupportedRunOperationError`.
+
+With a `loopzero_test_` key the SDK simulates a cloud run without a network call. Its stream is
+`system`, `user`, `status: CREATING`, `status: RUNNING`, `assistant`, `status: FINISHED`, and
+`events()` yields nothing. The error cases above were run against a local mock of the platform
+endpoint (`LOOPZERO_API_BASE_URL` pointing at a test server). The behaviour against the real
+platform was read in the code (`real-cloud-run`) and has not been tested live.
+
+## Check what a run supports
+
+`run.supports(op)` tells you whether an operation works on this run's runtime, and
+`run.unsupportedReason(op)` says why not. A local run supports `stream`, `wait`, `cancel` and
+`conversation`. A cloud run also answers `true` for `listArtifacts` and `downloadArtifact`, but
+`Run` has no such methods: call `agent.listArtifacts()` and `agent.downloadArtifact(path)` on the
+`SDKAgent`. On a local agent `listArtifacts()` returns an empty array and `downloadArtifact()`
+throws `UnsupportedRunOperationError`. The agent has its own `agent.supports(op)` for agent
+operations such as `streamToCompletion`.
+
+## See callback errors
+
+The SDK catches errors thrown by `onDelta` and `onStep` and reports them through its diagnostics
+channel, which is silent by default. Route it somewhere while you develop:
+
+```ts
+import { setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => process.stderr.write(message));
+// [loopzero-sdk] SendOptions.onDelta failed: <your error message>
+// [loopzero-sdk] onDelta tool-lifecycle emit error (swallowed): <your error message>
+```
+
+The second line is for a throw during a `tool-call-started` or `tool-call-completed` delta. Match
+both if you filter the diagnostics.
+
+The sink receives every SDK diagnostic, including ones unrelated to callbacks. Pass `undefined` to silence it
+again.
+
+## Errors
+
+| Code | Where you see it | Message or cause |
+| --- | --- | --- |
+| `iteration_limit_reached` | `RunResult.error.code`, `ERROR` status message | The message has two parts joined by a space, the em dash character U+2014 and a space: `Run stopped after <n> iteration(s) without producing a reply`, then ``the model was still calling tools when the budget ran out. Raise `SendOptions.maxIterations` (default 8), or inspect `RunResult.stoppedAtIterationLimit` to continue the run.`` Match on the code, not the text. Only when the model wrote no text |
+| `build_inputs_failed` | `RunResult.error.code` | A `send()` option was invalid. `error.cause.code` names it |
+| `invalid_max_iterations` | `RunResult.error.cause.code` | `SendOptions.maxIterations must be a positive integer, got 0` |
+| `agent_loop_failed` | `RunResult.error.code` | The agent loop threw an error the SDK did not classify |
+| `model_fallback_exhausted` | `RunResult.error.code` | `Every model failed before producing output: <model> (<code>), …` |
+| `cloud_run_http_error` | `RunResult.error.code` on a cloud agent | `Cloud Run endpoint returned <status>: <body>` |
+| `cloud_run_unknown_status` | `RunResult.error.code` on a cloud agent | `Cloud Run stream reported an unrecognised status "<token>"; expected one of <list> (case-insensitive)`. The list is uppercase for a `status` event and lowercase for the `result` event; see [Cloud agents](#cloud-agents) |
+| `cloud_base_url_missing` | Thrown by `send()` on a cloud agent | `A cloud agent needs LOOPZERO_API_BASE_URL, the address of the service that runs it. Only a loopzero_test_ key gets a simulated run without it.` |
+| `unsupported_run_operation` | Class `UnsupportedRunOperationError`. Thrown by `streamToCompletion` on a cloud agent, and by `downloadArtifact()` on a local agent | `Agent.streamToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` from `streamToCompletion`; `Artifacts are not supported for local agents` from `downloadArtifact()` |
+| A provider code, such as `invalid_request` | `RunResult.error.code` | The model provider answered with an error |
+
+A failed MCP server shows up as the `mcp_server_failed` run event, not as an error code, on a run
+that finishes. Three rounds in a row with a failed tool call end the run with `status: "error"` and
+no `error` at all; see
+[failures without an error](/loopzero/streaming/stop-and-errors#failures-without-an-error).
+
+With `throwOnError: true`, `run.wait()` rejects with `RunResult.error.cause` instead of resolving,
+when the run has an `error`. `run.stream()` and `run.events()` never throw for a failed run.
 
 ## Reference
 
-- [`SDKMessage`](/loopzero/reference/SDKMessage) · [`InteractionUpdate`](/loopzero/reference/InteractionUpdate) · [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult)
+- [`RunToCompletionOptions`](/loopzero/reference/RunToCompletionOptions) · [`StreamToCompletionResult`](/loopzero/reference/StreamToCompletionResult) · [`RunEvent`](/loopzero/reference/RunEvent) · [`SendOptions`](/loopzero/reference/SendOptions) · [`RunOperation`](/loopzero/reference/RunOperation) · [`SDKAgent`](/loopzero/reference/SDKAgent)
+
+## Next
+
+- [Overview](/loopzero/streaming): the ways to read a run and when to use each.
+- [Subscribe to run events](/loopzero/observability/subscribe-to-run-events): `onRunEvent` in a
+  runnable example.
+- [Structured output](/loopzero/structured-output): stream a typed object with `Agent.streamObject`.

@@ -1,0 +1,142 @@
+---
+title: The message stream
+description: Every SDKMessage type run.stream() yields, its fields, the order a local run produces them in, tool call ids and exit codes, and how replay and early exit behave.
+---
+
+# The message stream
+
+`run.stream()` is an async generator of `SDKMessage` values: whole messages, one per step of the run.
+It has no token deltas. Use it when you render complete messages, log a run, or react to tool calls.
+For text as it is written, use [`run.events()`](/loopzero/streaming/token-deltas).
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+const run = await agent.send("What is in package.json?");
+
+for await (const message of run.stream()) {
+  switch (message.type) {
+    case "assistant":
+      for (const block of message.message.content) if (block.type === "text") console.log(block.text);
+      break;
+    case "tool_call":
+      console.log(`${message.name}: ${message.status}`);
+      break;
+    case "status":
+      if (message.status === "ERROR") console.error(message.message);
+      break;
+  }
+}
+```
+
+## The order of a local run
+
+A run where the model writes a sentence, calls one tool and then answers yields six messages:
+
+| # | `type` | Content |
+| --- | --- | --- |
+| 1 | `system` | `subtype: "init"`, `model: { id }`, `tools: ["get_weather"]` |
+| 2 | `user` | The prompt, as one text block |
+| 3 | `assistant` | `"Let me check."`, the text the model wrote before the tool call |
+| 4 | `tool_call` | `status: "running"`, `args: { city: "Lisbon" }` |
+| 5 | `tool_call` | `status: "completed"`, same `call_id`, `result: { stdout, stderr, exitCode }` |
+| 6 | `assistant` | `"It is 21 degrees in Lisbon."` |
+
+A reply that only calls tools, with no text, produces no `assistant` message. When the model has
+reasoning on, a `thinking` message comes before the `assistant` message of the same reply. A run
+that fails ends with a `status` message (see [errors](/loopzero/streaming/stop-and-errors#what-a-failed-run-streams)).
+
+## Message types
+
+Every message has `type`, `agent_id` and `run_id`. Switch on `type`.
+
+| `type` | Fields | Sent by a local run |
+| --- | --- | --- |
+| `system` | `subtype?: "init"`, `model?: ModelSelection`, `tools?: string[]` | Once, first |
+| `user` | `message: { role: "user", content: TextBlock[] }` | Once, the prompt |
+| `assistant` | `message: { role: "assistant", content: Array<TextBlock \| ToolUseBlock> }` | Once per reply that has text |
+| `thinking` | `text: string`, `thinking_duration_ms?: number`, `signature?: string` | Once per reply with reasoning |
+| `tool_call` | `call_id`, `name`, `status: "running" \| "completed" \| "error"`, `args?`, `result?`, `truncated?: { args?: boolean; result?: boolean }` | Twice per tool call. Once for a deferred call |
+| `status` | `status: "CREATING" \| "RUNNING" \| "FINISHED" \| "ERROR" \| "CANCELLED" \| "EXPIRED"`, `message?` | Only `ERROR`, as the last message of a failed run |
+| `task` | `status?: string`, `text?: string` | No |
+| `request` | `request_id: string` | No |
+| `object_delta` | `partial: unknown`, `attempt: number` | No. `Agent.streamObject` yields its own events |
+
+On a local run, `assistant` content is one `text` block. Tool calls arrive as `tool_call` messages,
+never as `tool_use` blocks, so a renderer that only reads `tool_use` blocks shows no tool calls.
+The type keeps `ToolUseBlock` in the union, so check `block.type` before reading `block.text`.
+
+## Tool calls
+
+Each tool call yields a `tool_call` message when it starts and another when it ends, with the same
+`call_id`. Match them on `call_id`, not on `name`: the model can call the same tool several times in
+one reply.
+
+One call gets no second message: a call a permission gate deferred (`behavior: "defer"`). The stream
+shows only its `running` message, the run ends with `status: "deferred"`, and the call waits in
+`RunResult.deferredToolCalls` for a person to approve it. Mark such a call as waiting when
+`wait()` returns `deferred`, or it stays "running" in your UI.
+
+| Field | First message | Second message |
+| --- | --- | --- |
+| `status` | `"running"` | `"completed"` when the exit code is 0, `"error"` otherwise |
+| `args` | The input after the SDK repaired it | The same input |
+| `result` | absent | `{ stdout, stderr, exitCode }` |
+
+The exit code tells you why a call failed:
+
+| `exitCode` | Meaning | Example `stderr` |
+| --- | --- | --- |
+| `0` | The handler returned | |
+| `1` | The handler threw | `disk full` (the error message) |
+| `124` | Timed out (`perToolTimeoutMs`) | `tool execution timed out` |
+| `124` | The run was cancelled while the tool ran | `tool execution aborted` |
+| `126` | A hook, a permission plugin, a protected-path floor or `activeTools` refused the call | The reason, such as `Tool "p" not available in this fork context` |
+| `127` | The model asked for a tool the agent does not have | `Unknown tool nope` |
+
+When the model asks for several tools in one reply, at most four run at the same time. Each call's
+`running` message is recorded when the call starts, so with five calls you see four `running`
+messages, then an end message, then the fifth `running`. End messages come in the order the calls
+finish. Calls to an MCP server configured with `sequential: true` run one after another. Do not
+assume that every `running` message comes before the first end message.
+
+The SDK repairs a call before it records it: a tool name in the wrong case is matched to the tool,
+and arguments are coerced to the tool's schema. A call the provider sent as `TEST` with
+`{ n: "42" }` streams as `test` with `{ n: 42 }`. `onStep` keeps the provider's original name and
+arguments for calls that ran. A call held for approval is the exception: its `onStep` step carries
+the repaired name and arguments, and comes after the steps of the calls that ran, whatever order
+the model used. To log exactly what the model sent, record the provider's reply at your model
+endpoint.
+
+`args` and `result` are typed `unknown`: their shape is not part of the stable schema, so check
+fields before you read them. `truncated` is declared as `{ args?: boolean; result?: boolean }`, and
+no code path of the local runtime sets it.
+
+`call_id` is an id the SDK assigns, such as `call-3f2a…`. It is the same id the `tool-call-started`
+and `tool-call-completed` deltas carry. `onStep` and `run.conversation()` use the id the provider
+gave the call instead, so do not join those two sources on the id.
+
+## Reading the stream
+
+- **Each call starts at the beginning.** `run.stream()` yields every message the run has recorded
+  so far, then waits for new ones. Call it twice and both loops get the whole run. Call it after
+  `wait()` and it replays the finished run.
+- **Leaving the loop does not stop the run.** A `break` or `return` inside `for await` ends your loop
+  only. The run continues and `wait()` still resolves when it ends. Call `run.cancel()` to stop it.
+- **The loop ends when the run ends.** It ends on `finished`, `error`, `cancelled` and `deferred`
+  alike. Call `await run.wait()` afterwards for the status, the final text, `usage` and `cost`.
+- **It does not throw on a failed run.** Even with `throwOnError: true` on the agent, the loop ends
+  normally with an `ERROR` status message. `wait()` is what rejects, for most failures; see
+  [failures without an error](/loopzero/streaming/stop-and-errors#failures-without-an-error).
+
+## Reference
+
+- [`SDKMessage`](/loopzero/reference/SDKMessage) · [`SDKToolUseMessage`](/loopzero/reference/SDKToolUseMessage) · [`SDKStatusMessage`](/loopzero/reference/SDKStatusMessage) · [`SDKThinkingMessage`](/loopzero/reference/SDKThinkingMessage) · [`Run`](/loopzero/reference/Run)
+
+## Next
+
+- [Token deltas and callbacks](/loopzero/streaming/token-deltas): text as it is written, and the
+  `onDelta` and `onStep` callbacks.
+- [Stop a run and handle errors](/loopzero/streaming/stop-and-errors): cancel, abort and the error
+  message.
