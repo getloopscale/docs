@@ -1,0 +1,231 @@
+---
+title: Configure a cloud agent
+description: Every field of the cloud option, which agent options reach the service and in what form, and the options a cloud agent refuses at Agent.create with their error codes.
+---
+
+# Configure a cloud agent
+
+A cloud agent takes the same `AgentOptions` as a local one, plus a `cloud` object. Setting `cloud`,
+even to `{}`, is what makes it a cloud agent. `local` and `cloud` together throw
+`ConfigurationError` `runtime_exclusive`.
+
+## The `cloud` object
+
+```text
+interface CloudOptions {
+  env?: { type: "cloud" | "pool" | "machine"; name?: string };
+  repos?: Array<{ url: string; startingRef?: string; prUrl?: string }>;
+  workOnCurrentBranch?: boolean;
+  autoCreatePR?: boolean;
+  skipReviewerRequest?: boolean;
+  envVars?: Record<string, string>;
+}
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `env` | `CloudEnv` | none | Which environment on the service runs the agent: `type` is `"cloud"`, `"pool"` or `"machine"`, `name` picks one by name. Sent only when the agent is created |
+| `repos` | `CloudRepo[]` | `[]` | Repositories to clone. `url` is required; `startingRef` is the branch, tag or commit to start from |
+| `repos[].prUrl` | `string` | none | An existing pull request for the repository. Sent only when the agent is created |
+| `workOnCurrentBranch` | `boolean` | none | Commit on the starting branch instead of a new one. Sent only when the agent is created |
+| `autoCreatePR` | `boolean` | none | Open a pull request when the run ends. Sent on every run, and only when `true` |
+| `skipReviewerRequest` | `boolean` | none | Do not request a reviewer on the pull request. Sent only when the agent is created |
+| `envVars` | `Record<string, string>` | none | Environment variables for the agent on the service, such as tokens. Names starting with `LOOPZERO_` throw `reserved_env_prefix`. Sent only when the agent is created |
+
+The SDK does not act on any of these itself. It checks `envVars` names, then passes the object to
+the service. "Sent only when the agent is created" means the field is in the body of
+`POST /v1/agents` and nowhere else: not in the per-run payload, not in the local registry. With no
+`LOOPZERO_API_BASE_URL` there is no create request, so those fields go nowhere. What the service does
+with each field has not been tested, because the service is not live.
+
+## The other agent options
+
+A cloud agent sends some agent options to the service and refuses the ones that only work in your
+process. Two requests carry them: the create request (`POST /v1/agents`) gets some options exactly as
+you passed them, and every run request gets [`cloudPayload`](/loopzero/cloud/inspect-the-cloud-payload),
+a filtered copy.
+
+| Option | In the create request | In `cloudPayload` (every run) |
+| --- | --- | --- |
+| `model` | An object. A string id such as `"openai/gpt-4o-mini"` is turned into `{ id }` first; an object is sent with every field you set (`id`, `params`, `serviceTier`, `contextWindow`, `url`) | `{ id }`. With no model, the payload has none and the run reports `google/gemini-2.0-flash-001` |
+| `name` | As given | No |
+| `systemPrompt` | No | A string only; a function is refused |
+| `cloud` | As given, `envVars` included | `repos` (`url`, `startingRef`) and `autoCreatePR` |
+| `mcpServers` | As given, `headers` and `env` included | `http` and `stdio` servers without `headers`, `env` or `cwd` |
+| `agents` | As given | `description`, `prompt` (as `systemPrompt`) and `model.id` of each subagent |
+| `skills` | No | `enabled` only. The settings that would be lost are refused ([below](#what-a-cloud-agent-refuses)) |
+| `plugins` | No | The names of the enabled plugins |
+| `providers` | No | `routes` (`provider`, `model`) and `fallback`; no credentials |
+| `memory` | No | `enabled`, and `index.backend` and `index.embedding` (`provider`, `model`) when set |
+
+Any other option is not sent. `apiKey` travels only as the `Authorization` header.
+
+<Callout type="warn" title="The create request carries secrets">
+  `envVars`, MCP `headers` and MCP `env` go to the service in the create request as you wrote them.
+  That is how a token reaches the agent, and it is also why the base URL must be one you trust.
+  They never appear in `cloudPayload` or in `.loopzero/agents/registry.json`.
+</Callout>
+
+## What a cloud agent refuses
+
+Each of these throws at `Agent.create`, before any request, because the option needs your process to
+run it, or because a value is invalid:
+
+| Code | Error | Cause |
+| --- | --- | --- |
+| `runtime_exclusive` | `ConfigurationError` | `local` and `cloud` both set |
+| `reserved_env_prefix` | `ConfigurationError` | An `envVars` name starts with `LOOPZERO_` |
+| `cloud_custom_tools_rejected` | `ConfigurationError` | `tools` is not empty, at create or in `send(message, { tools })` |
+| `cloud_incompatible_function_resolver` | `ConfigurationError` | `systemPrompt` or `skills` is a function, or `inputProcessors` or `outputProcessors` is not empty |
+| `cloud_incompatible_skills_setting` | `ConfigurationError` | `skills` has `autoInject: false`, a non-empty `inline` or `bundledDirs`, or any `skillsDir` or `userDir`. `autoInject: true`, `inline: []` and `bundledDirs: []` pass |
+| `cloud_on_demand_catalog_rejected` | `ConfigurationError` | `toolSearch` or `skills.search` is set to a valid value. An invalid one throws `tool_search_invalid` or `skill_search_invalid` first ([below](#invalid-values)) |
+| `invalid_decision_settings` | `ConfigurationError` | `decisions` is set, even to `{}`: a cloud agent cannot run the decision tool. A value that is not an object throws the same code with a different message |
+| `cloud_incompatible_mcp_stdio_local` | `ConfigurationError` | A stdio MCP `command` starts with `/`, `~/`, `./` or `../` |
+| `cloud_stdio_cwd_rejected` | `ConfigurationError` | A stdio MCP server sets `cwd` |
+| `cloud_incompatible_mcp_transport` | `ConfigurationError` | A URL MCP server has a `type` other than `"http"`, such as `"sse"` |
+| `mcp_auth_unsupported` | `ConfigurationError` | An MCP server sets `auth.oauth`, or sets `auth` without `oauth` (refused on local agents too) |
+| `invalid_mcp_tool_filter` | `ConfigurationError` | An MCP server's `tools` is not an object, or its `include` or `exclude` is not an array of non-empty strings |
+| `cloud_plugin_path_rejected` | `ConfigurationError` | `plugins.paths` is not empty |
+| `programmatic_hooks_rejected` | `ConfigurationError` | `hooks` is set (local agents refuse it too; hooks live in `.loopzero/hooks.json`) |
+| `subagent_missing_description` | `ConfigurationError` | An `agents` entry has no `description` or an empty one |
+| `subagent_missing_prompt` | `ConfigurationError` | An `agents` entry has no `prompt` or an empty one |
+| `credential_pool_ambiguous` | `ConfigurationError` | A non-empty `apiKey`, and a `providers.apiKeys` list that holds at least one non-empty string. `apiKeys: { openai: [""] }` passes |
+| `memory_path_traversal` | `ConfigurationError` | `memory.storePath` contains `..`, starts with `/` or has a drive letter |
+| `agent_id_already_exists` | `ConfigurationError` | The `agentId` you passed is already in the registry |
+| `missing_api_key` | `ConfigurationError` | No `apiKey`, or `apiKey: ""`, and no `LOOPZERO_API_KEY` |
+| `malformed_api_key` | `AuthenticationError` | The key is only whitespace, or, unless it starts with `loopzero_test_` or is exactly `local`, it is shorter than 16 characters or contains whitespace |
+
+An empty `apiKey` counts as not set. The SDK then uses `LOOPZERO_API_KEY` when it is set, so
+`apiKey: ""` does not stop an inherited key from being used.
+
+### Invalid values
+
+These are not about cloud: a local agent with the same value throws the same error. They also run
+at `Agent.create`, before any request:
+
+| Code | Error | Cause |
+| --- | --- | --- |
+| `invalid_model_selection` | `ConfigurationError` | `model` is an empty or blank string |
+| `invalid_service_tier` | `ConfigurationError` | `model.serviceTier` is not `"default"`, `"flex"` or `"priority"` |
+| `invalid_model_param` | `ConfigurationError` | A `model.params` entry with id `"thinking"` has a value that is not a non-blank string |
+| `invalid_memory_ceiling` | `ConfigurationError` | `memory.maxFacts` is not a positive integer |
+| `tool_search_invalid` | `ConfigurationError` | `toolSearch` is not an object, `mode` is not `"auto"` or `"always"`, `alwaysLoaded` is not an array of strings, `threshold` is not an integer of 0 or more, or `maxResults` is not an integer of 1 or more |
+| `skill_search_invalid` | `ConfigurationError` | The same checks on `skills.search`, with `alwaysListed` in place of `alwaysLoaded` |
+| `invalid_prune_tool_results` | `ConfigurationError` | `sendDefaults.pruneToolResults.olderThanRounds` is not an integer of 1 or more |
+| `invalid_current_time` | `ConfigurationError` | `sendDefaults.currentTime.precision` is not `"minute"`, `"hour"` or `"day"`, or `timeZones` is empty or holds a name that `Intl.DateTimeFormat` rejects (it accepts IANA names and fixed offsets such as `"+01:00"`) |
+| `invalid_prompt_cache` | `ConfigurationError` | `sendDefaults.promptCache.ttl` is not `"5m"` or `"1h"`, or `scope` is not `"conversation"` or `"system"` |
+
+In the first table, `invalid_mcp_tool_filter`, `programmatic_hooks_rejected`, the two `subagent_` codes,
+`credential_pool_ambiguous`, `memory_path_traversal` and `agent_id_already_exists` are not specific to
+cloud agents: a local agent with the same option throws the same error. The exact message of each code is in the [errors table](/loopzero/cloud/advanced#errors).
+Callbacks that run in your process at create time are not refused: `onBeforeCreate` is called
+before the create request, with `{ conversationId, userId? }`. `conversationId` is your `agentId`, or
+`"auto"`. `userId` is `metadata.userId` when that is a string, and absent otherwise. Throw from the
+callback to stop the creation.
+
+A bare stdio command such as `npx`, `uvx` or `node` passes: the SDK expects the machine on the
+service to have it. A URL MCP server with no `type` is sent as `"http"`.
+
+This program tries six configurations and prints what each one throws:
+
+```ts
+// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key builds it locally.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, type AgentOptions } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+
+const base: AgentOptions = { apiKey: "loopzero_test_configure", model: { id: "openai/gpt-4o-mini" } };
+
+const attempts: Record<string, AgentOptions> = {
+  "local and cloud": { ...base, local: { cwd: process.cwd() }, cloud: {} },
+  "reserved env name": { ...base, cloud: { envVars: { LOOPZERO_TOKEN: "x" } } },
+  "prompt function": { ...base, cloud: {}, systemPrompt: () => "You are a release bot." },
+  "inline skills": { ...base, cloud: {}, skills: { userDir: "./skills" } },
+  "local MCP binary": { ...base, cloud: {}, mcpServers: { db: { command: "./bin/db-mcp" } } },
+  "SSE transport": { ...base, cloud: {}, mcpServers: { docs: { type: "sse", url: "https://mcp.example.com/sse" } } },
+};
+
+for (const [label, options] of Object.entries(attempts)) {
+  try {
+    const agent = await Agent.create(options);
+    console.log(`${label}: created ${agent.agentId}`);
+    await agent.dispose();
+  } catch (error) {
+    if (!(error instanceof ConfigurationError)) throw error;
+    console.log(`${label}: ${error.code}`);
+  }
+}
+```
+
+```text
+local and cloud: runtime_exclusive
+reserved env name: reserved_env_prefix
+prompt function: cloud_incompatible_function_resolver
+inline skills: cloud_incompatible_skills_setting
+local MCP binary: cloud_incompatible_mcp_stdio_local
+SSE transport: cloud_incompatible_mcp_transport
+```
+
+The messages say what to do instead. For example, `cloud_incompatible_skills_setting` reads
+`Cloud agents send only skills.enabled to the platform, so skills.userDir would be lost. Install those
+skills where the cloud agent runs and name them in skills.enabled, or run the agent locally.`
+
+## Send options
+
+`agent.send(message, options)` takes the same `SendOptions` type on both runtimes, but a cloud agent
+reads only six fields. Three of them refuse what cannot cross the network:
+
+| Option | Type | Default | On a cloud agent |
+| --- | --- | --- | --- |
+| `tools` | `CustomTool[]` | none | Not empty: throws `ConfigurationError` `cloud_custom_tools_rejected`. `[]` is accepted and does nothing |
+| `toolDecisions` | `readonly ToolCallDecision[]` | none | Any value throws `ConfigurationError` `cloud_tool_decisions_rejected` |
+| `task` | `true \| { id?: string; meta?: Record<string, unknown> }` | none | Any value throws `UnsupportedTaskOperationError` `task_op_unsupported` |
+| `systemPrompt` | `string` | the agent's string prompt | Sent as `systemPrompt` in the run request in place of the agent's. `cloudPayload.systemPrompt` keeps the agent's |
+| `model` | `string \| ModelSelection` | the agent's model | Checked like `model` at create (`invalid_model_selection`, `invalid_service_tier`, `invalid_model_param`). Changes `agent.model`, `RunResult.model` and the registry entry from this run on. The run request still carries the original model in `agentConfig.model`, so the service is not told |
+| `mcpServers` | `Record<string, McpServerConfig>` | none | Sent as `mcpServers` in the run request exactly as given, `headers` and `env` included, without the filtering `cloudPayload` gets. Fixture mode ignores it |
+
+Every other field is accepted by the type and ignored, with no error and no warning. None of them is
+validated on a cloud send, so an invalid value does not throw either. The default is what a local
+agent uses:
+
+| Option | Type | Local default | On a cloud agent |
+| --- | --- | --- | --- |
+| `signal` | `AbortSignal` | none | Not read. A signal that is already aborted still sends the run request. Use `run.cancel()`, which aborts the request |
+| `onStep` | `(args: { step: ConversationStep }) => void \| Promise<void>` | none | Never called. Read `run.stream()` instead |
+| `onDelta` | `(args: { update: InteractionUpdate }) => void \| Promise<void>` | none | Never called |
+| `onRunEvent` | `RunEventSink` | none | Never called |
+| `queueMode` | `QueueMode` | `"followup"` | No effect: a second send to the same agent waits for the first run, up to `LOOPZERO_CLOUD_SEND_MUTEX_TIMEOUT_MS` (5 minutes by default), after which the two overlap ([Concurrent sends](/loopzero/cloud/advanced#concurrent-sends)) |
+| `completionCheck` | `CompletionCheck` | none | No completion check runs and `RunResult.completionCheck` stays unset |
+| `currentTime` | `CurrentTimeOptions` | none | Not sent; no time line reaches the service |
+| `promptCache` | `PromptCacheOptions` | none | Not sent |
+| `pruneToolResults` | `PruneToolResultsOptions` | none | Not sent |
+| `maxIterations` | `number` | `8` | Not sent |
+| `doomLoop` | `false \| DoomLoopThresholds` | on | Not sent |
+| `toolChoice` | `"auto" \| "none" \| "required"` | `"auto"` | Not sent |
+| `activeTools` | `string[]` | none | Not sent |
+| `contextPaths` | `readonly string[]` | none | Not sent |
+| `permissionMode` | `PermissionMode` | the agent's | Not sent |
+| `conversation` | `ConversationRef` | the agent's `conversation` | Not sent |
+| `context` | `unknown` | none | Not sent |
+| `perToolTimeoutMs` | `number` | none | Not sent |
+| `toolResultGuard` | `ToolResultGuardOptions` | none | Not sent |
+| `origin` | `MessageOrigin` | none | Not sent |
+| `local` | `{ force?: boolean }` | none | Not sent |
+
+`AgentOptions.sendDefaults` is checked at create ([Invalid values](#invalid-values)) and then not
+used by a cloud send.
+
+## Next
+
+- [Inspect the cloud payload](/loopzero/cloud/inspect-the-cloud-payload): the filtered copy,
+  field by field.
+- [Connect to the service](/loopzero/cloud/connect-to-the-service): both requests on the wire.
+- [Advanced](/loopzero/cloud/advanced): the full errors table.
+
+## Reference
+
+- [`CloudOptions`](/loopzero/reference/CloudOptions) · [`CloudEnv`](/loopzero/reference/CloudEnv) · [`CloudRepo`](/loopzero/reference/CloudRepo) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)

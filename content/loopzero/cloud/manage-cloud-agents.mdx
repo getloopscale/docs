@@ -1,0 +1,155 @@
+---
+title: Manage cloud agents
+description: Find, reopen, rename, archive and delete cloud agents through the local registry, what the registry keeps and leaves out, and what Agent.resume needs to send again.
+---
+
+# Manage cloud agents
+
+`Agent.create` records every cloud agent in a registry file, `.loopzero/agents/registry.json` in the
+current directory, next to the local agents. The static methods of `Agent` read and change that
+file. None of them sends a request to the service, even with `LOOPZERO_API_BASE_URL` set: archiving
+or deleting a cloud agent here does not archive or delete it on LoopScale.
+
+| Method | What it does to a cloud agent |
+| --- | --- |
+| `Agent.get(id, { cwd? })` | Returns its `SDKAgentInfo`. Throws `UnknownAgentError` `unknown_agent` when neither this process nor the registry of `cwd` (default: the current directory) has the id |
+| `Agent.list({ runtime: "cloud", includeArchived?, limit?, cursor? })` | Returns `{ items, nextCursor? }` from the registry of the current directory. Archived agents are left out unless `includeArchived: true`. See [Paging](#paging) for `limit` and `cursor`. The type also accepts `apiKey`, which is not used |
+| `Agent.resume(id, options?)` | Builds a new handle from the registry and rewrites its entry. No request is sent ([details](#reopen-an-agent-in-another-process)) |
+| `Agent.rename(id, name)` | Sets the `name` that `get` and `list` return. Throws `unknown_agent` for an unknown id |
+| `Agent.archive(id)` / `Agent.unarchive(id)` | Sets `archived`, which hides the agent from `list`. Throws `unknown_agent` for an unknown id |
+| `Agent.delete(id, { cwd? })` | Loads the registry of `cwd` (default: the current directory) into the process, then removes the id from the process and from the registry file the entry came from. `cwd` does not limit the deletion: an agent this process already loaded from another directory is deleted from that directory's registry. An unknown id resolves without error |
+| `Agent.listRuns(id, { cwd?, limit?, cursor? })` | Returns `{ items: [] }` for a cloud agent: cloud runs are not recorded, even in the process that ran them. Throws `unknown_agent` for an unknown agent id |
+| `Agent.getRun(runId, { runtime: "cloud", agentId })` | Throws `ConfigurationError` `cloud_runtime_pre_release`. The type requires `agentId` with `runtime: "cloud"` |
+
+`rename`, `archive` and `unarchive` take an `AgentOperationOptions` object (`{ cwd?, apiKey? }`) as
+their last argument and ignore it: they find the agent in this process or in the registry of the current directory, and nowhere
+else. To change an agent recorded under another directory, `process.chdir` there first, or call
+`Agent.get(id, { cwd })` before them, which loads that registry into the process.
+
+This program creates a cloud agent, finds it, archives it, reopens it and deletes it:
+
+```ts
+// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key builds it locally.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+process.chdir(mkdtempSync(join(tmpdir(), "cloud-"))); // the agent registry is written under the current directory
+delete process.env.LOOPZERO_API_BASE_URL; // with a base URL set, even a loopzero_test_ key posts to it
+
+const created = await Agent.create({
+  apiKey: "loopzero_test_manage",
+  model: { id: "openai/gpt-4o-mini" },
+  name: "release-bot",
+  cloud: { env: { type: "pool", name: "linux-large" }, repos: [{ url: "https://github.com/acme/widget" }] },
+});
+const id = created.agentId;
+await created.dispose();
+
+const info = await Agent.get(id);
+console.log("get:", info.runtime, info.name, JSON.stringify(info.runtime === "cloud" ? info.env : null), info.archived);
+
+await Agent.archive(id);
+const visible = await Agent.list({ runtime: "cloud" });
+const all = await Agent.list({ runtime: "cloud", includeArchived: true });
+console.log("listed:", visible.items.some((a) => a.agentId === id), "with archived:", all.items.some((a) => a.agentId === id));
+await Agent.unarchive(id);
+
+const reopened = await Agent.resume(id, { apiKey: "loopzero_test_manage" });
+console.log("resumed:", reopened.agentId === id, reopened.supports("fork"));
+await reopened.dispose();
+
+await Agent.delete(id);
+try {
+  await Agent.get(id);
+} catch (error) {
+  console.log("after delete:", (error as Error).name);
+}
+```
+
+```text
+get: cloud release-bot {"type":"cloud"} false
+listed: false with archived: true
+resumed: true false
+after delete: UnknownAgentError
+```
+
+## Paging
+
+`Agent.list` pages only when you pass `limit`:
+
+- **Without `limit`** it returns every matching agent in the order they were loaded into the process,
+  which is not sorted by id, and it ignores `cursor`.
+- **With `limit`** it sorts by `agentId`, starts after the id given as `cursor`, and returns at most
+  `limit` items. `nextCursor` is set when more remain; pass it as `cursor` for the next page.
+
+Two agents created with ids `z-agent`, then `a-agent`, list as `z-agent, a-agent` without `limit`, and
+as `a-agent`, then `z-agent` with `limit: 1`.
+
+## The agent's info
+
+`Agent.get` and `Agent.list` return this for a cloud agent:
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `agentId` | `string` | The `agentId` you passed, the id the service returned, or a generated `bc-<uuid>` |
+| `runtime` | `"cloud"` | Tells it apart from a local agent |
+| `name` | `string` | The `name` option, or `Untitled agent` |
+| `summary` | `string` | `Cloud contract fixture` for an agent created with a `loopzero_test_` key and no base URL, `Cloud agent` otherwise |
+| `env` | `{ type: "cloud" }` | Always this value today, whatever `cloud.env` was |
+| `repos` | `string[]` | The `url` of each `cloud.repos` entry |
+| `status` | `"running"` | Set at creation. The cloud runtime does not update it after a run |
+| `archived` | `boolean` | `false` until `Agent.archive`, and `false` again after `Agent.resume` |
+| `createdAt`, `lastModified` | `number` | Milliseconds since the epoch. `Agent.resume` sets both to the time of the resume |
+
+## What the registry keeps
+
+The registry is a plain JSON file. The SDK leaves out the fields meant for secrets, but it does not
+read your strings: a token inside a system prompt or a subagent prompt is written to the file as is.
+For a cloud agent it keeps `name`, the model id, a string `systemPrompt`, `cloud.repos` (`url` and
+`startingRef`), `cloud.autoCreatePR`, `skills.enabled`, enabled plugin names, `agents`, `providers`
+routes, `memory` and `sendDefaults`.
+
+It does not keep `apiKey`, `mcpServers`, `cloud.envVars`, `cloud.env`, `workOnCurrentBranch`,
+`skipReviewerRequest` or `repos[].prUrl`.
+
+## Reopen an agent in another process
+
+`Agent.resume(id, options)` looks the id up in this process, then in the registry of `local.cwd` or the
+current directory, and builds a handle from the stored options merged with the ones you pass. It does
+not call the service. Three things follow:
+
+- **Pass the key again.** The registry has no `apiKey`. Give `apiKey` to `resume` or set
+  `LOOPZERO_API_KEY`. Without a key and without a base URL, the next `send` throws
+  `cloud_base_url_missing`.
+- **MCP servers are gone.** `resume` drops `mcpServers`, including any you pass to it, so the
+  resumed agent's `cloudPayload` has none. To run with MCP servers, create the agent again.
+- **A model you pass wins.** For a cloud agent, `resume(id, { model })` replaces the stored model.
+- **The entry is written again.** `resume` registers the agent as if it were new: `name` goes back
+  to the `name` option the agent was created with (an `Agent.rename` is lost), `archived` becomes
+  `false` (an archived agent shows in `list` again), and `createdAt` becomes the time of the resume.
+  Rename or archive again after a resume if you need it.
+
+<Callout type="warn" title="A resumed agent with no key fakes its runs">
+  With `LOOPZERO_API_BASE_URL` set and no key, a resumed cloud agent does not fail: today `send`
+  plays the fixture run and returns `finished`, `Cloud run completed.` and the fixture pull request,
+  without sending a request. Always pass `apiKey` to `Agent.resume`.
+</Callout>
+
+## Clean up
+
+The registry grows by one entry for every `Agent.create`, including each run of a test or a script.
+`Agent.delete(id)` removes one; deleting `.loopzero/agents/registry.json` removes them all, local
+agents included. Keep `.loopzero/` out of version control.
+
+## Next
+
+- [Run a cloud agent](/loopzero/cloud/run-a-cloud-agent): send to the agent you reopened.
+- [Connect to the service](/loopzero/cloud/connect-to-the-service): the calls that do reach the
+  service.
+- [Advanced](/loopzero/cloud/advanced): the operations a cloud handle supports.
+
+## Reference
+
+- [`Agent`](/loopzero/reference/Agent) · [`SDKAgentInfo`](/loopzero/reference/SDKAgentInfo) · [`ListAgentsOptions`](/loopzero/reference/ListAgentsOptions) · [`AgentOperationOptions`](/loopzero/reference/AgentOperationOptions)
