@@ -1,29 +1,42 @@
 ---
 title: abort-mid-stream
-description: "Demonstrates `AbortSignal` end-to-end propagation: caller's signal stops upstream token billing mid-stream."
+description: "Demonstrates `AbortSignal` end-to-end propagation: caller's signal cancels the provider request mid-stream."
 ---
 
 # abort-mid-stream
 
-Demonstrates `AbortSignal` end-to-end propagation: caller's signal stops upstream token billing mid-stream.
+Demonstrates `AbortSignal` end-to-end propagation: caller's signal cancels the provider request mid-stream.
 
 ## Run
 
 ```bash
 pnpm add loopzero-sdk
 npm pkg set type=module
-# Fixture mode (no LLM call):
-npx tsx run.ts
-
-# Real LLM (actual token-billing stop visible in OpenRouter dashboard):
 OPENROUTER_API_KEY=sk-or-... npx tsx run.ts
 ```
 
 ## What it shows
 
-1. **Pre-aborted signal:** `controller.abort()` before send; the run stops before any request reaches the provider.
-2. **Mid-stream abort (real LLM only):** the example aborts when the first token arrives, which cancels the provider request. Nothing is thrown: `run.wait()` resolves with `status: "error"` and `result: "[aborted]"`, and the partial assistant message is not persisted. Today `result.error` is not set, so there is no `"aborted"` code to read.
+1. **Pre-aborted signal:** `controller.abort()` before send; the run stops before any request reaches the provider. `send()` does not throw, and `run.wait()` resolves with `status: "cancelled"` and no `result`.
+2. **Mid-stream abort:** the example aborts when the first token arrives, which cancels the provider request. Nothing is thrown: `run.wait()` resolves with `status: "cancelled"`, `result` is `undefined`, and the partial assistant message is not persisted. `result.error` is not set, so there is no `"aborted"` code to read.
 3. **`agent.dispose()` lifecycle abort:** the agent owns a lifecycle abort controller that fires on dispose, canceling in-flight sends. Dispose is idempotent.
+
+## Output
+
+```text
+== AbortSignal end-to-end example ==
+
+[1] Send completed without throwing
+[1] status=cancelled result=undefined
+[2] Aborting on the first streamed token…
+[2] status=cancelled result=undefined error=none
+[2] ✓ Run terminated via abort path (status=cancelled)
+[3] Disposing agent (lifecycle abort fires)…
+[3] ✓ Dispose completed — second call is idempotent:
+[3] ✓ Second dispose returned without error
+
+Done.
+```
 
 ## Edge runtimes
 
@@ -34,6 +47,7 @@ The SDK combines your signal with the agent's lifecycle signal through an intern
 Save this as `run.ts`:
 
 ```ts title="run.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 /**
  * Production-Readiness #5 — AbortSignal end-to-end example.
  *
@@ -41,42 +55,31 @@ Save this as `run.ts`:
  * - Pass AbortSignal to agent.send via SendOptions.signal
  * - Agent.dispose() also aborts in-flight sends (lifecycle controller)
  *
- * To run with a real LLM (recommended to see actual token-billing stop):
+ * Run:
  *   OPENROUTER_API_KEY=sk-or-... npx tsx run.ts
  */
 
 import { Agent, AgentRunError } from "loopzero-sdk";
 
-const apiKey = process.env.OPENROUTER_API_KEY ?? "loopzero_test_abort_example";
-const realLlm = !apiKey.startsWith("loopzero_test_");
-
 console.log(`\n== AbortSignal end-to-end example ==`);
-console.log(realLlm ? "Mode: real OpenRouter" : "Mode: fixture (no LLM call)");
 console.log();
-
-const providers = realLlm
-  ? {
-      routes: [{ capability: "chat" as const, provider: "openrouter" }],
-      fallback: ["openrouter"],
-    }
-  : undefined;
 
 // ── 1. Pre-aborted signal — send never even hits the LLM ────────────────
 const ctrl1 = new AbortController();
 ctrl1.abort("pre-aborted before send");
 
 const agent1 = await Agent.create({
-  apiKey,
+  apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
   local: { cwd: process.cwd() },
-  ...(providers !== undefined ? { providers } : {}),
 });
 
 try {
-  await agent1.send("Reply with: this never runs", { signal: ctrl1.signal });
-  // send() does not throw on an aborted signal, in fixture mode or with a real LLM,
-  // so this is reachable. With a real LLM, the run resolves with status "error".
+  const run1 = await agent1.send("Reply with: this never runs", { signal: ctrl1.signal });
+  // send() does not throw on an aborted signal, so this is reachable.
   console.log(`[1] Send completed without throwing`);
+  const result1 = await run1.wait();
+  console.log(`[1] status=${result1.status} result=${JSON.stringify(result1.result)}`);
 } catch (err) {
   if (err instanceof AgentRunError && err.code === "aborted") {
     console.log(`[1] ✓ Pre-aborted send threw AgentRunError(code="aborted")`);
@@ -86,57 +89,50 @@ try {
 }
 await agent1.dispose();
 
-// ── 2. Mid-flight abort (real LLM only) ──────────────────────────────────
-if (realLlm) {
-  const ctrl2 = new AbortController();
-  const agent2 = await Agent.create({
-    apiKey,
-    model: { id: "openai/gpt-4o-mini" },
-    local: { cwd: process.cwd() },
-    ...(providers !== undefined ? { providers } : {}),
+// ── 2. Mid-flight abort ─────────────────────────────────────────────────
+const ctrl2 = new AbortController();
+const agent2 = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: process.cwd() },
+});
+// Abort when the first token arrives, so the provider stream is already open
+// and the abort cancels it (run.wait returns status "cancelled" with no result).
+console.log(`[2] Aborting on the first streamed token…`);
+try {
+  const run = await agent2.send("Write a long essay about jazz", {
+    signal: ctrl2.signal,
+    onDelta: () => ctrl2.abort("user clicked stop"),
   });
-  // Abort when the first token arrives, so the provider stream is already open
-  // and the abort cancels it (run.wait returns status=error with result "[aborted]").
-  console.log(`[2] Aborting on the first streamed token…`);
-  try {
-    const run = await agent2.send("Write a long essay about jazz", {
-      signal: ctrl2.signal,
-      onDelta: () => ctrl2.abort("user clicked stop"),
-    });
-    // Consume the stream defensively.
-    for await (const _ of run.stream()) {
-      void _;
-    }
-    const result = await run.wait();
-    if (result.status === "error" && result.error?.code === "aborted") {
-      console.log(`[2] ✓ Run aborted with explicit AgentRunError code="aborted"`);
-    } else if (result.status === "error" && ctrl2.signal.aborted) {
-      // The loop saw signal.aborted and resolved with status=error and
-      // result "[aborted]". The provider request was cancelled, so billing stops.
-      console.log(`[2] ✓ Run terminated via abort path (status=error)`);
-    } else {
-      console.log(`[2] Run ended with status=${result.status} ${result.error?.code ?? ""}`);
-    }
-  } catch (err) {
-    if (err instanceof AgentRunError && err.code === "aborted") {
-      console.log(`[2] ✓ Aborted send threw AgentRunError(code="aborted")`);
-    } else if (err instanceof Error) {
-      console.log(`[2] Caught error: ${err.message.slice(0, 100)}`);
-    } else {
-      throw err;
-    }
+  // Consume the stream defensively.
+  for await (const _ of run.stream()) {
+    void _;
   }
-  await agent2.dispose();
-} else {
-  console.log(`[2] Skipping mid-flight abort (no OPENROUTER_API_KEY set)`);
+  const result = await run.wait();
+  console.log(`[2] status=${result.status} result=${JSON.stringify(result.result)} error=${result.error?.code ?? "none"}`);
+  if (result.status === "cancelled" && ctrl2.signal.aborted) {
+    // The loop saw signal.aborted and resolved with status "cancelled".
+    // The provider request was cancelled. How much the provider bills for an aborted request is up to the provider.
+    console.log(`[2] ✓ Run terminated via abort path (status=cancelled)`);
+  } else {
+    console.log(`[2] Run ended with status=${result.status} ${result.error?.code ?? ""}`);
+  }
+} catch (err) {
+  if (err instanceof AgentRunError && err.code === "aborted") {
+    console.log(`[2] ✓ Aborted send threw AgentRunError(code="aborted")`);
+  } else if (err instanceof Error) {
+    console.log(`[2] Caught error: ${err.message.slice(0, 100)}`);
+  } else {
+    throw err;
+  }
 }
+await agent2.dispose();
 
 // ── 3. Dispose triggers lifecycle abort ──────────────────────────────────
 const agent3 = await Agent.create({
-  apiKey,
+  apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
   local: { cwd: process.cwd() },
-  ...(providers !== undefined ? { providers } : {}),
 });
 console.log(`[3] Disposing agent (lifecycle abort fires)…`);
 await agent3.dispose();
