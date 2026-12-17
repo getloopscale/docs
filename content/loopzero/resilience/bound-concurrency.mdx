@@ -1,0 +1,205 @@
+---
+title: Bound concurrency
+description: Cap how much work runs at once with mapWithConcurrency and Semaphore from loopzero-sdk/concurrency, keep results in order, and know what happens when one job fails.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Bound concurrency
+
+Starting a hundred agent runs or API calls at once is the quickest way to meet a rate limit.
+`loopzero-sdk/concurrency` has two tools to cap how many run at the same time:
+
+| You have | Use |
+| --- | --- |
+| A list of inputs, and you want a result for each | `mapWithConcurrency(items, limit, fn)` |
+| Calls from several places in your code that share one limit | `Semaphore.create(limit)` |
+
+Both work inside one Node process. They do not coordinate across processes or machines.
+
+<RunInSandbox example="resilience-concurrency" title="Bound concurrency" description="mapWithConcurrency and Semaphore" />
+
+<include cwd lang="ts" meta='title="resilience-concurrency.ts"'>examples/resilience-concurrency.ts</include>
+
+<include cwd lang="text">components/example-outputs/resilience-concurrency.txt</include>
+
+## mapWithConcurrency
+
+```text
+mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  fn: (item: T, index: number, signal: AbortSignal) => Promise<R>,
+  options?: { signal?: AbortSignal },
+): Promise<R[]>
+```
+
+| Parameter | Type | What it does |
+| --- | --- | --- |
+| `items` | `ReadonlyArray<T>` | The inputs. An empty array resolves to `[]` |
+| `concurrency` | `number` | The most calls of `fn` in flight at once. A positive integer, else `ConfigurationError` with code `invalid_concurrency` |
+| `fn` | `(item, index, signal) => Promise<R>` | Called once per item. `signal` is `options.signal`, or a signal that never aborts |
+| `options.signal` | `AbortSignal` | Once aborted, items that have not started reject instead of starting |
+
+The result array is in the order of `items`, whatever order the calls finish in. Items start in
+order: the first `concurrency` items start at once, and each finished call lets the next item start.
+
+### When a call fails
+
+The returned promise rejects with the first error, like `Promise.all`. The other items do not stop:
+
+- Calls in flight run to the end. Their results and errors are dropped.
+- Items still waiting keep starting as slots free up, until every item has run. Section 3 of the
+  example shows it: the map rejected after starting two jobs, and jobs 3 and 4 started anyway.
+- The `signal` given to `fn` is not aborted when another item fails.
+
+To stop the rest after the first failure, pass your own `AbortController` and abort it from `fn`.
+Items that have not started then reject instead of running: with the signal's reason when it is an
+`Error`, and with `Error("mapWithConcurrency: aborted")` for any other reason, such as a string
+passed to `abort("stop")`:
+
+```ts
+import { mapWithConcurrency } from "loopzero-sdk/concurrency";
+
+const controller = new AbortController();
+const started: number[] = [];
+
+try {
+  await mapWithConcurrency(
+    [1, 2, 3, 4, 5, 6],
+    2,
+    async (n) => {
+      started.push(n);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      if (n === 2) {
+        const error = new Error(`job ${n} failed`);
+        controller.abort(error);
+        throw error;
+      }
+      return n;
+    },
+    { signal: controller.signal },
+  );
+} catch (err) {
+  console.log((err as Error).message);
+}
+await new Promise((resolve) => setTimeout(resolve, 100));
+console.log(`started: ${started.join(", ")}`);
+// job 2 failed
+// started: 1, 2, 3
+```
+
+Job 3 had already started when job 1 finished, before job 2 failed. Jobs 4 to 6 never ran. A call in
+flight still runs to the end; pass `signal` on to the work inside `fn`, such as `fetch` or
+`agent.send(text, { signal })`, to cancel it too.
+
+To keep every result, failures included, catch inside `fn` and return a value that says what
+happened:
+
+```ts
+import { mapWithConcurrency } from "loopzero-sdk/concurrency";
+
+const outcomes = await mapWithConcurrency(["a.txt", "b.txt", "c.txt"], 2, async (file) => {
+  try {
+    if (file === "b.txt") throw new Error("permission denied");
+    return { file, ok: true as const, size: file.length * 100 };
+  } catch (err) {
+    return { file, ok: false as const, error: (err as Error).message };
+  }
+});
+
+console.log(outcomes);
+// [
+//   { file: 'a.txt', ok: true, size: 500 },
+//   { file: 'b.txt', ok: false, error: 'permission denied' },
+//   { file: 'c.txt', ok: true, size: 500 }
+// ]
+```
+
+## Semaphore
+
+`Semaphore.create(permits)` returns an `AsyncSemaphore`. `permits` must be a positive integer, else
+it throws `ConfigurationError` with code `invalid_concurrency`.
+
+| Method | Returns | What it does |
+| --- | --- | --- |
+| `acquire()` | `Promise<() => void>` | Waits for a free permit and resolves to its release function. Waiters get permits in the order they asked |
+| `inFlight()` | `number` | Permits held now |
+| `pending()` | `number` | Permits held now plus callers waiting for one |
+
+Call the release function once when the work is done, in a `finally` so a throw cannot skip it. A
+second call does nothing. A release that is never called keeps its permit forever, and once all
+permits leak, every later `acquire()` waits forever.
+
+Share one semaphore between every place that calls the same service. Here two kinds of job compete
+for two slots of an upstream API:
+
+```ts
+import { Semaphore } from "loopzero-sdk/concurrency";
+
+const upstream = Semaphore.create(2);
+let busy = 0;
+
+async function withUpstream<T>(name: string, work: () => Promise<T>): Promise<T> {
+  const release = await upstream.acquire();
+  busy += 1;
+  console.log(`${name} starts (${busy} busy)`);
+  try {
+    return await work();
+  } finally {
+    busy -= 1;
+    release();
+  }
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+await Promise.all([
+  withUpstream("sync 1", () => pause(30)),
+  withUpstream("sync 2", () => pause(30)),
+  withUpstream("report", () => pause(10)),
+]);
+// sync 1 starts (1 busy)
+// sync 2 starts (2 busy)
+// report starts (2 busy)
+```
+
+`report` waits until a sync job releases its permit, so no more than two run at once. `acquire()`
+takes no timeout or signal. A caller that must give up waiting has to race the acquire itself and,
+if the acquire wins later, release the permit it no longer wants.
+
+## Bound agent runs
+
+`mapWithConcurrency` works for agent runs as well as for plain calls. Each item below gets its own
+agent, and at most two runs talk to the model at once:
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { Agent } from "loopzero-sdk";
+import { mapWithConcurrency } from "loopzero-sdk/concurrency";
+
+const cities = ["Lisbon", "Oslo", "Lima", "Hanoi"];
+
+const answers = await mapWithConcurrency(cities, 2, async (city) => {
+  const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" } });
+  try {
+    const result = await (await agent.send(`In which country is ${city}? Reply with the country only.`)).wait();
+    return `${city}: ${result.result}`;
+  } finally {
+    await agent.dispose();
+  }
+});
+
+console.log(answers.join("\n"));
+```
+
+It prints one line per city, in the order of `cities`, each with the country the model named.
+
+## Next
+
+- [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call): retry what fails inside each job.
+- [Circuit breaker](/loopzero/resilience/circuit-breaker): stop calling a service that is down.
+- [Advanced](/loopzero/resilience/advanced): the semaphore, the breaker and `Retry.run` together.
+
+## Reference
+
+- [`Semaphore`](/loopzero/reference/Semaphore) · [`AsyncSemaphore`](/loopzero/reference/AsyncSemaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency)

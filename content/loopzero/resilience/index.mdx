@@ -1,50 +1,109 @@
 ---
 title: Overview
-description: Retry with backoff, bounded concurrency, automatic circuit breaking, and the typed network error codes that let you route failures.
+description: What LoopZero does by itself when a model call fails, what you can turn on, and the standalone retry, circuit breaker and concurrency primitives for your own code.
 ---
 
 # Resilience
 
-Primitives for surviving flaky providers and bounding load, which you drop around any
-async work.
+Model providers fail in ordinary ways: a 503 during a deploy, a 429 when a key hits its quota, a
+connection reset. Resilience in LoopZero has two parts.
 
-- **Retry** (`loopzero-sdk/retry`): `Retry.run(fn, options)` *runs* `fn` with exponential backoff
-  + full jitter and abortable sleeps, resolving to its result. `RetryOptions`: `retries`,
-  `isRetryable`, `initialDelayMs`, `maxDelayMs`, `backoffMultiplier`, `rng`, `sleep`, `signal`.
-- **Concurrency** (`loopzero-sdk/concurrency`) — `Semaphore.create(permits)` is an async counting
-  semaphore; `mapWithConcurrency(items, n, fn)` is an ordered bounded map.
-- **Automatic circuit breaking + typed errors** — the provider pool trips a circuit after repeated
-  failures and surfaces a typed `NetworkError` (`code: "circuit_open"`); other transport failures
-  carry `code: "network_error"`, `"anthropic_timeout"`, `"mcp_disconnected"`, `"mcp_closed"`,
-  `"mcp_crashed"`, so your retry / fallback logic can route them. The breaker is automatic — you don't
-  construct it.
+- **What an agent does for you.** Every model call an agent makes is retried when it fails with a
+  transient error before any output. You can add more: a pool of keys per provider, a list of
+  fallback providers, and a list of fallback models for the turn.
+- **Primitives for your own code.** `loopzero-sdk/retry` and `loopzero-sdk/concurrency` export the
+  pieces the SDK is built from: `Retry.run`, `CircuitBreaker`, `Semaphore` and `mapWithConcurrency`.
+  Use them in tool handlers, in jobs that call your APIs, or around a whole agent run.
 
 ```ts
+import { NetworkError } from "loopzero-sdk";
 import { Retry } from "loopzero-sdk/retry";
 
-const value = await Retry.run(() => callFlakyApi(), { retries: 3 });
+let calls = 0;
+const value = await Retry.run(async () => {
+  calls += 1;
+  if (calls < 3) throw new NetworkError("connection reset");
+  return "ok";
+});
+
+console.log(`${value} after ${calls} calls`); // ok after 3 calls
 ```
 
-<Callout type="info">
-`Retry.run(fn, opts)` is an **executor**, not a constructor: it *runs* `fn` and resolves to its
-result (`Promise<T>`), it does not return a `Retry` instance. `Retry.create` is a deprecated alias for
-`Retry.run`.
-</Callout>
+`Retry.run` retries only errors that the SDK marks as transient. `NetworkError` is one; a plain
+`new Error()` is not, and is thrown after the first call. [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call)
+shows how to choose which errors to retry.
 
-## Which primitive
+## Which tool for which failure
 
-| You want | Reach for |
-| --- | --- |
-| Survive a transient network / rate-limit blip | **`Retry.run`**, see [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call). |
-| Cap how many things run at once | **`Semaphore.create`** / **`mapWithConcurrency`** — [Advanced](/loopzero/resilience/advanced). |
-| Declarative retry *inside a workflow step* | A `RetryPolicy` on the step — [Advanced](/loopzero/resilience/advanced). |
+| You want | Use | Configure |
+| --- | --- | --- |
+| A model call to survive a 503, a 429 or a dropped connection | The agent's own retry | Nothing. On for every model call |
+| Spread load over several keys of one provider, and stop calling it while it is down | A key pool | `providers.apiKeys` with two or more keys |
+| Answer from another model when the first fails | Model fallback | `modelFallback: { models: [...] }` |
+| Send the same model id to another provider, such as a gateway | Provider fallback | `providers.fallback` |
+| Retry your own async call: an HTTP request, a database write, a whole run | `Retry.run` | `loopzero-sdk/retry` |
+| Stop calling a remote that keeps timing out | `CircuitBreaker` | `loopzero-sdk/retry` |
+| Cap how many calls run at once | `Semaphore`, `mapWithConcurrency` | `loopzero-sdk/concurrency` |
+| Retry one step of a workflow | A step `retry` policy | [Workflow steps](/loopzero/workflows/steps#retry-a-step) |
+
+The automatic retry and model fallback cover a failure **before the model sends any output**. Once
+text or a tool call has been streamed, the SDK does not resend the turn, because the reader of the
+stream would see the text twice and a tool could run twice. That run ends with an error, and
+retrying it is your decision.
+
+## What happens when a model call fails
+
+1. The agent sends the request. If the provider answers with an error before the first token, the
+   SDK maps it to a typed error: `NetworkError` for a 5xx, a timeout or a dropped connection,
+   `RateLimitError` for a 429, `AuthenticationError` for a 401, `ConfigurationError` for a 400 or
+   a 404 for a missing model, `UnknownAgentError` for a 402 or any other 404. [Advanced](/loopzero/resilience/advanced#errors)
+   lists the codes.
+2. If the error is a `NetworkError` or a `RateLimitError`, the SDK waits and calls again, up to 3
+   attempts in total. The wait is random up to 500 ms, then up to 1 s. A `Retry-After` header above
+   0 on a 429 replaces the random wait, rounded up to whole seconds and kept between 500 ms and 32 s;
+   on a 503 it is ignored. Other errors, a 402 among them, end the call at once.
+3. With a key pool, each of those 3 attempts is a call to the pool, and one call can send several
+   requests. On a 429 the pool waits up to 500 ms, whatever `Retry-After` says, and picks a key
+   again (the same key with the default `fill_first`, often another with `round_robin`); a second
+   429 marks the key that got it exhausted and moves on. A 401 moves to the next key at once. A
+   `Retry-After` on the 429 or 401 that exhausts a key sets how long the key rests. When every key
+   rests, the pool waits up to 30 s for one to come back, so a call has no fixed request count. A 5xx or a lost connection counts
+   toward the pool's circuit breaker: after 3 in a row, calls to that provider fail at once with
+   `circuit_open` for 60 seconds.
+4. With `providers.fallback`, a provider that still fails with a network, rate-limit or
+   authentication error hands the request to the next provider in the list.
+5. With `modelFallback`, a run that ended in error before any output is sent again on the next
+   model, unless the error is a `ConfigurationError` such as a 400. `RunResult.modelFallbackAttempts` lists the models that failed.
+6. If nothing succeeded, the run ends with `status: "error"`, and `result.error.code` says why.
+
+[When a model call fails](/loopzero/resilience/model-failures) covers each step, with what you see in
+the run.
+
+## What it does not do
+
+- There is no setting for the agent's own retry. The 3 attempts and the backoff are fixed. To retry
+  more, wrap the run in `Retry.run`, as shown in [Retry a whole run](/loopzero/resilience/model-failures#retry-a-whole-run).
+- A tool call that fails is not retried by the SDK. The model gets the error as the tool result and
+  decides what to do. Retry inside the tool handler with `Retry.run` if the call is safe to repeat.
+- The model gets that chance only twice in a row. After 3 turns in a row where a tool returned an
+  error, the run stops without asking the model again, with `status: "error"` and, today, no
+  `result.error`. A turn whose tools all succeed resets the count. The limit of 3 is fixed.
+- `modelFallback` and the automatic retry run in a local agent. A cloud agent runs its turns on the
+  platform, and the SDK does not read `modelFallback` there.
 
 ## Next
 
-- [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call) — a runnable `Retry.create` example.
-- [Advanced](/loopzero/resilience/advanced) — backoff tuning, `isRetryable`, abort signals, the
-  semaphore contract, `mapWithConcurrency`, and workflow-step retry policies.
+- [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call): `Retry.run` end to end, with every
+  option.
+- [When a model call fails](/loopzero/resilience/model-failures): the automatic retry, key pools,
+  provider and model fallback.
+- [Circuit breaker](/loopzero/resilience/circuit-breaker): stop calling a remote that keeps failing.
+- [Bound concurrency](/loopzero/resilience/bound-concurrency): `Semaphore` and `mapWithConcurrency`.
+- [Test failure handling](/loopzero/resilience/test-failure-handling): make a scripted model return
+  503, 429 and 400 and check what your agent does.
+- [Advanced](/loopzero/resilience/advanced): deterministic backoff, combining the primitives, and
+  the errors table.
 
 ## Reference
 
-- [`Retry`](/loopzero/reference/Retry) · [`Semaphore`](/loopzero/reference/Semaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency) · [`NetworkError`](/loopzero/reference/NetworkError)
+- [`Retry`](/loopzero/reference/Retry) · [`Semaphore`](/loopzero/reference/Semaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency) · [`NetworkError`](/loopzero/reference/NetworkError) · [`RunRateLimitEvent`](/loopzero/reference/RunRateLimitEvent)

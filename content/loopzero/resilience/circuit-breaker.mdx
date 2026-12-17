@@ -1,0 +1,131 @@
+---
+title: Circuit breaker
+description: Use CircuitBreaker from loopzero-sdk/retry to stop calling a remote that keeps timing out, with per-key state, a cooldown and an injectable clock.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Circuit breaker
+
+A retry helps with a failure that lasts a second. When a service is down for minutes, retrying every
+request only adds load and makes each caller wait for its own timeouts. A circuit breaker counts
+failures in a row and, past a threshold, tells you to skip the call for a while.
+
+`CircuitBreaker` from `loopzero-sdk/retry` is the breaker the SDK uses for [key pools](/loopzero/resilience/model-failures#the-pools-circuit-breaker).
+It does not call anything itself. You ask it before a call and report the outcome after:
+
+| Method | What it does |
+| --- | --- |
+| `shouldSkip(key)` | `true` while the breaker for `key` is open. Once the cooldown has passed, it closes the breaker, resets the count and returns `false` |
+| `recordTimeout(key)` | Counts one failure for `key`. At `maxTimeouts` failures in a row the breaker opens for `cooldownMs` |
+| `recordSuccess(key)` | Resets the count for `key` and closes its breaker |
+
+## Options
+
+`new CircuitBreaker(options?)`. All options are optional.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxTimeouts` | `number` | `3` | Failures in a row that open the breaker |
+| `cooldownMs` | `number` | `60_000` | How long an open breaker stays open, in milliseconds |
+| `now` | `() => number` | `Date.now` | The clock, in milliseconds. Inject it in tests |
+
+The options are not checked. `maxTimeouts: 0` behaves like `1`: the first failure opens the breaker.
+
+## Example
+
+The example puts a breaker in front of an inventory service that times out until second 40. A fake
+clock stands in for time, so the output is the same on every run.
+
+<RunInSandbox example="resilience-circuit-breaker" title="Circuit breaker" description="CircuitBreaker with a fake clock" />
+
+<include cwd lang="ts" meta='title="resilience-circuit-breaker.ts"'>examples/resilience-circuit-breaker.ts</include>
+
+<include cwd lang="text">components/example-outputs/resilience-circuit-breaker.txt</include>
+
+- Three timeouts in a row, at 0, 1 and 2 s, open the breaker until second 32. The calls at 3 s and
+  20 s are skipped without touching the service.
+- At 33 s the cooldown is over. `shouldSkip` closes the breaker and resets the count, so the call goes
+  through. It times out again, and that is failure 1 of a new count, not a reopened breaker. There
+  is no half-open state that reopens on a single failure.
+- `billing` was never recorded, so its breaker is closed. Each key has its own count.
+
+## Keys
+
+The key is any string you choose. Use one key per thing that fails on its own: a host, a host and an
+API key, a tenant's endpoint. One breaker instance can hold all of them. It keeps an entry for every
+key it has seen a failure for, for as long as the instance lives, so do not use an unbounded value
+such as a request id as the key.
+
+## Use it with Retry.run
+
+The breaker and `Retry.run` work at two time scales. `Retry.run` absorbs a blip within one call. The
+breaker decides whether to make the call at all. Throw an error that `isRetryable` rejects when the
+breaker is open, so the retry loop stops at once:
+
+```ts
+import { NetworkError } from "loopzero-sdk";
+import { CircuitBreaker, Retry } from "loopzero-sdk/retry";
+
+class CircuitOpenError extends Error {}
+
+const breaker = new CircuitBreaker({ maxTimeouts: 3, cooldownMs: 10_000 });
+
+// A remote that is down.
+async function callPricing(): Promise<number> {
+  throw new NetworkError("pricing timed out");
+}
+
+async function price(): Promise<number> {
+  return Retry.run(
+    async () => {
+      if (breaker.shouldSkip("pricing")) throw new CircuitOpenError("pricing is down, not calling it");
+      try {
+        const value = await callPricing();
+        breaker.recordSuccess("pricing");
+        return value;
+      } catch (err) {
+        breaker.recordTimeout("pricing");
+        throw err;
+      }
+    },
+    { retries: 2, initialDelayMs: 20, isRetryable: (err) => err instanceof NetworkError },
+  );
+}
+
+for (const request of [1, 2]) {
+  try {
+    await price();
+  } catch (err) {
+    console.log(`request ${request}: ${(err as Error).message}`);
+  }
+}
+// request 1: pricing timed out
+// request 2: pricing is down, not calling it
+```
+
+Request 1 makes three calls, all failing, and the third opens the breaker. Request 2 fails at once
+without a call. For the next 10 seconds every request fails the same way, then the service is tried
+again.
+
+`recordTimeout` counts whatever you report. Report the failures that mean the service is unwell,
+such as timeouts, connection errors and 5xx. Do not count a 400 or a validation error: those say
+the request was wrong, and opening the breaker for them would block good requests.
+
+## What it is not
+
+- It is in memory and per process. Two processes, or two instances in one process, keep separate
+  counts. The SDK's own pool breaker is one instance per process, separate from any you create.
+- It counts failures in a row, not a failure rate over a window. One success resets the count.
+- It does not time out calls for you. Give the call its own timeout, such as
+  `fetch(url, { signal: AbortSignal.timeout(5_000) })`, and report the timeout with `recordTimeout`.
+
+## Next
+
+- [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call): the retry loop the breaker sits in.
+- [When a model call fails](/loopzero/resilience/model-failures): the breaker the SDK runs for key pools.
+- [Bound concurrency](/loopzero/resilience/bound-concurrency): limit how many calls run at once.
+
+## Reference
+
+- [`Retry`](/loopzero/reference/Retry) · [`NetworkError`](/loopzero/reference/NetworkError)
