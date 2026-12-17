@@ -1,0 +1,191 @@
+---
+title: Compact a conversation
+description: Call Agent.compact to replace a local agent's stored history with a summary, end to end, then use your own summarizer, run work before compaction, and read what was written.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Compact a conversation
+
+`Agent.compact(agentId)` summarizes the stored conversation of a local agent and makes the summary
+the start of its history. The next `send()` replays the summary instead of every earlier turn. Call
+it when you know a conversation is long, or when the user asks for it.
+
+## Compact with the default summarizer
+
+This program has a three-turn conversation, compacts it, prints the history the next turn will
+replay, and asks about facts from the summarized turns:
+
+```ts title="compact.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (turns) and in OPENAI_API_KEY (the default summarizer)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "compact-"));
+const agent = await Agent.create({
+  agentId: "trip-planner",
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: dir, sessionDir: join(dir, "sessions") },
+});
+
+// Build up a conversation.
+for (const text of [
+  "I'm planning a trip to Lisbon in May. My budget is 1200 euros.",
+  "I don't eat meat. What kind of restaurant should I look for? One sentence.",
+  "My flight lands at 23:40. Remember that.",
+]) {
+  const result = await (await agent.send(text)).wait();
+  console.log(`> ${text}\n  ${result.status}`);
+}
+
+// Replace the stored history with a summary. The default summarizer calls a model.
+const { preTokens, postTokens } = await Agent.compact("trip-planner");
+console.log(`compacted: ${preTokens} -> ${postTokens} estimated tokens`);
+
+// What the next send replays: the user messages verbatim, then the summary.
+for (const message of await Agent.transcript("trip-planner")) {
+  console.log(`  ${message.role}: ${message.text.slice(0, 70).replace(/\n/g, " ")}`);
+}
+
+// The agent still knows the facts from the summarized turns.
+const after = await (await agent.send("What is my budget, and when does my flight land? One line.")).wait();
+console.log(`after compaction: ${after.result}`);
+
+await agent.dispose();
+```
+
+A run prints three `finished` turns, then a line such as `compacted: 257 -> 207 estimated tokens`,
+then four `user` messages: the three questions word for word and a summary that starts with
+`[[loopzero:compact-summary]] [Compressed conversation summary]:`. The last line answers with the
+1,200 euro budget and the 23:40 landing time, which the agent now knows only from the summary and
+the kept user messages. The summary wording changes from run to run.
+
+`Agent.compact` resolves with two estimates, both computed as characters divided by 4:
+
+| Field | What it counts |
+| --- | --- |
+| `preTokens` | The text of every message that went to the summarizer |
+| `postTokens` | The kept user messages plus the summary |
+
+Nothing checks that `postTokens` is smaller. On a short conversation the summary can be longer
+than what it replaced, as in the example further down (44 before, 59 after).
+
+## What is kept and what is summarized
+
+- **Summarized:** the text of every user and assistant message in the active history, including
+  the summary of an earlier compaction. System records are dropped when the history is read, so
+  neither `summarize` nor `onPreCompact` sees them. Tool calls and tool results carry no text and
+  are left out.
+- **Kept word for word:** user messages, newest first, until they add up to 20,000 estimated
+  tokens. The message that crosses the limit is cut to the remaining room times 4 characters and
+  then gets `\n[...truncated for compaction...]` appended, so the kept text can go slightly over
+  the budget: an 80,001-character message was kept as 80,033 characters, 20,009 estimated tokens.
+  When fewer than 51 tokens of room are left, that message is dropped. Older summaries are never
+  kept this way.
+- **Not kept:** assistant replies. Only the summary carries them forward.
+
+The summary is stored as a user message whose text starts with `[[loopzero:compact-summary]]` and
+a newline.
+
+## Options
+
+```text
+Agent.compact(agentId: string, options?: {
+  trigger?: "manual" | "auto";
+  summarize?: (messages: readonly CompressibleMessage[]) => Promise<string>;
+  onPreCompact?: (ctx: { messages; trigger; signal }) => void | Promise<void>;
+  onPreCompactError?: (error: unknown) => void;
+  preCompactTimeoutMs?: number;
+}): Promise<{ preTokens: number; postTokens: number }>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `trigger` | `"manual" \| "auto"` | `"manual"` | A label. It is written on the boundary record and passed to `onPreCompact`. It changes nothing else |
+| `summarize` | `(messages) => Promise<string>` | The SDK's summarizer | Returns the summary text. The SDK adds the marker in front. See [the default summarizer](/loopzero/compaction/advanced#the-default-summarizer) |
+| `onPreCompact` | `(ctx) => void \| Promise<void>` | none | Runs after the history is read and before `summarize`. `ctx.messages` is the same array, holding the same objects, that `summarize` then receives |
+| `onPreCompactError` | `(error: unknown) => void` | none | Receives the error when `onPreCompact` throws or rejects. At the time limit it receives the timeout error only if the handler's promise is still pending after `ctx.signal` is aborted; a handler that settles on abort suppresses it (see below). Compaction then goes on, unless `onPreCompactError` itself throws |
+| `preCompactTimeoutMs` | `number` | `30000` | How long `onPreCompact` may take. At the limit `ctx.signal` is aborted and compaction goes on without waiting. Whether `onPreCompactError` is called, and with which error, depends on how the handler's promise settles, see below |
+
+The array is typed `readonly`, but its objects are not. When `onPreCompact` changes
+`messages[i].content` before it finishes, `summarize` sees the changed text, and so does the choice
+of user messages kept word for word. The original records stay in the file, but kept user messages
+are written again with the changed text, so the next turns replay the edit. Copy the messages before
+you redact or reshape them in the handler.
+
+A handler that timed out and goes on running can still change the objects, but the result depends on
+timing. `summarize` reads the messages first and the kept user messages are picked after it returns,
+so a late edit can reach the kept messages and not the summary, or neither. Do not rely on
+`onPreCompact` to redact text: redact inside `summarize`, or before the turns reach the transcript.
+
+## Bring your own summarizer, and run work first
+
+`summarize` receives the messages and returns the summary as a string. Use it to pick the model,
+the prompt, or to call no model at all. `onPreCompact` is the place to archive the full history
+before it is summarized.
+
+This example calls no model. `Agent.injectSessionTurn` writes three finished turns to the
+transcript, and the summarizer is a plain function:
+
+<RunInSandbox example="compaction-session" title="Compact a conversation" description="Agent.compact with your own summarizer and onPreCompact" />
+
+<include cwd lang="ts" meta='title="compaction-session.ts"'>examples/compaction-session.ts</include>
+
+The output is the same on every run:
+
+<include cwd lang="text">components/example-outputs/compaction-session.txt</include>
+
+`Agent.transcript` returns the active history, from the boundary on. `readSessionMessages` with
+`scope: "all"` reads every message in the file: the six original ones, the three kept user messages
+and the summary.
+
+## When it fails
+
+- `summarize` throws, or the default summarizer's model call fails: `Agent.compact` rejects with
+  that error and writes nothing. The transcript is as it was.
+- `onPreCompact` throws or rejects before the limit: the error goes to `onPreCompactError`, as the
+  handler threw it, and compaction runs. Without `onPreCompactError` the error is dropped.
+- `onPreCompact` reaches the limit: the SDK aborts `ctx.signal` first, then raises
+  `Error("pre-compaction handler exceeded <ms>ms and was abandoned")`, and compaction runs. Abort
+  listeners run at once, so the report depends on how the handler's promise settles. A handler that
+  never settles reports the timeout error. A handler that returns a promise its abort listener
+  rejects reports its own error, such as `Error("cancelled")`. One whose abort listener resolves
+  that promise reports nothing. An `async` handler adds a step, so the same rejection usually loses
+  to the timeout error. To know whether the limit was reached, keep `ctx.signal` in the handler and
+  check `signal.aborted` after `Agent.compact` returns: it is `true` only when the limit was hit.
+- `onPreCompactError` throws: nothing catches it, and `Agent.compact` rejects with that error
+  without writing anything. Keep the error callback from throwing.
+- No local agent has that ID: `Agent.compact` rejects with `UnknownAgentError` and the message
+  `No local agent "<id>" registered — compact targets local sessions.` It finds an agent created
+  in this process, also after `dispose()`, and looks in the agent registry under `process.cwd()`.
+  A cloud agent gets the same error.
+
+`Agent.compact` joins the queue of transcript writes of the same agent, but that does not order it
+after a finished turn. The turn is queued only after `run.wait()` resolves and after the SDK
+records the run's usage in `local.usageStore`, if you set one. The SDK then empties the queue
+while the turn's write may still be running, and a compact that starts in that moment runs
+alongside it. In both cases the summary misses the turn, and the summary can end up outside the
+active history, so the next send replays the old history plus the turn. A slow `usageStore` or a
+slow session store makes this likely.
+The SDK has no public method to wait for the write. A live agent reads the new history on its next
+`send()`.
+
+Do not compact while a run waits for a human decision (status `"deferred"`). Automatic compaction
+skips such turns, `Agent.compact` does not check. The summary becomes the newest user record, the
+SDK then no longer finds the pending call, and resuming it fails with `ConfigurationError`, code
+`no_deferred_tool_calls`: `There is no deferred tool call to resume.` Answer the pending call first,
+then compact.
+
+## Reference
+
+- [`Agent`](/loopzero/reference/Agent) · [`UnknownAgentError`](/loopzero/reference/UnknownAgentError)
+
+## Next
+
+- [Automatic compaction](/loopzero/compaction/automatic-compaction): let the SDK call this for you
+  when the window fills up.
+- [Advanced](/loopzero/compaction/advanced#the-default-summarizer): the prompt and model of the
+  default summarizer.
+- [Sessions](/loopzero/sessions): where the transcript lives and how a resume reads it.

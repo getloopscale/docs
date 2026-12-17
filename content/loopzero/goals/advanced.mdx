@@ -1,73 +1,165 @@
 ---
 title: Advanced
-description: The ephemeral runUntil judge loop and its event stream, goal options, the per-send completion check, and continuation across iteration ceilings.
+description: runGoalLoop over an agent surface of your own, the GoalLoopAgent contract, GoalRunner and asGoalLoopAgent, the continuation prompt and its marker, keeping a goal across restarts, and the errors.
 ---
 
 # Advanced goals
 
-Verified against `loopzero-sdk` (`types/goal-events.ts`, `types/run.ts`).
+## `runGoalLoop`: the loop as a function
 
-## The judge loop — `runUntil`
+`agent.runUntil(goal, options)` and `runGoalLoop(agent, goal, options)` run the same loop. The
+function, exported from `loopzero-sdk`, drives anything that can send a prompt and wait for the
+reply, and takes an optional judge:
 
-```ts
-const iter = agent.runUntil!("Ship a green test suite", { maxTurns: 10 });
-let ev = await iter.next();
-while (!ev.done) {
-  // observe each transition — ev.value is a GoalEvent
-  ev = await iter.next();
+```text
+function runGoalLoop(
+  agent: GoalLoopAgent,
+  goal: string,
+  options?: GoalOptions,
+  deps?: { judge: (ctx: { goal: string; lastResponse: string; subgoals?: string[] },
+                   opts?: { judgeModel?: string; apiKey?: string; agentModel?: string }) => Promise<JudgeResult> },
+): AsyncGenerator<GoalEvent, GoalResult, void>;
+
+interface GoalLoopAgent {
+  send(prompt: string): Promise<{
+    wait(): Promise<{ result?: string; usage?: { totalTokens?: number } }>;
+    cancel?(): Promise<void>; // called when `signal` aborts; without it the loop waits for the turn
+  }>;
 }
-const result: GoalResult = ev.value; // the generator's return value
 ```
 
-`runUntil(goal, options?)` drives `send → judge → continue` until the auxiliary judge returns `done`, `skipped` or `blocked`,
-the judge fails too often, `maxTurns` is hit, or you abort. It is **ephemeral and per-call** — the
-goal is passed on every call; there is no durable, thread-scoped objective. A no-goal `runUntil()`
-pauses. It yields a `GoalEvent` per transition and returns a `GoalResult` (`status: "completed" |
-"failed" | "paused" | "budget_limited" | "blocked"`, `turnsUsed`, `tokensUsed`, `finalResponse`). **Local runtime only.**
+Without `deps`, the judge is the judge model of `runUntil`, with the same options and defaults.
+Unlike `runUntil`, `runGoalLoop` works with any `GoalLoopAgent`, so it also runs where
+`runUntil` does not exist: an agent behind HTTP, your own wrapper, or the `send` of an agent type
+that has no `runUntil`.
 
-## The event stream — `GoalEvent`
+Here a wrapper logs each prompt before handing it to a LoopZero agent. The judge in code asks for
+exactly two turns, so the second prompt is always a continuation:
 
-| Event | Meaning |
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent, GOAL_CONTINUATION_MARKER, type GoalLoopAgent, type JudgeResult, runGoalLoop } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+
+// A surface of your own: it logs each prompt, then sends it to the agent.
+const logged: GoalLoopAgent = {
+  async send(prompt) {
+    const lines = prompt.split("\n");
+    const isContinuation = lines[0] === GOAL_CONTINUATION_MARKER;
+    console.log(isContinuation ? `send continuation: ${lines[1]}` : `send goal: ${lines[0]}`);
+    const run = await agent.send(prompt);
+    return { wait: () => run.wait(), cancel: () => run.cancel() };
+  },
+};
+
+let verdicts = 0;
+const judge = async (): Promise<JudgeResult> =>
+  ++verdicts < 2
+    ? { verdict: "continue", reason: "one more turn", parseFailed: false }
+    : { verdict: "done", reason: "two turns done", parseFailed: false };
+
+const loop = runGoalLoop(logged, "Name a planet of the solar system, in one word.", { maxTurns: 3 }, { judge });
+let step = await loop.next();
+while (!step.done) step = await loop.next();
+console.log(`${step.value.status} after ${step.value.turnsUsed} turns`);
+await agent.dispose();
+```
+
+It prints:
+
+```text
+send goal: Name a planet of the solar system, in one word.
+send continuation: Continue working toward the active goal.
+completed after 2 turns
+```
+
+When you pass a LoopZero agent straight to `runGoalLoop`, the loop wraps its runs itself and an
+abort cancels the running turn, as with `runUntil`.
+
+## `GoalRunner` and remote agents in `loopzero-agents`
+
+`loopzero-agents` adds three pieces around `runGoalLoop`:
+
+| Export | What it does |
 | --- | --- |
-| `turn_start` | A new agent turn begins. |
-| `agent_response` | The agent produced a response for this turn. |
-| `judge_verdict` | The verdict for this turn. With `parseFailed: true` the SDK got no usable verdict: the judge reply was malformed, no judge API key was set, or the judge call failed, and the verdict defaults to `continue`. |
-| `continuation` | The judge ruled `continue`. Carries the prompt sent on this turn. |
-| `status_change` | Overall goal state moved (`active` / `paused` / `completed` / `failed` / `budget_limited` / `blocked`). |
+| `new GoalRunner(agent).run(goal, options?, deps?)` | Calls `runGoalLoop` with the agent bound once. Same events, same result |
+| `asGoalLoopAgent(client)` from `loopzero-agents/client` | Turns an `AgentClient` (an agent served over HTTP) into a `GoalLoopAgent`, so a goal loop can drive a remote agent |
+| `createGoalSignal()`, `formatGoalEvent()` | The agent-reported judge and the event formatter; see [judges](/loopzero/goals/judges#let-the-agent-report-the-goal) and [events](/loopzero/goals/events-and-results#render-events-as-lines) |
 
-## `GoalOptions`
+The adapter from `asGoalLoopAgent` calls `client.sendAndWait(prompt)` for each turn. A turn that
+ends with status `error` or `aborted` rejects `wait()` with `GoalTurnFailedError` (code
+`GOAL_TURN_FAILED`, `status` set to the turn's status), which rejects `next()`. The adapter has no
+`cancel`, so an abort takes effect when the running turn ends. This adapter was checked in the
+code, not against a running server.
 
-```ts
-agent.runUntil!(goal, {
-  maxTurns: 20,                     // hard iteration cap. Default 20
-  maxConsecutiveJudgeFailures: 3,    // bail after N failed judge calls in a row. Default 3
-  judgeModel: "openai/gpt-4o-mini",  // the auxiliary judge. Default gpt-4o-mini
-  judgeApiKey,                       // override env for the judge (default OPENROUTER_API_KEY)
-  subgoals: ["tests pass", "no lint errors"], // fed to the judge prompt
-  signal,                            // AbortSignal; yields status_change: paused, returns at the next turn
-});
+## The continuation prompt
+
+From turn 2 on, the loop sends this prompt. `<goal>` is the goal text and `<last reply>` is the last
+1,000 characters of the previous reply:
+
+```text
+[[loopzero:goal-continuation]]
+Continue working toward the active goal.
+
+<objective>
+<goal>
+</objective>
+
+Continuation behavior:
+- This goal persists across turns. Keep the full objective intact; if it cannot be finished now,
+  make concrete progress toward the real requested end state and do not redefine success around a
+  smaller or easier task.
+
+Work from evidence:
+- Use the current worktree and external state as authoritative. Inspect the current state before
+  relying on it. Improve, replace, or remove existing work as needed to satisfy the actual objective.
+
+Completion audit:
+- Before deciding the goal is achieved, treat completion as unproven and verify it against the actual
+  current state, requirement by requirement. Treat uncertain or indirect evidence as not achieved.
+
+Your last response was:
+<last reply>
 ```
 
-## Lightweight check — per-send `completionCheck`
+The text is fixed; no option changes it. To send other prompts, wrap the agent as above and rewrite
+the prompt in your `send` before it reaches the agent. The judge's prompt is fixed too; a judge in
+code replaces it.
 
-For a single-shot "is this done?" without the full loop, pass a `completionCheck` to `send` on a local agent:
+The first line is `GOAL_CONTINUATION_MARKER`, exported from `loopzero-sdk`, with the value
+`[[loopzero:goal-continuation]]`. These prompts land in the agent's conversation like any user
+message. Test for the marker to fold them in a chat view or to leave them out of an export.
 
-```ts
-const result = await (await agent.send(prompt, { completionCheck: { criteria: "…" } })).wait();
-result.completionCheck; // the resolved verdict on the run
-```
+## Keep a goal across restarts
 
-It scores the finished reply against the criteria and surfaces a `CompletionCheckResult` on the run
-plus a `completion_check` run event: a goal check without the continue loop. Local agents only. A cloud agent
-accepts the option today but skips the check, so `result.completionCheck` is `undefined` and no event is emitted.
+The SDK does not store goals. `runUntil()` with no goal does not resume anything: it returns
+`paused` at once. To carry a goal across a restart, store the goal text yourself and call
+`runUntil(goal)` again on the resumed agent. The conversation comes back with the agent's session
+(see [agent lifecycle](/loopzero/agents/lifecycle)); turn and token counts start from zero, so
+lower `maxTurns` and `tokenBudget` by what the earlier loop used if they must hold across both.
 
-## Continuation across iteration ceilings — `runToCompletion`
+## Errors
 
-Distinct from goals: when a single `send` stops at the loop's iteration cap
-(`RunResult.stoppedAtIterationLimit`), `agent.runToCompletion(...)` re-sends a short continuation
-prompt (the stateful session preserves context) until a genuine terminal — `done`, `step_limit`
-(`maxRounds` exhausted), or `no_progress`. Local agents only.
+| Error | Code | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `UnsupportedRunOperationError` | `unsupported_run_operation` | `agent.runUntil()` on a cloud agent, synchronously | Message: `Agent.runUntil() is not supported on cloud agents. Cloud runtime manages goal loops server-side. Use a local agent for autonomous Ralph loops.` |
+| `AgentDisposedError` | `agent_disposed` | `next()` | The agent was disposed while the loop ran. Message: `Agent "<agentId>" has been disposed. Create a new agent or use Agent.resume().` The error has `agentId` and `isRetryable: false` |
+| The run's typed error (`ConfigurationError`, `AuthenticationError`, ...) | the run's code | `next()` | A turn failed and the agent has `throwOnError: true` |
+| Any error your judge throws | yours | `next()` | The loop does not catch errors from a judge passed in `deps` |
+| `GoalTurnFailedError` | `GOAL_TURN_FAILED` | `next()`, through `asGoalLoopAgent` | A remote turn ended with status `error` or `aborted`. Message: `The goal turn ended with status '<status>'.`, or `The goal turn ended with status '<status>': <cause message>.` when the turn carried an error. The error has `status`, `isRetryable: false` and that error as `cause` |
+| `JudgeCredentialError` | `judge_credential` | `next()` of `runUntil`, or `wait()` of a send with `completionCheck` | Creating, sending to or waiting for the judge model threw an error with HTTP status 401, 403 or 404. Message: `judge unavailable: model "<judgeModel>" returned <status>. ...`; the error has `httpStatus`, `judgeModel` and `cause`. A judge run that ends with status `error` without throwing gives `judge response malformed: ""` instead |
+
+Other judge failures, turn limits, the budget and aborts do not throw. They end the loop with a status;
+see [Stop a goal loop](/loopzero/goals/limits). `UnsupportedRunOperationError` and
+`AgentDisposedError` are also exported from `loopzero-sdk/errors`.
+
+## Next
+
+- [Decide when a goal is done](/loopzero/goals/judges): the judge model and judges without a model.
+- [Test a goal loop](/loopzero/goals/test-a-goal-loop): `runGoalLoop` with a scripted model.
+- [Agent lifecycle](/loopzero/agents/lifecycle): resume an agent and its conversation.
 
 ## Reference
 
-- [`Agent`](/loopzero/reference/Agent) · [`GoalOptions`](/loopzero/reference/GoalOptions) · [`GoalResult`](/loopzero/reference/GoalResult) · [`GoalEvent`](/loopzero/reference/GoalEvent) · [`RunToCompletionOptions`](/loopzero/reference/RunToCompletionOptions)
+- [`GoalOptions`](/loopzero/reference/GoalOptions) · [`GoalEvent`](/loopzero/reference/GoalEvent) · [`GoalResult`](/loopzero/reference/GoalResult) · [`RunUntilIterator`](/loopzero/reference/RunUntilIterator) · [`SDKAgent`](/loopzero/reference/SDKAgent)

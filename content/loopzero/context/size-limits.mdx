@@ -1,0 +1,159 @@
+---
+title: Size limits
+description: The three caps on context size, maxBytesPerFile, maxBytesTotal and maxTokens, their defaults, how a file is cut, which files are dropped first, and what the snapshot shows.
+---
+
+# Size limits
+
+Context files are sent on every model call, so their size is a cost on every call. Three settings
+on `context` keep it bounded:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxBytesPerFile` | number | `40000` | Cuts each file as read, and each imported file, to this many characters. Applied before `@path` lines are expanded, so a file with imports can end up longer |
+| `maxBytesTotal` | number | `120000` | Caps all files together, imports included, when the agent reads them. Files at the end of the order are cut or dropped |
+| `maxTokens` | number | none | Caps the text of the files when the prompt is built, sharing the tokens out between the files. `0` or less means no cap |
+| `manager` | `"file"` | `"file"` | The only backend. Setting it also turns on reading project files without `settingSources` |
+
+Despite their names, the two `maxBytes` options count characters (UTF-16 code units), not bytes. A
+character outside the basic plane, such as most emoji, counts as two. 40,000 characters is about
+10,000 tokens.
+
+## How a file is cut
+
+A file over its cap keeps its beginning and its end, with a marker between them:
+
+```text
+<first part of the file>
+
+…[truncated by loopzero]
+
+<last part of the file>
+```
+
+The marker takes 28 characters of the cap. Of the rest, seven ninths go to the beginning and two
+ninths to the end. Setup steps at the top of a file and a summary at the bottom both survive; the
+middle is lost. The cut can fall inside a word or a line. A cut file shows `status: "summarized"` in
+the snapshot.
+
+When the cap is 28 characters or less, there is no room for the marker: the file keeps its first
+characters only, with no marker and no end. This can happen with a small `maxBytesPerFile`, with the
+space left under `maxBytesTotal`, and with a small `maxTokens` share.
+
+In a file that follows imports, the cut comes first and the `@path` lines are expanded after. A line
+in the lost middle is not followed, and the imported text is added on top of the cap
+([Import files](/loopzero/context/import-files#size-and-the-snapshot)).
+
+## `maxBytesTotal`: which files go first
+
+After each file is cut to `maxBytesPerFile`, the agent sorts the files in
+[context order](/loopzero/context/context-files#the-files-in-order) and keeps them while they fit:
+
+1. Files that fit in what is left of `maxBytesTotal` are kept whole.
+2. The first file that does not fit is cut to the space left and marked `"summarized"`.
+3. Every file after it is dropped, and is not in the snapshot at all.
+
+The files dropped first are the ones with the highest order numbers: the private `*.local.md` files,
+then `.loopzero/LOOPZERO.md`, then `LOOPZERO.md`. A large `AGENTS.md` can push your own
+`LOOPZERO.md` out. If that matters, lower `maxBytesPerFile` so that no single file can take the
+whole budget.
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-limits-"));
+await mkdir(join(cwd, ".loopzero", "rules"), { recursive: true });
+await writeFile(join(cwd, ".loopzero", "rules", "style.md"), "R".repeat(300)); // order 45
+await writeFile(join(cwd, "LOOPZERO.md"), "L".repeat(300)); // order 55
+await writeFile(join(cwd, "LOOPZERO.local.md"), "P".repeat(300)); // order 80
+
+for (const context of [{}, { maxBytesPerFile: 100 }, { maxBytesTotal: 500 }]) {
+  const agent = await Agent.create({
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd, settingSources: ["project"] },
+    context,
+  });
+  const snap = await agent.context!.snapshot();
+  console.log(JSON.stringify(context));
+  for (const s of snap.sources) console.log(`  ${s.path}: ${s.status}`);
+  console.log(`  usedTokens: ${snap.budget?.usedTokens}`);
+  await agent.dispose();
+}
+```
+
+```text
+{}
+  .loopzero/rules/style.md: included
+  LOOPZERO.md: included
+  LOOPZERO.local.md: included
+  usedTokens: 225
+{"maxBytesPerFile":100}
+  .loopzero/rules/style.md: summarized
+  LOOPZERO.md: summarized
+  LOOPZERO.local.md: summarized
+  usedTokens: 75
+{"maxBytesTotal":500}
+  .loopzero/rules/style.md: included
+  LOOPZERO.md: summarized
+  usedTokens: 125
+```
+
+With `maxBytesTotal: 500`, the rule file (300) fits, `LOOPZERO.md` is cut to the 200 characters
+left, and `LOOPZERO.local.md` is dropped.
+
+## `maxTokens`: the cap on the prompt
+
+`maxTokens` works later, each time the system prompt is built, and does not drop files. When the
+files together are larger than `maxTokens` (estimated at four characters per token), each file gets
+a share:
+
+- every file first gets a floor of 50 tokens, or `maxTokens` divided by the number of files if that
+  is smaller;
+- the rest of `maxTokens` is shared out in proportion to each file's size;
+- each file is cut to its share, with the same marker.
+
+For example, three files of 75 tokens each with `maxTokens: 60` get 20 tokens, about 80 characters,
+each.
+
+What `maxTokens` counts is the text of the files. The escaping of `<`, `>` and `&` and the
+`<context>` and `<source>` tags are added after, so the block the model receives is larger than
+`maxTokens`. A file of 100 `&` characters with `maxTokens: 2` is cut to 8 characters, which become a
+block of 112 characters, about 28 tokens. Leave room for that when you size `maxTokens` against a
+model's context window.
+
+`maxTokens: 0`, or a negative value, turns the cap off: every file is sent as loaded.
+
+<Callout type="warn" title="The snapshot does not show the maxTokens cut">
+  `snapshot()` is taken before `maxTokens` applies. A file cut only by `maxTokens` still shows
+  `status: "included"`, and `budget.usedTokens` is the size before the cut, so it can be larger than
+  `budget.maxTokens`. To see what the model received, capture the prompt as in
+  [Test your context](/loopzero/context/test-context).
+</Callout>
+
+`maxTokens` set in code wins over `maxTokens` in an old `.loopzero/context.json`. Without either,
+there is no token cap and only the two character caps apply.
+
+## Choosing values
+
+- The defaults allow up to 120,000 characters, about 30,000 tokens, on every call. That is more than
+  most projects need and more than some small models accept. Check `budget.usedTokens` after
+  creating the agent.
+- Set `maxTokens` when the model's context window is small or calls are billed by input tokens.
+- Lower `maxBytesPerFile` when one file of another tool, such as a long `AGENTS.md`, would
+  otherwise crowd out your own files.
+- Content that only some tasks need belongs in a [skill](/loopzero/skills): its body costs tokens
+  only when the model reads it.
+
+## Next
+
+- [Inspect loaded context](/loopzero/context/inspect-loaded-context): read `status` and `usedTokens`.
+- [Test your context](/loopzero/context/test-context): see the cut text the model received.
+- [Context files](/loopzero/context/context-files): the order that decides what is dropped first.
+
+## Reference
+
+- [`ContextSettings`](/loopzero/reference/ContextSettings) · [`ContextBudget`](/loopzero/reference/ContextBudget)

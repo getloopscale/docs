@@ -1,23 +1,37 @@
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
-// A throwaway project with one context file.
+// A throwaway project with three kinds of context file. Creating the agent and reading
+// the snapshot reads local files only: no model is called.
 const cwd = await mkdtemp(join(tmpdir(), "loopzero-context-"));
-await writeFile(join(cwd, "LOOPZERO.md"), "# Project context\n\nRun the test suite before shipping.\n");
+await mkdir(join(cwd, ".loopzero", "rules"), { recursive: true });
+await writeFile(join(cwd, "LOOPZERO.md"), "# Project\n\nRun `pnpm test` before you commit.\n");
+await writeFile(join(cwd, ".loopzero", "rules", "style.md"), "Use tabs for indentation.\n");
+await writeFile(join(cwd, "AGENTS.md"), "Instructions written for other agent tools.\n");
 
 const agent = await Agent.create({
-  apiKey: "loopzero_test_context",             // fixture key — no network, no LLM
+  // Scripted model: this example only reads local context files and never sends, so a fixture key keeps it runnable without a model account.
+  apiKey: "loopzero_test_context",
   model: { id: "openai/gpt-4o-mini" },
   local: { cwd, settingSources: ["project"] },
-  context: {},
+  context: { maxTokens: 4_000 },
 });
 
-const snap = await agent.context?.snapshot();
-console.log("Runtime:", snap?.runtime);
+const print = async (label: string) => {
+  const snap = await agent.context!.snapshot();
+  console.log(`${label} (runtime: ${snap.runtime})`);
+  for (const s of snap.sources) console.log(`  ${s.name}  path=${s.path}  status=${s.status}`);
+  console.log(`  budget: maxTokens=${snap.budget?.maxTokens} usedTokens=${snap.budget?.usedTokens}`);
+};
 
-const project = snap?.sources?.find((s) => s.name.startsWith("LOOPZERO.md"));
-console.log("LOOPZERO.md status:", project?.status ?? "not found");
+await print("At create");
 
-await agent.dispose?.();
+// A file added later is not seen until reload().
+await writeFile(join(cwd, "LOOPZERO.local.md"), "My own note: I work on the API.\n");
+await print("After adding LOOPZERO.local.md");
+await agent.reload();
+await print("After reload()");
+
+await agent.dispose();

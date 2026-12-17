@@ -1,0 +1,110 @@
+---
+title: Test your context
+description: Check in a test or in CI which context files an agent loads and the exact system prompt it sends, using the scripted model server from loopzero-sdk/testing, and lint context files without an agent.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test your context
+
+Context files change with the code, and a broken one fails without a message: a rule with bad
+frontmatter is dropped, a file of another tool is skipped without its grant, a large file pushes
+another one out. A test catches that before a user does. There are three levels:
+
+| Check | Needs | Use it for |
+| --- | --- | --- |
+| `runDiscovery` from `loopzero-sdk/context` | Nothing but the files | Lint the files in CI: every expected file is found, every rule parses |
+| `agent.context.snapshot()` | An agent, no model call | The list of files and their status, with your real agent options |
+| The system prompt, captured by a scripted model server | `loopzero-sdk/testing` | The exact text the model receives, for a given `contextPaths` |
+
+## Capture the prompt
+
+`startScriptedModelServer` from `loopzero-sdk/testing` starts a local server that answers with the
+steps you give it and records every request. The agent talks to it like to a real provider, so the
+recorded request holds the system prompt with the `<context>` block, after `contextPaths`,
+`maxTokens` and escaping have applied. No key and no network are needed.
+
+<RunInSandbox example="context-prompt" title="Test your context" description="The exact system prompt, with and without contextPaths" />
+
+<include cwd lang="ts" meta='title="context.test.ts"'>examples/context-prompt.ts</include>
+
+### Output
+
+The scripted server replies the same way on every run, so this output is exact:
+
+<include cwd lang="text">components/example-outputs/context-prompt.txt</include>
+
+### What it shows
+
+- `model.requests[i]` is the body of the i-th model call; its `messages` hold the system message. Each
+  `send()` here is one call because the scripted steps contain no tool calls.
+- The `<context>` block comes before your `systemPrompt`. It is first here because the agent has no
+  `reasoning: true` and no active memory, whose blocks would come before it.
+- The rule scoped to `src/api/**` is only in the second call, which passed `contextPaths`.
+- The `@docs/style.md` line was replaced by the file, and `<team>` became `&lt;team&gt;`.
+- `model.assertConsumed()` throws if the agent made fewer or more calls than scripted.
+
+In a test runner, replace the `console.log` lines with assertions. The scripted server is for tests
+only; it does not run a model.
+
+## Lint the files without an agent
+
+`runDiscovery` reads the files the way an agent does and returns each one with its text. It needs no
+agent and no key, so it fits a CI step that fails when a file is missing or a rule does not parse:
+
+```ts
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseRules, runDiscovery } from "loopzero-sdk/context";
+
+// In CI, cwd is your repository. Here a throwaway project with a broken rule and a missing import.
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-lint-"));
+await mkdir(join(cwd, ".loopzero", "rules"), { recursive: true });
+await writeFile(join(cwd, "LOOPZERO.md"), "Deploy with `make ship`.\n@AGENTS.md\n@docs/style.md");
+await writeFile(join(cwd, "AGENTS.md"), "Run the linter before you commit.");
+await writeFile(join(cwd, ".loopzero", "rules", "api.md"), "---\npaths: src/api/**\n---\nValidate input.");
+
+const problems: string[] = [];
+
+// 1. Every rule file must parse, or the agent drops it without a word.
+const rulesDir = join(cwd, ".loopzero", "rules");
+for (const file of (await readdir(rulesDir)).filter((f) => f.endsWith(".md"))) {
+  if (parseRules(await readFile(join(rulesDir, file), "utf8")) === undefined) {
+    problems.push(`.loopzero/rules/${file}: frontmatter does not parse`);
+  }
+}
+
+// 2. The files the agent would load, with the grants your agent uses.
+const sources = await runDiscovery({ cwd, maxBytesPerFile: 40_000, declaredCompatKinds: ["agents"] });
+if (!sources.some((s) => s.id === "LOOPZERO.md.root")) problems.push("LOOPZERO.md not found");
+// "already loaded" and "cycle detected" are not failures on their own. A "cycle detected" path
+// that failed on its first try also has a "not found" placeholder, caught here.
+for (const s of sources) {
+  for (const m of s.content.matchAll(/\[@import (not found|outside the project root, refused): (.+)\]/g)) {
+    problems.push(`${s.id}: import ${m[2]} ${m[1]}`);
+  }
+}
+
+console.log(problems.length === 0 ? "context ok" : problems.join("\n"));
+// In CI, fail the step here: if (problems.length > 0) process.exitCode = 1;
+```
+
+```text
+.loopzero/rules/api.md: frontmatter does not parse
+LOOPZERO.md.root: import docs/style.md not found
+```
+
+`@AGENTS.md` is not reported: the agent loads `AGENTS.md` on its own, so the import becomes
+`[@import already loaded: AGENTS.md]`, which is not a failure.
+
+Two differences from an agent to keep in mind. `runDiscovery` admits every file of other tools
+unless you pass `declaredCompatKinds`, while an agent admits none without a grant: pass the same
+grants as your agent (here `["agents"]`, `[]` for none). And it returns path-scoped rules only for the paths you pass as
+`touchedFiles`. See [Advanced](/loopzero/context/advanced#rundiscovery).
+
+## Next
+
+- [Inspect loaded context](/loopzero/context/inspect-loaded-context): the snapshot fields.
+- [Scope rules by path](/loopzero/context/scope-rules-by-path): the rules the second call activated.
+- [Advanced](/loopzero/context/advanced): the other functions of `loopzero-sdk/context`.

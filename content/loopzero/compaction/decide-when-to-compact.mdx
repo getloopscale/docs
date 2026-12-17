@@ -1,32 +1,230 @@
 ---
 title: Decide when to compact
-description: Estimate a transcript's token count and check it against the model's window before the next request — deterministic, no network.
+description: Estimate tokens, resolve the window to budget against, check before a send with shouldCompact, and recognize a context overflow error after one. Pure functions, no network.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Decide when to compact
 
-Before you send the next turn, ask: *will it fit?* `estimateTokens` gives a cheap char-based token
-estimate; `shouldCompact` compares an estimate to the model's window minus a reserved buffer. Both are
-pure functions — no network, no LLM — so you can gate every turn for free.
+Automatic compaction checks after a turn. To check before a turn, or to compact a transcript you
+manage yourself, `loopzero-sdk/compaction` has the same pieces as plain functions: an estimate, the
+window, the check, and a test for the error a provider returns when the request is too large. None
+of them calls the network.
 
-<RunInSandbox example="compaction-basics" title="Decide when to compact" description="estimateTokens + shouldCompact detect context overflow" />
+<RunInSandbox example="compaction-basics" title="Decide when to compact" description="estimateTokens, resolveEffectiveContextWindow, shouldCompact and isContextOverflowError" />
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/compaction-basics.ts</include>
+<include cwd lang="ts" meta='title="compaction-basics.ts"'>examples/compaction-basics.ts</include>
 
-## Output
-
-Deterministic — no LLM, no network:
+The output is the same on every run:
 
 <include cwd lang="text">components/example-outputs/compaction-basics.txt</include>
 
-## What it shows
+## Estimate tokens: `estimateTokens`
 
-- **`estimateTokens(text)`** → a char-based token estimate (roughly 4 chars per token). Cheap enough
-  to run on every turn; not a replacement for a provider's exact tokenizer.
-- **`shouldCompact({ estimated, contextWindow, buffer, maxOutput? })`** → `true` when
-  `estimated >= contextWindow - buffer - maxOutput`. Reserve `buffer` as headroom and `maxOutput` for
-  the response you still need room to generate.
-- When it returns `true`, run [`compactTranscript`](/loopzero/compaction/advanced) to summarize the
-  older turns before the next request.
+`estimateTokens(text)` returns `Math.ceil(text.length / 4)`. `""` gives 0, and any other string at
+least 1. The ratio is exported as `CHARS_PER_TOKEN` (4).
+
+It counts UTF-16 code units, not characters and not tokens: `"€"` and `"😀"` both count as 1. It
+is a cheap guess, not a tokenizer. Keep room for the error in `buffer`, or use the real count that
+every run reports in `result.usage`.
+
+## Find the window: `resolveEffectiveContextWindow`
+
+This is the function automatic compaction uses to pick its window. You pass the numbers; it does no
+lookup.
+
+```text
+resolveEffectiveContextWindow(input: {
+  override?: number;
+  catalog?: number;
+  margin: number;
+  floor?: number;
+}): { window: number; source: "override" | "catalog" | "fallback"; clamped: boolean }
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `override` | `number` | none | A window you declare. Lowered to `catalog`, or to `ABSOLUTE_CONTEXT_WINDOW_CAP` (10,000,000) when there is no `catalog` |
+| `catalog` | `number` | none | The model's window from the catalog |
+| `margin` | `number` | required | Multiplied into the result. Must be above 0 and at most 1. The SDK uses `CONTEXT_WINDOW_MARGIN` (0.95) |
+| `floor` | `number` | `0` | Used only when neither `override` nor `catalog` is given. The SDK uses `CONTEXT_WINDOW_FLOOR` (128,000) |
+
+The result is rounded down. `clamped` is `true` when `override` was lowered. A `margin` outside
+`(0, 1]` throws `ContextWindowMarginError` with code `invalid_context_window_margin` and the message
+`context-window margin must be in (0, 1], got <margin>. A margin above 1 grows the assumed window and delays compaction past the real limit.`
+
+`override: 0` is accepted and gives a window of 0. The agent ignores a `contextWindow` of 0 or
+less before it calls this function; do the same if you pass user input.
+
+To get the catalog window, call `getModelInfo(id)?.limit?.context` from `loopzero-sdk/models`. It
+returns `undefined` for a model the catalog does not have. Do not use
+`resolveModelCapabilities(id).maxContextTokens` for this: for an unknown model it returns 4096.
+
+## Check before you send: `shouldCompact`
+
+```text
+shouldCompact(input: { estimated: number; contextWindow: number; buffer: number; maxOutput?: number }): boolean
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `estimated` | `number` | required | Tokens of the next request |
+| `contextWindow` | `number` | required | The window, usually `resolveEffectiveContextWindow(...).window` |
+| `buffer` | `number` | required | Headroom you keep free |
+| `maxOutput` | `number` | `0` | Room for the reply, on top of `buffer` |
+
+It returns `estimated >= contextWindow - buffer - maxOutput`. When `buffer + maxOutput` is at least
+the window, it always returns `true`.
+
+This program checks before every send and calls `Agent.compact` when the next request would not fit.
+The estimate is the real token count of the previous turn's last request plus the estimate of the
+new message:
+
+```ts title="check-before-send.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (turns) and in OPENAI_API_KEY (the default summarizer)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { estimateTokens, shouldCompact } from "loopzero-sdk/compaction";
+
+const dir = mkdtempSync(join(tmpdir(), "gate-"));
+const agent = await Agent.create({
+  agentId: "writer",
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: dir, sessionDir: join(dir, "sessions") },
+});
+
+// Small numbers so the check trips in a short demo. Use the model's real window in an application.
+const budget = { contextWindow: 600, buffer: 50, maxOutput: 150 };
+let lastRequestTokens = 0; // what the previous turn's last request really used
+
+async function sendWithBudget(text: string) {
+  const estimated = lastRequestTokens + estimateTokens(text);
+  if (shouldCompact({ estimated, ...budget })) {
+    const { preTokens, postTokens } = await Agent.compact("writer");
+    console.log(`  compacting first: ${preTokens} -> ${postTokens} estimated tokens`);
+  }
+  const result = await (await agent.send(text)).wait();
+  lastRequestTokens = result.usage?.requests?.at(-1)?.totalTokens ?? result.usage?.totalTokens ?? 0;
+  console.log(`${result.status}: "${text.slice(0, 36)}...", estimate ${estimated}, used ${lastRequestTokens}`);
+  return result;
+}
+
+await sendWithBudget("My project is called Heron. It is a CLI for syncing photo folders.");
+await sendWithBudget("Write a 250-word README introduction for it.");
+const last = await sendWithBudget("What is my project called and what does it do? One line.");
+console.log(`reply: ${last.result}`);
+
+await agent.dispose();
+```
+
+A real run printed:
+
+```text
+finished: "My project is called Heron. It is a ...", estimate 17, used 82
+finished: "Write a 250-word README introduction...", estimate 93, used 1851
+  compacting first: 448 -> 166 estimated tokens
+finished: "What is my project called and what d...", estimate 1865, used 174
+reply: Heron is a CLI for syncing photo folders.
+```
+
+The counts vary by run. The long README answer pushes the third estimate over 400 (600 minus 50
+minus 150), so the agent compacts before the third send, and the reply still names the project.
+
+Base the estimate on `result.usage` or on your own copy of the messages. `Agent.transcript` read
+right after `run.wait()` can miss the turn that just finished, because the SDK writes the turn
+after `wait()` resolves. `Agent.compact` can miss it too: the turn is queued only after the SDK
+records usage in `local.usageStore`, and the SDK then empties the write queue while the turn's
+write may still be running, so a compact can run alongside it. This program sets no `usageStore`,
+and in its runs the compaction included the previous turn. With a slow `usageStore` or session
+store, the summary can miss the turn and end up outside the active history
+([details](/loopzero/compaction/compact-a-conversation#when-it-fails)).
+
+## Recognize an overflow: `isContextOverflowError`
+
+When a request is too large, the provider refuses it and the run ends with status `"error"`.
+`isContextOverflowError(err)` returns `true` when `err` is a `LoopZeroAgentError` whose `code` or
+`metadata.code` is `"context_too_long"`. Anything else, including a plain `Error` or an object
+with that code, returns `false`.
+
+Where to find the error:
+
+- `result.error?.cause` after `run.wait()` resolves. `result.error?.code` is `"context_too_long"`
+  too, on the providers listed below.
+- The rejection of `run.wait()` when the agent was created with `throwOnError: true`.
+- The `AgentRunError` thrown by `Agent.prompt` with `throwOnError: true`.
+
+The SDK sets `context_too_long` when an OpenAI-compatible provider answers with an error body code
+containing `context_length`, `context_window`, `too_many_tokens` or `max_tokens`, and when Anthropic
+answers 400 with a message about a prompt or context that is too long. On `openai-chatgpt` models
+today an overflow ends the run with no `code`, so `isContextOverflowError` returns `false` there;
+match `result.error?.message` for `context_length_exceeded` on that provider.
+
+A complete recovery: send, and on an overflow compact and ask again. Two facts shape it. The
+refused turn is still written to the transcript, user message included, and compaction keeps that
+message word for word (cut down if it alone is over 20,000 estimated tokens). Sending the same text
+again would put it in the history twice, so the retry only asks for an answer. And the default
+summarizer sends the whole history to a model, often the same one: when that history is what
+overflowed, the summary call can be refused too, so `Agent.compact` is in a `try`.
+
+```ts title="recover-from-overflow.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (turns) and in OPENAI_API_KEY (the default summarizer)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { isContextOverflowError } from "loopzero-sdk/compaction";
+
+const dir = mkdtempSync(join(tmpdir(), "overflow-"));
+const agent = await Agent.create({
+  agentId: "assistant",
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: dir, sessionDir: join(dir, "sessions") },
+});
+
+// The coded error on most providers, the message on openai-chatgpt models.
+function isOverflow(result: { status: string; error?: { cause?: unknown; message: string } }) {
+  if (result.status !== "error") return false;
+  return isContextOverflowError(result.error?.cause) || /context_length_exceeded/.test(result.error?.message ?? "");
+}
+
+async function sendOrCompact(text: string) {
+  const result = await (await agent.send(text)).wait();
+  if (!isOverflow(result)) return result;
+
+  console.log("context overflow: compacting");
+  try {
+    await Agent.compact("assistant");
+  } catch (error) {
+    console.log(`compaction failed too: ${error instanceof Error ? error.message : String(error)}`);
+    return result;
+  }
+  // The refused message is already in the history, kept word for word up to 20,000 estimated tokens. Do not send it again.
+  return (await agent.send("Please answer my last message from before the summary.")).wait();
+}
+
+const result = await sendOrCompact("Name three uses for a paperclip, comma separated.");
+console.log(`status: ${result.status}, overflow: ${isOverflow(result)}`);
+await agent.dispose();
+```
+
+With a prompt this small it prints `status: finished, overflow: false`. The recovery branch runs
+only when the provider refuses the request, and this run does not exercise it. When the refused
+message alone is over 20,000 estimated tokens, compaction keeps only its first 80,000 characters
+plus `[...truncated for compaction...]`, so the retry can succeed and answer a cut-down version of
+the request. Check the length of what you send if that matters. When the default summarizer fails on a large history, pass your own `summarize` to
+`Agent.compact`, for example one that calls a model with a larger window.
+
+## Reference
+
+- [`estimateTokens`](/loopzero/reference/estimateTokens) · [`shouldCompact`](/loopzero/reference/shouldCompact) · [`ShouldCompactInput`](/loopzero/reference/ShouldCompactInput) · [`isContextOverflowError`](/loopzero/reference/isContextOverflowError)
+
+## Next
+
+- [Automatic compaction](/loopzero/compaction/automatic-compaction): the same check, run by the SDK
+  after every turn.
+- [Compact a transcript](/loopzero/compaction/compact-a-transcript): compact messages you store
+  yourself once the check says so.
+- [Errors](/loopzero/errors): every error code and class.

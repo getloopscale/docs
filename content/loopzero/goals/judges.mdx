@@ -1,0 +1,237 @@
+---
+title: Decide when a goal is done
+description: How the judge model decides, the prompt it gets, how its answer is read, subgoals, the judge options, and two judges that need no model, written in code or reported by the agent.
+---
+
+# Decide when a goal is done
+
+After every turn, a judge decides whether the loop goes on. `runUntil` always uses a judge model.
+`runGoalLoop`, the same loop as a function, also accepts your own judge: code that checks the
+reply, or the agent's own report through a tool.
+
+| Judge | How | Costs per turn | Good for |
+| --- | --- | --- | --- |
+| Judge model (default) | `agent.runUntil(goal, options)` | One extra model run | Goals a reader can only judge by reading the reply |
+| Code | `runGoalLoop(agent, goal, options, { judge })` | Nothing | Goals you can test: a parsed answer, a file, a test run |
+| Agent report | `createGoalSignal()` from `loopzero-agents` | Nothing beyond the tool call | Long tasks where the agent knows when it is done |
+
+## The judge model
+
+For each verdict the SDK creates a short-lived agent with no tools, sends it one prompt and disposes
+of it. The prompt holds the goal, the subgoals and the agent's last reply:
+
+```text
+You are a goal judge. Determine if this goal is satisfied.
+
+Goal: <goal>
+Subgoals: <subgoals joined with ", ", or (none)>
+Last agent response: <the reply of this turn>
+
+Respond with EXACTLY one of:
+- DONE: <reason>
+- CONTINUE: <what's left>
+- BLOCKED: <why the goal cannot be reached>
+- SKIPPED: <why not applicable>
+
+Be strict. If unclear, prefer CONTINUE.
+```
+
+The judge does not see earlier turns, tool calls or files, only the reply of this turn. Write the
+goal so it can be checked from the reply, or ask the agent in the goal to state the evidence.
+
+### How the answer is read
+
+The SDK trims the judge's answer and checks how it starts. The match is exact and case sensitive.
+
+| Answer starts with | Verdict | The loop |
+| --- | --- | --- |
+| `DONE:` | `done` | Ends with status `completed` |
+| `SKIPPED:` | `skipped` | Ends with status `completed`; the `status_change` reason starts with `skipped: ` |
+| `BLOCKED:` | `blocked` | Ends with status `blocked` |
+| `CONTINUE:` | `continue` | Sends the next turn |
+| anything else | `continue`, `parseFailed: true` | Sends the next turn and counts a judge failure |
+
+The text after the prefix is the verdict's `reason`. An answer such as `Done.` or `**DONE:** ...`
+does not match, and counts as a failure. After `maxConsecutiveJudgeFailures` failures in a row
+(default 3), the loop ends as `failed`; see [When the judge fails](/loopzero/goals/limits#when-the-judge-fails).
+
+### Judge options
+
+All of them go in the second argument of `runUntil`, next to `maxTurns`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `judgeModel` | `string` | `agentModel`, else `"openai/gpt-4o-mini"` | The model id of the judge. A model id string only: a `{ id, url }` selection cannot be given |
+| `agentModel` | `string` | none | The model to judge with when `judgeModel` is not set. `runUntil` does not fill it from the agent, so pass the agent's model yourself |
+| `judgeApiKey` | `string` | `process.env.OPENROUTER_API_KEY` | The key of the judge agent. The judge never reuses the agent's `apiKey` |
+| `subgoals` | `string[]` | none | Listed in the judge prompt after the goal, joined with `, `. They are not sent to the agent |
+| `maxConsecutiveJudgeFailures` | `number` | `3` | Judge failures in a row that end the loop as `failed`. A value below 1 acts as 1 |
+
+This loop judges with the agent's model and adds subgoals the judge checks one by one:
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent } from "loopzero-sdk";
+
+const model = "openai/gpt-4o-mini";
+const apiKey = process.env.OPENROUTER_API_KEY;
+const agent = await Agent.create({ apiKey, model });
+
+const loop = agent.runUntil!("Write a product name and a one-line tagline for a solar-powered kettle.", {
+  maxTurns: 3,
+  judgeModel: model,
+  judgeApiKey: apiKey ?? "local", // "local" passes the key check when a login signs the requests
+  subgoals: ["the name is one or two words", "the tagline is under 12 words"],
+});
+
+let step = await loop.next();
+while (!step.done) {
+  const event = step.value;
+  if (event.type === "judge_verdict") console.log(`turn ${event.turn}: ${event.verdict} (${event.reason})`);
+  step = await loop.next();
+}
+console.log("status:", step.value.status);
+console.log(step.value.finalResponse);
+await agent.dispose();
+```
+
+A run prints one line per verdict, with the judge's reason in its own words, then the status and
+the reply. A reply that meets both subgoals ends after one turn with `status: completed`.
+
+## Judge in code
+
+`runGoalLoop(agent, goal, options, deps)` is the loop behind `runUntil`, exported from
+`loopzero-sdk`. Its fourth argument replaces the judge model with a function. The function gets
+`{ goal, lastResponse, subgoals? }` and returns a `JudgeResult`:
+
+```text
+interface JudgeResult {
+  verdict: "done" | "continue" | "skipped" | "blocked";
+  reason: string;
+  parseFailed: boolean; // true counts toward maxConsecutiveJudgeFailures
+}
+```
+
+Here the reply is parsed and checked, so the verdict does not depend on a second model:
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent, type JudgeResult, runGoalLoop } from "loopzero-sdk";
+
+const apiKey = process.env.OPENROUTER_API_KEY;
+const agent = await Agent.create({ apiKey, model: "openai/gpt-4o-mini" });
+
+// Done when the whole reply is a JSON array of exactly five even integers from 1 to 50.
+const judge = async ({ lastResponse }: { lastResponse: string }): Promise<JudgeResult> => {
+  let numbers: unknown;
+  try {
+    numbers = JSON.parse(lastResponse.trim()); // fails on any text around the array
+  } catch {
+    return { verdict: "continue", reason: "the reply must be a JSON array and nothing else", parseFailed: false };
+  }
+  const ok =
+    Array.isArray(numbers) &&
+    numbers.length === 5 &&
+    numbers.every((n) => Number.isInteger(n) && n >= 1 && n <= 50 && n % 2 === 0);
+  return ok
+    ? { verdict: "done", reason: "five even numbers between 1 and 50", parseFailed: false }
+    : { verdict: "continue", reason: "the array must hold exactly five even integers from 1 to 50", parseFailed: false };
+};
+
+const loop = runGoalLoop(agent, "Reply with a JSON array of five even numbers between 1 and 50, and nothing else.", { maxTurns: 3 }, { judge });
+
+let step = await loop.next();
+while (!step.done) {
+  if (step.value.type === "judge_verdict") console.log(`turn ${step.value.turn}: ${step.value.verdict} (${step.value.reason})`);
+  step = await loop.next();
+}
+console.log("status:", step.value.status, "reply:", step.value.finalResponse);
+await agent.dispose();
+```
+
+The model picks the numbers, so the reply changes from run to run. When it answers with the bare
+array, a run prints `turn 1: done (five even numbers between 1 and 50)` and `status: completed`
+with the array. A reply with text or a code fence around the array, or a number such as 52, gets
+`continue` and another turn.
+
+- The judge gets the reply text only. To check a file or run tests, do it inside the function: it
+  is your code and can read anything.
+- A judge that throws makes `next()` reject; the loop does not catch it. Return
+  `{ verdict: "continue", reason: "judge failed", parseFailed: true }` instead when a failure
+  should only count toward `maxConsecutiveJudgeFailures`. All three fields are required by the
+  `JudgeResult` type. The loop counts `parseFailed` first: the failure that reaches
+  `maxConsecutiveJudgeFailures` ends the loop as `failed` whatever the verdict. Below that count
+  the loop acts on `verdict`, so `{ verdict: "done", reason: "ok", parseFailed: true }` then ends
+  it as `completed`.
+- `options.judgeModel`, `judgeApiKey` and `agentModel` reach your function as its second argument,
+  `{ judgeModel?, apiKey?, agentModel? }`. With your own judge you can ignore them.
+
+## Let the agent report the goal
+
+`createGoalSignal()` from `loopzero-agents` returns an `update_goal` tool and a judge that reads it.
+Give the tool to the agent and the judge to the loop. The agent calls
+`update_goal({ status: "complete" })` or `update_goal({ status: "blocked" })`; until it does, every
+verdict is `continue`.
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent, runGoalLoop } from "loopzero-sdk";
+import { createGoalSignal, formatGoalEvent } from "loopzero-agents";
+
+const signal = createGoalSignal();
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  systemPrompt: "When the task is fully done, call update_goal with status complete.",
+  tools: [signal.tool],
+});
+
+const loop = runGoalLoop(agent, "List the first five prime numbers, one per line.", { maxTurns: 3 }, { judge: signal.judge });
+
+let step = await loop.next();
+while (!step.done) {
+  console.log(formatGoalEvent(step.value));
+  step = await loop.next();
+}
+console.log("status:", step.value.status, "| signal:", signal.status());
+await agent.dispose();
+```
+
+A run prints each event as a string that starts with `[goal]`. A multi-line reply spans several
+lines of output, and only the first starts with `[goal]`. The agent may call the tool in its first
+turn or in a later one; a turn without the call is judged `continue: no update_goal call yet`. The
+verdict that ends the loop reads `[goal] turn <n> judged done: update_goal(complete)` and the last
+line is `status: completed | signal: complete`.
+
+| Member of `createGoalSignal()` | What it is |
+| --- | --- |
+| `tool` | The tool, named `update_goal` by default, input `{ status: "complete" \| "blocked" }`. It answers the call with `{"ok":true,"status":"<status>"}` |
+| `judge` | Returns `done` after `complete`, `blocked` after `blocked`, `continue` with reason `no update_goal call yet` before any call. The reason after a call is `update_goal(complete)` or `update_goal(blocked)` |
+| `status()` | `"complete"`, `"blocked"` or `undefined` |
+| `reset()` | Forgets the status. Call it, or create a new signal, before the next goal on the same agent |
+
+`createGoalSignal(options?)` takes two options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `toolName` | `string` | `"update_goal"` | The tool's name, as the model sees it |
+| `description` | `string` | The text below | The tool's description, which tells the model when to call it |
+
+The default description is:
+
+```text
+Signal the state of the current goal. Call with status "complete" ONLY when the objective is fully achieved and no work remains; call with "blocked" ONLY after the same blocking condition has recurred and further progress is impossible. Do NOT use this to pause or manage budget; those are controlled by the user or the system.
+```
+
+A description you pass replaces all of it, so restate when `blocked` applies if you need that rule.
+Renaming the tool does not change the judge's reasons: they still read `no update_goal call yet`
+and `update_goal(<status>)`. Name the renamed tool in your system prompt, since the model only knows
+the name you gave. The status is kept until `reset()`, so use one signal per goal that runs at the
+same time. The agent decides alone when it is done; nothing checks its claim.
+
+## Next
+
+- [Follow a goal loop](/loopzero/goals/events-and-results): the verdict event and the others.
+- [Stop a goal loop](/loopzero/goals/limits): judge failures, turn and token limits.
+- [Check one reply](/loopzero/goals/completion-check): the same judge model on a single `send()`.
+- [Advanced](/loopzero/goals/advanced): `runGoalLoop` with an agent of your own.

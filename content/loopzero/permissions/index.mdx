@@ -1,66 +1,136 @@
 ---
 title: Overview
-description: Gate an agent's tool calls with first-match rules, a per-run permission mode, and a human-in-the-loop ask gate — fail-closed by default.
+description: What permissions decide in a LoopZero agent, the checks every tool call passes before it runs, when to use rules, modes, an approval gate or something else, and where to go next.
 ---
 
 # Permissions
 
-Before a tool runs, the SDK can ask: *is this allowed?* A **permission engine** answers with
-`allow` / `deny` / `ask` from ordered rules; a per-run **mode** layers policy on top; and an `ask`
-verdict routes to a **human-in-the-loop** gate. Unmatched calls fail closed.
+Permissions decide whether a tool call the model makes may run. They sit between the model and your
+tool handlers: the model asks for `refund_order({ orderId: "A-100", amount: 30 })`, and before the
+handler runs, the SDK checks your policy. The answer is one of three verdicts:
 
-```ts
-import { Agent, PermissionEngine, PermissionPlugin } from "loopzero-sdk";
-
-const engine = new PermissionEngine([
-  { tool: "delete_file", action: "deny" },
-  { tool: /^read_/, action: "allow" },
-]);
-
-await Agent.create({
-  apiKey, model, tools,
-  plugins: [PermissionPlugin.create(engine, { mode: "default", canUseTool })],
-});
-```
-
-## Rules — first match wins
-
-A `PermissionRule` matches a tool by exact name or `RegExp`, optionally gated on argument values,
-and yields an action:
-
-```ts
-interface PermissionRule {
-  tool: string | RegExp;
-  args?: Record<string, ArgMatcher>; // match on call arguments too
-  action: "allow" | "deny" | "ask";
-}
-```
-
-The first matching rule wins; **no match ⇒ `ask`** (fail-closed).
-
-## Modes
-
-The per-run `PermissionMode` reshapes verdicts — but an explicit `deny` is immune to every mode:
-
-| Mode | Effect |
+| Verdict | What happens to the call |
 | --- | --- |
-| `default` | Rules decide; unmatched ⇒ `ask`. |
-| `plan` | Only `allow` verdicts pass; everything else ⇒ `deny`. An allowed tool still runs, even one that writes. |
-| `acceptEdits` | Auto-approves unmatched calls, still honoring explicit `ask` rules. |
-| `bypass` | Everything ⇒ `allow` **except** an explicit `deny` rule or the built-in protected-path and critical-path floors. Never asks. |
+| `allow` | The handler runs. |
+| `deny` | The handler does not run. The model gets a tool result that says the call was blocked, and the run continues. |
+| `ask` | Your `canUseTool` function decides: allow it, deny it, or defer it until a person answers. With no `canUseTool`, the deprecated `onAsk` decides if you gave one; with neither, the call is blocked. |
 
-## The ask gate — human-in-the-loop
+The policy is a `PermissionEngine`: an ordered list of rules, where the first rule that matches a
+call decides. A call no rule matches gets `ask`, so a tool you forgot to mention never runs
+unreviewed. A per-run **permission mode** tells the permission plugin to shift its verdicts for a
+whole run, for example `plan` to refuse everything no rule allows. Under the engine sit two
+**floors** that refuse a few destructive calls whatever the rules and modes say.
 
-`PermissionPlugin.create(engine, { mode, canUseTool })` wires the engine into the agent. On an `ask`
-verdict it calls your **`canUseTool(toolName, input, ctx)`** gate, which returns a typed
-allow/deny decision — bridge it to a prompt, a UI approval, a policy service. **No gate on an `ask`
-⇒ fail-closed block.**
+```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, PermissionEngine, PermissionPlugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const deleteCustomer = Tool.create({
+  name: "delete_customer",
+  description: "Delete a customer account.",
+  inputSchema: z.object({ customerId: z.string() }),
+  handler: async ({ customerId }) => `Deleted ${customerId}.`,
+});
+
+// delete_customer is denied; anything else would go to canUseTool, and there is none (and no onAsk), so it is blocked.
+const permissions = PermissionPlugin.create(
+  new PermissionEngine([{ tool: "delete_customer", action: "deny" }]),
+);
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  systemPrompt: "Use the tools. Answer in one sentence.",
+  tools: [deleteCustomer],
+  plugins: [permissions],
+});
+
+const run = await agent.send("Delete customer C-7.", {
+  onRunEvent: (event) => {
+    if (event.type === "permission_denied") console.log(`[denied] ${event.message}`);
+  },
+});
+const result = await run.wait();
+console.log("Status:", result.status);
+console.log("Reply: ", result.result);
+await agent.dispose();
+```
+
+The examples on these pages call a real model, so set `OPENROUTER_API_KEY` before you run them.
+The SDK does not read a provider key from the environment on its own: each example passes it as
+`apiKey: process.env.OPENROUTER_API_KEY`. Without an `apiKey` (or `LOOPZERO_API_KEY`), `Agent.create`
+throws `AuthenticationError` with code `missing_api_key`.
+
+It prints `[denied] denied by permission engine: delete_customer`, then `Status: finished` and a
+one-sentence reply in which the model says it could not delete the customer. The handler never ran.
+
+An engine on its own enforces nothing. `engine.evaluate()` only returns a verdict; the SDK acts on
+verdicts once the engine is wrapped in `PermissionPlugin.create()` and that plugin is in the agent's
+`plugins`.
+
+## How a tool call is checked
+
+The local runtime runs these checks for every tool call, in this order. The first one that refuses
+the call ends the checks.
+
+1. **Tool subset.** If the send has `activeTools` (or the agent is a fork with `allowedTools`), a
+   tool outside the list is refused. The list does not shrink what the model is offered: every
+   tool's schema is still sent, so the model can still ask for an excluded tool. It gets the tool result
+   `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`, and the
+   `permission_denied` event carries the part after the colon.
+2. **Floors.** Two built-in checks refuse writes into `.git`, `.ssh`, `.loopzero` and a few other
+   protected paths, and `rm`, `shred`, `mkfs`, `dd` or `rmdir` aimed at the filesystem root, the home
+   directory, the working directory or one of its parents. They run with or without a permission
+   plugin, in every mode. See [Floors](/loopzero/permissions/floors).
+3. **Plugins.** Each plugin's `pre_tool_call` hook runs in order. `PermissionPlugin` is one of them:
+   it evaluates the engine under the run's mode and, on `ask`, calls `canUseTool`. A block from any
+   plugin wins.
+4. **File hooks.** A `PreToolUse` command from `.loopzero/hooks.json` can still refuse the call. See
+   [Hooks](/loopzero/hooks).
+5. **The handler runs.**
+
+Every refusal emits a `permission_denied` run event with `source` set to `fork_whitelist`, `floor`,
+`plugin` or `file_hook`, and the model receives a tool result explaining the refusal, so it can tell
+the user or try something else. A deferred call ends the run with `status: "deferred"` instead.
+
+## Rules, modes, approvals and the alternatives
+
+Several features limit what an agent's tools may do. They answer different questions.
+
+| You want to | Use | Where |
+| --- | --- | --- |
+| Refuse, allow or review calls by tool name and arguments | A `PermissionEngine` in a `PermissionPlugin` | [Rules](/loopzero/permissions/rules) |
+| Keep a policy in a config file and review it in pull requests | `parsePermissionRules` | [Rule strings](/loopzero/permissions/rule-strings) |
+| Shift a permission plugin's verdicts for one run: refuse what no rule allows, or never ask | `permissionMode` (does nothing without a permission plugin) | [Modes](/loopzero/permissions/modes) |
+| Let a person approve a call, now or hours later | `canUseTool`, and `defer` with `toolDecisions` | [Ask a person](/loopzero/permissions/ask-a-person) |
+| Refuse calls to tools outside a list for one send | `activeTools` on `send` (the model still sees every tool and can call it) | [Control tool calls](/loopzero/tools/control-tool-calls) |
+| Keep a builtin tool such as `shell` out of the catalog | `withheldBuiltinTools` | [Control tool calls](/loopzero/tools/control-tool-calls) |
+| Write the check yourself, in code | A plugin with a `pre_tool_call` hook | [Hooks](/loopzero/hooks/block-a-tool-call) |
+| Limit what a shell command can reach on disk or network | A sandbox | [Sandbox](/loopzero/sandbox) |
+| Check the user's message or the model's reply, not tool calls | Guardrail processors | [Guardrails](/loopzero/guardrails) |
+
+A deny rule leaves the tool in the catalog: the model can still try it and is refused. When a tool
+must never be used in an agent, leave it out of `tools`, or withhold the builtin.
+
+## Where it works
+
+`PermissionPlugin`, `permissionMode`, the floors and `toolDecisions` belong to the local runtime,
+where your tool handlers run. A cloud agent rejects `toolDecisions` with `ConfigurationError`
+`cloud_tool_decisions_rejected`, and a plugin object is not sent to the platform. The ACP server in
+`loopzero-acp` has its own editor-facing approvals; see [ACP tool permissions](/loopzero/acp/permissions).
 
 ## Next
 
-- [Gate tool calls](/loopzero/permissions/gate-tool-calls) — a runnable rules/modes example.
-- [Advanced](/loopzero/permissions/advanced) — arg matchers, the full mode semantics, and the gate.
-
-## Reference
-
-- [`PermissionEngine`](/loopzero/reference/PermissionEngine) · [`PermissionMode`](/loopzero/reference/PermissionMode) · [`PermissionPlugin`](/loopzero/reference/PermissionPlugin)
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): an agent with allow, ask and deny rules, end to end.
+- [Rules](/loopzero/permissions/rules): `PermissionRule`, argument matchers, ordering and `defaultAction`.
+- [Rule strings](/loopzero/permissions/rule-strings): a policy as `deny`, `ask` and `allow` string lists.
+- [Modes](/loopzero/permissions/modes): `default`, `plan`, `acceptEdits` and `bypass`.
+- [Ask a person](/loopzero/permissions/ask-a-person): `canUseTool`, deferring a call and resuming it.
+- [Floors](/loopzero/permissions/floors): the checks no rule or mode can turn off.
+- [Advanced](/loopzero/permissions/advanced): gating calls outside the agent loop, building blocks and errors.

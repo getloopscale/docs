@@ -1,33 +1,112 @@
 ---
 title: Inspect loaded context
-description: Enable the file context manager and read agent.context.snapshot() to list the context files it resolved, deterministically and without an LLM. Files pulled in through imports are not listed.
+description: Read agent.context.snapshot() to list the files an agent loaded, their status and the estimated tokens, understand source names, and refresh with agent.reload() after files change.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Inspect loaded context
 
-Turn on file context with `context: {}` and `settingSources: ["project"]`, then read
-`agent.context.snapshot()` to list the files the manager resolved. A file pulled in through an
-`@path` import is not listed; its text counts toward the file that imports it. Creating the agent and reading
-the snapshot is a **local file read** — no network, no LLM.
+`agent.context.snapshot()` returns the list of context files the agent loaded, with the status of
+each and an estimate of their size. It reads the agent's state and calls no model, so you can log it
+at startup, show it in a UI, or assert on it in a test.
 
-<RunInSandbox example="context-inspect" title="Inspect loaded context" description="snapshot() lists the resolved context files" />
+<RunInSandbox example="context-inspect" title="Inspect loaded context" description="snapshot() before and after reload()" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/context-inspect.ts</include>
 
 ## Output
 
-Deterministic, the example writes a `LOOPZERO.md` into a temporary project:
+Recorded from a real run. The example calls no model, so the output is the same on every run:
 
 <include cwd lang="text">components/example-outputs/context-inspect.txt</include>
 
-## What it shows
+- `AGENTS.md` is not in the list: it needs the `"agents"` grant
+  ([files written for other tools](/loopzero/context/context-files#files-written-for-other-tools)).
+- `LOOPZERO.local.md`, written after `Agent.create`, appears only after `reload()`.
 
-- **`context: {}`** enables the file context manager; **`settingSources: ["project"]`** is the opt-in
-  that lets it read project files. Omit `settingSources` and discovery finds nothing.
-  `CLAUDE.md` also needs a [grant](/loopzero/context/advanced#files-from-other-tools).
-- **`snapshot()`** returns a `ContextSnapshot` — `runtime`, a `sources[]` list (each with `name`,
-  `path?`, `status`, `reason?`), and an optional `budget`. It is secret-free: `path` is relative to
-  the project root and `budget.usedTokens` is an estimated token count, so no file text appears in it.
-- **`status`** is `"included"` or `"summarized"` (truncated to fit `maxBytesPerFile` or `maxBytesTotal`). Excluded files are left out of `sources`.
+## The snapshot
+
+```text
+interface ContextSnapshot {
+  runtime: "local" | "cloud";
+  sources: ContextSource[];
+  budget?: { maxTokens?: number; usedTokens?: number | string[] };
+}
+
+interface ContextSource {
+  name: string;
+  path?: string;
+  status: "included" | "excluded" | "summarized";
+  reason?: string;
+}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `runtime` | `"local"`. Only local agents have `agent.context` |
+| `sources` | The loaded files, in the order they appear in the prompt |
+| `sources[].name` | The source name, also used in `<source name="">` ([below](#source-names)) |
+| `sources[].path` | The file's path relative to `cwd`. Absent for a file outside `cwd`, such as a `LOOPZERO.md` in a parent folder |
+| `sources[].status` | `"included"`: the whole file. `"summarized"`: cut by `maxBytesPerFile` or `maxBytesTotal`, or one of its imports was cut |
+| `sources[].reason` | Never set today |
+| `budget.maxTokens` | `context.maxTokens`, or `maxTokens` of an old `.loopzero/context.json`. Absent when neither is set |
+| `budget.usedTokens` | The estimated tokens of all loaded text, imports included, at four characters per token. Always a number on a local agent |
+
+Files that were not loaded are not in `sources`: a file dropped by `maxBytesTotal`, a rule not active
+for the last send, a file of another tool without its grant, a `.loopzero/context/` entry that points
+outside the project. No source has `status: "excluded"`, though the type allows it. A file cut only by
+`maxTokens` still shows `"included"` ([Size limits](/loopzero/context/size-limits#maxtokens-the-cap-on-the-prompt)).
+
+The snapshot holds no file text, and `path` is never absolute. `name` is copied as written: the
+`name` of a `.loopzero/context/` entry can be any non-empty string, an absolute path included. Treat
+`name` as project content before you log it or show it to others.
+
+## Source names
+
+| Name | Source |
+| --- | --- |
+| `LOOPZERO.md.root` | `LOOPZERO.md` |
+| `LOOPZERO.md` | `.loopzero/LOOPZERO.md` |
+| `AGENTS.md`, `GEMINI.md`, `CLAUDE.md` | The file of that name |
+| `AGENTS.local.md`, `CLAUDE.local.md`, `LOOPZERO.local.md` | The file of that name |
+| `loopzero-rules`, `claude-rules`, `cursor-rules` | The rule files of `.loopzero/rules`, `.claude/rules`, `.cursor/rules` |
+| The entry's `name`, or its file name | A file named by a `.loopzero/context/` entry |
+
+When the file's folder is not the git root (or `cwd`, without a git repository), the name gets `@`
+and that folder, relative to the git root. `.loopzero/LOOPZERO.md` and `.loopzero/context/` entries
+never get it. Examples: `LOOPZERO.md.root@packages/api` for
+`packages/api/LOOPZERO.md` in a monorepo, `loopzero-rules@.loopzero/rules` for every rule file. All
+rule files of one folder therefore share a name; tell them apart by `path`.
+
+## When the snapshot changes
+
+The agent reads the files at these moments only, and the snapshot shows the result of the last read:
+
+| Moment | What is read |
+| --- | --- |
+| `Agent.create` | Every context file |
+| `agent.reload()` | Every context file again. `reload()` also re-reads skills, plugins and subagents. It does not re-read hooks or project MCP servers |
+| A `send()` whose `contextPaths` differ from the previous send's | Every context file again, with the new scope |
+
+An edit to a context file between those moments is not seen. The agent does not watch the files. To
+pick up an edit in a long-running process, call `agent.reload()` after the change, for example from
+a file watcher.
+
+`reload()` also clears the scope of the last send, so rules activated by `contextPaths` drop out until
+the next send that names matching paths.
+
+## When `agent.context` is `undefined`
+
+`agent.context` exists only when `context` was passed to `Agent.create`, on a local agent. Use
+optional chaining (`agent.context?.snapshot()`) in code that handles agents created elsewhere.
+
+## Next
+
+- [Test your context](/loopzero/context/test-context): assert on the prompt itself, not only on the list of files.
+- [Size limits](/loopzero/context/size-limits): what makes a file `"summarized"`.
+- [Context files](/loopzero/context/context-files): why a file is or is not in the list.
+
+## Reference
+
+- [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`ContextSource`](/loopzero/reference/ContextSource) · [`ContextSourceStatus`](/loopzero/reference/ContextSourceStatus) · [`ContextBudget`](/loopzero/reference/ContextBudget)

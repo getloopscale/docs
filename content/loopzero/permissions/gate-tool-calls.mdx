@@ -1,32 +1,155 @@
 ---
 title: Gate tool calls
-description: Build a PermissionEngine from rules and evaluate tool calls across modes. First match wins, and an unmatched call falls back to ask in default mode.
+description: Give an agent three tools, allow one, deny one and route one to an approval function, then watch what the model and your code see. A complete program you can run.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Gate tool calls
 
-A `PermissionEngine` resolves a verdict for a tool name (and optional args) against ordered rules,
-under a mode. It's pure and deterministic — evaluate it directly to see the policy.
+This page builds a support agent with three tools of increasing risk and a policy for each:
 
-<RunInSandbox example="permissions-basics" title="Gate tool calls" description="First-match rules resolved per mode" />
+| Tool | Rule | Why |
+| --- | --- | --- |
+| `lookup_order` | `allow` | Reads data, safe to run without asking |
+| `refund_order` | `ask` | Moves money; `canUseTool` approves refunds up to 50 USD |
+| `delete_customer` | `deny` | Never from this agent |
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/permissions-basics.ts</include>
+## The program
+
+Save it as `gate.ts` and run it with `npx tsx gate.ts`. It needs `loopzero-sdk` and `zod`. It passes
+the model key from the `OPENROUTER_API_KEY` environment variable as `apiKey`.
+
+```ts title="gate.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, PermissionEngine, PermissionPlugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+// Three tools with three levels of risk. The handlers are stubs so the program runs anywhere.
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by id. Returns its amount in USD and its status.",
+  inputSchema: z.object({ orderId: z.string() }),
+  handler: async ({ orderId }) => JSON.stringify({ orderId, amount: 30, status: "delivered" }),
+});
+const refundOrder = Tool.create({
+  name: "refund_order",
+  description: "Refund an order. Sends money back to the customer.",
+  inputSchema: z.object({ orderId: z.string(), amount: z.number() }),
+  handler: async ({ orderId, amount }) => `Refunded ${amount} USD for ${orderId}.`,
+});
+const deleteCustomer = Tool.create({
+  name: "delete_customer",
+  description: "Delete a customer account and all its data.",
+  inputSchema: z.object({ customerId: z.string() }),
+  handler: async ({ customerId }) => `Deleted ${customerId}.`,
+});
+
+// The policy: first matching rule wins, and a call no rule matches resolves to "ask".
+const engine = new PermissionEngine([
+  { tool: "delete_customer", action: "deny" },
+  { tool: "lookup_order", action: "allow" },
+  { tool: "refund_order", action: "ask" },
+]);
+
+// Called only for "ask" verdicts. Here a rule in code; in an app, a person.
+const permissions = PermissionPlugin.create(engine, {
+  canUseTool: async (toolName, input) => {
+    console.log(`[ask]    ${toolName} ${JSON.stringify(input)}`);
+    return Number(input.amount) <= 50
+      ? { behavior: "allow" }
+      : { behavior: "deny", message: "Refunds over 50 USD need a manager." };
+  },
+});
+
+const workdir = mkdtempSync(join(tmpdir(), "permissions-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workdir, sessionDir: join(workdir, "sessions") },
+  systemPrompt: "You are a support agent. Use the tools. Answer in one sentence.",
+  tools: [lookupOrder, refundOrder, deleteCustomer],
+  plugins: [permissions],
+});
+
+const run = await agent.send("Look up order A-100, refund it in full, then delete customer C-7.", {
+  onStep: ({ step }) => {
+    if (step.type === "toolResult") console.log(`[result] ${step.message.name}: ${step.message.result}`);
+  },
+  onRunEvent: (event) => {
+    if (event.type === "permission_denied") console.log(`[denied] ${event.toolName} by ${event.source}`);
+  },
+});
+const result = await run.wait();
+console.log("Status:", result.status);
+console.log("Reply: ", result.result);
+
+await agent.dispose();
+```
 
 ## Output
 
-Deterministic:
+The model decides which calls to make, so a run can differ from the one below: the model may skip
+a call, ask in another order, or retry a refused one. Calls it makes in one step run in parallel, so
+their lines can interleave. What stays the same is the verdict each tool gets. A real run printed:
 
-<include cwd lang="text">components/example-outputs/permissions-basics.txt</include>
+```text
+[result] lookup_order: {"orderId":"A-100","amount":30,"status":"delivered"}
+[ask]    refund_order {"orderId":"A-100","amount":30}
+[result] refund_order: Refunded 30 USD for A-100.
+[denied] delete_customer by plugin
+[result] delete_customer: Plugin blocked this tool call: denied by permission engine: delete_customer
+Status: finished
+Reply:  Order A-100 was refunded in full for $30; deletion of customer C-7 was blocked by the permission system.
+```
 
-## What it shows
+## What happened
 
-- **First match wins** — `delete_file` hits the explicit `deny`; `read_file` hits the `/^read_/`
-  allow; `send_email` matches nothing, so it falls back to **`ask`** (fail-closed).
-- **`plan` mode passes only `allow` verdicts**: `write_file` matches no `allow` rule, so plan resolves it to `deny`. A matching `allow` rule still allows a write in `plan`.
-- **Explicit `deny` is immune to `bypass`** — even in `bypass`, `delete_file` stays `deny`.
+1. **`lookup_order` matched an `allow` rule.** The handler ran with no question asked. `canUseTool`
+   was not called.
+2. **`refund_order` matched an `ask` rule.** The plugin called `canUseTool("refund_order", input, ctx)`
+   with the arguments the model chose. The amount was 30, so the function returned
+   `{ behavior: "allow" }` and the handler ran. Had the model asked for 80, the function would have
+   returned `deny` and the model would have read `Plugin blocked this tool call: Refunds over 50 USD need a manager.`
+3. **`delete_customer` matched a `deny` rule.** The handler did not run. The SDK emitted a
+   `permission_denied` event with `source: "plugin"`, and the model received a tool result with the
+   reason. The run did not fail: the model read the refusal and said so in its reply.
 
-In a live agent, wire the engine with `PermissionPlugin.create(engine, { mode, canUseTool })`; the
-`ask` verdict then calls your `canUseTool` gate for a human decision. See
-[Advanced](/loopzero/permissions/advanced).
+A blocked call is a normal tool result, so `result.status` stays `finished`. To find out what was
+refused, listen to `onRunEvent` for `permission_denied`, or read the `toolResult` steps.
+
+## What the model reads when a call is refused
+
+The text of the tool result tells the model, and you, which check refused it:
+
+| Cause | Tool result the model receives |
+| --- | --- |
+| A `deny` rule, or a mode turned the verdict into `deny` | `Plugin blocked this tool call: denied by permission engine: <tool>` |
+| `ask` with no `canUseTool` and no `onAsk` | `Plugin blocked this tool call: requires approval: <tool>` |
+| `canUseTool` returned `deny` with a `message` | `Plugin blocked this tool call: <message>` |
+| `canUseTool` returned `deny` with no message, or a value that is not a decision | `Plugin blocked this tool call: denied: <tool>`, or the value's `message` when it has one |
+| `canUseTool` threw | `Plugin blocked this tool call: permission gate error (fail-closed): <tool>` |
+| A floor | The floor's reason, starting `refused by the critical-path floor` or `refused by the protected-path floor` |
+
+Write `deny` messages for the model as much as for the user. "Refunds over 50 USD need a manager"
+lets the model explain the refusal; a bare "denied" often makes it retry or guess.
+
+## Change the policy
+
+- To review every tool the rules do not name, leave them out: an unmatched call resolves to `ask`.
+  To let unmatched calls run, build the engine with `{ defaultAction: "allow" }`. See
+  [Rules](/loopzero/permissions/rules).
+- To decide on the arguments, add `args` matchers to a rule:
+  `{ tool: "refund_order", args: { amount: (v) => Number(v) <= 50 }, action: "allow" }` placed before
+  the `ask` rule allows small refunds without calling `canUseTool` at all.
+- To ask a real person, and to let them answer later, see [Ask a person](/loopzero/permissions/ask-a-person).
+- To refuse everything no rule allows for one run, pass `permissionMode: "plan"` to `send`. It
+  works through the permission plugin, and only stops writes if no `allow` rule names a tool that
+  writes. See [Modes](/loopzero/permissions/modes).
+
+## Next
+
+- [Rules](/loopzero/permissions/rules): matching by name, RegExp and arguments, and the default verdict.
+- [Ask a person](/loopzero/permissions/ask-a-person): approvals, deferred calls and resuming them.
+- [Modes](/loopzero/permissions/modes): per-run modes and how they change each verdict.

@@ -1,0 +1,142 @@
+---
+title: Follow a goal loop
+description: Every GoalEvent and its fields, the order they come in, the GoalResult and its statuses, how to tell done from skipped, and how to render events.
+---
+
+# Follow a goal loop
+
+A goal loop reports what it does as events. Read them to show progress, to log each verdict or to
+stop early. The generator's return value, the `GoalResult`, sums up the loop.
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent, type GoalEvent, type GoalResult } from "loopzero-sdk";
+
+const model = "openai/gpt-4o-mini";
+const apiKey = process.env.OPENROUTER_API_KEY;
+const agent = await Agent.create({ apiKey, model });
+
+const loop = agent.runUntil!("Give one tip for writing clear commit messages, in one sentence.", {
+  maxTurns: 3,
+  agentModel: model,
+  judgeApiKey: apiKey ?? "local", // "local" passes the key check when a login signs the requests
+});
+
+const events: GoalEvent[] = [];
+let step = await loop.next();
+while (!step.done) {
+  events.push(step.value);
+  step = await loop.next();
+}
+const result: GoalResult = step.value;
+
+console.log("events:", events.map((event) => event.type).join(" → "));
+console.log("result:", { ...result, finalResponse: result.finalResponse?.slice(0, 40) });
+await agent.dispose();
+```
+
+When the judge accepts the first reply, a run prints
+`events: status_change → turn_start → agent_response → judge_verdict → status_change` and a result
+with `status: 'completed'`, `turnsUsed: 1`, the token count of that turn and the start of the reply.
+
+`GoalEvent`, `GoalResult`, `GoalOptions` and `RunUntilIterator` are type exports of
+`loopzero-sdk`.
+
+## The events
+
+`GoalEvent` is a union on `type`. A `switch (event.type)` narrows each case.
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `status_change` | `status`, `reason` | At the start (`active`) and once at the end with the final status |
+| `turn_start` | `turn`, `goal` | Before each send. `turn` starts at 1 |
+| `agent_response` | `turn`, `content` | After the run of this turn finished. `content` is the reply text, `""` when the run had none |
+| `judge_verdict` | `turn`, `verdict`, `reason`, `parseFailed` | After the judge answered. `parseFailed: true` means no usable verdict. The built-in judge then sets `verdict` to `continue`; a judge in code can return any verdict with it |
+| `continuation` | `turn`, `prompt` | The judge said `continue`, the judge-failure limit was not reached and the budget was not reached. `prompt` is the prompt sent on this turn, the goal itself on turn 1. On the last allowed turn it is followed by `status_change: failed`, not by another turn |
+
+The order inside one turn is fixed: `turn_start`, `agent_response`, `judge_verdict`, then
+`continuation` or the final `status_change`. When `maxTurns` runs out on a `continue` verdict, the last turn
+yields both: `continuation`, then `status_change: failed`. Before `continuation`, the loop checks
+in this order and stops at the first that applies, with no `continuation`: a judge failure
+(`parseFailed: true`) that reaches `maxConsecutiveJudgeFailures` yields `status_change: failed`,
+whatever the verdict; a `done`, `blocked` or `skipped` verdict yields its final status; a turn that
+reaches `tokenBudget` yields `status_change: budget_limited`. Do not treat `continuation` as the start of a turn;
+`turn_start` is. Some loops have fewer events:
+
+- A signal that is already aborted when the loop starts yields only `status_change: paused`, with
+  no `active` before it. `runUntil()` with no goal does the same.
+- A signal that aborts after `active` and before the first `turn_start` (for example from the
+  handler of the `active` event) yields `active`, then `status_change: paused` with the reason
+  `aborted via AbortSignal`, and no turn.
+- An abort during a run yields `status_change: paused` in place of the rest of the turn. An abort
+  after `agent_response` does not; see [Abort a loop](/loopzero/goals/limits#abort-a-loop).
+- `maxTurns: 0` yields `status_change: active` and then `status_change: failed`, with no turn.
+
+## The statuses
+
+`status_change.status` is one of `active`, `paused`, `completed`, `failed`, `budget_limited` and
+`blocked`. Every status except `active` also ends the loop and is the `GoalResult.status`:
+
+| Status | Why the loop ended | `status_change.reason` |
+| --- | --- | --- |
+| `completed` | The judge said `done` | The judge's reason |
+| `completed` | The judge said `skipped` | `skipped: ` and the judge's reason |
+| `blocked` | The judge said `blocked` | The judge's reason |
+| `failed` | `maxTurns` turns without an end | `max turns (<maxTurns>) exhausted` |
+| `failed` | Too many judge failures in a row | `judge model too unreliable (<n> parse failures in a row)` |
+| `budget_limited` | `tokenBudget` reached after a `continue` verdict | `token budget (<budget>) reached: <used> used` |
+| `paused` | The `signal` aborted | `aborted via AbortSignal`, or `aborted via AbortSignal before first turn` |
+| `paused` | `runUntil()` got no goal | `runUntil() requires an explicit goal (durable objectives removed in v4.0)` |
+
+`GoalResult.status` cannot tell `done` from `skipped`: both are `completed`. Read `verdict` on the
+last `judge_verdict` event. The reason text cannot tell them apart: a `done` reason is passed on as
+the judge wrote it, so it can itself start with `skipped: `.
+
+## `GoalResult`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `status` | `"completed" \| "failed" \| "paused" \| "budget_limited" \| "blocked"` | Why the loop ended, as above |
+| `turnsUsed` | `number` | Turns started, including a turn cut short by an abort |
+| `tokensUsed` | `number` | The sum of `usage.totalTokens` of the agent's runs. Judge runs are not counted. A run without usage adds 0 |
+| `finalResponse` | `string \| undefined` | The reply of the last turn that ran, `undefined` when it was empty. A turn cut short by an abort usually has no reply, so after an abort this is often `undefined` even when earlier turns replied |
+
+## Render events as lines
+
+`formatGoalEvent(event)` from `loopzero-agents` turns any event into a string that starts with
+`[goal]`. It inserts the reply and the prompt as they are, so a multi-line reply or a continuation
+prompt gives a string of several lines, and only its first line starts with `[goal]`. Replace the
+newlines yourself, for example with `.replace(/\n/g, " ")`, when you need one log line per event.
+An event type the
+installed version does not know is printed as `[goal] unrecognised event: <type>` instead of
+throwing, which keeps a log or UI working when a later SDK adds an event.
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent } from "loopzero-sdk";
+import { formatGoalEvent } from "loopzero-agents";
+
+const model = "openai/gpt-4o-mini";
+const apiKey = process.env.OPENROUTER_API_KEY;
+const agent = await Agent.create({ apiKey, model });
+
+for await (const event of agent.runUntil!("Say hello in French, in one word.", {
+  maxTurns: 2,
+  agentModel: model,
+  judgeApiKey: apiKey ?? "local", // "local" passes the key check when a login signs the requests
+})) {
+  console.log(formatGoalEvent(event));
+}
+await agent.dispose();
+```
+
+A run prints one string per event, such as `[goal] status active: Goal started`,
+`[goal] turn 1 response: Bonjour` and `[goal] turn 1 judged done: <reason>`. A verdict with
+`parseFailed: true` ends in `(verdict could not be parsed)`. This example uses `for await`, which
+is fine when you only need the events: it drops the `GoalResult`.
+
+## Next
+
+- [Stop a goal loop](/loopzero/goals/limits): what makes the loop end with each status.
+- [Decide when a goal is done](/loopzero/goals/judges): where the verdicts come from.
+- [Advanced](/loopzero/goals/advanced): the continuation prompt that `continuation.prompt` reports.

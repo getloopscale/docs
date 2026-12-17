@@ -1,43 +1,216 @@
 ---
 title: Scope rules by path
-description: Author .loopzero/rules/*.md rule files that load into the agent's context only when you're working on matching files — declared per send via contextPaths. Deterministic, no LLM.
+description: Write .loopzero/rules files that load for every send or only when a send is about matching files, declare those files with contextPaths, and use .cursor/rules and .claude/rules the same way.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Scope rules by path
 
-`.loopzero/rules/*.md` are loopzero-native rule files, mirroring Claude Code's `.claude/rules/`. Each
-file's frontmatter decides **when** the rule loads into the agent's context:
+A rule file in `.loopzero/rules/` holds one instruction for the agent. Its frontmatter decides when
+it loads: on every send, or only when the send is about files that match its patterns. You say which
+files a send is about with `contextPaths`:
 
-- `alwaysApply: true` — load on every send.
-- `paths:` / `globs:` — load only when a file in the current send's scope matches one of the glob
-  patterns. `paths:` is the Claude Code spelling; `globs:` is a Cursor-compatible alias (they are
-  unioned).
+```text
+agent.send(message, { contextPaths: ["src/api/users.ts"] })
+```
 
-You declare the in-scope files per send with `SendOptions.contextPaths` — "which files am I working
-on right now". Building the agent and reading `agent.context.snapshot()` is a **local file read** —
-no network, no LLM.
+A rule about HTTP handlers then costs nothing on the sends that do not touch a handler.
 
-<RunInSandbox example="rules-path-scoped" title="Scope rules by path" description="A .loopzero/rules rule activates only when contextPaths matches its glob" />
+## Rule frontmatter
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/rules-path-scoped.ts</include>
+```md title=".loopzero/rules/api.md"
+---
+description: Rules for HTTP handlers
+paths:
+  - src/api/**/*.ts
+---
+Every endpoint validates its input with zod.
+```
 
-## Output
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `paths` | list of glob patterns | none | Load the rule when one pattern matches one of the send's `contextPaths` |
+| `globs` | list of glob patterns | none | The same as `paths`. Both lists are used together |
+| `alwaysApply` | `true` or `false` | `false` with frontmatter, `true` without | `true` loads the rule on every send, whatever `contextPaths` is |
+| `enabled` | `true` or `false` | `true` | `false` keeps the rule out of the file search, even with `alwaysApply: true` |
+| `description` | string | none | A note for people. It does not decide anything |
 
-Deterministic — the example writes the two rule files, then prints which rule files are active
-under each scope:
+The body under the frontmatter is what the model receives. Other fields are ignored, so a misspelt
+`alwaysAply: true` has no effect.
 
-<include cwd lang="text">components/example-outputs/rules-path-scoped.txt</include>
+The agent decides in this order, first match wins:
 
-## What it shows
+1. `enabled: false`: never loads.
+2. `alwaysApply: true`: loads.
+3. Otherwise: loads when a pattern of `paths` or `globs` matches a path of `contextPaths`.
 
-- **`paths:` / `globs:`** are glob-pattern arrays (not exact paths). Globs support `**` (any depth —
-  `src/**/*.ts` matches `src/x.ts` and `src/a/b/x.ts`), `*` (a single path segment), and `?` (a
-  single non-separator char).
-- **`contextPaths`** is the per-send scope signal. Omit it and only `alwaysApply` rules load — the
-  create-time snapshot is untouched, so agents that never scope pay nothing.
-- **No leak between sends** — changing `contextPaths` on the next send re-scopes; a rule that
-  matched the previous send but not this one drops out.
-- The same signal activates conditional **`.cursor/rules/*.mdc`** globs too, once you opt in to
-  those files with `local.compatSources: ["cursor"]`.
+Two cases follow that are easy to miss:
+
+- **A file with no frontmatter always loads.** It is read as `alwaysApply: true`.
+- **A file with frontmatter but no patterns and no `alwaysApply` never loads.** Adding a
+  `description:` alone to an always-on rule turns it off.
+- **These fields govern the file search only.** A `@.loopzero/rules/api.md` line in a `LOOPZERO.md`
+  inlines the whole file, frontmatter included, even with `enabled: false`
+  ([Import files](/loopzero/context/import-files#what-an-import-can-read)).
+
+### Lists, and frontmatter that does not parse
+
+`paths` and `globs` must be lists. Write them as indented `- item` lines or as `["a", "b"]` on one
+line. A single value such as `paths: src/**` is not a list: the frontmatter fails to parse and the
+rule is dropped. `alwaysApply` and `enabled` accept only `true` and `false`; `yes` drops the rule the
+same way. A frontmatter block with no closing `---` drops it too.
+
+A dropped rule produces no error and no message, and it is not in `snapshot()`. Check a rule file
+with `parseRules` from `loopzero-sdk/context`, which returns `undefined` for a file the agent would
+drop:
+
+```ts
+import { parseRules, shouldActivateRule } from "loopzero-sdk/context";
+
+const good = parseRules("---\npaths:\n  - src/api/**/*.ts\n---\nValidate input.");
+const bad = parseRules("---\npaths: src/api/**/*.ts\n---\nValidate input.");
+
+console.log("good:", good?.frontmatter);
+console.log("bad:", bad);
+console.log("api file:", shouldActivateRule(good!.frontmatter, ["src/api/users.ts"]));
+console.log("ui file:", shouldActivateRule(good!.frontmatter, ["src/ui/button.tsx"]));
+console.log("no paths:", shouldActivateRule(good!.frontmatter, []));
+```
+
+```text
+good: { paths: [ 'src/api/**/*.ts' ] }
+bad: undefined
+api file: true
+ui file: false
+no paths: false
+```
+
+## Glob patterns
+
+| Pattern | Matches |
+| --- | --- |
+| `*` | Any characters within one path segment, never `/` |
+| `?` | One character, never `/` |
+| `**/` | Zero or more folders: `src/**/*.ts` matches `src/a.ts` and `src/a/b/c.ts` |
+| `**` | Anything, `/` included: `src/**` matches every path under `src/` |
+
+A pattern must match the whole path. Other characters match themselves; there are no `{a,b}`
+alternatives and no `[abc]` classes.
+
+## `contextPaths`
+
+`SendOptions.contextPaths` is a list of file paths, relative to the project. The agent compares each
+pattern with each path exactly as you wrote it:
+
+- `src/api/users.ts` matches `src/api/**/*.ts`.
+- `./src/api/users.ts` and `/home/me/app/src/api/users.ts` do not. Pass paths relative to `cwd`,
+  with no `./`.
+- The files do not have to exist. `contextPaths` says what the send is about; the agent does not
+  check the disk.
+
+The scope holds for one send:
+
+- A send without `contextPaths`, or with `[]`, loads only the rules that always apply.
+- When `contextPaths` differs from the previous send's, the agent reads every context file again
+  from disk, so that send also picks up edits to any context file. When it is the same, nothing is
+  read again.
+- `snapshot()` after a send shows the rules that were active for it.
+
+## Try it
+
+One rule always applies, one only to files under `src/api/`. Two sends with different
+`contextPaths`, against a real model:
+
+```ts title="run.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (OPENAI_API_KEY is not read). Agent.create checks it before it loads any context file.
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+// A project with one rule that always applies and one that applies to API files only.
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-rules-"));
+await mkdir(join(cwd, ".loopzero", "rules"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "rules", "always.md"),
+  "---\nalwaysApply: true\n---\nKeep answers under three sentences.",
+);
+await writeFile(
+  join(cwd, ".loopzero", "rules", "api.md"),
+  "---\ndescription: Rules for HTTP handlers\npaths:\n  - src/api/**/*.ts\n---\nEvery endpoint validates its input with zod.",
+);
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, settingSources: ["project"] },
+  context: {},
+});
+
+const active = async () =>
+  (await agent.context!.snapshot()).sources.map((s) => s.path).join(", ");
+
+console.log("at create:", await active());
+
+// This send is about an API file, so the API rule joins the context for it.
+let run = await agent.send("What must a new endpoint in this file do?", {
+  contextPaths: ["src/api/users.ts"],
+});
+let result = await run.wait();
+console.log("scope src/api/users.ts:", await active());
+console.log("  status:", result.status);
+console.log("  reply mentions zod:", /zod/i.test(String(result.result)));
+
+// This send is about a UI file. The API rule drops out again.
+run = await agent.send("Rename the button label to Save.", {
+  contextPaths: ["src/ui/button.tsx"],
+});
+result = await run.wait();
+console.log("scope src/ui/button.tsx:", await active());
+console.log("  status:", result.status);
+
+await agent.dispose();
+```
+
+Recorded from a real run:
+
+```text
+at create: .loopzero/rules/always.md
+scope src/api/users.ts: .loopzero/rules/always.md, .loopzero/rules/api.md
+  status: finished
+  reply mentions zod: true
+scope src/ui/button.tsx: .loopzero/rules/always.md
+  status: finished
+```
+
+The first send's reply mentions zod, which only the API rule names. The model's wording varies, so
+the example prints a check on the reply.
+
+## Rules written for other tools
+
+Two other rule folders work the same way, once [granted](/loopzero/context/context-files#files-written-for-other-tools):
+
+| Folder | Grant | Frontmatter |
+| --- | --- | --- |
+| `.claude/rules/*.md` | `"claude-code"` | The same as `.loopzero/rules`: `paths`, `globs`, `alwaysApply`, `enabled`, `description` |
+| `.cursor/rules/*.mdc` | `"cursor"` | `globs`, `alwaysApply`, `description`. There is no `paths` and no `enabled` |
+
+A `.mdc` file without frontmatter always loads, and one with frontmatter loads when `alwaysApply` is
+`true` or a `globs` pattern matches `contextPaths`. The same list rules apply: `globs: src/ui/**` on
+one line, without brackets, drops the file. Cursor's other activation modes, such as rules the model
+asks for by description, are not supported.
+
+## In the prompt
+
+All rule files of one folder share one source name, such as `loopzero-rules@.loopzero/rules`. In the
+`<context>` block they are separate `<source>` elements with the same `name`, ordered by file path.
+The snapshot tells them apart by `path`. Rule files come before `LOOPZERO.md` in the
+[order](/loopzero/context/context-files#the-files-in-order).
+
+## Next
+
+- [Inspect loaded context](/loopzero/context/inspect-loaded-context): check which rules were active for a send.
+- [Test your context](/loopzero/context/test-context): assert the exact prompt for a given `contextPaths`.
+- [Advanced](/loopzero/context/advanced): `parseRules` and `shouldActivateRule` in your own code.
+
+## Reference
+
+- [`SendOptions`](/loopzero/reference/SendOptions) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot)

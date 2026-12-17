@@ -1,30 +1,275 @@
 ---
 title: Dynamic instructions
-description: Compute the system prompt per send with a resolver, and override it for a single call.
+description: Build the system prompt for each send with a resolver function. Every field of SystemPromptContext, per-user prompts, slow lookups, errors, and the current time.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Dynamic instructions
 
-Set the system prompt with a resolver, evaluated on every send without an override, and override it for a
-single call with a string.
+When the instructions depend on who is asking or on what they ask, give `systemPrompt` a function
+instead of a string. The SDK calls it before each `send()` and uses the string it returns as the
+agent's prompt for that send.
 
-<RunInSandbox example="prompts" title="Prompts and instructions" description="A dynamic resolver + a per-send override" />
+```text
+type SystemPromptResolver = (ctx: SystemPromptContext) => string | Promise<string>;
+```
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/prompts.ts</include>
+## Try it
 
-## Output
+```ts title="run.ts"
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent } from "loopzero-sdk";
 
-Verified against `openai/gpt-4o-mini` via OpenRouter:
+// Dynamic instructions: the system prompt is computed per send from context.
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: (ctx) =>
+    `You are a terse assistant. Answer in exactly one sentence. The user asked: "${ctx.userMessage}".`,
+});
 
-<include cwd lang="text">components/example-outputs/prompts.txt</include>
+const dynamic = await (await agent.send("What is TypeScript?")).wait();
+console.log("Dynamic:  ", dynamic.result);
 
-_Recorded from a real run. A model writes the reply, so yours will read differently._
+// Per-send override: a string that wins over the resolver for this send only.
+const override = await (
+  await agent.send("What is TypeScript?", { systemPrompt: "Reply as a pirate, in one sentence." })
+).wait();
+console.log("Override: ", override.result);
 
-## What it shows
+await agent.dispose();
+```
 
-- `systemPrompt: (ctx) => string` — a resolver that reads `ctx.userMessage` (and `model`,
-  `memory`, `skills`) to build the prompt for **each** send.
-- `agent.send(msg, { systemPrompt })` — a per-send string that **overrides** the resolver
-  for one call, so the resolver does not run for that send (here: same question, pirate persona).
+This prints two lines. `Dynamic:` is one plain sentence about TypeScript. `Override:` is one
+sentence in pirate speech. A model writes the replies, so the wording changes from run to run.
+
+- The first send has no override, so the resolver runs and its one-sentence rule applies.
+- The second send passes `systemPrompt`, so the resolver does not run for it, and the reply comes
+  from the pirate instruction alone. See [Override for one call](/loopzero/prompts/override-for-one-call).
+
+## When the resolver runs
+
+- **Once per send.** It runs before the first model call of a `send()`. The run uses its result for
+  every model call, including the calls after tool results.
+- **Not when the send has an override.** A `SendOptions.systemPrompt` string, even `""`, skips it.
+- **Sync or async.** The SDK awaits what it returns.
+- **No timeout.** The SDK waits for as long as the resolver takes, and the run has not started
+  meanwhile.
+- **Errors reject the send.** What the resolver throws, `agent.send()` rejects with, unchanged. No
+  model call is made, and there is no fallback to an earlier prompt. The user message is already in
+  the conversation by then ([see below](#when-the-resolver-throws)).
+- **Local agents only.** A cloud agent refuses a function `systemPrompt` at `Agent.create` with
+  `ConfigurationError` code `cloud_incompatible_function_resolver`
+  ([Cloud agents](/loopzero/prompts/advanced#cloud-agents)).
+- **A non-string result means no prompt.** If the resolver returns `null`, a number or an object at
+  runtime, the send gets no prompt of yours. The SDK's own blocks are still sent.
+
+## The context
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `agentId` | `string` | The `agentId` you passed to `Agent.create`, or the generated `agent-<uuid>` |
+| `cwd` | `string \| undefined` | The agent's working directory: `local.cwd` (its first entry when it is an array), else `process.cwd()` |
+| `model` | `ModelSelection \| undefined` | The model this send runs on, including a `model` override passed to this `send()` |
+| `skills` | `ReadonlyArray<{ name, description }>` | The skills the model may see on this send, after a `skills` function ran, without skills marked `disable-model-invocation` or missing a `requires-bins` binary. With `skills.search` active it still lists all of them. `source` is not set |
+| `userMessage` | `string` | The text of the message being sent (the `text` of an `SDKUserMessage`) |
+| `memory` | `ReadonlyArray<{ text }>` | The facts recalled for this message when [memory](/loopzero/memory) is on (`enabled: true`); `[]` otherwise |
+
+New fields are only ever added at the end of this type.
+
+## One prompt per user
+
+`ctx.agentId` tells the resolver which agent is running. Give each user their own agent, with the
+user's ID as `agentId`, and look up their settings by it:
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent, type SystemPromptResolver } from "loopzero-sdk";
+
+const accounts = new Map([
+  ["user-ana", { name: "Ana", plan: "Free", language: "Spanish" }],
+  ["user-ben", { name: "Ben", plan: "Enterprise", language: "English" }],
+]);
+
+const supportPrompt: SystemPromptResolver = (ctx) => {
+  const account = accounts.get(ctx.agentId);
+  if (account === undefined) return "You are a support assistant. Answer in one sentence.";
+  return [
+    `You are a support assistant talking to ${account.name}, who is on the ${account.plan} plan.`,
+    `Always answer in ${account.language}, in one sentence.`,
+    account.plan === "Free" ? "Mention once that phone support needs a paid plan." : "Offer phone support at +1 555 0100.",
+  ].join("\n");
+};
+
+for (const agentId of ["user-ana", "user-ben"]) {
+  const agent = await Agent.create({ agentId, model: { id: "openai/gpt-4o-mini" }, systemPrompt: supportPrompt });
+  const result = await (await agent.send("How can I reach support?")).wait();
+  console.log(`${agentId}: ${result.result}`);
+  await agent.dispose();
+}
+```
+
+Ana's answer is in Spanish and says phone support needs a paid plan. Ben's is in English and gives
+the phone number.
+
+The resolver reads `accounts` on every send, so a change to the map applies from the next send of a
+running agent.
+
+## A slow lookup
+
+The resolver can be `async`, and the SDK sets no time limit. When it calls a database or a service,
+race it against your own timer and decide what a late answer means:
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent } from "loopzero-sdk";
+
+// Stands in for a settings service that is slow today.
+async function fetchTenantRules(agentId: string): Promise<string> {
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  return `Rules for ${agentId}: answer in one sentence.`;
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
+const agent = await Agent.create({
+  agentId: "tenant-42",
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: async (ctx) => {
+    const prompt = await withTimeout(fetchTenantRules(ctx.agentId), 500, "You are a helpful assistant. Answer in one sentence.");
+    console.log("prompt:", prompt);
+    return prompt;
+  },
+});
+
+const result = await (await agent.send("What is a DNS record?")).wait();
+console.log("reply:", result.result);
+await agent.dispose();
+```
+
+This prints `prompt: You are a helpful assistant. Answer in one sentence.` and then a one-sentence
+reply. The send starts after 500 ms with the fallback prompt instead of waiting five seconds. Return a
+fallback only when the agent can work without the rules. Otherwise throw, and the send fails.
+
+## When the resolver throws
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: () => {
+    throw new Error("tenant settings are unavailable");
+  },
+});
+
+try {
+  await agent.send("Hello");
+} catch (error) {
+  console.log("send rejected:", (error as Error).message);
+}
+await agent.dispose();
+```
+
+This prints `send rejected: tenant settings are unavailable`. The error is the one you threw, not a
+wrapper, and `agent.send()` rejects before it returns a run.
+
+The rejected send still changes the agent. Before the resolver runs, the SDK appends the user
+message to the conversation and, with memory on, stores a `Remember:` fact from it. A later send
+on the same agent sends that message to the model as well, with no reply between them. If you retry
+the same text on the same agent, the model sees it twice. To retry with a clean conversation,
+dispose the agent and create a new one.
+
+## Dates and times
+
+A resolver runs once per send, so a date it writes into the prompt is the date when that send
+started. For the current time, the `currentTime` send option is usually the better tool: the SDK
+renders a `<current-time>` block on every model call of the run, after your prompt, so the rest of
+the prompt stays the same from send to send.
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are a scheduling assistant. Answer in one sentence.",
+  sendDefaults: { currentTime: { timeZones: ["Europe/Berlin"], precision: "day" } },
+});
+
+const result = await (await agent.send("What day of the week is it today in Berlin?")).wait();
+console.log(result.result);
+await agent.dispose();
+```
+
+The reply names today's weekday in Berlin. The model received a block like this after the prompt:
+
+```text
+<current-time>
+Monday 2026-12-14 Europe/Berlin
+</current-time>
+```
+
+| `currentTime` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `precision` | `"minute" \| "hour" \| "day"` | `"minute"` | How much of the time the model sees. `"hour"` writes the minutes as `00` |
+| `timeZones` | `readonly string[]` | `["UTC"]` | IANA time zones, one line each |
+| `now` | `() => Date` | `() => new Date()` | The clock, for tests |
+
+An unknown precision, an empty `timeZones` list or a zone `Intl` does not know fails with
+`ConfigurationError` code `invalid_current_time` before any model call: at `Agent.create` when set in
+`sendDefaults`, at `send()` when passed there. The messages are:
+
+```text
+SendOptions.currentTime.precision must be one of minute, hour, day, got <value>
+SendOptions.currentTime.timeZones must name at least one time zone
+SendOptions.currentTime.timeZones holds "<zone>", which is not an IANA time zone
+```
+
+## Use the skills and memory of the send
+
+`ctx.skills` and `ctx.memory` let you write those parts of the prompt your own way. To replace the
+SDK's blocks rather than repeat them, turn them off with `skills: { autoInject: false }` and
+`memory: { enabled: true, autoInject: false }`. Keep `enabled: true`: the type requires it, and
+without it no facts are recalled, so `ctx.memory` is empty.
+
+```ts
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent, Skill } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  skills: {
+    autoInject: false,
+    inline: [
+      Skill.create({ name: "release", description: "Cut a release of this project.", instructions: "Run the tests, then tag." }),
+      Skill.create({ name: "rollback", description: "Roll back the last deploy.", instructions: "Redeploy the previous tag." }),
+    ],
+  },
+  systemPrompt: (ctx) =>
+    [
+      "You are the release bot. Answer in one sentence.",
+      `You know these procedures: ${ctx.skills.map((skill) => skill.name).join(", ")}.`,
+    ].join("\n"),
+});
+
+const result = await (await agent.send("Which procedures do you know? Name them.")).wait();
+console.log(result.result);
+await agent.dispose();
+```
+
+The reply names `release` and `rollback`. Text you build this way is not escaped by the SDK. If a
+skill description or a memory fact can come from someone you do not trust, escape it before you put
+it in the prompt.
+
+When `skills` is itself a function, it runs first, and `ctx.skills` lists the skills it chose for
+this send.
+
+## Next
+
+- [Override for one call](/loopzero/prompts/override-for-one-call): replace the prompt for one send.
+- [See and test the final prompt](/loopzero/prompts/test-the-final-prompt): check what a resolver
+  produced, offline.
+- [Advanced](/loopzero/prompts/advanced): the blocks around your prompt and what changes on a cloud
+  agent.

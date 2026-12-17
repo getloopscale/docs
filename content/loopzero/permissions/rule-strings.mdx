@@ -1,0 +1,226 @@
+---
+title: Rule strings
+description: Write a permission policy as deny, ask and allow lists of strings such as shell(git *) and read_file(path:**/.env), parse it with parsePermissionRules, and know exactly what each form matches, including shell lines with several commands.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Rule strings
+
+A policy written as `PermissionRule` objects lives in code. `parsePermissionRules` reads the same
+policy from three lists of strings, so it can sit in a JSON file, be reviewed in a pull request and
+differ between environments:
+
+```json title="permissions.json"
+{
+  "deny": ["shell(rm *)", "read_file(path:**/.env)"],
+  "ask": ["shell(git push:*)"],
+  "allow": ["shell(git *)", "shell(ls)", "read_file", "fetch(domain:docs.example.com)"]
+}
+```
+
+`parsePermissionRules(set)` returns `PermissionRule[]` for a `PermissionEngine`. The engine,
+the modes and `PermissionPlugin` work as on the other pages.
+
+<RunInSandbox example="permissions-rule-strings" title="Rule strings" description="parsePermissionRules on a policy and ten calls" />
+
+<include cwd lang="ts" meta='title="rule-strings.ts"'>examples/permissions-rule-strings.ts</include>
+
+Parsing calls no model, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/permissions-rule-strings.txt</include>
+
+## The forms
+
+A rule string is a tool name, optionally followed by a specifier in parentheses.
+
+| Written | Matches |
+| --- | --- |
+| `shell` or `shell(*)` | Every call to `shell`, whatever its arguments |
+| `shell(npm audit)` | The argument is exactly `npm audit` |
+| `shell(npm publish*)` | The argument starts with `npm publish`. `npm publish --dry-run` and `npm publishx` both match |
+| `shell(git *)` or `shell(git:*)` | The argument is `git`, or `git` followed by whitespace. `git status` matches, `gitk` does not |
+| `read_file(path:<glob>)` | The argument, read as a path, matches the glob |
+| `fetch(domain:<host>)` | The argument parses as a URL and its host name equals `<host>`, ignoring case. The port is not compared: `https://docs.example.com:8443/a` matches `fetch(domain:docs.example.com)` |
+
+`npm run test:*` means `npm run test` alone or followed by whitespace. It does not match
+`npm run test:unit`; write `npm run test*` for that.
+
+### Which argument a specifier reads
+
+A tool's arguments are named by the tool, so a specifier is tried on each of five conventional
+argument names: `command`, `file_path`, `path`, `url` and `query`. The rule matches when the call
+supplies one of them and its value matches. A tool whose argument has another name, say `target`,
+cannot be narrowed by a specifier; only the bare tool name matches it.
+
+`read_file(path:...)` is not limited to an argument called `path`. `path:` says how to read the
+value (as a path glob), and the value can come from any of the five names.
+
+### Globs
+
+In `path:` the glob is matched against the argument as the model wrote it, from the start:
+
+| Glob | Matches | Does not match |
+| --- | --- | --- |
+| `.env` | `.env` | `./.env`, `app/.env` |
+| `**/.env` | `.env`, `app/.env` | |
+| `src/*.ts` | `src/a.ts` | `src/x/a.ts` (`*` stops at `/`) |
+| `/etc/**` | `/etc/passwd`, `/etc/ssl/a` | |
+
+Paths are not resolved first, so `./.env` and `.env` are different strings. Deny rules for secrets
+usually start with `**/`.
+
+### MCP tool names
+
+A rule written with the double-underscore form `mcp__github__delete_repo` is stored as
+`mcp_github_delete_repo`. Use the name your agent registers for the tool.
+
+## Order of the parsed rules
+
+The lists are emitted in a fixed order, and the engine is first match:
+
+1. every `deny` rule,
+2. one `ask` rule per tool for shell lines the parser cannot read (see below),
+3. every `ask` rule,
+4. every `allow` rule.
+
+So a narrow deny survives a broad allow: `read_file` in `allow` and `read_file(path:**/.env)` in
+`deny` still refuses `config/.env`. Each string with a specifier becomes five engine rules, one per
+argument name, and a bare tool name becomes one. The example's seven strings have six with a
+specifier (30 rules) and the bare `read_file` (1 rule), and `shell` gets one rule for unreadable
+lines: 32 rules.
+
+## Shell lines with several commands
+
+A specifier on the `command` argument reads the value as a shell line. The line is split on `;`,
+`&&`, `||`, `|`, `&` and newlines outside quotes, and `$(...)`, backticks and `( ... )` subshells
+count as further commands.
+
+- A `deny` or `ask` rule matches when **any** command of the line matches it. `git status && rm -rf build`
+  is denied by `shell(rm *)`.
+- An `allow` rule matches only when **every** command of the line matches some `allow` rule of the
+  same tool. With only `shell(git *)` allowed, `git status; git log` is allowed, while
+  `git status | grep x` and `git log $(whoami)` fall through to the default.
+- A line the parser cannot follow, such as an unclosed quote or a heredoc, is never allowed by a
+  rule with a command specifier. When any of `deny`, `ask` or `allow` has such a rule for the tool
+  (`shell(git *)`, not `shell` or `shell(*)`), the line resolves to `ask`, after the deny rules have
+  been tried on the line as written. That `ask` comes before every allow rule, so
+  `{ deny: ["shell(rm *)"], allow: ["shell"] }` gives `ask` for `echo 'oops`. Only when no list has a
+  command specifier for the tool does a bare `shell` or `shell(*)` in `allow` allow an unreadable
+  line: `{ allow: ["shell"] }` gives `allow` for it.
+- Deny and ask rules try each command both as written and with its quotes and backslashes removed.
+  Allow rules try it only as written. So `"git" status` is denied by `shell(git *)` in `deny`, but
+  is not allowed by `shell(git *)` in `allow`: it falls through to the default verdict.
+
+Shell rules are not a sandbox. The parser does not expand variables or aliases, and does not look
+inside commands that run other commands (`sudo`, `env`, `xargs`, `sh -c`, `eval`), so `shell(rm *)`
+does not stop `sudo rm -rf build`. Keep `defaultAction` at `ask` or `deny` when rules guard a shell,
+and use a [sandbox](/loopzero/sandbox) to limit what the shell can reach.
+
+## Load a policy file
+
+```ts
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PermissionEngine, PermissionPlugin, parsePermissionRules, type PermissionRuleSet } from "loopzero-sdk";
+
+// The policy file a team would keep in the repository. Created here so the program runs anywhere.
+const dir = mkdtempSync(join(tmpdir(), "policy-"));
+const file = join(dir, "permissions.json");
+writeFileSync(file, JSON.stringify({ deny: ["shell(rm *)"], allow: ["shell(git *)", "read_file"] }));
+
+const policy = JSON.parse(readFileSync(file, "utf8")) as PermissionRuleSet;
+const engine = new PermissionEngine(parsePermissionRules(policy));
+const permissions = PermissionPlugin.create(engine); // pass to Agent.create({ plugins: [permissions] })
+
+console.log(permissions.name);
+console.log(engine.evaluate("shell", { command: "git diff" }));
+console.log(engine.evaluate("shell", { command: "rm -rf dist" }));
+```
+
+It prints `permission-engine`, `allow` and `deny`.
+
+`parsePermissionRules` throws on a string it cannot read rather than skipping it, so a typo in a
+deny list stops the program instead of leaving a gap in the policy.
+
+### `PermissionRuleSet`
+
+```text
+interface PermissionRuleSet {
+  readonly deny?: readonly string[];
+  readonly ask?: readonly string[];
+  readonly allow?: readonly string[];
+}
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `deny` | `readonly string[]` | `[]` | Rule strings that refuse. Emitted first |
+| `ask` | `readonly string[]` | `[]` | Rule strings that send the call to `canUseTool` |
+| `allow` | `readonly string[]` | `[]` | Rule strings that let the call run. Emitted last |
+
+Any list can be left out, and `parsePermissionRules({})` returns no rules, so every call gets the
+engine's `defaultAction`. The set itself is required: `parsePermissionRules(undefined)` throws a
+`TypeError`. The lists are not checked before use either: a list that is a string, or an entry that
+is not a string, throws a `TypeError` such as `rule.trim is not a function` instead of a
+`ConfigurationError`. Validate a file you did not write before you parse it.
+
+### Operator policy in `managed-settings.json`
+
+`readManagedSettings(root?)` reads the operator policy file at `/etc/claude-code/managed-settings.json`
+on Linux (`/Library/Application Support/ClaudeCode/` on macOS, `%PROGRAMDATA%\ClaudeCode\` on
+Windows), or `<root>/claude-code/managed-settings.json` when you pass `root`. It returns `{}` when
+there is no file. In the published code an agent applies only the `disableAllHooks` key of that
+file by itself; to enforce the rest, pass it on yourself.
+
+| Key | Type | Checked | What `readManagedSettings` does with it |
+| --- | --- | --- | --- |
+| `permissions` | `{ deny?, ask?, allow? }` | Only that it is an object | Returned as written. The lists inside are not checked |
+| `permissionMode` | `"default" \| "plan" \| "acceptEdits" \| "bypass"` | Yes | Returned when it is one of the four. `bypassPermissions` is not accepted here, although `PermissionMode` has it |
+| `disableAllHooks` | `boolean` | Yes | Returned, and applied by the agent |
+| `disableSkillShellExecution` | `boolean` | Yes | Returned |
+
+A key it declines (unknown, the wrong type, or another mode) is left out of the result, and a line
+saying so goes to stderr (or to a diagnostics sink, when one is installed). Both `permissions` and `permissionMode` are optional, so fall back
+when they are missing:
+
+```ts
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PermissionEngine, parsePermissionRules, readManagedSettings } from "loopzero-sdk";
+
+// An operator policy in a temporary root. Without the root argument the platform path is read.
+const root = mkdtempSync(join(tmpdir(), "managed-"));
+mkdirSync(join(root, "claude-code"));
+writeFileSync(
+  join(root, "claude-code", "managed-settings.json"),
+  JSON.stringify({ permissions: { deny: ["shell(rm *)"] }, permissionMode: "plan" }),
+);
+
+for (const settings of [readManagedSettings(root), readManagedSettings(join(root, "missing"))]) {
+  // Both keys are optional: a machine without a policy file returns {}.
+  const engine = new PermissionEngine(parsePermissionRules(settings.permissions ?? {}));
+  const mode = settings.permissionMode ?? "default"; // pass to Agent.create({ permissionMode })
+  console.log(mode, engine.evaluate("shell", { command: "rm -rf build" }, mode));
+}
+```
+
+It prints `plan deny` for the policy file and `default ask` for the root with no file.
+
+## Errors
+
+`parsePermissionRules` throws `ConfigurationError` with code `permission_rule_invalid`:
+
+| Message | Cause |
+| --- | --- |
+| `permission rule is empty` | An empty or blank string |
+| `permission rule "<rule>" opens a specifier and never closes it — expected Tool(specifier)` | `(` without a closing `)` at the end |
+| `permission rule "<rule>" names no tool` | Nothing before `(` |
+
+## Next
+
+- [Rules](/loopzero/permissions/rules): the `PermissionRule` objects these strings become.
+- [Modes](/loopzero/permissions/modes): how a mode changes the verdicts.
+- [Floors](/loopzero/permissions/floors): what is refused even when a rule allows it.

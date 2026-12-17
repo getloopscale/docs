@@ -1,0 +1,211 @@
+---
+title: Stop a goal loop
+description: maxTurns, tokenBudget and an AbortSignal, when each is checked, what happens when the judge fails or a turn fails, and what not to do while a loop runs.
+---
+
+# Stop a goal loop
+
+A goal loop ends on its own when the judge says `done`, `skipped` or `blocked`. Everything else
+that ends it is a limit you set, or a failure.
+
+| Option | Type | Default | Ends the loop with |
+| --- | --- | --- | --- |
+| `maxTurns` | `number` | `20` | `failed`, after that many turns without an end |
+| `tokenBudget` | `number` | none (no limit) | `budget_limited`, after a `continue` verdict once the agent's tokens reach the budget |
+| `signal` | `AbortSignal` | none | `paused`, when it aborts before a turn starts or during the agent's run |
+| `maxConsecutiveJudgeFailures` | `number` | `3` | `failed`, after that many judge failures in a row |
+
+## Turns and tokens
+
+`maxTurns` counts turns started. `tokenBudget` counts the `usage.totalTokens` of the agent's runs,
+summed over the turns; the judge's tokens are not counted. The budget is checked once per turn,
+after the judge, and only when the verdict is `continue`:
+
+- A turn is never cut short by the budget. The last turn can go past it.
+- A turn the judge accepts ends as `completed` even when it went over the budget.
+- A run that reports no usage adds 0, so with such a provider a positive budget never ends the loop.
+- The budget is not checked for a minimum. `tokenBudget: 0` or a negative value ends the loop as
+  `budget_limited` at the first `continue` verdict, even with no usage. A judge failure that
+  reaches `maxConsecutiveJudgeFailures` is checked before the budget and ends the loop as `failed`
+  instead. Leave the option out to turn
+  the budget off.
+
+The judge here never says `done`, to show both limits without waiting on a real task:
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent, type JudgeResult, runGoalLoop } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+// Stands in for a goal that is never met.
+const judge = async (): Promise<JudgeResult> => ({ verdict: "continue", reason: "not yet", parseFailed: false });
+
+for (const options of [{ maxTurns: 2 }, { maxTurns: 5, tokenBudget: 1 }]) {
+  const loop = runGoalLoop(agent, "Name a river in Europe, in one word.", options, { judge });
+  let step = await loop.next();
+  let reason = "";
+  while (!step.done) {
+    if (step.value.type === "status_change") reason = step.value.reason;
+    step = await loop.next();
+  }
+  console.log(JSON.stringify(options), "→", step.value.status, `after ${step.value.turnsUsed} turn(s):`, reason.replace(/\d+ used/, "<n> used"));
+}
+await agent.dispose();
+```
+
+It prints:
+
+```text
+{"maxTurns":2} → failed after 2 turn(s): max turns (2) exhausted
+{"maxTurns":5,"tokenBudget":1} → budget_limited after 1 turn(s): token budget (1) reached: <n> used
+```
+
+`runUntil` runs the same loop, so the options behave the same there. With `maxTurns: 0` the loop
+yields `active`, then `failed` with `max turns (0) exhausted`, and calls no model.
+
+## Abort a loop
+
+Pass an `AbortSignal` as `signal`. When it aborts:
+
+- before the loop starts (the signal is already aborted at the first `next()`), the loop yields
+  only `status_change: paused` with the reason `aborted via AbortSignal before first turn`, and
+  returns `turnsUsed: 0`;
+- after `status_change: active` and before the first `turn_start` (for example in the code that
+  handles the `active` event), it yields `status_change: paused` with the reason
+  `aborted via AbortSignal`, and returns `turnsUsed: 0`;
+- during the agent's run, the loop cancels the run, yields `status_change: paused` with the reason
+  `aborted via AbortSignal`, and returns without asking the judge;
+- after the run finished (once `agent_response` was yielded, or while the judge runs), the turn goes
+  on: the judge is still called and its verdict still applies. A `done`, `skipped` or `blocked`
+  verdict, or the budget or turn limit, ends the loop with that status, not `paused`;
+- otherwise, the loop yields `paused` at the start of the next turn, before it sends.
+
+So an abort does not save the judge call of a turn whose run already ended.
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent } from "loopzero-sdk";
+
+const model = "openai/gpt-4o-mini";
+const apiKey = process.env.OPENROUTER_API_KEY;
+const agent = await Agent.create({ apiKey, model });
+const controller = new AbortController();
+
+const loop = agent.runUntil!("Write a 2000-word essay on the history of rivers.", {
+  signal: controller.signal,
+  agentModel: model,
+  judgeApiKey: apiKey ?? "local", // "local" passes the key check when a login signs the requests
+});
+
+let step = await loop.next();
+while (!step.done) {
+  const event = step.value;
+  console.log(event.type, "status" in event ? event.status : "");
+  if (event.type === "turn_start") controller.abort(); // e.g. the user pressed Stop
+  step = await loop.next();
+}
+console.log(step.value);
+await agent.dispose();
+```
+
+It prints `status_change active`, `turn_start`, `status_change paused`, then
+`{ status: 'paused', turnsUsed: 1, tokensUsed: 0, finalResponse: undefined }`: the run was
+cancelled before it produced a reply. A paused loop cannot be resumed. To go on, call `runUntil`
+again; the agent's session still holds the earlier turns, but the new loop counts turns and tokens
+from zero.
+
+Calling `loop.return()` between two `next()` calls also ends the generator, without a `paused`
+event. Only the signal can stop a turn that is running.
+
+## When the judge fails
+
+A judge failure is a verdict with `parseFailed: true`. The loop counts it; a verdict without
+`parseFailed` resets the count. At `maxConsecutiveJudgeFailures` failures in a row the loop ends as
+`failed` with the reason `judge model too unreliable (<n> parse failures in a row)`. This check comes
+before the verdict and the budget, so the last failure ends the loop as `failed` even when its
+verdict is `done`. Below that count, the loop acts on `verdict` as usual. The judge model always pairs a failure with `continue`,
+so the loop sends another turn; a [judge in code](/loopzero/goals/judges#judge-in-code) must return
+`verdict: "continue"` itself to get the same.
+
+The verdict's `reason` tells what went wrong:
+
+| `reason` | Cause |
+| --- | --- |
+| `judge unavailable: OPENROUTER_API_KEY missing and no override passed via options.apiKey` | No `judgeApiKey` and no `OPENROUTER_API_KEY` |
+| `judge response malformed: "<first 100 characters>"` | The judge answered without a `DONE:`, `CONTINUE:`, `BLOCKED:` or `SKIPPED:` prefix |
+| `judge response malformed: ""` | The judge's run ended with status `error` without throwing, for example on a judge model that does not exist |
+| `judge call failed: <message>` | Creating the judge agent threw, for example on a key shorter than 16 characters |
+
+One judge failure throws instead. When creating the judge agent, sending to it or waiting for it
+throws an error that carries HTTP status 401, 403 or 404 (in a `status` or `statusCode` field, or
+as that number in the message), the SDK throws `JudgeCredentialError` (code `judge_credential`), and
+`next()` rejects with it. Its message is:
+
+```text
+judge unavailable: model "<judgeModel>" returned <status>. Pass `judgeModel`/`apiKey` that resolve for this provider, or omit `judgeModel` to derive it from the agent being driven.
+```
+
+The error also has `httpStatus`, `judgeModel`, `isRetryable: false` and the original error as
+`cause`. Wrap the loop in `try`/`catch` if your judge settings can be wrong.
+
+When the judge's run does not throw but ends with status `error`, as it did for a judge model that
+does not exist in the run below, the verdict reads `judge response malformed: ""` and the loop runs
+until the failure limit. Read the reason when a loop fails this way. Here that wrong model ends the
+loop after one turn:
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY, or a login provider model such as openai-chatgpt/...
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+
+const loop = agent.runUntil!("Say hello.", {
+  judgeModel: "no-such-provider/judge", // a typo in the judge model
+  judgeApiKey: process.env.OPENROUTER_API_KEY ?? "local",
+  maxConsecutiveJudgeFailures: 1,
+});
+
+let step = await loop.next();
+while (!step.done) {
+  const event = step.value;
+  if (event.type === "judge_verdict") console.log("verdict:", event.verdict, event.parseFailed, event.reason);
+  if (event.type === "status_change") console.log("status:", event.status, event.reason);
+  step = await loop.next();
+}
+await agent.dispose();
+```
+
+It prints:
+
+```text
+status: active Goal started
+verdict: continue true judge response malformed: ""
+status: failed judge model too unreliable (1 parse failures in a row)
+```
+
+## When a turn fails
+
+A turn whose run ends in `error` does not stop the loop. The reply is empty, so `agent_response`
+carries `content: ""`, the judge judges an empty reply (usually `continue`), and the next turn
+starts. A provider that keeps failing therefore uses up `maxTurns`.
+
+To stop at the first failed turn, create the agent with `throwOnError: true`. The typed error of the
+run then rejects the `next()` call of that turn, and the loop yields nothing more. A cancelled run
+does not throw. [Test a goal loop](/loopzero/goals/test-a-goal-loop#a-turn-that-fails) shows both
+cases with a scripted model.
+
+## While a loop runs
+
+- **Do not dispose of the agent.** The next turn's `send` throws `AgentDisposedError` (code
+  `agent_disposed`) out of `next()`. Abort the loop first, then dispose.
+- **Send defaults apply.** The loop sends with `agent.send(prompt)` and no options, so the agent's
+  `sendDefaults` apply to every turn. Per-send options such as `maxIterations` or `completionCheck`
+  cannot be passed to the loop's sends.
+- **The agent keeps its history.** Each turn is a normal `send` on the agent's session. After the
+  loop, the conversation holds the goal, the continuation prompts and the replies.
+
+## Next
+
+- [Follow a goal loop](/loopzero/goals/events-and-results): the status each limit produces.
+- [Decide when a goal is done](/loopzero/goals/judges): avoid judge failures with a judge in code.
+- [Test a goal loop](/loopzero/goals/test-a-goal-loop): check limits and failures with no model.
