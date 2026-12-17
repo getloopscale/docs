@@ -1,0 +1,179 @@
+---
+title: Advanced
+description: Add methods to a repository, build providers by hand, replace repositories in tests, and look up every error loopzero-orm throws with its exact message.
+---
+
+# Advanced
+
+## Building blocks
+
+Everything `OrmModule` and the decorators do is built from exports you can call yourself.
+
+| Export | What it is | Use it to |
+| --- | --- | --- |
+| `Repository` | The class. `new Repository(db, table)` | Subclass it with your own query methods |
+| `createRepository(db, table)` | `new Repository(db, table)` as a function | Get a repository with no container |
+| `getRepositoryToken(table, name?)` | `"REPO:<table>"` or `"REPO:<name>:<table>"`. Throws `OrmConfigurationError` for `null`, `undefined` or an object with neither a nonempty `Symbol.for("drizzle:Name")` string nor a nonempty `_.name` string. Any object that has one is accepted (`{ _: { name: "fake" } }` gives `"REPO:fake"`), so it does not prove the value is a table | Register or resolve a repository by hand |
+| `ORM_DATA_SOURCE_TOKEN` | The string `"ORM_DATA_SOURCE"` | Inject the default `DataSource`. A named one is `"ORM_DATA_SOURCE:<name>"` |
+| `DataSource` (type) | `{ name, dialect, schema, db }`, all read-only | Build one by hand for `bindDataSourceToInstance` |
+| `bindDataSourceToInstance(instance, ds)` | Stores `ds` on the instance under a symbol | Give an object's `@Transactional` methods their database |
+| `withAgentContext` / `getAgentContext` | Set or read the agent context of the current async chain | [Agent-aware columns](/loopzero/orm/agent-columns) |
+| `OrmModule._resetForTesting()` | Clears the process-wide list of `forRoot` names. Marked `@internal` | Test isolation (below) |
+
+The transaction context that repositories read is not exported. The only way to open one is
+`@Transactional`.
+
+## Add methods to a repository
+
+`Repository` is a plain class. A subclass keeps the five methods and the primary-key and id checks,
+and its own methods can build on `query()`, which also follows an open transaction:
+
+```ts title="custom-repository.ts"
+import { desc, eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Repository } from "loopzero-orm";
+
+const tasks = sqliteTable("tasks", {
+  id: integer("id").primaryKey(),
+  owner: text("owner").notNull(),
+  priority: integer("priority").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, priority INTEGER NOT NULL)");
+
+const selectTasks = () => db.select().from(tasks);
+type TasksQuery = ReturnType<typeof selectTasks>;
+
+class TasksRepository extends Repository<typeof tasks> {
+  topFor(owner: string, limit = 2) {
+    return (this.query() as TasksQuery).where(eq(tasks.owner, owner)).orderBy(desc(tasks.priority)).limit(limit);
+  }
+}
+
+const tasksRepo = new TasksRepository(db, tasks);
+await tasksRepo.insert({ id: 1, owner: "ada", priority: 1 });
+await tasksRepo.insert({ id: 2, owner: "ada", priority: 5 });
+await tasksRepo.insert({ id: 3, owner: "bob", priority: 9 });
+await tasksRepo.insert({ id: 4, owner: "ada", priority: 3 });
+
+console.log(await tasksRepo.topFor("ada"));
+// [ { id: 2, owner: 'ada', priority: 5 }, { id: 4, owner: 'ada', priority: 3 } ]
+```
+
+The database handle inside `Repository` is private. Build every query from `this.query()` or from the
+public methods, or the query will not join a transaction.
+
+`OrmModule.forFeature` always builds a plain `Repository`. To put a subclass in a container, register
+it yourself under the same token:
+
+```text
+{
+  provide: getRepositoryToken(tasks),
+  inject: [ORM_DATA_SOURCE_TOKEN],
+  useFactory: (ds: DataSource) => new TasksRepository(ds.db, tasks),
+}
+```
+
+## Replace a repository in tests
+
+Repositories are resolved by string token, so a test can register anything under that token. Here
+the test runs the real repository on a fresh in-memory database, and calls `_resetForTesting()` so the
+process-wide `forRoot` list from one test does not hide a missing `forRoot` in the next:
+
+```ts title="service.test.ts"
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Container } from "loopzero-di";
+import { OrmModule, getRepositoryToken, type Repository } from "loopzero-orm";
+
+const users = sqliteTable("users", { id: text("id").primaryKey(), name: text("name").notNull() });
+
+class Greeter {
+  constructor(private readonly usersRepo: Repository<typeof users>) {}
+  async greet(id: string) {
+    const user = await this.usersRepo.findById(id);
+    return user ? `Hello, ${user.name}` : "Who are you?";
+  }
+}
+
+function makeContainer() {
+  OrmModule._resetForTesting();
+  const db = drizzle(":memory:");
+  db.$client.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+  return new Container({
+    providers: [
+      ...OrmModule.forRoot({ schema: { users }, dialect: "sqlite", db }),
+      ...OrmModule.forFeature([users]),
+      { provide: Greeter, inject: [getRepositoryToken(users)], useFactory: (repo: Repository<typeof users>) => new Greeter(repo) },
+    ],
+  });
+}
+
+const container = makeContainer();
+await container.resolve<Repository<typeof users>>(getRepositoryToken(users)).insert({ id: "u1", name: "Ada" });
+console.log(await container.resolve(Greeter).greet("u1")); // Hello, Ada
+console.log(await makeContainer().resolve(Greeter).greet("u1")); // Who are you?
+```
+
+To stub the repository instead, put `{ provide: getRepositoryToken(users), useValue: fakeRepo }` in place
+of `forFeature([users])`.
+
+## Module formats
+
+The package ships ESM (`import`) and CommonJS (`require`) builds of both entry points, with type
+declarations for each. Both entry points share one copy of the error classes, so `instanceof` works
+across them in either format.
+
+## Errors
+
+Every error the package throws is an `OrmError`. Catch the subclass when the reaction differs: a
+configuration error means the code or setup must change; a validation error depends on the input.
+Errors from the database driver and from Drizzle are not wrapped and are not `OrmError`.
+
+| Class | Thrown by | Message |
+| --- | --- | --- |
+| `OrmConfigurationError` | `Repository` constructor | `Entity "<table>" has no primary key. Repository needs a single-column primary key, named "id" or marked .primaryKey(). Query it with Drizzle directly, for example db.select().from(table).` |
+| `OrmConfigurationError` | `Repository` constructor | `Entity "<table>" has a composite primary key (<a>, <b>). Repository addresses rows by one column, so it refuses this table. Query it with Drizzle directly, for example db.select().from(table).` |
+| `OrmConfigurationError` | `insert` | `Repository.insert on "<table>": driver does not expose .returning(). v0.1 supports SQLite/Postgres. For MySQL, use repo.query() and manually fetch the inserted row.` |
+| `OrmConfigurationError` | `update` | `Repository.update on "<table>": driver does not expose .returning(). v0.1 supports SQLite/Postgres. For MySQL, use repo.query() and manually fetch.` |
+| `OrmValidationError` | `findById`, `update`, `delete` | `Repository.<method>: id is required and non-null (received null).` (or `undefined`) |
+| `OrmValidationError` | `findById`, `update`, `delete` | `Repository.<method>: id is required and non-empty (received empty string).` |
+| `OrmValidationError` | `findById`, `update`, `delete` | `Repository.<method>: id must be string or number (received <type>).` |
+| `OrmValidationError` | `update` | `Repository.update on "<table>" id="<id>": no row matched.` |
+| `OrmValidationError` | `insert` | `Repository.insert on "<table>" returned zero rows. Driver may not support .returning() (MySQL?). Use repo.query() with manual fetch for that dialect.` |
+| `OrmConfigurationError` | `OrmModule.forRoot` | `OrmModule.forRoot: options is required. Pass { schema, dialect, db }.` |
+| `OrmConfigurationError` | `OrmModule.forRoot` | `OrmModule.forRoot: opts.db is required. Pass the Drizzle db instance (e.g. drizzle(client, { schema })).` |
+| `OrmConfigurationError` | `OrmModule.forRoot` | `OrmModule.forRoot: opts.dialect must be one of "sqlite" \| "pg" \| "mysql". Got "<value>".` |
+| `OrmConfigurationError` | `OrmModule.forFeature` | `OrmModule.forFeature: entities must be an array of Drizzle tables. Got <type>` |
+| `OrmConfigurationError` | `OrmModule.forFeature` | `OrmModule.forFeature: entities array is empty. Provide at least one Drizzle table.` |
+| `OrmConfigurationError` | `OrmModule.forFeature` | `OrmModule.forFeature called before OrmModule.forRoot. Call OrmModule.forRoot(opts) first in your Container providers array.` (with `for dataSource="<name>"` for a named source) |
+| `OrmConfigurationError` | `getRepositoryToken`, `@InjectRepository`, `forFeature` | `[orm] getRepositoryToken: entity is null/undefined. Pass a Drizzle table object.` |
+| `OrmConfigurationError` | `getRepositoryToken`, `@InjectRepository`, `forFeature` | `[orm] getRepositoryToken: cannot resolve entity name. Pass a Drizzle table (must have either Symbol.for('drizzle:Name') or _.name).` |
+| `OrmConfigurationError` | `@Transactional` (at definition) | `@Transactional on <method>: target is not a method.` |
+| `OrmConfigurationError` | `@Transactional` (at call) | `@Transactional <method>: no DataSource bound to instance. Call bindDataSourceToInstance(this, dataSource) before invoking the method — from a @PostConstruct hook when the class is container-managed, or directly after construction when it is not.` |
+| `OrmConfigurationError` | `@Transactional` (at call) | `@Transactional <method>: isolationLevel "<level>" is not supported on sqlite. Remove the option, or use a dialect that has isolation levels (pg, mysql).` |
+| `OrmConfigurationError` | `@Transactional` (at call) | `@Transactional <method>: DataSource.db does not expose .transaction(). Ensure you passed a Drizzle db instance.` |
+| `OrmConfigurationError` | `@Transactional` (at call) | `@Transactional <method>: the <dialect> driver behind DataSource "<name>" runs transactions synchronously (better-sqlite3, bun:sqlite, sql.js, expo-sqlite), and a synchronous transaction cannot stay open across an await. Use an asynchronous driver, or call db.transaction((tx) => { ... }) directly with synchronous statements inside.` |
+| `OrmSchemaExportError` | `exportSchema`, `exportSchemas` | `Cannot export column "<column>" of table "<table>": unknown type (dataType="<dt>", columnType="<ct>"). Add to mapColumnToJsonSchema or use the "_excludeFromExport: true" annotation.` |
+
+The `insert ... returned zero rows` case is hard to reach: drivers without `.returning()` stop at the
+configuration error first.
+
+Errors you can meet that come from elsewhere:
+
+| Error | From | When |
+| --- | --- | --- |
+| `Error: No values to set` | Drizzle | `update` with an empty patch and no agent column to fill |
+| `Error: Transactions are not supported by the MySql Proxy driver` and similar | The driver | A `@Transactional` call on pg-proxy, mysql-proxy, singlestore-proxy, neon-http or xata-http |
+| `SqliteError`, `DatabaseError`... | The driver | Constraint violations, missing tables, SQL errors |
+| `TokenNotFoundError` | `loopzero-di` | A repository or data source token with no provider |
+| `TypeError: Class X has @Injectable() but no constructor metadata` | `loopzero-di` | Constructor injection compiled without decorator metadata (`tsx`, esbuild) |
+| `TypeError: Cannot read properties of undefined (reading 'value')` | `@Transactional` | The class was compiled with standard decorators instead of `experimentalDecorators` |
+
+## Next
+
+- [Repository](/loopzero/orm/repository): the methods a subclass inherits.
+- [Dependency injection](/loopzero/orm/dependency-injection): tokens and providers.
+- [API reference](/loopzero/orm/reference): every export with its signature.

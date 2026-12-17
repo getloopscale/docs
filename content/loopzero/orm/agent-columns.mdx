@@ -1,0 +1,111 @@
+---
+title: Agent-aware columns
+description: Record which agent, run and conversation wrote a row. How withAgentContext fills agentId, runId and conversationId on insert and update, and the rules that decide each value.
+---
+
+# Agent-aware columns
+
+When several agents write to the same tables, you want each row to say who wrote it. Give the table any
+of three properties, `agentId`, `runId` and `conversationId`, and run the writes inside
+`withAgentContext`. `insert` and `update` then fill those properties from the context, so the code
+between the agent and the repository does not have to pass the ids along.
+
+```text
+function withAgentContext<R>(ctx: AgentContext, fn: () => R | Promise<R>): Promise<R>;
+function getAgentContext(): AgentContext | undefined;
+
+interface AgentContext {
+  agentId?: string;
+  runId?: string;
+  conversationId?: string;
+}
+```
+
+`withAgentContext` runs `fn` and returns a Promise of its result. If `fn` is synchronous and throws, the error is thrown synchronously from `withAgentContext` itself, so a chained `.catch()` never sees it. Make `fn` `async`, or `await` the call inside `try`. The context lives in Node's
+`AsyncLocalStorage`, so concurrent requests each see their own.
+
+## Try it
+
+<include cwd lang="ts" meta='title="orm-agent-columns.ts"'>examples/orm-agent-columns.ts</include>
+
+<include cwd lang="text">components/example-outputs/orm-agent-columns.txt</include>
+
+## Fill rules
+
+On every `insert` and `update`, for each of `agentId`, `runId` and `conversationId`:
+
+| Situation | Result |
+| --- | --- |
+| The table has no property with that name | Nothing happens. A column named `agent_id` in SQL but declared as property `agent_id` is not filled: only the TypeScript property names count |
+| You passed a value, including `null` | Your value is written. The context never overrides it |
+| You left it `undefined` and the context has a value | The context's value is written |
+| You left it `undefined` and the context does not set this field | Nothing is written for it, so an insert gets the column default |
+| The table has at least one of the three, but no context is active | The row is written as given, and a warning is printed (below) |
+
+The context is read when the call is made, from the object you passed. Changing that object inside
+`fn` changes what later writes record.
+
+## Things that surprise
+
+- **`update` stamps too.** An update inside a context writes the context's ids over the row's old ones.
+  In the example, `e1` was created by `planner` and names `reviewer` after the review. To keep the
+  original author, store it in a property with another name, such as `createdByAgent`, set explicitly
+  on insert.
+- **A nested context replaces the outer one.** Inside
+  `withAgentContext({ conversationId: "conv-8" }, ...)`, `agentId` is `undefined`, even though the outer
+  context set it. Fields are not merged. Spread the outer context yourself if you want them:
+  `withAgentContext({ ...getAgentContext(), conversationId: "conv-8" }, fn)`.
+- **Timers keep the context.** A `setTimeout` or `setImmediate` started inside `fn` still sees the
+  context, which is how `AsyncLocalStorage` works. The package's own doc comment on `withAgentContext`
+  says such a callback sees no context. That sentence is wrong for the published 0.2.2.
+- **There is no run id from the SDK by default.** A `loopzero-sdk` tool handler receives no `runId`.
+  [Use repositories in agent tools](/loopzero/orm/agent-tools) shows how to pass the ids you have.
+
+## The missing-context warning
+
+The first write to a table that has one of the three properties, made with no context active, prints
+once per table object:
+
+```text
+[loopzero-orm] Table has agentId/runId/conversationId column(s) but no AgentContext set. Wrap calls with withAgentContext({...}, () => ...) to auto-fill.
+```
+
+It goes to `console.warn`, and it is not printed when `NODE_ENV` is `production`. The write still
+happens. Code that writes such a table outside any agent, a seed script for instance, can ignore it.
+
+## Read the context yourself
+
+`getAgentContext()` returns the active context or `undefined`. Use it to log, or to copy the ids
+into a table whose properties have other names:
+
+```ts title="audit-log.ts"
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createRepository, getAgentContext, withAgentContext } from "loopzero-orm";
+
+const auditLog = sqliteTable("audit_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  action: text("action").notNull(),
+  actor: text("actor").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, actor TEXT NOT NULL)");
+const auditRepo = createRepository(db, auditLog);
+
+async function record(action: string) {
+  const actor = getAgentContext()?.agentId ?? "system";
+  return auditRepo.insert({ action, actor });
+}
+
+console.log(await record("nightly cleanup")); // { id: 1, action: 'nightly cleanup', actor: 'system' }
+await withAgentContext({ agentId: "billing-agent" }, async () => {
+  console.log(await record("refund issued")); // { id: 2, action: 'refund issued', actor: 'billing-agent' }
+});
+```
+
+## Next
+
+- [Use repositories in agent tools](/loopzero/orm/agent-tools): set the context from a tool the model calls.
+- [Transactions](/loopzero/orm/transactions): the context and a transaction work together.
+- [Repository](/loopzero/orm/repository): what `insert` and `update` return.

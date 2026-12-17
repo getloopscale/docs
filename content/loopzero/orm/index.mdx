@@ -1,60 +1,109 @@
 ---
 title: Overview
-description: Repository pattern + @Transactional + agent-aware columns over drizzle-orm — loopzero-orm.
+description: What loopzero-orm is, when to use it instead of plain Drizzle or the SDK's own storage, which drivers it supports, and how a repository call reaches the database.
 ---
 
-import { Cards, Card } from 'fumadocs-ui/components/card';
-import { Callout } from 'fumadocs-ui/components/callout';
+# ORM
 
-**`loopzero-orm`** brings NestJS-flavoured TypeORM DX to the LoopScale ecosystem — a
-**Repository pattern**, `@InjectRepository`, `@Transactional`, agent-aware columns, and
-polyglot JSON-Schema export — built on **`drizzle-orm`** and wired through
-[`loopzero-di`](/loopzero/di).
+`loopzero-orm` puts a small repository in front of each [Drizzle](https://orm.drizzle.team) table of
+your application. A repository has five methods that cover most application code (`findById`,
+`findMany`, `insert`, `update`, `delete`) and `query()` for everything else. Around it the package
+adds four things an agent application tends to need:
 
-<Callout type="info">
-  Built on Drizzle (Apache-2.0, edge-runtime ready, zero codegen). SQLite and Postgres are
-  first-class. On MySQL, reads and `delete` work, but `insert` and `update` throw because
-  MySQL has no `.returning()`. You can use the `Repository` with **or without** DI.
-</Callout>
+- **Dependency injection.** `OrmModule` registers a data source and its repositories in a
+  [`loopzero-di`](/loopzero/di) container. You can also skip the container and call `createRepository`.
+- **Transactions.** `@Transactional()` runs a method in one database transaction, and every
+  repository call inside it joins that transaction without passing a handle around.
+- **Agent-aware columns.** Inside `withAgentContext({ agentId, runId, conversationId }, fn)`, `insert`
+  and `update` fill those three columns, so each row records which agent wrote it.
+- **Schema export.** `exportSchema(table)` turns a table into a JSON Schema (draft 7) object, for tool
+  inputs, validation or code in another language.
 
-## Why `loopzero-orm`
-
-- **Repository pattern.** `findById`, `findMany`, `insert`, `update`, `delete`, and an
-  escape-hatch `query()` that hands you a Drizzle `select().from(table)` builder (typed
-  `unknown`).
-- **DI-native or standalone.** `OrmModule.forRoot` / `forFeature` register repositories in
-  the container, or call `createRepository(db, table)` for plain CRUD with no decorators and
-  no `reflect-metadata`.
-- **`@Transactional`.** Wrap a method in a Drizzle transaction on an asynchronous driver; nested repository calls
-  transparently join it through `AsyncLocalStorage`.
-- **Agent-aware columns.** Tables with `agentId` / `runId` / `conversationId` are
-  auto-filled from the ambient `AgentContext` on insert/update.
-- **Schema export.** Turn a Drizzle table into JSON Schema (draft 7) for tool inputs,
-  validation, or docs.
-
-## Quick code
-
-```ts
-import { createRepository } from "loopzero-orm";
+```ts title="quick.ts"
 import { drizzle } from "drizzle-orm/better-sqlite3";
-import Database from "better-sqlite3";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createRepository } from "loopzero-orm";
 
-const users = sqliteTable("users", { id: text("id").primaryKey(), name: text("name").notNull() });
-const sqlite = new Database(":memory:");
-sqlite.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
-const db = drizzle(sqlite, { schema: { users } });
+const users = sqliteTable("users", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+});
 
-const repo = createRepository(db, users);
-await repo.insert({ id: "u1", name: "LoopScale" });
-const user = await repo.findById("u1"); // { id: "u1", name: "LoopScale" }
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+
+const usersRepo = createRepository(db, users);
+await usersRepo.insert({ id: "u1", name: "Ada" });
+console.log(await usersRepo.findById("u1")); // { id: 'u1', name: 'Ada' }
 ```
 
-## Navigate
+The package never opens a connection and never creates a table. You build the Drizzle `db` and
+run your migrations, and the repository works on what you give it.
 
-<Cards>
-  <Card href="/loopzero/orm/getting-started" title="Getting started" description="Install, define a table, register the ORM module, inject a repository." />
-  <Card href="/loopzero/orm/concepts/repository" title="Repository" description="CRUD methods, createRepository, @InjectRepository, primary-key rules." />
-  <Card href="/loopzero/orm/concepts/transactional" title="Transactional" description="@Transactional and transaction context." />
-  <Card href="/loopzero/orm/reference" title="API reference" description="Generated from the package types." />
-</Cards>
+## Choosing between this and the alternatives
+
+| Goal | Use |
+| --- | --- |
+| Read and write your application's own tables, from services or from agent tools, with transactions and agent ids on the rows | `loopzero-orm` |
+| Joins, aggregates, bulk writes, upserts or a composite primary key | Drizzle directly (`db.select()...`). A repository can hand you its builder with `query()`, but has no method for these |
+| Keep the agent's own sessions, memory and usage in Postgres | [`loopzero-storage-postgres`](/loopzero/guides/conversation-storage). That stores the SDK's data, not your tables |
+| Generate migrations and a `drizzle.config.ts` | `drizzle-kit`, or the [`loopzero-plugin-db-drizzle`](/loopzero/plugins/db-drizzle) helpers. `loopzero-orm` has no migration step |
+
+A repository and plain Drizzle mix freely. They share the same `db`, so you can use the repository for
+the common calls and Drizzle for the rest.
+
+## Supported databases and drivers
+
+`Repository` works with any Drizzle database object. What differs is whether the driver supports
+`.returning()`, which `insert` and `update` need, and whether its transactions are asynchronous, which
+`@Transactional` needs.
+
+| Driver | CRUD methods | `@Transactional` | Checked |
+| --- | --- | --- | --- |
+| better-sqlite3, bun:sqlite, sql.js, expo-sqlite | Yes | Refused with `OrmConfigurationError`: these run transactions synchronously | better-sqlite3 run here; the others by `resultKind` in the code |
+| Drizzle's sqlite-proxy | Yes | Yes | Run here |
+| libSQL, Cloudflare D1 | Yes | Yes | In the code only |
+| node-postgres, postgres.js, PGlite | Yes | Yes, with `isolationLevel` | In the code only; not run against a live server here |
+| mysql2 | `findById`, `findMany`, `delete`, `query()`. `insert` and `update` throw `OrmConfigurationError` because MySQL has no `.returning()` | Yes, with `isolationLevel` | In the code only (`drizzle-orm/mysql2/session.js`); `insert` and `update` errors run here with mysql-proxy |
+| PlanetScale serverless, TiDB serverless | As mysql2 | Yes. Both drivers ignore `isolationLevel`: their `transaction()` takes no config | In the code only |
+| pg-proxy, mysql-proxy, singlestore-proxy, neon-http, xata-http | As the other drivers of their dialect | No. The driver's `transaction()` throws a plain `Error`, such as `Transactions are not supported by the MySql Proxy driver`, before the method body runs | mysql-proxy run here; the others in the code |
+
+## How a repository call works
+
+1. **Construction.** `createRepository(db, table)` (or `OrmModule.forFeature`) builds a `Repository`. It
+   finds the table's primary key once and throws `OrmConfigurationError` if there is none or if it is
+   composite.
+2. **Picking the database.** Every call asks the async context for an open transaction. Inside a
+   `@Transactional` method it uses the transaction handle, otherwise the `db` it was built with.
+3. **Filling agent columns.** `insert` and `update` look for properties named `agentId`, `runId` and
+   `conversationId` on the table. If any exists and a `withAgentContext` is active, they copy the
+   context's values into the fields you left `undefined`.
+4. **Running the query.** The call builds the Drizzle query. `insert` and `update` add `.returning()`
+   and return the row as the database stored it.
+5. **Errors.** Bad ids and updates that match no row throw `OrmValidationError`. Errors from the driver,
+   such as a unique constraint, reach you unchanged.
+
+## Requirements
+
+- Node 22.19.0 or later (`engines` in the package).
+- Peer dependencies: `drizzle-orm` `>=0.36.0`, `loopzero-di` `>=0.1.0 <1.0.0` and `reflect-metadata`
+  `^0.2.0`. Use `loopzero-di` 0.2 or later: the package's changelog says a 0.1.x container never calls
+  the `@PostConstruct` hook that `@Transactional` relies on. This section was checked with
+  `loopzero-di` 0.2.2 and `drizzle-orm` 0.45.4.
+- `loopzero-orm` imports `loopzero-di` when it loads, so install it even if you never use a container.
+  `reflect-metadata` is only needed once you use decorators.
+- Decorators (`@InjectRepository`, `@Transactional`) need `"experimentalDecorators": true` in
+  `tsconfig.json`. Constructor injection also needs `"emitDecoratorMetadata": true`, which `tsx` and
+  esbuild do not emit. [Dependency injection](/loopzero/orm/dependency-injection) shows both ways.
+- ESM and CommonJS builds are both published, for `loopzero-orm` and `loopzero-orm/schema-export`.
+
+## Next
+
+- [Save and query rows](/loopzero/orm/save-and-query-rows): install, define a table and run every CRUD method, end to end.
+- [Repository](/loopzero/orm/repository): each method, the primary-key rules, id checks and `query()`.
+- [Dependency injection](/loopzero/orm/dependency-injection): `OrmModule`, tokens, `@InjectRepository` and several databases.
+- [Transactions](/loopzero/orm/transactions): `@Transactional`, drivers, isolation levels and manual transactions.
+- [Agent-aware columns](/loopzero/orm/agent-columns): stamp rows with the agent, run and conversation.
+- [Use repositories in agent tools](/loopzero/orm/agent-tools): a tool that writes rows on behalf of a model.
+- [Schema export](/loopzero/orm/schema-export): JSON Schema from a table, and the type mapping.
+- [Advanced](/loopzero/orm/advanced): custom repositories, testing and every error message.

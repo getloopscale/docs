@@ -1,0 +1,211 @@
+---
+title: Repository
+description: Every Repository method with what it returns and throws, how the primary key is found, the id checks, findMany conditions and the query() builder.
+---
+
+# Repository
+
+`Repository<T>` wraps one Drizzle table. Its row types come from the table: reads return
+`InferSelectModel<T>` and `insert` takes `InferInsertModel<T>`, so a missing required field or a
+wrong type is a compile error.
+
+```text
+class Repository<T extends Table> {
+  constructor(defaultDb: unknown, table: T);
+  findById(id: string | number): Promise<InferSelectModel<T> | null>;
+  findMany(where?: SQL): Promise<InferSelectModel<T>[]>;
+  insert(values: InferInsertModel<T>): Promise<InferSelectModel<T>>;
+  update(id: string | number, patch: Partial<InferInsertModel<T>>): Promise<InferSelectModel<T>>;
+  delete(id: string | number): Promise<void>;
+  query(): unknown;
+}
+
+function createRepository<T extends Table>(db: unknown, table: T): Repository<T>;
+```
+
+`createRepository(db, table)` and `new Repository(db, table)` do the same thing. Under a container,
+`OrmModule.forFeature` builds them for you ([Dependency injection](/loopzero/orm/dependency-injection)).
+
+## Methods
+
+| Method | SQL it runs | Returns | Throws |
+| --- | --- | --- | --- |
+| `findById(id)` | `select ... where <pk> = id limit 1` | The row, or `null` | `OrmValidationError` for a bad id |
+| `findMany(where?)` | `select ... [where <condition>]` | Every matching row, `[]` when none | Driver errors only |
+| `insert(values)` | `insert ... returning <every column>` | The stored row, with generated keys and defaults | `OrmConfigurationError` if the driver has no `.returning()`; `OrmValidationError` if it returned no row |
+| `update(id, patch)` | `update ... set <patch> where <pk> = id returning <every column>` | The updated row | `OrmValidationError` for a bad id or when no row matched; `OrmConfigurationError` if the driver has no `.returning()` |
+| `delete(id)` | `delete ... where <pk> = id` | `undefined`, whether or not a row existed | `OrmValidationError` for a bad id |
+| `query()` | Nothing yet: returns `select().from(table)` | Drizzle's select builder, typed `unknown` | Nothing |
+
+Some limits are worth knowing before you hit them:
+
+- One row per call. There is no bulk insert, upsert or bulk update. Use Drizzle for those.
+- `findMany` has no ordering, limit or column selection. Use `query()` or Drizzle.
+- `update` with an empty patch, or one whose fields are all `undefined`, throws Drizzle's
+  `Error: No values to set`, a plain `Error`, not an `OrmError`. Inside a `withAgentContext` it only
+  succeeds when the context sets a value for an agent column the table has: a table with `agentId` and
+  a context of `{ runId: "r" }` still throws.
+- `insert` and `update` fill `agentId`, `runId` and `conversationId` when a `withAgentContext` is active
+  ([Agent-aware columns](/loopzero/orm/agent-columns)).
+- Driver errors are not wrapped. A duplicate key on better-sqlite3 throws the driver's own
+  `SqliteError: UNIQUE constraint failed: notes.id`.
+
+## Filter with findMany
+
+`findMany` takes any Drizzle `SQL` condition, so the operators from `drizzle-orm` work as they do in a
+plain Drizzle query:
+
+```ts title="find-many.ts"
+import { and, gte, like, or } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createRepository } from "loopzero-orm";
+
+const tasks = sqliteTable("tasks", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+  priority: integer("priority").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, priority INTEGER NOT NULL)");
+const tasksRepo = createRepository(db, tasks);
+
+for (const [id, title, priority] of [[1, "Fix login", 3], [2, "Write docs", 1], [3, "Fix search", 2]] as const) {
+  await tasksRepo.insert({ id, title, priority });
+}
+
+console.log(await tasksRepo.findMany(and(like(tasks.title, "Fix%"), gte(tasks.priority, 3))));
+console.log(await tasksRepo.findMany(or(like(tasks.title, "Write%"), gte(tasks.priority, 3))));
+```
+
+It prints `[ { id: 1, title: 'Fix login', priority: 3 } ]`, then the rows with ids 1 and 2.
+
+## The query() builder
+
+`query()` returns `db.select().from(table)` for the repository's table: a Drizzle builder you can
+chain on and `await`. It always selects every column. Two reasons to use it instead of calling `db`
+yourself:
+
+- Inside a [`@Transactional`](/loopzero/orm/transactions) method it is built on the open transaction,
+  like the other methods. A `db.select()` you write yourself runs outside it.
+- A service that receives only a repository can still run a query the five methods do not cover.
+
+Its declared type is `unknown`. Cast it to the type of the same builder built from `db`:
+
+```ts title="query-builder.ts"
+import { desc } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createRepository } from "loopzero-orm";
+
+const tasks = sqliteTable("tasks", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+  priority: integer("priority").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, priority INTEGER NOT NULL)");
+const tasksRepo = createRepository(db, tasks);
+await tasksRepo.insert({ id: 1, title: "Fix login", priority: 3 });
+await tasksRepo.insert({ id: 2, title: "Write docs", priority: 1 });
+
+const selectTasks = () => db.select().from(tasks);
+const top = await (tasksRepo.query() as ReturnType<typeof selectTasks>).orderBy(desc(tasks.priority)).limit(1);
+console.log(top); // [ { id: 1, title: 'Fix login', priority: 3 } ]
+```
+
+For aggregates (`count()`), joins or a column subset, call `db.select({ ... })` yourself. `query()`
+cannot change the selected columns.
+
+## Primary-key rules
+
+The constructor looks for the key in this order and stops at the first match:
+
+1. A `primaryKey({ columns: [...] })` entry in the table's extra config. One column becomes the key.
+   More than one throws `OrmConfigurationError`: a composite key is refused. On a `pgTable` this only
+   works when the property name equals the SQL name (`id: text("id")`). With
+   `userId: text("user_id")` the repository falls back to the SQL name `user_id` as a property name.
+   With no property of that name, `findById`, `update` and `delete` generate invalid SQL
+   (`where  = $1`). If another property is called `user_id` (say `user_id: text("other_id")`), the SQL
+   is valid and targets that other column, so the calls read, update or delete the wrong rows. Use
+   `.primaryKey()` on the column instead. SQLite and MySQL tables
+   are not affected.
+2. A column marked `.primaryKey()`.
+3. A column whose **property name** is `id`, even when it is not marked as a key and not unique.
+
+If none matches it throws `OrmConfigurationError`. Both errors are thrown when the repository is built,
+before any query:
+
+```ts title="primary-keys.ts"
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { OrmConfigurationError, createRepository } from "loopzero-orm";
+
+const db = drizzle(":memory:");
+
+const pages = sqliteTable("pages", { slug: text("slug").primaryKey(), title: text("title") });
+const logs = sqliteTable("logs", { message: text("message") });
+const members = sqliteTable(
+  "members",
+  { orgId: text("org_id"), userId: text("user_id") },
+  (t) => [primaryKey({ columns: [t.orgId, t.userId] })],
+);
+
+createRepository(db, pages); // the key is "slug"
+console.log("pages: ok");
+
+for (const table of [logs, members]) {
+  try {
+    createRepository(db, table);
+  } catch (err) {
+    if (err instanceof OrmConfigurationError) console.log(err.message);
+    else throw err;
+  }
+}
+```
+
+It prints `pages: ok` and then:
+
+```text
+Entity "logs" has no primary key. Repository needs a single-column primary key, named "id" or marked .primaryKey(). Query it with Drizzle directly, for example db.select().from(table).
+Entity "members" has a composite primary key (orgId, userId). Repository addresses rows by one column, so it refuses this table. Query it with Drizzle directly, for example db.select().from(table).
+```
+
+Rule 3 has a trap: a table whose `id` column is not unique gets a repository anyway, and
+`delete("x")` then deletes every row whose `id` is `"x"`. Mark the real key with `.primaryKey()`.
+
+## Id checks
+
+`findById`, `update` and `delete` check the id before they build any SQL. The checks exist so that a
+`delete(undefined)` can never become a `DELETE` with a `WHERE` that matches nothing usable.
+
+| Id passed | Message |
+| --- | --- |
+| `undefined` | `Repository.findById: id is required and non-null (received undefined).` |
+| `null` | `Repository.findById: id is required and non-null (received null).` |
+| `""` | `Repository.findById: id is required and non-empty (received empty string).` |
+| A `bigint`, object, boolean... | `Repository.delete: id must be string or number (received bigint).` |
+
+The method name in the message is the one you called. All four are `OrmValidationError`. A `bigint`
+primary key (`bigint(..., { mode: "bigint" })`) therefore cannot be used with these three methods;
+pass a number or a string, or use Drizzle.
+
+## MySQL
+
+MySQL has no `INSERT ... RETURNING`, so on a MySQL driver `insert` and `update` throw
+`OrmConfigurationError` before they write anything:
+
+```text
+Repository.insert on "users": driver does not expose .returning(). v0.1 supports SQLite/Postgres. For MySQL, use repo.query() and manually fetch the inserted row.
+```
+
+`findById`, `findMany`, `delete` and `query()` work. `query()` is a select builder, so write rows with
+Drizzle's `db.insert()` and `db.update()` directly.
+
+## Next
+
+- [Dependency injection](/loopzero/orm/dependency-injection): get repositories from a container.
+- [Transactions](/loopzero/orm/transactions): repository calls that commit or roll back together.
+- [Advanced](/loopzero/orm/advanced): add your own methods to a repository.

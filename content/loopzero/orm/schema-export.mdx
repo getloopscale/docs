@@ -1,0 +1,174 @@
+---
+title: Schema export
+description: Turn a Drizzle table into a JSON Schema draft-07 object with exportSchema, the column type mapping for SQLite and Postgres, required and default rules, and how to use the result with Zod.
+---
+
+# Schema export
+
+`loopzero-orm/schema-export` describes a Drizzle table as a JSON Schema (draft 7) object: one property per
+column, `required` for the columns a caller must supply, and `additionalProperties: false`. Use it to
+validate input against the table, to describe a row to code in another language, or as a starting point
+for a tool's input schema.
+
+```text
+import { exportSchema, exportSchemas } from "loopzero-orm/schema-export";
+
+function exportSchema(table: Table): JsonSchema7;
+function exportSchemas(schema: Record<string, Table>): Record<string, JsonSchema7>;
+
+type JsonSchema7 = {
+  $schema?: string;            // always "http://json-schema.org/draft-07/schema#"
+  title?: string;              // the table's name in the database
+  type: "object";
+  properties: Record<string, JsonSchema7Property>;
+  required: string[];
+  additionalProperties: false;
+};
+
+type JsonSchema7Property = {
+  type?: "string" | "integer" | "number" | "boolean" | "object" | "array" | "null";
+  format?: string;
+  maxLength?: number;
+  multipleOf?: number;
+  default?: unknown;
+  enum?: ReadonlyArray<string | number>;
+  contentEncoding?: string;
+  "x-check"?: string;
+  description?: string;
+};
+```
+
+The subpath imports only `drizzle-orm`, not `loopzero-di`. Its errors are the same classes as the main
+entry's, so `err instanceof OrmError` is `true`.
+
+## Try it
+
+<include cwd lang="ts" meta='title="orm-schema-export.ts"'>examples/orm-schema-export.ts</include>
+
+<include cwd lang="text">components/example-outputs/orm-schema-export.txt</include>
+
+## How each part is built
+
+- **Property names** are the table's TypeScript property names (`createdAt`), not the SQL column names
+  (`created_at`). They match the objects a repository returns.
+- **`title`** is the table's name in the database (`todo_tasks`).
+- **`required`** lists every column that is `NOT NULL` and has no default. A column marked
+  `.primaryKey()` counts as `NOT NULL`, so a text `id` is required and an auto-increment or `serial`
+  key is not. A key declared only in a table-level `primaryKey({ columns })` entry is not required.
+  Add `.notNull()` to the column to make it required. A column with
+  `.default(...)`, `.defaultNow()` or `.$defaultFn(...)` is never required.
+- **`default`** is copied from `.default(value)`. A `.$defaultFn()` default is computed in JavaScript and
+  is not copied. A default written in SQL (``sql`...` ``, `.defaultNow()`) is copied as a Drizzle `SQL`
+  object: `JSON.stringify` turns it into `{"queryChunks": ...}`, and `z.fromJSONSchema` uses that object as
+  the default value. Delete it, as the example does.
+- **Nullable columns** are optional, but their type does not include `null`. A validator built from the
+  schema rejects `{ "estimate": null }`. Leave the field out instead, or add `"null"` to its `type`
+  yourself.
+- **`x-check` and `description`** are declared in the type and never written. Check constraints and column
+  comments do not appear in the output.
+
+## Type mapping
+
+Measured with `drizzle-orm` 0.45.4. The first matching rule wins, which explains a few rows below, such as
+`serial` becoming `number`.
+
+| Drizzle column | JSON Schema property |
+| --- | --- |
+| A column with an `enum` (`text("s", { enum: [...] })`, `pgEnum`) | `{ "type": "string", "enum": [...] }` |
+| pg `uuid` | `{ "type": "string", "format": "uuid" }` |
+| pg `numeric` / `decimal`, sqlite `numeric` | `{ "type": "string", "format": "decimal" }`, plus `multipleOf: 0.01` for `scale: 2` |
+| pg `bigint` in any mode, sqlite `blob({ mode: "bigint" })` | `{ "type": "string", "format": "int64" }` |
+| pg `timestamp`, pg `date` in any mode, sqlite `integer({ mode: "timestamp" })` or `"timestamp_ms"` | `{ "type": "string", "format": "date-time" }` |
+| sqlite `blob` (default and `json` mode) | `{ "type": "string", "contentEncoding": "base64" }` |
+| pg `boolean`, sqlite `integer({ mode: "boolean" })` | `{ "type": "boolean" }` |
+| pg `json`, `jsonb`, sqlite `text({ mode: "json" })` | `{ "type": "object" }` |
+| pg `integer`, `smallint`, sqlite `integer` | `{ "type": "integer" }` |
+| pg `serial`, `bigserial({ mode: "number" })`, `real`, `doublePrecision`, sqlite `real` | `{ "type": "number" }` |
+| pg `text`, `varchar`, `char`, `time`, `interval`, `inet`, sqlite `text` | `{ "type": "string" }`, plus `maxLength` when the column has a `length` |
+| pg arrays (`text().array()`), `vector`, `point` and other array-shaped columns | Throws `OrmSchemaExportError` |
+
+Some consequences: a pg `date` holds `"2026-12-17"`, which a strict `date-time` validator rejects. A pg
+`bigint({ mode: "number" })` is a number in TypeScript and a string in the schema. A JSON array column is
+`"object"`. Adjust those properties after export if your validator is strict.
+
+## Tables that cannot be exported
+
+A column with no mapping throws, for the whole table:
+
+```text
+OrmSchemaExportError: Cannot export column "tags" of table "posts": unknown type (dataType="array", columnType="PgArray"). Add to mapColumnToJsonSchema or use the "_excludeFromExport: true" annotation.
+```
+
+The message mentions an `_excludeFromExport: true` annotation. The package does not read any such
+annotation, so it changes nothing. To export the other columns, describe them in a second table object
+used only for export:
+
+```ts title="export-without-a-column.ts"
+import { integer, pgTable, text } from "drizzle-orm/pg-core";
+import { OrmSchemaExportError } from "loopzero-orm";
+import { exportSchema } from "loopzero-orm/schema-export";
+
+const posts = pgTable("posts", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+  tags: text("tags").array(),
+});
+
+try {
+  exportSchema(posts);
+} catch (err) {
+  if (err instanceof OrmSchemaExportError) console.log(err.message.slice(0, 60));
+}
+
+// Same table name, without the array column.
+const postsForExport = pgTable("posts", {
+  id: integer("id").primaryKey(),
+  title: text("title").notNull(),
+});
+const schema = exportSchema(postsForExport);
+schema.properties.tags = { type: "array" };
+console.log(JSON.stringify(schema.properties));
+```
+
+It prints the start of the error, then
+`{"id":{"type":"integer"},"title":{"type":"string"},"tags":{"type":"array"}}`.
+
+## Several tables
+
+`exportSchemas({ users, posts })` calls `exportSchema` on each table and keys the result by the table's
+name in the database, not by the key in your object. Two tables with the same database name collide, and
+the later one wins. The first table with an unmappable column throws, and nothing is returned.
+
+## Validate with Zod
+
+Zod 4 reads JSON Schema with `z.fromJSONSchema`. The two packages type JSON Schema differently, hence
+the cast:
+
+```ts title="validate.ts"
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { exportSchema } from "loopzero-orm/schema-export";
+import { z } from "zod";
+
+const notes = sqliteTable("notes", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  stars: integer("stars").notNull().default(0),
+  body: text("body"),
+});
+
+const noteInput = z.fromJSONSchema(exportSchema(notes) as Parameters<typeof z.fromJSONSchema>[0]);
+
+console.log(noteInput.safeParse({ id: "n1", title: "Hello" }).data); // { id: 'n1', title: 'Hello', stars: 0 }
+console.log(noteInput.safeParse({ id: "n1", title: "Hello", body: null }).success); // false: null is not allowed
+console.log(noteInput.safeParse({ id: "n1", title: "Hello", extra: 1 }).success); // false: additionalProperties
+```
+
+The parsed value is typed `unknown`. Cast it to `typeof notes.$inferInsert` before you pass it to
+`insert`. For a tool the model calls, a hand-written `z.object` with only the fields the model should
+set is usually the better input ([Use repositories in agent tools](/loopzero/orm/agent-tools)).
+
+## Next
+
+- [Use repositories in agent tools](/loopzero/orm/agent-tools): write rows from a tool.
+- [Advanced](/loopzero/orm/advanced): every error class and message.
+- [Repository](/loopzero/orm/repository): the objects whose shape this schema describes.

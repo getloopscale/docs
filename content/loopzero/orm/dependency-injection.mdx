@@ -1,0 +1,212 @@
+---
+title: Dependency injection
+description: Register a data source and its repositories in a loopzero-di container with OrmModule, inject them with or without decorators, name the tokens, and use several databases.
+---
+
+# Dependency injection
+
+`OrmModule` turns your Drizzle `db` and tables into providers for a [`loopzero-di`](/loopzero/di)
+container. Services then receive repositories by injection instead of building them.
+
+```text
+OrmModule.forRoot(opts: OrmRootOptions): Provider[]
+OrmModule.forFeature(entities: readonly unknown[], dataSourceName?: string): Provider[]
+InjectRepository(entity: unknown, dataSourceName?: string): ParameterDecorator
+getRepositoryToken(entity: unknown, dataSourceName?: string): string
+```
+
+Both `OrmModule` methods return an array of providers. Spread them into `providers`, `forRoot` first.
+
+## forRoot options
+
+`forRoot` registers one data source: a plain `DataSource` object `{ name, dialect, schema, db }`
+stored as a value provider.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `db` | `unknown` | Required | The Drizzle database object you built. `undefined` or `null` throws `OrmConfigurationError` |
+| `dialect` | `"sqlite" \| "pg" \| "mysql"` | Required | Read by `@Transactional` to accept or refuse `isolationLevel`. Any other string throws `OrmConfigurationError` |
+| `schema` | `Record<string, Table>` | Required | Stored on the `DataSource` for your own use. Nothing in the package reads it, so repositories are not created from it |
+| `dataSourceName` | `string` | `"default"` | Names this source when there are several. Changes the tokens below |
+
+`forRoot` registers a value provider, so the container does not close your database connection on
+`container.dispose()`. Close it yourself.
+
+## forFeature
+
+`forFeature([tableA, tableB], dataSourceName?)` registers one repository provider per table. Each one is
+a factory that injects the data source and calls `new Repository(dataSource.db, table)`. The container
+builds it on first use and keeps one instance (singleton scope).
+
+- An empty array or a value that is not an array throws `OrmConfigurationError` at once.
+- A table without a usable primary key passes `forFeature` and fails with `OrmConfigurationError` when
+  the repository is first resolved.
+- Registering the same table twice replaces the first provider, and `loopzero-di` prints
+  `[loopzero-di] Warning: provider for token "REPO:notes" replaced.`
+
+## Tokens
+
+| Token | Registered by | Resolves to |
+| --- | --- | --- |
+| `ORM_DATA_SOURCE` (`ORM_DATA_SOURCE_TOKEN`) | `forRoot` without `dataSourceName` | The default `DataSource` |
+| `ORM_DATA_SOURCE:<name>` | `forRoot({ ..., dataSourceName: name })` | That `DataSource` |
+| `REPO:<table>` | `forFeature([table])` | The table's `Repository` |
+| `REPO:<name>:<table>` | `forFeature([table], name)` | The table's `Repository` on that source |
+
+`<table>` is the table's name in the database, the first argument of `sqliteTable("app_users", ...)`,
+not the variable or schema key. `getRepositoryToken(table, name?)` computes it for you, and
+`ORM_DATA_SOURCE_TOKEN` is exported. There is no exported helper for the named data source token.
+
+## Inject without decorators
+
+A factory provider lists its dependencies by token, so it needs no decorators and no
+`reflect-metadata`. This is the form that runs under `tsx` and any bundler:
+
+```ts title="di-factory.ts"
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Container } from "loopzero-di";
+import { ORM_DATA_SOURCE_TOKEN, OrmModule, getRepositoryToken, type DataSource, type Repository } from "loopzero-orm";
+
+const users = sqliteTable("app_users", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE app_users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+
+class UserService {
+  constructor(private readonly usersRepo: Repository<typeof users>) {}
+  register(id: string, name: string) {
+    return this.usersRepo.insert({ id, name });
+  }
+}
+
+const container = new Container({
+  providers: [
+    ...OrmModule.forRoot({ schema: { users }, dialect: "sqlite", db }),
+    ...OrmModule.forFeature([users]),
+    {
+      provide: UserService,
+      inject: [getRepositoryToken(users)],
+      useFactory: (usersRepo: Repository<typeof users>) => new UserService(usersRepo),
+    },
+  ],
+});
+
+console.log(getRepositoryToken(users)); // REPO:app_users
+console.log(await container.resolve(UserService).register("u1", "Ada")); // { id: 'u1', name: 'Ada' }
+console.log(container.resolve<DataSource>(ORM_DATA_SOURCE_TOKEN).dialect); // sqlite
+```
+
+## Inject with @InjectRepository
+
+`@InjectRepository(table, dataSourceName?)` is `@Inject(getRepositoryToken(table, dataSourceName))`.
+It throws `OrmConfigurationError` when the class is defined if `table` is `null`, `undefined` or has no name. It only reads the name, so any object with a nonempty `_.name` string passes (an empty string throws) and the mistake shows up later, when the repository is resolved or used.
+
+`loopzero-di` builds an `@Injectable()` class from the constructor parameter types that TypeScript
+writes when `emitDecoratorMetadata` is on. `tsx` and esbuild do not write them. Under `tsx`, resolving
+the class below throws `TypeError: Class UserService has @Injectable() but no constructor metadata`,
+even though every parameter has an explicit token. Compile with `tsc` (or another compiler that emits
+decorator metadata), or use the factory form above.
+
+```ts title="di-decorators.ts"
+// Needs: a tsc build with "experimentalDecorators": true and "emitDecoratorMetadata": true in tsconfig.json
+import "reflect-metadata";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Container, Injectable } from "loopzero-di";
+import { InjectRepository, OrmModule, type Repository } from "loopzero-orm";
+
+const users = sqliteTable("app_users", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE app_users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+
+@Injectable()
+class UserService {
+  constructor(@InjectRepository(users) private readonly usersRepo: Repository<typeof users>) {}
+  register(id: string, name: string) {
+    return this.usersRepo.insert({ id, name });
+  }
+}
+
+const container = new Container({
+  providers: [
+    ...OrmModule.forRoot({ schema: { users }, dialect: "sqlite", db }),
+    ...OrmModule.forFeature([users]),
+    UserService,
+  ],
+});
+
+console.log(await container.resolve(UserService).register("u1", "Ada")); // { id: 'u1', name: 'Ada' }
+```
+
+Built with `tsc --experimentalDecorators --emitDecoratorMetadata` and run with `node`, it prints the
+row. The `import "reflect-metadata"` line must run before any decorated class is defined.
+
+## Several databases
+
+Give every `forRoot` after the first a `dataSourceName`, and pass the same name to `forFeature`,
+`getRepositoryToken` and `@InjectRepository`:
+
+```ts title="two-databases.ts"
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Container } from "loopzero-di";
+import { OrmModule, getRepositoryToken, type DataSource, type Repository } from "loopzero-orm";
+
+const users = sqliteTable("users", { id: text("id").primaryKey(), name: text("name").notNull() });
+const events = sqliteTable("events", { id: text("id").primaryKey(), kind: text("kind").notNull() });
+
+const appDb = drizzle(":memory:");
+appDb.$client.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL)");
+const analyticsDb = drizzle(":memory:");
+analyticsDb.$client.exec("CREATE TABLE events (id TEXT PRIMARY KEY, kind TEXT NOT NULL)");
+
+const container = new Container({
+  providers: [
+    ...OrmModule.forRoot({ schema: { users }, dialect: "sqlite", db: appDb }),
+    ...OrmModule.forRoot({ schema: { events }, dialect: "sqlite", db: analyticsDb, dataSourceName: "analytics" }),
+    ...OrmModule.forFeature([users]),
+    ...OrmModule.forFeature([events], "analytics"),
+  ],
+});
+
+const usersRepo = container.resolve<Repository<typeof users>>(getRepositoryToken(users));
+const eventsRepo = container.resolve<Repository<typeof events>>(getRepositoryToken(events, "analytics"));
+await usersRepo.insert({ id: "u1", name: "Ada" });
+await eventsRepo.insert({ id: "e1", kind: "signup" });
+
+console.log(getRepositoryToken(events, "analytics")); // REPO:analytics:events
+console.log(container.resolve<DataSource>("ORM_DATA_SOURCE:analytics").name); // analytics
+console.log(await eventsRepo.findMany()); // [ { id: 'e1', kind: 'signup' } ]
+```
+
+With decorators the constructor parameter is `@InjectRepository(events, "analytics")`. To inject the
+named `DataSource`, use `@Inject("ORM_DATA_SOURCE:analytics")`.
+
+## The forRoot-before-forFeature check
+
+`forFeature` throws when no `forRoot` has run for its data source:
+
+```text
+OrmModule.forFeature called before OrmModule.forRoot. Call OrmModule.forRoot(opts) first in your Container providers array.
+OrmModule.forFeature called for dataSource="analytics" before OrmModule.forRoot. Call OrmModule.forRoot(opts) first in your Container providers array.
+```
+
+The check runs when `forFeature` is called, against a list shared by the whole process. It does not
+look at the container. In a process where some earlier code called `forRoot`, a container that has
+`forFeature` and no `forRoot` is accepted, and resolving a repository then throws `loopzero-di`'s
+`TokenNotFoundError: No provider registered for token: "ORM_DATA_SOURCE"`. Tests that build many
+containers can call `OrmModule._resetForTesting()` to clear the list. It is marked internal.
+
+## Next
+
+- [Transactions](/loopzero/orm/transactions): bind the injected `DataSource` so `@Transactional` methods work.
+- [Advanced](/loopzero/orm/advanced): replace a repository in tests and build your own providers.
+- [`loopzero-di`](/loopzero/di): scopes, modules and lifecycle hooks of the container.

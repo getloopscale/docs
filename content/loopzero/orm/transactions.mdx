@@ -1,0 +1,232 @@
+---
+title: Transactions
+description: Run a method in one database transaction with @Transactional, bind its DataSource, pick a driver that supports it, set an isolation level, and handle synchronous SQLite drivers by hand.
+---
+
+# Transactions
+
+`@Transactional()` wraps a method in `db.transaction(...)`. Every repository call made while the
+method runs, at any depth of `await`, goes through that transaction. If the method throws, everything
+rolls back and the caller gets the method's own error. If it returns, everything commits and the caller
+gets its return value.
+
+```text
+function Transactional(opts?: TransactionalOptions): MethodDecorator;
+function bindDataSourceToInstance(instance: object, ds: DataSource): void;
+
+interface TransactionalOptions {
+  isolationLevel?: "read uncommitted" | "read committed" | "repeatable read" | "serializable";
+}
+```
+
+## Three requirements
+
+1. **Legacy decorators.** `@Transactional` is written for TypeScript's `"experimentalDecorators": true`.
+   Without that flag, TypeScript 5 and `tsx` compile standard decorators, and defining the class throws
+   `TypeError: Cannot read properties of undefined (reading 'value')`. If you cannot set the flag,
+   apply it as a function call, as the example below does.
+2. **A bound DataSource.** The decorator finds its database on the instance. Call
+   `bindDataSourceToInstance(instance, dataSource)` before the first call. Neither `OrmModule` nor the
+   container does it for you.
+3. **An asynchronous driver with transactions.** node-postgres, postgres.js, PGlite, mysql2, libSQL,
+   D1 and Drizzle's sqlite-proxy qualify. better-sqlite3, bun:sqlite, sql.js and expo-sqlite run
+   transactions synchronously and are refused (see [Synchronous SQLite drivers](#synchronous-sqlite-drivers)).
+   Drizzle's pg-proxy, mysql-proxy, singlestore-proxy, neon-http and xata-http drivers have no
+   transactions: every decorated call throws the driver's plain `Error`, such as
+   `Transactions are not supported by the MySql Proxy driver`, before the method body runs.
+
+## Try it
+
+This example moves money between two accounts. The second transfer fails after both updates have
+run, and the rollback undoes them. It uses Drizzle's sqlite-proxy driver over better-sqlite3 so that
+it needs no server. That proxy sends every statement to one connection, which is fine for a script
+and wrong for concurrent requests: use a pooled Postgres driver or libSQL in an application.
+
+<include cwd lang="ts" meta='title="orm-transactions.ts"'>examples/orm-transactions.ts</include>
+
+<include cwd lang="text">components/example-outputs/orm-transactions.txt</include>
+
+The repository was built with the plain `db`, yet inside `transfer` it ran on the transaction: each
+repository call reads the open transaction from the async context before it picks a database.
+
+## With the container
+
+With `loopzero-di`, inject the `DataSource` and bind it in a `@PostConstruct` method. The container
+calls that method after construction, so it runs before any caller can reach `transfer`:
+
+```ts title="transfer-service.ts"
+// Needs: PostgreSQL at DATABASE_URL with an accounts table, and a tsc build with "experimentalDecorators" and "emitDecoratorMetadata"
+import "reflect-metadata";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { integer, pgTable, text } from "drizzle-orm/pg-core";
+import { Container, Inject, Injectable, PostConstruct } from "loopzero-di";
+import {
+  InjectRepository,
+  ORM_DATA_SOURCE_TOKEN,
+  OrmModule,
+  Transactional,
+  bindDataSourceToInstance,
+  type DataSource,
+  type Repository,
+} from "loopzero-orm";
+
+const accounts = pgTable("accounts", {
+  id: text("id").primaryKey(),
+  balance: integer("balance").notNull(),
+});
+
+@Injectable()
+class TransferService {
+  constructor(
+    @InjectRepository(accounts) private readonly accountsRepo: Repository<typeof accounts>,
+    @Inject(ORM_DATA_SOURCE_TOKEN) private readonly dataSource: DataSource,
+  ) {}
+
+  @PostConstruct
+  bindTransactions() {
+    bindDataSourceToInstance(this, this.dataSource);
+  }
+
+  @Transactional({ isolationLevel: "serializable" })
+  async transfer(from: string, to: string, amount: number) {
+    const source = await this.accountsRepo.findById(from);
+    const target = await this.accountsRepo.findById(to);
+    if (!source || !target) throw new Error("unknown account");
+    if (source.balance < amount) throw new Error("insufficient funds");
+    await this.accountsRepo.update(from, { balance: source.balance - amount });
+    await this.accountsRepo.update(to, { balance: target.balance + amount });
+  }
+}
+
+const db = drizzle(process.env.DATABASE_URL!);
+const container = new Container({
+  providers: [
+    ...OrmModule.forRoot({ schema: { accounts }, dialect: "pg", db }),
+    ...OrmModule.forFeature([accounts]),
+    TransferService,
+  ],
+});
+
+await container.resolve(TransferService).transfer("alice", "bob", 30);
+console.log("transferred");
+await db.$client.end();
+```
+
+The same class, with the `pg` driver swapped for sqlite-proxy and without `isolationLevel`, was built
+with `tsc` and run here: it committed the first transfer and rolled back an overdraft. It was not run
+against a live Postgres server.
+
+Without a container, call `bindDataSourceToInstance(service, dataSource)` right after `new`. The
+`DataSource` is a plain object, so you can write it yourself:
+`{ name: "default", dialect: "pg", schema: { accounts }, db }`.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `isolationLevel` | `"read uncommitted" \| "read committed" \| "repeatable read" \| "serializable"` | Not set: the database default | Passed to Drizzle as `db.transaction(fn, { isolationLevel })`. Accepted when the data source's `dialect` is `"pg"` or `"mysql"`. The PlanetScale and TiDB serverless drivers ignore it: their `transaction()` takes no config. On `"sqlite"` the call throws `OrmConfigurationError` |
+
+## What the wrapper does on each call
+
+1. Reads the `DataSource` bound to `this`. None: rejects with `OrmConfigurationError`.
+2. Refuses `isolationLevel` on a `"sqlite"` data source.
+3. Checks that `dataSource.db.transaction` is a function, and that `db.resultKind` is not `"sync"`.
+4. Calls `db.transaction(tx => ...)` and runs your method with `tx` published on the async context.
+5. Returns your method's result, or rethrows its error after Drizzle rolled back.
+
+All checks happen when the method is called, not when the class is defined. The wrapped method always
+returns a Promise, even when the original method was synchronous, and a failed check is a rejected
+Promise, not a synchronous throw.
+
+## What joins the transaction
+
+| Inside a `@Transactional` method | Runs on the transaction? |
+| --- | --- |
+| Any `Repository` method, including repositories built with `createRepository(db, table)` | Yes |
+| `repo.query()` | Yes, the builder is created from the transaction |
+| `db.select()`, `db.insert()`... on the `db` you hold | No. Use a repository or `repo.query()` |
+| Work started with `setTimeout` or an event handler during the method | Yes while the transaction is open, because the async context follows it. After the method returns the transaction is closed |
+| Another `@Transactional` method | No, see below |
+
+<Callout type="warn" title="A @Transactional method calling another one does not join">
+  The inner method opens a second `db.transaction` on `dataSource.db`, not a nested one on the open
+  transaction. On sqlite-proxy the inner call fails with `cannot start a transaction within a transaction`
+  and the outer one rolls back. On a pooled Postgres driver the code takes a second connection and runs
+  an independent transaction, so the inner work commits or rolls back on its own (read from the code,
+  not run against a server). Put `@Transactional` on the entry method only, and keep the methods it
+  calls undecorated.
+</Callout>
+
+## Synchronous SQLite drivers
+
+better-sqlite3, bun:sqlite, sql.js and expo-sqlite run a transaction as one synchronous callback. A
+transaction cannot stay open across an `await` on such a driver, so `@Transactional` refuses them
+before your method runs:
+
+```text
+@Transactional transfer: the sqlite driver behind DataSource "default" runs transactions synchronously (better-sqlite3, bun:sqlite, sql.js, expo-sqlite), and a synchronous transaction cannot stay open across an await. Use an asynchronous driver, or call db.transaction((tx) => { ... }) directly with synchronous statements inside.
+```
+
+On these drivers, call `db.transaction` yourself and use Drizzle's synchronous `.run()`, `.all()` and
+`.get()` inside it. Do not call repository methods there: they are asynchronous, so their SQL runs after
+the callback has returned and the transaction has already committed or rolled back. This block shows
+both:
+
+```ts title="sync-transaction.ts"
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createRepository } from "loopzero-orm";
+
+const accounts = sqliteTable("accounts", {
+  id: text("id").primaryKey(),
+  balance: integer("balance").notNull(),
+});
+
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE accounts (id TEXT PRIMARY KEY, balance INTEGER NOT NULL)");
+db.$client.exec("INSERT INTO accounts VALUES ('alice', 100), ('bob', 0)");
+
+// Right: synchronous statements, rolled back by the throw.
+try {
+  db.transaction((tx) => {
+    tx.update(accounts).set({ balance: 70 }).where(eq(accounts.id, "alice")).run();
+    tx.update(accounts).set({ balance: 30 }).where(eq(accounts.id, "bob")).run();
+    throw new Error("abort");
+  });
+} catch {
+  console.log("sync statements, after rollback:", db.select().from(accounts).all());
+}
+
+// Wrong: the repository's update runs after the transaction is over, so the rollback misses it.
+try {
+  db.transaction((tx) => {
+    void createRepository(tx, accounts).update("alice", { balance: 1 });
+    throw new Error("abort");
+  });
+} catch {
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  console.log("repository call, after rollback:", db.select().from(accounts).all());
+}
+```
+
+It prints `alice` at 100 after the first rollback, then `alice` at 1 after the second: the repository
+write survived the rollback.
+
+## Errors
+
+| Message starts with | Cause |
+| --- | --- |
+| `@Transactional <method>: no DataSource bound to instance.` | `bindDataSourceToInstance` was not called on this instance |
+| `@Transactional <method>: isolationLevel "<level>" is not supported on sqlite.` | `isolationLevel` with a `"sqlite"` data source |
+| `@Transactional <method>: DataSource.db does not expose .transaction().` | The bound `db` is not a Drizzle database |
+| `@Transactional <method>: the sqlite driver behind DataSource "<name>" runs transactions synchronously` | better-sqlite3 or another synchronous driver |
+| `@Transactional on <method>: target is not a method.` | The decorator was put on something other than a method. This one is thrown when the class is defined, not when the method is called |
+
+All are `OrmConfigurationError`; the [errors table](/loopzero/orm/advanced#errors) has each full message. A driver without transactions throws its own plain `Error` instead, such as `Transactions are not supported by the MySql Proxy driver`. An error your method throws reaches the caller unchanged.
+
+## Next
+
+- [Agent-aware columns](/loopzero/orm/agent-columns): stamp the rows a transaction writes.
+- [Dependency injection](/loopzero/orm/dependency-injection): where the injected `DataSource` comes from.
+- [Advanced](/loopzero/orm/advanced): every error of the package in one table.

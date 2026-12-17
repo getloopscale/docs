@@ -1,0 +1,112 @@
+---
+title: Use repositories in agent tools
+description: Give a loopzero-sdk agent a tool that writes rows through a repository, and stamp each row with the agent and the conversation it came from.
+---
+
+# Use repositories in agent tools
+
+A model changes your data through tools. Inside the tool's handler, a repository does the write and
+`withAgentContext` records who asked for it. This page builds a support agent whose `open_ticket` tool
+inserts a row into a `tickets` table.
+
+## The tool
+
+```ts title="support-agent.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { randomUUID } from "node:crypto";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { Agent, Tool } from "loopzero-sdk";
+import { createRepository, withAgentContext } from "loopzero-orm";
+import { z } from "zod";
+
+const tickets = sqliteTable("tickets", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  agentId: text("agent_id"),
+  conversationId: text("conversation_id"),
+});
+const db = drizzle(":memory:");
+db.$client.exec("CREATE TABLE tickets (id TEXT PRIMARY KEY, title TEXT NOT NULL, agent_id TEXT, conversation_id TEXT)");
+const repo = createRepository(db, tickets);
+
+const AGENT_ID = "support-bot";
+
+const openTicket = Tool.create({
+  name: "open_ticket",
+  description: "Open a support ticket. Call it once per problem the user reports.",
+  inputSchema: z.object({ title: z.string().describe("A short title for the problem") }),
+  handler: ({ title }, ctx) => {
+    // ctx.context is the value passed as send(..., { context }).
+    const { conversationId } = ctx?.context as { conversationId: string };
+    return withAgentContext({ agentId: AGENT_ID, conversationId }, async () => {
+      const row = await repo.insert({ id: randomUUID(), title });
+      return `Opened ticket ${row.id}`;
+    });
+  },
+});
+
+const agent = await Agent.create({
+  agentId: AGENT_ID,
+  model: { id: "openai/gpt-4o-mini" },
+  apiKey: process.env.OPENAI_API_KEY,
+  systemPrompt: "You are a support agent. Open a ticket for each problem, then confirm in one sentence.",
+  tools: [openTicket],
+});
+
+const result = await (await agent.send("The invoice PDF will not download.", { context: { conversationId: "conv-42" } })).wait();
+console.log("Status:", result.status);
+console.log(await repo.findMany());
+await agent.dispose();
+```
+
+A real run prints `Status: finished` and one row. The model writes the title in its own words, so it
+changes from run to run; the id is a fresh UUID. The two stamped columns are always the same:
+
+```text
+Status: finished
+[
+  {
+    id: '<a uuid>',
+    title: '<the model's title, such as "Invoice PDF will not download">',
+    agentId: 'support-bot',
+    conversationId: 'conv-42'
+  }
+]
+```
+
+## Where the ids come from
+
+The handler receives the parsed input and a `ToolContext`. The ids it can use:
+
+| Id | Source | Notes |
+| --- | --- | --- |
+| `agentId` | The `agentId` you gave `Agent.create` | The tool closes over it. Without one, the SDK makes an id such as `agent-<uuid>`, readable as `agent.agentId` |
+| `conversationId` | `ctx.context`, the value passed as `send(text, { context })` | Your application's own conversation or ticket id. `ctx.context` is typed `unknown`, so cast it |
+| `conversationId` (alternative) | `ctx.threadId` | For a local agent the SDK sets it to the agent's id, so it does not tell two conversations of one agent apart |
+| `runId` | Not in `ToolContext` | Leave the property out, or pass an id of your own through `send(..., { context })` |
+
+`withAgentContext` wraps the database work only. Calls the handler makes outside the callback, after
+the `return`, are not stamped.
+
+## Keep the write safe
+
+- **Validate twice.** The tool's `inputSchema` checks what the model sent. The table's own types and
+  constraints check what reaches the database. A constraint violation throws the driver's error. The
+  SDK returns any error the handler throws to the model as an error result, `[stderr]` followed by the
+  message ([Results and errors](/loopzero/tools/results-and-errors)), so word what the model should do
+  next, or catch the error and return your own text.
+- **Read the row back from `insert`.** It returns the stored row, so the tool can tell the model the
+  generated id, as `open_ticket` does.
+- **Several writes in one tool.** Put them in one method with `@Transactional` so a failure halfway
+  leaves nothing behind ([Transactions](/loopzero/orm/transactions)). The agent context and the
+  transaction are independent and work together.
+- **Tool input from the table.** `exportSchema(tickets)` gives a JSON Schema of the row, and
+  `z.fromJSONSchema` turns it into a Zod schema. Usually you want a smaller input than the whole row,
+  as here, where the model sends only `title`. See [Schema export](/loopzero/orm/schema-export).
+
+## Next
+
+- [Agent-aware columns](/loopzero/orm/agent-columns): every fill rule.
+- [Tools](/loopzero/tools): `Tool.create`, input schemas and tool errors.
+- [Schema export](/loopzero/orm/schema-export): JSON Schema from a table.
