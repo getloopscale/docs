@@ -1,52 +1,103 @@
 ---
 title: Overview
-description: Run an agent or a committed workflow on a cron schedule with a local in-process scheduler.
+description: What a schedule is in LoopZero, the two schedulers the packages ship, when to use each one or something else, and what happens when a job fires.
 ---
 
 # Schedules
 
-`Cron` schedules a recurring invocation of an agent or a workflow. Define the job once; the scheduler
-fires it on a standard cron expression.
+A schedule runs work at set times without anyone asking: a digest every weekday at 09:00, a check
+of the build every hour, a reminder once in two minutes. In LoopZero the work is an agent turn
+(a message sent to an agent) or a workflow run.
+
+Two schedulers ship in the packages:
+
+- **`Cron`** from `loopzero-sdk`. You create a job with a cron expression and a target, and an
+  in-process scheduler fires it while your process runs. Jobs live in memory.
+- **`createScheduler`** from `loopzero-agents/tools`. It keeps jobs in a file (or PostgreSQL), so they
+  survive a restart. It adds intervals (`@every 30s`), one-time jobs (`@at <instant>`), delivery of
+  each answer to a chat, and three tools that let an agent schedule jobs from a sentence. It uses
+  `Cron` as its timer.
 
 ```ts
 import { Cron } from "loopzero-sdk";
 
 const job = await Cron.create({
-  name: "daily-digest",
-  cron: "0 9 * * *",                         // 09:00 every day
-  message: "Summarize yesterday's commits.",
-  agent: { apiKey, model },                   // ephemeral agent, fresh per fire
+  name: "weekday-digest",
+  cron: "0 9 * * 1-5",               // 09:00, Monday to Friday
+  timezone: "Europe/Lisbon",
+  message: "Write a two-line digest of what a developer should check this morning.",
+  agent: { model: { id: "openai/gpt-4o-mini" } }, // a fresh agent on every fire
 });
 
-await Cron.start();                            // activate the local in-process scheduler
+const next = job.nextRunAt === undefined ? "never" : new Date(job.nextRunAt).toISOString();
+console.log(job.id.startsWith("cron-"), job.status, next);
+await Cron.delete(job.id);
 ```
 
-## Three targets — pass exactly one
+The block prints `true scheduled` and the next 09:00 in Lisbon as a UTC time. It creates the job and
+deletes it without starting the scheduler, so nothing fires. To make it fire, call `Cron.start()`
+and keep the process running: [Schedule a recurring run](/loopzero/schedules/schedule-a-recurring-run)
+does that end to end.
 
-| Target | You pass | Fires |
+## Which scheduler to use
+
+| | `Cron` (`loopzero-sdk`) | `createScheduler` (`loopzero-agents/tools`) |
 | --- | --- | --- |
-| Ephemeral agent | `agent` (AgentOptions) + `message` | A fresh agent each run. |
-| Existing agent | `agentId` + `message` | Reuses an agent — preserves conversation context. |
-| Committed workflow | `workflow` + `inputData` | Runs `workflow.run(inputData)` (local only). |
+| Where jobs are kept | Process memory. Gone when the process exits | A JSON file (`createJobStore`) or a PostgreSQL table (`createPostgresJobStore`) |
+| Schedules | 5-field cron and `@hourly` ... `@yearly`, with a timezone | The same, plus `@every <duration>` from 1 second, self-paced intervals and `@at <instant>` |
+| What a fire runs | An agent turn or a workflow run | Your `run` function with a prepared prompt, usually an agent turn |
+| Where the answer goes | Nowhere: you read it with `Agent.getRun` or deliver it from a workflow step | Your `deliver` function, with `[SILENT]` to send nothing |
+| Overlapping fires | Allowed. Fires run as tasks, and at most 8 tasks of the process run at once by default, so a fire can wait for a slot | Skipped and counted |
+| Model can schedule jobs | No | Yes, with `createScheduleTools` |
+| Pages | [Recurring run](/loopzero/schedules/schedule-a-recurring-run), [targets](/loopzero/schedules/targets), [expressions](/loopzero/schedules/cron-expressions), [manage jobs](/loopzero/schedules/manage-jobs) | [Durable schedules](/loopzero/schedules/durable-schedules), [agent tools](/loopzero/schedules/let-an-agent-schedule) |
 
-## The static API
+Use `Cron` for jobs your code defines at startup and can define again after a restart. Use
+`createScheduler` when jobs are created at run time (by a user or a model) and must survive a
+restart, or when each answer goes to a chat.
 
-- **`Cron.create` / `Cron.list` / `Cron.get` / `Cron.delete`** — CRUD over jobs.
-- **`Cron.enable` / `Cron.disable`** — flip whether the scheduler fires a job.
-- **`Cron.run(jobId)`** — trigger a job *now*, off-schedule.
-- **`Cron.start` / `Cron.stop` / `Cron.status`** — control the local in-process scheduler.
+### When to use something else
 
-<Callout type="info">
-**Local** jobs fire only while the in-process scheduler is running (`Cron.start()`), in your process.
-**Cloud** agent targets (LoopScale) are refused: `Cron.create` throws a `ConfigurationError` with code `cron_cloud_unsupported`. Runtime is
-inferred from the target at create time (a `workflow` target is always local).
-</Callout>
+| You want | Use |
+| --- | --- |
+| Work that starts now and runs in the background | [`Task.submit`](/loopzero/tasks), or a [`JobQueue`](/loopzero/reference/JobQueue) for a bounded queue in one process |
+| A multi-step job with branches, retries or a pause for approval | A [workflow](/loopzero/workflows), fired by a `Cron` job |
+| Crons of a LoopZero app deployed to several replicas or to serverless | `defineCron` from `loopzero/server/cron`: files in `server/crons/`, schedules in UTC, run by `loopzero start` with an optional PostgreSQL lock so one replica runs each tick, or translated to the platform's own triggers at build. It takes a handler, not an agent |
+
+## What happens when a `Cron` job fires
+
+1. `Cron.create` checks the target, the expression and the timezone, stores the job in memory with
+   status `scheduled` (or `paused` when `enabled: false`) and computes `nextRunAt`.
+2. `Cron.start()` gives every enabled job a timer. A job created while the scheduler runs gets its
+   timer at once. Before `start`, nothing fires.
+3. At the due minute, in the job's timezone, the scheduler sets `lastRunAt` and submits a
+   [task](/loopzero/tasks) of kind `cron` with the id `cron-<job id>-<fire time in ms>`. The task
+   waits for a free slot of the task registry (8 by default, shared with every other task). If the
+   registry refuses the task, the scheduler runs the job directly and no task records that fire.
+4. The task runs the target: `Agent.create(agent)` and `send(message)` for an `agent` target, the
+   existing agent for an `agentId` target, or `workflow.run(inputData)` for a `workflow` target.
+5. The task finishes with `{ status, runId }`. The reply text is not kept on the job or the task.
+   A failure of the run does not stop the scheduler; the next tick fires as usual.
+
+## Limits to know first
+
+- Jobs are not saved anywhere. A restart loses them, and a job that was due while the process was
+  down never runs. Create your jobs again at startup, or use [`createScheduler`](/loopzero/schedules/durable-schedules).
+- The scheduler only runs inside your process, and while it runs its timers keep the process alive.
+  `Cron.stop()` lets the process exit.
+- A cloud agent cannot be a target: `Cron.create` throws `ConfigurationError` with code
+  `cron_cloud_unsupported`.
+- Resolution is one minute. For a shorter step, use `@every` with `createScheduler`.
 
 ## Next
 
-- [Schedule a recurring run](/loopzero/schedules/schedule-a-recurring-run) — a runnable `Cron.create` example.
-- [Advanced](/loopzero/schedules/advanced) — the full lifecycle, manual runs, timezones, and the scheduler.
+- [Schedule a recurring run](/loopzero/schedules/schedule-a-recurring-run): a job that fires, and its reply.
+- [Choose what a job runs](/loopzero/schedules/targets): `agent`, `agentId` and `workflow` targets.
+- [Cron expressions and timezones](/loopzero/schedules/cron-expressions): the syntax `Cron` accepts.
+- [Manage jobs and the scheduler](/loopzero/schedules/manage-jobs): list, pause, run now, observe fires.
+- [Durable schedules](/loopzero/schedules/durable-schedules): jobs in a file that survive a restart.
+- [Let an agent schedule jobs](/loopzero/schedules/let-an-agent-schedule): `schedule_job` and its two companions.
+- [Advanced](/loopzero/schedules/advanced): building blocks and every error code.
 
 ## Reference
 
-- [`Cron`](/loopzero/reference/Cron) · [`CronJob`](/loopzero/reference/CronJob) · [`CronCreateOptions`](/loopzero/reference/CronCreateOptions)
+- [`Cron`](/loopzero/reference/Cron) · [`CronJob`](/loopzero/reference/CronJob) · [`CronCreateOptions`](/loopzero/reference/CronCreateOptions) · [`CronSchedulerStatus`](/loopzero/reference/CronSchedulerStatus)

@@ -1,76 +1,294 @@
 ---
 title: Advanced
-description: The full cron lifecycle — enable/disable, manual off-schedule runs, the local scheduler and its status, timezones, workflow targets, and cloud vs local runtime.
+description: Define Cron jobs once at startup, keep the history of fires, stop overlapping runs, transient jobs and per-job agents in durable schedules, the helper functions of loopzero-agents, and every error code.
 ---
 
 # Advanced schedules
 
-Verified against `loopzero-sdk` (`src/cron.ts`, `src/types/cron.ts`).
+## Define `Cron` jobs at startup
 
-## Lifecycle
+`Cron` keeps jobs in memory only, so the usual pattern is to declare every job in code and create
+them when the process starts. Two calls of `Cron.create` with the same `name` make two jobs that both
+fire, so remove a job of the same name first. That also makes the code safe to run twice in one
+process, as a hot reload does:
 
 ```ts
-const job = await Cron.create({ cron: "@hourly", message, agent });
+import { Cron, type CronCreateOptions } from "loopzero-sdk";
+import { fn, Workflow } from "loopzero-sdk/workflow";
 
-await Cron.list();               // { items: CronJob[], nextCursor? }
-await Cron.get(job.id);          // one job
-await Cron.disable(job.id);      // stop firing (status → paused), keep the job
-await Cron.enable(job.id);       // resume firing
-await Cron.delete(job.id);       // remove entirely
+async function defineJob(options: CronCreateOptions & { name: string }) {
+  for (const job of (await Cron.list()).items) {
+    if (job.name === options.name) await Cron.delete(job.id);
+  }
+  return Cron.create(options);
+}
+
+const cleanup = Workflow.create({ name: "cleanup" })
+  .then(fn("cleanup", () => ({ removed: 0 })))
+  .commit();
+
+// Run twice, as a reload would. The job exists once.
+await defineJob({ name: "nightly-cleanup", cron: "0 3 * * *", workflow: cleanup });
+await defineJob({ name: "nightly-cleanup", cron: "0 3 * * *", workflow: cleanup });
+
+const names = (await Cron.list()).items.map((job) => job.name);
+console.log("jobs:", names.join(", "));
+
+await Cron.start();
+process.once("SIGTERM", () => void Cron.stop()); // let the process exit on shutdown
+console.log("timers:", (await Cron.status()).jobCount);
+await Cron.stop();
 ```
 
-`cron` accepts a standard **5-field POSIX** expression (`0 9 * * *`) or a shorthand (`@hourly`,
-`@daily`, `@weekly`, …).
-
-## Run now — `Cron.run`
-
-Trigger a job off-schedule and get its `Run` (or `WorkflowRun` for a workflow target) back:
-
-```ts
-const run = await Cron.run(job.id);   // fires immediately, regardless of schedule
+```text
+jobs: nightly-cleanup
+timers: 1
 ```
 
-Useful to test a job's behavior without waiting for its next fire.
+## Keep the history of fires
 
-## The local scheduler — `start` / `stop` / `status`
+Each scheduled fire is a task of kind `cron`. With the default in-memory task store the history is
+gone at exit. Configure the JSON store before the first fire, and every fire's task is written to
+its own file in that folder, named after the task id. A fire whose task the registry refused runs
+without a task and leaves no file:
 
-Local jobs fire only while the in-process scheduler runs:
-
-```ts
-await Cron.start({ cwd });        // begin ticking
-const s = await Cron.status();    // { running, jobCount }
-await Cron.stop();                // halt the scheduler (jobs persist)
+```text
+Task.configure({ store: { backend: "json", dir: "<folder>" } })
+// <folder>/cron-cron-3d9e8409-8326-43f8-8328-90102cfc446e-1797469260000.json
 ```
 
-`Cron.status()` returns a `CronSchedulerStatus`: whether the scheduler is `running` and a `jobCount`.
-`jobCount` counts the enabled local jobs the running scheduler has a timer for, and is `0` while it is stopped. The type also declares `nextFireAt` and `lastError`, but `Cron.status()` does not set them today.
+`Task.configure` only works before the first task of the process. See
+[Tasks › Advanced](/loopzero/tasks/advanced) for the store and its retention.
 
-## Timezones
+## Stop overlapping runs
 
-`timezone` is an IANA identifier (`"America/Sao_Paulo"`), defaulting to `"UTC"`. The cron expression
-is evaluated in that zone — `0 9 * * *` with `timezone: "America/Sao_Paulo"` fires at 09:00 São Paulo
-time, not UTC.
-
-## Workflow targets
+`Cron` starts a fire even when the previous fire of the same job still runs. If two runs at once
+would do harm, guard the work. With a workflow target the guard is a flag in the step:
 
 ```ts
-await Cron.create({
-  cron: "0 0 * * 1",              // Mondays at midnight
-  workflow: myWorkflow,           // a committed Workflow
-  inputData: { week: "current" }, // passed to workflow.run(inputData) each fire
+import { Cron } from "loopzero-sdk";
+import { fn, Workflow } from "loopzero-sdk/workflow";
+
+let busy = false;
+const sync = Workflow.create({ name: "sync" })
+  .then(
+    fn("sync", async () => {
+      if (busy) return { skipped: true };
+      busy = true;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 500)); // the slow part
+        return { skipped: false };
+      } finally {
+        busy = false;
+      }
+    }),
+  )
+  .commit();
+
+const job = await Cron.create({ cron: "* * * * *", workflow: sync, enabled: false });
+
+// Two fires at the same moment, as two overlapping ticks would be.
+const [first, second] = await Promise.all([Cron.run(job.id), Cron.run(job.id)]);
+for (const run of [first, second]) {
+  if ("output" in run) console.log(run.status, JSON.stringify(run.output));
+}
+await Cron.delete(job.id);
+```
+
+```text
+completed {"skipped":false}
+completed {"skipped":true}
+```
+
+The flag lives in one process. The [durable scheduler](/loopzero/schedules/durable-schedules) does
+this for you: it skips a tick while the job's previous fire runs and counts it in `skipped(id)`.
+
+## Transient jobs
+
+`scheduler.add(job, { durable: false, prompt })` adds a job that is not stored: it lives as long as
+the scheduler, and its prompt is read again on every fire. `prompt` returns the text, or `undefined`
+or a blank string to skip the fire (outcome `empty`). `list_scheduled_jobs` does not show it and
+`cancel_scheduled_job` cannot remove it; `scheduler.cancel(id)` can.
+
+`fileTransientJob` builds one whose prompt is a file, so an operator changes the task by editing the
+file, and an absent or empty file means no run:
+
+```ts
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createJobStore, createScheduler, fileTransientJob } from "loopzero-agents/tools";
+
+const dir = mkdtempSync(join(tmpdir(), "heartbeat-"));
+const heartbeatFile = join(dir, "HEARTBEAT.md");
+
+const scheduler = createScheduler({
+  store: createJobStore(join(dir, "schedules.json")),
+  run: async (prompt) => ({ ok: true, text: `ran: ${prompt.slice(prompt.lastIndexOf("Task:\n") + 6)}` }),
+  deliver: async (_target, text) => {
+    console.log("deliver:", text);
+    return { ok: true };
+  },
 });
+
+const { job, transient } = fileTransientJob({
+  id: "heartbeat",
+  cron: "@every 1h",
+  target: { platform: "console", channelId: "ops" },
+  file: heartbeatFile,
+});
+await scheduler.add(job, transient);
+
+console.log("no file:", await scheduler.fire("heartbeat"));
+writeFileSync(heartbeatFile, "Check the queue length.\n");
+console.log("with file:", await scheduler.fire("heartbeat"));
+console.log("stored jobs:", scheduler.list().length);
+await scheduler.stop();
 ```
 
-A workflow target is **always local** — a committed `Workflow` instance is held in-memory and cannot
-cross the cloud process boundary (ADR 0014). It takes `inputData` and must **not** set `message`.
+```text
+no file: empty
+deliver: ran: Check the queue length.
+with file: delivered
+stored jobs: 0
+```
 
-## Local vs cloud runtime
+## Run each job as the agent it names
 
-Runtime is inferred from the target at create time:
+A `ScheduledJob` may name an `agent`. `jobAgentRunPort` sends each fire to the run function of that
+agent, and jobs that name none to your own:
 
-- **Local**: fires in your process while `Cron.start()` runs. Jobs are kept in memory only, so they are lost when the process exits.
-- **Cloud** (LoopScale): an agent target with `cloud` options or an `agentId` starting with `bc-`. Today `Cron.create` refuses it with a `ConfigurationError` (code `cron_cloud_unsupported`).
+```ts
+import { jobAgentRunPort, type RunPort } from "loopzero-agents/tools";
+
+const own: RunPort = async () => ({ ok: true, text: "answered by the main agent" });
+const researcher: RunPort = async () => ({ ok: true, text: "answered by the researcher" });
+
+const run = jobAgentRunPort({
+  own,
+  forAgent: (agentId) => (agentId === "researcher" ? researcher : undefined),
+});
+
+const signal = new AbortController().signal;
+const base = { id: "j", cron: "@daily", prompt: "p", target: { platform: "c", channelId: "c" }, createdAt: 0 };
+for (const agent of [undefined, "researcher", "ghost"]) {
+  const job = agent === undefined ? base : { ...base, agent };
+  console.log(agent ?? "(none)", JSON.stringify(await run("p", signal, job)));
+}
+```
+
+```text
+(none) {"ok":true,"text":"answered by the main agent"}
+researcher {"ok":true,"text":"answered by the researcher"}
+ghost {"ok":false,"error":"agent ghost has no run port"}
+```
+
+A job naming an agent you have no port for fails; it never falls back to your own agent. Pass
+`unknownAgent: (id) => string` to word that failure yourself.
+
+```text
+jobAgentRunPort(options: {
+  own: RunPort;                                                   // jobs without job.agent
+  forAgent: (agentId: string, job: ScheduledJob) => RunPort | undefined;
+  unknownAgent?: (agentId: string) => string;                     // the error text of a missing port
+}): RunPort
+```
+
+`forAgent` also gets the whole job, so it can route on other fields, such as `job.target.platform`.
+
+## Helper functions in `loopzero-agents/tools`
+
+| Function | What it does |
+| --- | --- |
+| `parseScheduleDuration(text)` | `"10 minutes"` to `600000`, `"3MINS"` to `180000`. Units: `s`, `sec`, `secs`, `second(s)`, `m`, `min`, `mins`, `minute(s)`, `h`, `hr`, `hrs`, `hour(s)`, `d`, `day(s)`, in any case. Throws `IntervalScheduleError` for anything that is not one positive whole number and one unit |
+| `formatScheduleDuration(ms)` | `90000` to `"90s"`, `7200000` to `"2h"`: the largest unit that holds it exactly. Below a whole unit it writes seconds rounded up, at least `1s`: `1500` gives `"2s"`, so a round trip through it can change a delay |
+| `everyShorthand(ms)` | `30000` to `"@every 30s"` |
+| `atShorthand(ms)` | A one-time schedule in UTC: `"@at 2026-12-24T12:00:00.000Z"` |
+| `readRunAt(cron)` | The instant of an `@at` schedule in Unix ms, `undefined` for any other schedule. Throws for an `@at` without an offset |
+| `readNextRunChoice(answer)` | Splits `"All quiet. [NEXT 20m]"` into `{ text: "All quiet.", choice: { kind: "delay", ms: 1200000 } }`. Removes every `[NEXT ...]` token, in any case, and reads the last. A last token that is not a duration gives `{ kind: "invalid", text }`; none gives `{ kind: "none" }` |
+| `resolvePacedDelay(choice, pacing, defaultMs)` | The delay a self-paced job waits and why: `chosen`, `raised-to-min`, `lowered-to-max`, `default-none`, `default-invalid`. The default is clamped too: `defaultMs` 60000 with `maxMs` 30000 gives `{ ms: 30000, reason: "default-none" }` |
+| `parseScheduleSpec(line, { platforms, knownPlatforms? })` | Reads a config line `"0 9 * * 1-5 telegram:-100123"` into `{ cron, target }`. Throws `ScheduleSpecError` for a missing part, a platform that is not configured, or a cron the SDK refuses |
+| `copyJobs(from, to, { force })` | Copies every job of `from` into `to` in one write and resolves the count. Leaves `from` as it was. A target that holds jobs throws `JobCopyError` unless `force`; with `force`, jobs of `to` with other ids stay |
+
+Constants: `EVERY_PREFIX` (`"@every "`), `AT_PREFIX` (`"@at "`), `NEXT_RUN_TOKEN` (`"NEXT"`),
+`MIN_SCHEDULE_INTERVAL_MS` (`1000`), `SCHEDULE_INBOX_PLATFORM` (`"inbox"`), `SCHEDULE_INBOX_LIMIT`
+(`100`).
+
+### A `JobStore` of your own
+
+The scheduler reads synchronously and writes asynchronously, so a store keeps its jobs in memory and
+persists each write:
+
+| Method | Signature | Required | Contract |
+| --- | --- | --- | --- |
+| `list` | `() => ScheduledJob[]` | yes | Every held job, synchronously |
+| `get` | `(id) => ScheduledJob \| undefined` | yes | One job, synchronously |
+| `put` | `(job) => Promise<void>` | yes | Add the job, or replace the one with the same id |
+| `remove` | `(id) => Promise<boolean>` | yes | `true` when the job was held and is now gone |
+| `setPreviousOutput` | `(id, text) => Promise<boolean>` | yes | Store the last answer. Resolve `false` and change nothing when the job is no longer held: that is how a cancel that won the race turns a fire into `cancelled` |
+| `setNextRunAt` | `(id, at) => Promise<boolean>` | no | Keep a self-paced job's next run. Same `false` rule. Without it, a self-paced job restarts from its pacing minimum |
+| `putMany` | `(jobs, guard?) => Promise<void>` | no | Save all of `jobs` in one atomic write (all or none), replacing held jobs with the same id and keeping the others. Call `guard(heldCount)` inside your serialized writes before writing, and write nothing if it throws. `copyJobs` needs it and throws `JobCopyUnsupportedError` without it |
+
+Run writes one at a time, as both built-in stores do, so `guard` sees the count that the write
+changes.
+
+## Errors
+
+From `Cron` in `loopzero-sdk`. Both classes are exported from `loopzero-sdk` and `loopzero-sdk/errors`:
+
+| Code | Class | Thrown by | Message |
+| --- | --- | --- | --- |
+| `invalid_cron` | `ConfigurationError` | `Cron.create`, `validateCron` | `Invalid cron expression: <expr> (field <n>)`, `Invalid cron expression: <expr> (expected 5 fields, got <n>)`, `Invalid cron expression: unknown shorthand <s>` or `Invalid cron expression: empty`. See [what is refused](/loopzero/schedules/cron-expressions#what-is-refused) |
+| `invalid_timezone` | `ConfigurationError` | `Cron.create`, `validateCronTimezone` | `Invalid IANA timezone: <value>` |
+| `cron_no_target` | `ConfigurationError` | `Cron.create` | `Cron job requires exactly one target: agent, agentId, or workflow.` |
+| `cron_ambiguous_target` | `ConfigurationError` | `Cron.create` | The first message in the block below |
+| `cron_missing_message` | `ConfigurationError` | `Cron.create` | `An agent cron target requires a message.` |
+| `cron_workflow_message` | `ConfigurationError` | `Cron.create` | The second message in the block below |
+| `cron_cloud_unsupported` | `ConfigurationError` | `Cron.create` | `Cron jobs run in the local scheduler of this process, which cannot fire a cloud agent` |
+| `unknown_cron_job` | `UnknownAgentError` | `Cron.get`, `Cron.run`, `Cron.enable`, `Cron.disable` | `Cron job <jobId> not found` |
+| `agent_not_registered` | `UnknownAgentError` | `Cron.run`, a scheduled fire (on the task) | `Cron job references agentId "<id>" but no such agent is registered. The agent may have been disposed or the process restarted without persisting the agent registry.` |
+| `agent_id_already_exists` | `ConfigurationError` | A fire of an `agent` target whose options hold a fixed `agentId` (see [targets](/loopzero/schedules/targets#a-fresh-agent)) | `Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.` |
+| `missing_api_key` | `AuthenticationError` | A fire of an `agent` target with no key | The third message in the block below. When `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` is set, a second sentence follows that names the ones set (joined with `and`, with `are set` for more than one) and puts the first of them in the example: the last two lines below |
+
+The full messages of the rows that point here, as the installed package prints them:
+
+```text
+agent, agentId, and workflow are mutually exclusive — pass exactly one target.
+A workflow cron target takes inputData, not a message — remove `message`.
+Missing API key — set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().
+Missing API key — set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create(). OPENAI_API_KEY is set, but a provider credential is not read from the environment automatically — pass it explicitly, e.g. `Agent.create({ apiKey: process.env.OPENAI_API_KEY, ... })`.
+Missing API key — set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create(). ANTHROPIC_API_KEY and OPENAI_API_KEY are set, but a provider credential is not read from the environment automatically — pass it explicitly, e.g. `Agent.create({ apiKey: process.env.ANTHROPIC_API_KEY, ... })`.
+```
+
+From `loopzero-agents`. Each class extends `LoopZeroAgentError`; none is retryable. The schedule
+classes are exported from `loopzero-agents/tools`, the two `Postgres` classes from
+`loopzero-agents/postgres`:
+
+| Code | Class | Message |
+| --- | --- | --- |
+| `SCHEDULE_INTERVAL_INVALID` | `IntervalScheduleError` | `"<text>" is not a duration; write a number and a unit, such as 30s, 5m, 2h or 1d`, `<cron>: the shortest interval is 1s`, `<cron>: write an ISO 8601 instant with its offset, such as @at 2026-12-09T09:00:00-03:00`, `<cron>: an @every job takes no timezone`, `<cron>: an @at job takes no timezone; the instant names its offset`, `job <id>: a pacing needs an @every cron, not <cron>`, `pacing minMs must be a whole number of milliseconds of at least 1000, got <minMs>`, or `pacing maxMs must be a whole number of milliseconds not below minMs (<minMs>), got <maxMs>`. Both pacing bounds must be safe integers, so the largest `maxMs` is `Number.MAX_SAFE_INTEGER` |
+| `SCHEDULE_STORE_INVALID` | `ScheduleStoreError` | `<file or table>: <detail>`, for example `Bad: invalid table name (lowercase letters, digits and underscores, at most 52 characters, not starting with a digit)` for `{ table: "Bad" }`. The details are `not JSON (<parse error>)`, `not a JSON object`, `unknown store version <v> (expected 1)`, `has no jobs array`, `job <n> <problem>`, `invalid table name (lowercase letters, digits and underscores, at most 52 characters, not starting with a digit)`, `database unreachable (<driver message>)` and `row <row id> holds job <job id>; the row id and the job id must match`. `file` names the file or table |
+| `SCHEDULE_SPEC_INVALID` | `ScheduleSpecError` | `schedule "<line>" must be "<cron> <platform>:<channelId>", for example "0 9 * * * telegram:-100123"`, `... names platform "<p>", which is not configured (configured: <list>)`, `... names platform "<p>", which is none of <known>`, or `... has a cron the scheduler rejects: <message>` |
+| `SCHEDULE_INBOX_UNREADABLE` | `ScheduleInboxError` | `schedule inbox <file>: <detail>`, such as `the file is not a list` |
+| `SCHEDULE_INBOX_WRITE_FAILED` | `ScheduleInboxError` | `schedule inbox <file>: <detail>` |
+| `SCHEDULE_COPY_TARGET_NOT_EMPTY` | `JobCopyError` | `the target store already holds <n> job(s); pass { force: true } to overwrite` |
+| `SCHEDULE_COPY_TARGET_UNSUPPORTED` | `JobCopyUnsupportedError` | `the target store cannot take a copy atomically; use a store with an atomic putMany (createJobStore or createPostgresJobStore)` |
+| `POSTGRES_SCHEMA_TOO_NEW` | `PostgresSchemaTooNewError` | `PostgreSQL table "<table>" (<family>) is at schema version <n>, newer than the <m> this release supports; upgrade loopzero-agents` |
+| `POSTGRES_SCHEMA_DRIFT` | `PostgresSchemaDriftError` | `PostgreSQL table "<table>" (<family>) records migration <n> as "<recorded>", but this release ships "<expected>" there` |
+
+`createScheduleTools` throws a plain `TypeError`,
+`createScheduleTools: give exactly one of platforms or target`, when it gets both or neither of
+`platforms` and `target`. `scheduler.add` and `scheduler.update` pass on the `ConfigurationError` of
+the SDK for a cron expression or timezone it refuses; when `loopzero-agents` has its own copy of
+`loopzero-sdk`, match it by `code`, not with `instanceof` (see
+[the SDK copy it uses](/loopzero/schedules/durable-schedules#the-sdk-copy-it-uses)).
+
+## Next
+
+- [Manage jobs and the scheduler](/loopzero/schedules/manage-jobs): the `Cron` methods and fields.
+- [Durable schedules](/loopzero/schedules/durable-schedules): the scheduler these helpers serve.
+- [Errors](/loopzero/errors): how LoopZero errors carry their codes.
 
 ## Reference
 
-- [`Cron`](/loopzero/reference/Cron) · [`CronJob`](/loopzero/reference/CronJob) · [`CronCreateOptions`](/loopzero/reference/CronCreateOptions) · [`CronSchedulerStatus`](/loopzero/reference/CronSchedulerStatus)
+- [`Cron`](/loopzero/reference/Cron) · [`CronJob`](/loopzero/reference/CronJob) · [`CronCreateOptions`](/loopzero/reference/CronCreateOptions) · [`CronListOptions`](/loopzero/reference/CronListOptions) · [`CronStartOptions`](/loopzero/reference/CronStartOptions) · [`CronSchedulerStatus`](/loopzero/reference/CronSchedulerStatus) · [`Task`](/loopzero/reference/Task)

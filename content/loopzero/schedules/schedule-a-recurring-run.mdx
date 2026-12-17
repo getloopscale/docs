@@ -1,33 +1,159 @@
 ---
 title: Schedule a recurring run
-description: Define a recurring agent run with Cron.create and inspect the stored job, created disabled so the scheduler never fires it.
+description: Create a Cron job that sends a message to an agent every minute, start the scheduler, wait for the fire, and read the agent's reply.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Schedule a recurring run
 
-`Cron.create` stores a job in process memory and (when enabled) hands it to the scheduler. Creating it **disabled**
-keeps the example deterministic — the job is stored and inspectable, but the scheduler never fires it,
-so no LLM is called.
+This page builds the common case end to end: an agent that gets the same message on a schedule.
+The program creates the job, starts the scheduler, waits for the first fire, and reads the reply.
 
-<RunInSandbox example="schedule-a-job" title="Schedule a recurring run" description="Cron.create defines and stores a job" />
+It uses `* * * * *` (every minute) so you see a fire within a minute. In your app, put the schedule
+you want, such as `0 9 * * 1-5` for 09:00 on weekdays.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/schedule-a-job.ts</include>
+It uses `openai-chatgpt/gpt-6-luna`, a model of the `openai-chatgpt` provider. That provider reads
+no key variable: it uses the ChatGPT login that the OpenAI device login stores in `auth.json`, under
+`LOOPZERO_AUTH_HOME` or, when that is unset, `~/.loopzero`. To use an API key instead, put a model
+such as `openai/gpt-4o-mini` and the key in `LOOPZERO_API_KEY`, the one variable `Agent.create` reads
+for it (it does not read `OPENAI_API_KEY`).
 
-## Output
+The program below gives the agent a temporary workspace with
+`local: { cwd, sessionDir }`. The agent registry and memory notes go under `<cwd>/.loopzero/`. Transcripts go
+under `sessionDir`, which otherwise defaults to `LOOPZERO_HOME` or `~/.loopzero`, outside the
+workspace. With both set, the registry, notes and transcripts stay in the temporary directory.
+The login file is separate: `local` does not move it. When the ChatGPT token is close to expiry, the
+model call refreshes it and writes the new token back to `auth.json` in `LOOPZERO_AUTH_HOME` or
+`~/.loopzero`.
 
-Deterministic — the job is created disabled and immediately deleted:
+```ts title="schedule-agent.ts"
+// Needs: a ChatGPT login (auth.json from the OpenAI device login, in LOOPZERO_AUTH_HOME or ~/.loopzero)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Cron, Task } from "loopzero-sdk";
 
-<include cwd lang="text">components/example-outputs/schedule-a-job.txt</include>
+// The agent's workspace: its registry goes under <cwd>/.loopzero/ and its transcripts under sessionDir.
+// Both point into a temporary directory. The login file stays where it is and may be refreshed in place.
+const workspace = mkdtempSync(join(tmpdir(), "schedules-agent-"));
+const local = { cwd: workspace, sessionDir: join(workspace, "sessions") };
 
-## What it shows
+const job = await Cron.create({
+  name: "sea-line",
+  cron: "* * * * *", // every minute, so the first fire comes within a minute
+  message: "Write one sentence about the sea.",
+  agent: { model: { id: "openai-chatgpt/gpt-6-luna" }, local },
+});
+console.log(`job ${job.name}: ${job.status}`);
 
-- **`Cron.create({ cron, message, agent, enabled })`** stores a `CronJob` with an assigned `id`,
-  the `cron` expression, an inferred `runtime` (`local` from the `agent` target), and a
-  `status`. A disabled job is `paused` — it won't fire.
-- **Pass exactly one target** — `agent` (ephemeral), `agentId` (reuse), or `workflow`. An agent target
-  requires `message`; a workflow target takes `inputData` and must not set `message`.
-- **`Cron.delete(job.id)`** removes it. To actually run jobs, drop `enabled: false`, replace the
-  `loopzero_test_` key (it returns a canned reply without calling a model) with a real provider key
-  such as `process.env.OPENROUTER_API_KEY`, keep the job instead of deleting it, and call `Cron.start()`.
+await Cron.start();
+
+// A scheduled fire is a task of kind "cron". Wait for the first one to appear and settle.
+let fire = (await Task.list({ kind: "cron" }))[0];
+while (fire === undefined) {
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  fire = (await Task.list({ kind: "cron" }))[0];
+}
+for await (const event of Task.subscribe(fire.id)) {
+  if (event.type === "finished" || event.type === "errored" || event.type === "cancelled") break;
+}
+const settled = await Task.get(fire.id);
+
+await Cron.stop(); // without this, the scheduler's timer keeps the process running
+await Cron.delete(job.id);
+
+console.log("task id:", settled?.id.startsWith(`cron-${job.id}-`) ? "cron-<job id>-<fire time>" : settled?.id);
+console.log("task state:", settled?.state);
+if (settled === undefined || settled.state !== "finished") {
+  // The target could not start, for example an agentId that no agent has.
+  throw new Error(`task ${settled?.state}: ${JSON.stringify(settled?.error)}`);
+} else {
+  // The task keeps the run's id and status, not the text. Read the reply from the run.
+  const { runId } = settled.result as { status: string; runId: string };
+  console.log("run id:", runId.startsWith("run-") ? "run-<id>" : runId);
+  const result = await (await Agent.getRun(runId)).wait();
+  console.log("run status:", result.status);
+  const reply = result.status === "finished" ? String(result.result ?? "").trim() : "";
+  if (reply.length === 0) {
+    // A failed model call (no login, for example) ends here: the program throws and exits with code 1.
+    throw new Error(`run ${result.status}: ${result.error?.code} | ${result.error?.message}`);
+  }
+  console.log("reply:", reply);
+}
+```
+
+It runs for up to a minute plus the model call. It prints lines of this shape. The ids change on
+every run, so the program prints their shapes, and the last line is one sentence the model wrote,
+worded differently each time:
+
+```text
+job sea-line: scheduled
+task id: cron-<job id>-<fire time>
+task state: finished
+run id: run-<id>
+run status: finished
+reply: <one sentence about the sea>
+```
+
+The program only prints `reply:` when the model answered with text. Anything else throws, so a run
+that exits with code 0 proves the scheduled model call worked.
+
+Without a login, the agent is still created and the fire's task still ends `finished`. The task
+waits for the run to settle and stores the run's final status in `result.status`, so a task that
+ends `finished` can hold a failed run. Here the run fails with `status: "error"`, and the program
+throws `run error: missing_credential | ` followed by this message:
+
+```text
+openai-chatgpt: no ChatGPT credential found — run the OpenAI device login (e.g. "/login openai") first.
+```
+
+The task id is `cron-<job id>-<fire time in ms>`, and the run id starts with `run-`.
+
+## What each step does
+
+- **`Cron.create`** stores the job in memory and returns it. `status` is `scheduled`, `runtime` is
+  `local` and `nextRunAt` is the next due time in milliseconds. Nothing fires yet.
+- **`Cron.start()`** starts the scheduler of this process. From now on each enabled job fires at its
+  due minute. Jobs created after `start` are scheduled at once.
+- **The fire** creates a new agent from the `agent` options, sends `message` to it and records the
+  run as a task. The task's `meta` holds `jobId`, `jobName`, `schedule` and `firedAt`.
+- **`local: { cwd, sessionDir }`** sets the fired agent's workspace and transcript directory. Without it the agent uses `process.cwd()`
+  and is added to `<cwd>/.loopzero/agents/registry.json` there. Add `registry: false` to `local` to
+  keep the agent in memory only.
+- **`Agent.getRun(runId)`** returns the run. `wait()` gives its `status` and `result`, the reply text.
+- **`Cron.stop()`** removes every timer. The jobs stay in memory, and a later `Cron.start()` picks
+  them up again.
+
+## Run it as a service
+
+A scheduled job only fires while the process is up. For a real schedule:
+
+- Create the jobs every time the process starts, since they are not saved. A job created twice
+  exists twice and fires twice, so create them in one place.
+- Keep the process running with your process manager or platform. A fire that was due while the
+  process was down is not run later.
+- Call `Cron.stop()` on shutdown so the process can exit.
+- Send the result somewhere. A fire keeps no text: read it with `Agent.getRun`, or make the target a
+  [workflow](/loopzero/schedules/targets#a-workflow) whose step writes or posts the result.
+
+If the jobs must survive a restart, or the answer must reach a chat, use
+[durable schedules](/loopzero/schedules/durable-schedules) instead.
+
+## When the fire fails
+
+A failed fire does not throw anywhere in your code and does not stop the scheduler. Look at the task:
+
+| What went wrong | Task `state` | Task `result` or `error` |
+| --- | --- | --- |
+| The agent run ended with an error, such as an unknown model or a missing credential | `finished` | `result: { status: "error", runId }`. `Agent.getRun(runId)` has the error |
+| The target could not start, such as an `agentId` no agent has | `error` | `error: { code: "agent_not_registered", message }` |
+| The run finished | `finished` | `result: { status: "finished", runId }` |
+
+If the task registry refuses the fire (for example a JSON task store that cannot write), the
+scheduler runs the job directly and no task is recorded, so an empty `Task.list` does not prove that
+a job never ran.
+
+## Next
+
+- [Choose what a job runs](/loopzero/schedules/targets): reuse one agent, or run a workflow.
+- [Cron expressions and timezones](/loopzero/schedules/cron-expressions): write the schedule you need.
+- [Manage jobs and the scheduler](/loopzero/schedules/manage-jobs): pause, run now and watch fires.

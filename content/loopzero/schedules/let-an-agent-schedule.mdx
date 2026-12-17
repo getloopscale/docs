@@ -1,0 +1,256 @@
+---
+title: Let an agent schedule jobs
+description: Give a model schedule_job, list_scheduled_jobs and cancel_scheduled_job over a durable scheduler, run each fire on an agent with agentRunPort, and keep answers in an inbox when there is no chat.
+---
+
+# Let an agent schedule jobs
+
+With `createScheduleTools`, a user can say "every weekday at 9, send me the digest" and the agent
+creates the job itself. The tools work on a [durable scheduler](/loopzero/schedules/durable-schedules),
+so the job is stored and survives a restart.
+
+| Tool | Input | Answers |
+| --- | --- | --- |
+| `schedule_job` | `prompt`, one of `cron`, `at`, `after`, and optionally `name`, `timezone` (plus `platform` and `channelId` when the tools are built with `platforms`) | `{ ok: true, id, nextRunAt? }` or `{ ok: false, error }` |
+| `list_scheduled_jobs` | nothing | `{ jobs: [{ id, name, cron, target }] }` |
+| `cancel_scheduled_job` | `id` | `{ ok: true }` or `{ ok: false, error: "no such job" }` |
+
+`cron` repeats (a 5-field expression or `@hourly` ... `@yearly`, with an IANA `timezone`), `at` runs
+once at an ISO 8601 instant with its offset, and `after` runs once after a duration such as `2m`.
+A one-time job is stored as `@at <instant>`.
+
+`nextRunAt` is missing from an accepted answer when the expression never matches a date.
+`schedule_job` with `cron: "0 0 31 2 *"` answers `{"ok":true,"id":"job-…"}`: the job is stored and
+never runs. Check for `nextRunAt` before you tell a user when their job will run.
+
+## End to end
+
+The assistant gets the three tools bound to the chat it talks in. Each fire of a job runs on a fresh
+agent through `agentRunPort`, and `deliver` prints the answer:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (the SDK does not read OPENAI_API_KEY)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { agentRunPort, createJobStore, createScheduler, createScheduleTools } from "loopzero-agents/tools";
+
+const dir = mkdtempSync(join(tmpdir(), "agent-schedules-"));
+const file = join(dir, "schedules.json");
+// Agents write their registry under <cwd>/.loopzero/ and transcripts under sessionDir
+// (default ~/.loopzero); point both into the temporary directory.
+const local = { cwd: dir, sessionDir: join(dir, "sessions") };
+
+// Each fire runs its prompt on a fresh agent, disposed after the run.
+const run = agentRunPort(async (work) => {
+  const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local });
+  try {
+    return await work(agent);
+  } finally {
+    await agent.dispose();
+  }
+});
+
+const scheduler = createScheduler({
+  store: createJobStore(file),
+  run,
+  deliver: async (target, text) => {
+    console.log(`[${target.platform}:${target.channelId}] ${text}`);
+    return { ok: true };
+  },
+});
+await scheduler.start();
+
+// The owner's agent gets the tools, bound to the chat it talks in.
+const assistant = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local,
+  tools: createScheduleTools({ scheduler, target: { platform: "console", channelId: "me" } }),
+});
+const turn = await assistant.send("Every weekday at 9:00 Lisbon time, send me one motivating sentence.");
+const result = await turn.wait();
+console.log("assistant:", result.status, result.result);
+
+const [job] = scheduler.list();
+console.log("stored:", job?.cron, job?.timezone, JSON.stringify(job?.prompt));
+
+// Fire it now instead of waiting for the next weekday at 9:00.
+if (job) console.log("outcome:", await scheduler.fire(job.id));
+
+await assistant.dispose();
+await scheduler.stop();
+```
+
+It prints four lines. The wording of the first three comes from the model and changes between runs:
+
+```text
+assistant: finished <one sentence confirming the schedule>
+stored: 0 9 * * 1-5 Europe/Lisbon "<the task, in the model's words>"
+[console:me] <one motivating sentence>
+outcome: delivered
+```
+
+The model wrote the cron expression, the timezone and the prompt of the job.
+The job is in the file, so a process that creates a scheduler over the same file and calls `start()`
+fires it at the next 09:00 in Lisbon on a weekday.
+
+## Bind the tools to one chat, or to platforms
+
+`createScheduleTools` takes exactly one of `target` and `platforms`. Giving both, or neither, throws
+`TypeError: createScheduleTools: give exactly one of platforms or target`.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `scheduler` | `Scheduler` | required | The scheduler the tools add jobs to |
+| `target` | `{ platform, channelId }` | | Every job goes to this chat. The model names no platform or channel, and `list_scheduled_jobs` and `cancel_scheduled_job` see only this chat's jobs. Use it when each user talks to the agent in their own chat |
+| `platforms` | `(string \| { name, description, channelIdHint? })[]` | | The model picks a platform from this list and gives a `channelId`. A bare string is a chat platform; an object describes another kind of target to the model. The tools see every job |
+| `maxJobs` | `number` | `50` | The most jobs the store may hold. Counts every stored job, not only this chat's |
+
+The tools write `id` as `job-` and 8 hex characters.
+
+## What the tools refuse
+
+A refusal is an answer the model can read, `{ ok: false, error }`, and nothing is stored. A missing
+`prompt` (or a missing `platform` or `channelId` with `platforms`) fails the input schema instead,
+which the SDK reports to the model as a tool error. This block calls the tool handlers directly, so no
+model runs:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createJobStore, createScheduler, createScheduleTools } from "loopzero-agents/tools";
+
+const file = join(mkdtempSync(join(tmpdir(), "schedule-tools-")), "schedules.json");
+const scheduler = createScheduler({
+  store: createJobStore(file),
+  run: async () => ({ ok: true, text: "done" }),
+  deliver: async () => ({ ok: true }),
+});
+const [scheduleJob] = createScheduleTools({ scheduler, platforms: ["slack", "telegram"], maxJobs: 1 });
+
+const calls: [string, Record<string, string>][] = [
+  ["unknown platform", { cron: "@daily", prompt: "x", platform: "email", channelId: "a@b.c" }],
+  ["@every", { cron: "@every 10s", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["two whens", { cron: "@daily", after: "1h", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["bad cron", { cron: "0 9 * * MON", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["bad duration", { after: "soon", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["past instant", { at: "2020-01-01T00:00:00Z", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["at with timezone", { at: "2030-01-01T09:00:00Z", timezone: "UTC", prompt: "x", platform: "slack", channelId: "C1" }],
+  ["accepted", { after: "2m", prompt: "Stretch.", platform: "telegram", channelId: "42" }],
+  ["store full", { cron: "@daily", prompt: "x", platform: "slack", channelId: "C1" }],
+];
+for (const [label, input] of calls) {
+  const answer = String(await scheduleJob.handler(input));
+  console.log(`${label}: ${answer.replace(/job-[0-9a-f]{8}/, "job-…").replace(/"nextRunAt":\d+/, '"nextRunAt":…')}`);
+}
+await scheduler.stop();
+```
+
+```text
+unknown platform: {"ok":false,"error":"platform \"email\" is not configured; use one of: slack, telegram"}
+@every: {"ok":false,"error":"use a cron expression; @every schedules are not available here"}
+two whens: {"ok":false,"error":"give exactly one of cron (repeating), at (once, at an instant) or after (once, after a delay)"}
+bad cron: {"ok":false,"error":"Invalid cron expression: 0 9 * * MON (field 5)"}
+bad duration: {"ok":false,"error":"\"soon\" is not a duration; write a number and a unit, such as 30s, 5m, 2h or 1d"}
+past instant: {"ok":false,"error":"2020-01-01T00:00:00Z is in the past; the time now is 2026-12-17T01:00:08.891Z"}
+at with timezone: {"ok":false,"error":"a one-time job takes no timezone; its instant names its offset"}
+accepted: {"ok":true,"id":"job-…","nextRunAt":…}
+store full: {"ok":false,"error":"the schedule already holds 1 jobs"}
+```
+
+The model cannot create `@every` or self-paced jobs; only your code can, with `scheduler.add`. The
+tools also refuse `@at` in `cron`, so a one-time job always goes through `at` or `after`, where the
+instant is checked to be in the future.
+
+## Keep the tools away from scheduled runs
+
+Give the three tools to the agent the owner talks to, not to the agent that runs a fire. The prompt
+of every fire already tells the model not to create, change or cancel jobs, but only the tools you
+pass decide what it can do. With `agentRunPort` you choose the agent of each fire, so build it
+without `createScheduleTools`, as above.
+
+`agentRunPort(withAgent, { sendOptions? })` sends the prompt with the scheduler's abort signal,
+drains the stream if the turn has one, and waits. A run that ends `error` or `cancelled`, or finishes
+with an empty result, becomes `{ ok: false }`, and the scheduler delivers
+`Scheduled job <name> failed: run ended with error: <code>` (or `run ended with status cancelled`,
+`run finished without a result`) to the target.
+
+## Deliver to an inbox when there is no chat
+
+When users have no chat platform, keep answers in a local inbox and let the agent read it. The
+`inbox` platform name is reserved for this:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createJobStore,
+  createScheduleInboxTool,
+  createScheduler,
+  ScheduleInbox,
+  withScheduleInbox,
+} from "loopzero-agents/tools";
+
+const dir = mkdtempSync(join(tmpdir(), "schedule-inbox-"));
+const inbox = new ScheduleInbox(join(dir, "inbox.json"), { mask: (text) => text.replace(/sk-\w+/g, "sk-***") });
+
+// Answers for the "inbox" platform are stored; every other platform goes to the function you pass.
+const deliver = withScheduleInbox(async () => ({ ok: false, error: { code: "no_chat" } }), inbox);
+
+const scheduler = createScheduler({
+  store: createJobStore(join(dir, "schedules.json")),
+  run: async () => ({ ok: true, text: "Build is green. Token sk-abc123 rotated." }),
+  deliver,
+});
+await scheduler.add({
+  id: "build-check",
+  cron: "@hourly",
+  prompt: "Check the build.",
+  target: { platform: "inbox", channelId: "main" },
+  createdAt: Date.now(),
+});
+console.log("outcome:", await scheduler.fire("build-check"));
+
+const readInbox = createScheduleInboxTool(inbox);
+console.log(`${readInbox.name}:`, String(await readInbox.handler({})).replace(/"at":\d+/, '"at":…'));
+await scheduler.stop();
+```
+
+```text
+outcome: delivered
+read_schedule_inbox: {"messages":[{"at":…,"channelId":"main","text":"Build is green. Token sk-*** rotated."}]}
+```
+
+- `ScheduleInbox(file, { mask?, limit? })` keeps the last `limit` messages (default 100) in one JSON
+  file, oldest first. `mask` runs on each text before it is written. The folder is created with mode
+  `0700` and the file with `0600`; writes are atomic and one at a time.
+- `withScheduleInbox(deliver, inbox, { onError? })` stores answers whose platform is `inbox` and
+  passes the others to `deliver`. A failed write is delivered as `{ ok: false, error: { code: "inbox_write_failed" } }`.
+- `createScheduleInboxTool(inbox, { limit? })` is the `read_schedule_inbox` tool. Its `limit` option
+  (default 100) is the most the model may ask for, not how many it gets. An unreadable inbox is
+  answered as `{ error: "the schedule inbox cannot be read", messages: [] }`.
+- `SCHEDULE_INBOX_TARGET` describes the inbox to the model. Put it in `platforms` of
+  `createScheduleTools` so the model can choose it: `platforms: ["telegram", SCHEDULE_INBOX_TARGET]`.
+
+`read_schedule_inbox` takes two optional inputs:
+
+| Input | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `limit` | integer from 1 to the tool's `limit` option | `20` | How many of the newest messages to return, oldest first |
+| `channelId` | non-empty string | every channel | Keep only the messages of this channel label. The filter runs before `limit` |
+
+Without `channelId`, the answer mixes the messages of every job that delivers to the inbox. A
+`limit` outside the range fails the input schema.
+
+A file that is not a JSON list throws `ScheduleInboxError` with code `SCHEDULE_INBOX_UNREADABLE`
+from `list` and `add`, and a failed write `SCHEDULE_INBOX_WRITE_FAILED`. An unreadable file is never
+overwritten.
+
+## Next
+
+- [Durable schedules](/loopzero/schedules/durable-schedules): the scheduler, its stores and its outcomes.
+- [Advanced](/loopzero/schedules/advanced): run each job as the agent it names, and every error.
+- [Tools](/loopzero/tools): how tools reach the model.

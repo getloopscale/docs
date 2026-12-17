@@ -1,0 +1,177 @@
+---
+title: Choose what a job runs
+description: The three targets of a Cron job (a fresh agent, an existing agent, a workflow), what each fire does with them, where the output goes, and the rules Cron.create checks.
+---
+
+# Choose what a job runs
+
+Every `Cron` job has exactly one target. The target decides what a fire does and what you get back
+from `Cron.run`.
+
+| Target | You pass | Each fire | `Cron.run` returns |
+| --- | --- | --- | --- |
+| A fresh agent | `agent` (the options of `Agent.create`) and `message` | Creates an agent from `agent` and sends it `message` | A `Run` |
+| An existing agent | `agentId` and `message` | Resumes the agent with that id and sends it `message` | A `Run` |
+| A workflow | `workflow` (a committed `Workflow`) and optionally `inputData` | Calls `workflow.run(inputData)` | A finished `WorkflowRun` |
+
+`message` is a string or `{ text, images? }`.
+
+## A fresh agent
+
+```text
+agent: AgentOptions   // the same object you would pass to Agent.create
+message: string | { text: string; images?: SDKImage[] }
+```
+
+Each fire calls `Agent.create(agent)` with the stored options as they are. Without an `agentId` in
+them, every fire gets a new id and an empty conversation, so one fire does not see what the previous
+one said. Use it for jobs that stand alone: a digest, a check, a report.
+
+Leave `agentId` out of these options. The SDK does not dispose the agent a fire creates, so with a
+fixed `agentId` the second fire's `Agent.create` finds the first agent still registered and throws
+`ConfigurationError` with code `agent_id_already_exists`
+(`Agent "<id>" already exists. Use Agent.resume("<id>") to reattach, or pick a different agentId.`).
+To keep one conversation across fires, use an `agentId` target instead. The options are stored on the job and
+used as they are at every fire; there is no way to change them later except to delete the job and
+create it again.
+
+Each fire creates a new agent, as `Agent.create` does, and the SDK does not dispose it. The agent
+shows up in `Agent.list()` like any other.
+
+## An existing agent
+
+Pass `agentId` to send every fire to the same agent. The agent keeps its conversation, so a fire can
+build on the previous ones. Here two fires of one job count up:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (the SDK does not read OPENAI_API_KEY)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Cron } from "loopzero-sdk";
+
+// A temporary workspace: the agent registry is written under <cwd>/.loopzero/, so a fixed agentId
+// stays free for the next run. Transcripts go to sessionDir, which defaults to ~/.loopzero.
+const workspace = mkdtempSync(join(tmpdir(), "schedules-counter-"));
+const agent = await Agent.create({
+  agentId: "counter",
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: workspace, sessionDir: join(workspace, "sessions") },
+});
+
+const job = await Cron.create({
+  cron: "0 9 * * 1-5",
+  agentId: "counter",
+  message: "Reply with the next whole number, starting at 1. Reply with the number only.",
+  enabled: false, // this example fires it by hand
+});
+
+for (const fire of [1, 2]) {
+  const run = await Cron.run(job.id);
+  if (!("wait" in run)) throw new Error("an agent target returns a Run");
+  const result = await run.wait();
+  console.log(`fire ${fire}: ${result.status}, reply ${JSON.stringify(result.result)}`);
+}
+
+await Cron.delete(job.id);
+await agent.dispose();
+```
+
+It prints two lines, `fire 1: finished, reply ...` and `fire 2: finished, reply ...`. A model that
+follows the instruction answers 1, then 2, which shows that the second fire saw the first; the exact
+reply depends on the model.
+
+The agent is looked up when the job fires, not when you create the job. `Cron.create` accepts any
+`agentId`; if no agent with that id can be found at the fire, `Cron.run` throws `UnknownAgentError`
+with code `agent_not_registered`, and a scheduled fire ends its task in state `error` with that code.
+
+An `agentId` that starts with `bc-` names a cloud agent, which `Cron` cannot fire: `Cron.create`
+throws `ConfigurationError` with code `cron_cloud_unsupported`. The same happens for an `agent`
+target with `cloud` options.
+
+## A workflow
+
+Pass a committed workflow and the input of each run. A workflow made only of `fn` steps calls no
+model, which makes it the target for jobs that are plain code, and the place to send a result
+somewhere: a fire keeps no output, so the step that produces it also delivers it.
+
+```text
+workflow: Workflow   // Workflow.create(...).then(...).commit()
+inputData?: unknown  // passed to workflow.run(inputData) on every fire
+```
+
+`message` is refused with a workflow (`cron_workflow_message`). A workflow job always runs in the
+local scheduler. `Workflow.run` resolves only when the run has ended, so the `WorkflowRun` that
+`Cron.run` returns has its final `status` (`completed`, `failed`, `suspended` or `cancelled`) and
+`output`. A step that throws gives `status: "failed"`; a scheduled fire then finishes its task with
+`result: { status: "failed", runId }`.
+
+This example counts the files of a folder every minute and writes a report. It calls `Cron.run`
+once, then waits for the scheduler's own fire:
+
+<include cwd lang="ts" meta='title="schedules-workflow.ts"'>examples/schedules-workflow.ts</include>
+
+<include cwd lang="text">components/example-outputs/schedules-workflow.txt</include>
+
+To put a model in a workflow job, add an `agentStep` to the workflow. See
+[Workflows](/loopzero/workflows).
+
+## The rules `Cron.create` checks
+
+`Cron.create` checks the target before the expression and the timezone. Each rule throws
+`ConfigurationError` from `loopzero-sdk/errors`:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `cron_no_target` | None of `agent`, `agentId`, `workflow` | `Cron job requires exactly one target: agent, agentId, or workflow.` |
+| `cron_ambiguous_target` | Two or three of them | The first message in the block below |
+| `cron_missing_message` | `agent` or `agentId` without `message` | `An agent cron target requires a message.` |
+| `cron_workflow_message` | `workflow` with `message` | The second message in the block below |
+| `cron_cloud_unsupported` | `agentId` starting with `bc-`, or `agent.cloud` set | `Cron jobs run in the local scheduler of this process, which cannot fire a cloud agent` |
+
+The two messages the rows point to, in full:
+
+```text
+agent, agentId, and workflow are mutually exclusive — pass exactly one target.
+A workflow cron target takes inputData, not a message — remove `message`.
+```
+
+The types mark every target as optional, so these mistakes compile and fail when the code runs:
+
+```ts
+import { Cron } from "loopzero-sdk";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+const attempts = {
+  "no target": () => Cron.create({ cron: "@daily", message: "hi" }),
+  "two targets": () =>
+    Cron.create({ cron: "@daily", message: "hi", agentId: "a", agent: { model: { id: "openai/gpt-4o-mini" } } }),
+  "no message": () => Cron.create({ cron: "@daily", agentId: "a" }),
+  "cloud agent": () => Cron.create({ cron: "@daily", message: "hi", agentId: "bc-123" }),
+};
+
+for (const [label, attempt] of Object.entries(attempts)) {
+  try {
+    await attempt();
+  } catch (error) {
+    if (error instanceof ConfigurationError) console.log(`${label}: ${error.code}`);
+    else throw error;
+  }
+}
+```
+
+```text
+no target: cron_no_target
+two targets: cron_ambiguous_target
+no message: cron_missing_message
+cloud agent: cron_cloud_unsupported
+```
+
+`CronCreateOptions` also has `apiKey`. `Cron.create` reads it and does not store or use it; the key of
+an `agent` target comes from `agent.apiKey` or the environment, as for `Agent.create`.
+
+## Next
+
+- [Cron expressions and timezones](/loopzero/schedules/cron-expressions): the `cron` and `timezone` fields.
+- [Manage jobs and the scheduler](/loopzero/schedules/manage-jobs): run a job now, pause it, watch its fires.
+- [Durable schedules](/loopzero/schedules/durable-schedules): send each answer to a chat.

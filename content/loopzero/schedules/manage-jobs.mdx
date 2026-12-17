@@ -1,0 +1,175 @@
+---
+title: Manage jobs and the scheduler
+description: Every field of a Cron job, the methods that list, pause, resume, run and delete jobs, the scheduler's start, stop and status, and how to watch fires as tasks.
+---
+
+# Manage jobs and the scheduler
+
+`Cron` is a class with static methods only. Every method returns a promise. Jobs are kept in one
+in-memory store per copy of `loopzero-sdk` loaded in the process, shared by every caller of that
+copy, and one scheduler per copy fires them. A second copy, such as the one `loopzero-agents` may get
+in its own `node_modules`, has its own jobs and its own scheduler (see
+[Durable schedules](/loopzero/schedules/durable-schedules#the-sdk-copy-it-uses)).
+
+## The methods
+
+| Method | Returns | What it does |
+| --- | --- | --- |
+| `Cron.create(options)` | `Promise<CronJob>` | Checks and stores a job. Schedules it at once when it is enabled and the scheduler runs |
+| `Cron.list(options?)` | `Promise<{ items: CronJob[] }>` | Every job, in creation order. `{ runtime: "local" }` keeps only local jobs, which today is all of them |
+| `Cron.get(jobId)` | `Promise<CronJob>` | One job. Unknown id: `UnknownAgentError`, code `unknown_cron_job` |
+| `Cron.disable(jobId)` | `Promise<CronJob>` | Sets `enabled: false` and `status: "paused"` and removes its timer. The job stays |
+| `Cron.enable(jobId)` | `Promise<CronJob>` | Sets `enabled: true` and `status: "scheduled"` and gives it a timer if the scheduler runs |
+| `Cron.run(jobId)` | `Promise<Run \| WorkflowRun>` | Fires the job now, also when it is disabled. Unknown id: `unknown_cron_job` |
+| `Cron.delete(jobId)` | `Promise<void>` | Removes the job and its timer. An unknown id does nothing and does not throw |
+| `Cron.start(options?)` | `Promise<void>` | Starts the scheduler and gives every enabled job a timer |
+| `Cron.stop()` | `Promise<void>` | Removes every timer. The jobs stay, and a later `start` schedules them again |
+| `Cron.status()` | `Promise<CronSchedulerStatus>` | `{ running, jobCount }` |
+
+There is no method to change a job's schedule, message or target. Delete it and create a new one.
+
+`Cron.disable` and `Cron.enable` return a new object. A `CronJob` you hold is a snapshot: call
+`Cron.get` for the current state, including the `nextRunAt` and `lastRunAt` the scheduler writes.
+
+## A job's lifecycle
+
+This block uses a workflow target with a plain function step, so it calls no model:
+
+```ts
+import { Cron } from "loopzero-sdk";
+import { fn, Workflow } from "loopzero-sdk/workflow";
+
+const ping = Workflow.create({ name: "ping" })
+  .then(fn("ping", () => ({ pong: true })))
+  .commit();
+
+const job = await Cron.create({ name: "ping", cron: "@hourly", workflow: ping });
+console.log("created:", job.status, "| scheduler:", JSON.stringify(await Cron.status()));
+
+await Cron.start();
+console.log("started:", JSON.stringify(await Cron.status()));
+
+const paused = await Cron.disable(job.id);
+console.log("disabled:", paused.status, paused.enabled, "| timers:", (await Cron.status()).jobCount);
+
+const manual = await Cron.run(job.id); // runs even while disabled
+console.log("run now:", manual.status);
+
+const resumed = await Cron.enable(job.id);
+console.log("enabled:", resumed.status, "| timers:", (await Cron.status()).jobCount);
+
+await Cron.stop();
+console.log("stopped:", JSON.stringify(await Cron.status()), "| jobs kept:", (await Cron.list()).items.length);
+
+await Cron.delete(job.id);
+await Cron.delete(job.id); // a second delete does nothing
+console.log("deleted, jobs:", (await Cron.list()).items.length);
+```
+
+```text
+created: scheduled | scheduler: {"running":false,"jobCount":0}
+started: {"running":true,"jobCount":1}
+disabled: paused false | timers: 0
+run now: completed
+enabled: scheduled | timers: 1
+stopped: {"running":false,"jobCount":0} | jobs kept: 1
+deleted, jobs: 0
+```
+
+## `CronJob`
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | `cron-` and a UUID, set by `Cron.create` |
+| `name` | `string`, optional | The `name` you passed. Not unique: two jobs may share it |
+| `cron` | `string` | The expression as you passed it |
+| `timezone` | `string`, optional in the type | The zone. `Cron.create` always sets it, to `"UTC"` when you passed none; under strict TypeScript, still handle `undefined` |
+| `message` | `string` or `SDKUserMessage`, optional | The message of an agent target |
+| `agent` | `AgentOptions`, optional | The options of a fresh-agent target |
+| `agentId` | `string`, optional | The id of an existing-agent target |
+| `workflow` | `Workflow`, optional | The workflow of a workflow target |
+| `inputData` | `unknown`, optional | The input of a workflow target |
+| `enabled` | `boolean` | Whether the scheduler fires it. `enabled` of `Cron.create` defaults to `true` |
+| `status` | `"scheduled"`, `"paused"`, `"running"`, `"errored"` | `scheduled` when enabled, `paused` when not. Today no code sets `running` or `errored`: read a fire's outcome from its task |
+| `runtime` | `"local"` or `"cloud"` | Always `local` today, since cloud targets are refused |
+| `createdAt` | `number` | Unix ms |
+| `nextRunAt` | `number`, optional | The next due time in Unix ms, computed at create and when the job gets a timer. Not moved forward after a fire today |
+| `lastRunAt` | `number`, optional | Unix ms of the last scheduled fire, set when the fire starts, whether or not the run succeeds. `Cron.run` does not set it |
+
+## The scheduler
+
+```text
+Cron.start(options?: { cwd?: string; apiKey?: string }): Promise<void>
+Cron.stop(): Promise<void>
+Cron.status(): Promise<{ running: boolean; jobCount: number; nextFireAt?: number; lastError?: { jobId: string; message: string; at: number } }>
+```
+
+- `jobCount` is the number of jobs that have a timer: enabled jobs while the scheduler runs, `0` once
+  it stops. It does not count disabled jobs.
+- The type declares `nextFireAt` and `lastError`, but `Cron.status()` never sets them today.
+- `cwd` of `Cron.start` is kept and nothing is read from it today. The type says it loads
+  `.loopzero/cron/jobs.json`; no such file is read or written. `apiKey` is not used.
+- `start` twice is harmless: jobs that already have a timer get a new one.
+- While the scheduler has at least one timer, the process does not exit by itself. Call
+  `Cron.stop()` when you shut down.
+
+The `cwd` and `apiKey` options of `get`, `delete`, `enable`, `disable`, `run` and `status` are
+accepted and ignored.
+
+### `Cron.list` options
+
+`CronListOptions` is a union keyed on `runtime`, so which other options compile depends on it:
+
+| Option | Type | Default | Allowed with | What it does |
+| --- | --- | --- | --- | --- |
+| `runtime` | `"local"`, `"cloud"` or absent | absent | | Absent lists every job. `"local"` keeps local jobs, which is all of them today. `"cloud"` keeps cloud jobs, so the list is always empty, since `Cron.create` refuses cloud targets |
+| `cwd` | `string` | | `runtime: "local"` only | Accepted and ignored |
+| `apiKey` | `string` | | `runtime: "cloud"` only | Accepted and ignored |
+| `limit` | `number` | | any `runtime` | Accepted and ignored: `list` returns every job |
+| `cursor` | `string` | | any `runtime` | Accepted and ignored: there is never a `nextCursor` |
+
+`Cron.list({ cwd })` without `runtime: "local"` does not compile, nor does `{ runtime: "local", apiKey }`.
+
+## Watch fires as tasks
+
+Each scheduled fire is submitted to the [task registry](/loopzero/tasks) as kind `cron`, so the
+`Task` API sees it. One exception: when the registry refuses the submission (for example a task
+store that fails to write), the scheduler catches the error and runs the job directly, with no task.
+Such a fire leaves no task and no history, so tasks alone cannot prove a job never ran.
+
+| Task field | Value |
+| --- | --- |
+| `id` | `cron-<job id>-<fire time in Unix ms>` |
+| `kind` | `"cron"` |
+| `meta` | `{ jobId, jobName, schedule, firedAt }` |
+| `result` | `{ status, runId }`: the run's final status and id |
+| `error` | Set when the target could not start, for example `{ code: "agent_not_registered" }` |
+
+A `progress` event with the same `{ status, runId }` comes just before `finished`.
+`Task.list({ kind: "cron" })` lists fires (the default in-memory store returns them in no set
+order, so sort by `submittedAt`), and
+`Task.subscribe(id)` streams one fire's events. [Schedule a recurring run](/loopzero/schedules/schedule-a-recurring-run)
+waits for a fire this way. `Cron.run` does not create a task.
+
+Tasks are kept in memory by default. To keep the history of fires across restarts, configure the
+JSON task store before the first fire with `Task.configure({ store: { backend: "json", dir } })`;
+see [Tasks › Advanced](/loopzero/tasks/advanced).
+
+## Overlapping fires
+
+A fire that is still running when the job is due again does not hold the next one back: both may run
+at the same time. A job every minute whose run takes 75 seconds has two runs in flight at once. Keep
+each run shorter than the interval, or guard the work yourself, for example with a flag the workflow
+step checks.
+
+Fires do not always start at the due minute. Fires run as tasks, and the task registry runs at most
+8 tasks of the process at once by default, counting your own `Task.submit` work and every job. A fire
+beyond that stays `queued` until a slot frees, while `lastRunAt` already holds the due time. Raise the
+limit with `Task.configure({ maxConcurrent })` before the first task of the process. [Durable schedules](/loopzero/schedules/durable-schedules) skip a tick while the
+previous fire runs.
+
+## Next
+
+- [Durable schedules](/loopzero/schedules/durable-schedules): jobs that survive a restart.
+- [Advanced](/loopzero/schedules/advanced): re-create jobs at startup, and every error code.
+- [Tasks](/loopzero/tasks): the registry the fires go through.
