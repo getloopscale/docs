@@ -1,6 +1,6 @@
 ---
 title: Transfer control
-description: Wire a front-line agent to hand billing questions to a specialist, tell its model when to transfer, and check what each agent received. Runs with no model key.
+description: Wire a front-line agent to hand billing questions to a specialist, tell its model when to transfer, and check what each agent received.
 ---
 
 # Transfer control
@@ -13,27 +13,102 @@ questions to a `billing` agent. Three things make it work:
 - A `toolDescription` per target, which is how the model knows when to pick it.
 - A system prompt that tells the model it may transfer. Nothing adds one for you.
 
-The example uses the scripted model server from `loopzero-sdk/testing`, so it calls no model and prints
-the same output on every run.
+The example calls the real model. `billing` is told to start every reply with `Billing:`, so the
+program can show who answered without printing words that change between runs. It reads each agent's
+stored conversation with `Agent.transcript(agentId)` after `dispose()`, which finishes writing it.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/handoffs-transfer.ts</include>
+```ts title="run.ts"
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME.
+import { Agent } from "loopzero-sdk";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The ChatGPT login in LOOPZERO_AUTH_HOME signs the model calls, so no apiKey is passed.
+const model = { id: "openai-chatgpt/gpt-6-luna" };
+// Transcripts are stored here, so the program can read what each agent saw.
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-transfer-")) };
+
+// The specialist that takes over. The prefix makes its replies easy to spot.
+const billing = await Agent.create({
+  model,
+  local,
+  name: "billing",
+  systemPrompt: "You are the billing specialist. Start every reply with 'Billing:'. Keep it to two sentences.",
+});
+
+// Front-line support, wired to hand off to billing.
+const support = await Agent.create({
+  model,
+  local,
+  name: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every billing or refund question to billing.`,
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [
+        Handoff.create(billing, {
+          toolDescription: "Billing specialist. Use for charges, refunds and invoices.",
+        }),
+      ],
+    }),
+  ],
+});
+
+const run = await support.send("I was charged twice for order 42. Can I get a refund?");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call") console.log(`tool_call ${event.name}: ${event.status}`);
+}
+const result = await run.wait();
+console.log("status:", result.status);
+console.log("answered by billing:", result.result?.startsWith("Billing:") ? "yes" : "no");
+
+// The next message goes to support again, not to billing.
+const followUp = await (await support.send("Thanks, that's all.")).wait();
+console.log("follow-up answered by billing:", followUp.result?.startsWith("Billing:") ? "yes" : "no");
+// dispose() finishes writing the transcript, so read it after.
+await support.dispose();
+await billing.dispose();
+
+// What billing's model was given: one user message, the customer's own words.
+const billingSaw = await Agent.transcript(billing.agentId);
+console.log("billing's transcript:", billingSaw.map((message) => message.role).join(", "));
+console.log("billing received:", billingSaw[0]?.text);
+
+// support keeps the transfer in its own history.
+const supportSaw = await Agent.transcript(support.agentId);
+console.log(
+  "support's transcript:",
+  supportSaw.map((message) => `${message.role}(${(message.parts ?? []).map((part) => part.type).join("+")})`).join(", "),
+);
+```
 
 ## Output
 
-<include cwd lang="text">components/example-outputs/handoffs-transfer.txt</include>
+```text
+tool_call transfer_to_billing: running
+tool_call transfer_to_billing: completed
+status: finished
+answered by billing: yes
+follow-up answered by billing: no
+billing's transcript: user, assistant
+billing received: I was charged twice for order 42. Can I get a refund?
+support's transcript: user(text), assistant(tool_use), user(tool_result), user(text), assistant(text)
+```
 
 ## What it shows
 
 - **The receiver's reply is the result.** `result.result` is `billing`'s text and the status is
   `finished`. `support`'s model was called once, to choose the transfer.
 - **The stream shows the transfer as a tool call.** `run.stream()` on the sender yields a `tool_call`
-  event for `transfer_to_billing` with status `running`, then `completed`. The receiver's own events
-  are not in the sender's stream.
-- **`billing` got one user message.** Its model saw its own system prompt and the user's question,
-  nothing of `support`'s prompt or tools.
+  event for `transfer_to_billing` with status `running`, then `completed`. The `completed` event's
+  `result.stdout` holds the receiver's reply. The receiver's own events are not in the sender's stream.
+- **`billing` got one user message.** Its stored conversation is the customer's message, as written,
+  and its own answer. Nothing of `support`'s prompt, tools or earlier turns reached it.
 - **The follow-up goes back to `support`.** A handoff moves one answer, not the whole conversation.
-  `support`'s history holds the tool call, `billing`'s reply as the tool result and the same reply as
-  an assistant message, so its model sees what the customer was told.
+  `support`'s transcript holds the transfer call and `billing`'s reply as its tool result, so its
+  model sees what the customer was told.
 
 ## Tell the model when to transfer
 
@@ -63,78 +138,35 @@ without an `agentId` has a generated one such as `agent-92dc6e4e-…`. With more
 model has nothing to choose by. Set `toolDescription` on each:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
 import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({ steps: [] });
-const base = { apiKey: "test", model: model.model };
+// No message is sent here, so no model is called. Agent.create still needs the key.
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+const base = { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" }, local };
 
 const billing = await Agent.create({ ...base, name: "billing" });
 const shipping = await Agent.create({ ...base, name: "shipping" });
+const toBilling = Handoff.create(billing, { toolDescription: "Charges, refunds, invoices and payment methods." });
+const toShipping = Handoff.create(shipping, { toolDescription: "Delivery dates, tracking and lost parcels." });
 const support = await Agent.create({
   ...base,
   name: "support",
-  plugins: [
-    Handoff.asPlugin({
-      parentAgentId: "support",
-      targets: [
-        Handoff.create(billing, { toolDescription: "Charges, refunds, invoices and payment methods." }),
-        Handoff.create(shipping, { toolDescription: "Delivery dates, tracking and lost parcels." }),
-      ],
-    }),
-  ],
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [toBilling, toShipping] })],
 });
 
-console.log(Handoff.create(billing).resolvedToolName, Handoff.create(shipping).resolvedToolName);
-// transfer_to_billing transfer_to_shipping
+console.log(toBilling.resolvedToolName, toShipping.resolvedToolName);
 
 for (const agent of [support, billing, shipping]) await agent.dispose();
-await model.close();
 ```
 
-## With a real model
+It prints `transfer_to_billing transfer_to_shipping`.
 
-The same wiring against a hosted model. What the model replies depends on the model, so this block is
-not part of the recorded output.
-
-```ts title="real-model.ts"
-// Needs: OPENROUTER_API_KEY, an OpenRouter key
-import { Agent } from "loopzero-sdk";
-import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
-
-const apiKey = process.env.OPENROUTER_API_KEY;
-const model = { id: "openai/gpt-4o-mini" };
-
-const billing = await Agent.create({
-  apiKey,
-  model,
-  name: "billing",
-  systemPrompt: "You are the billing specialist. Answer billing and refund questions precisely.",
-});
-
-const support = await Agent.create({
-  apiKey,
-  model,
-  name: "support",
-  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support for an online shop.`,
-  plugins: [
-    Handoff.asPlugin({
-      parentAgentId: "support",
-      targets: [Handoff.create(billing, { toolDescription: "Charges, refunds and invoices." })],
-    }),
-  ],
-});
-
-const result = await (await support.send("I was double-charged. Can I get a refund?")).wait();
-console.log("Status:", result.status);
-console.log("Reply: ", result.result);
-
-await support.dispose();
-await billing.dispose();
-```
-
-If the reply comes from `support` and not `billing`, the model chose not to transfer. Make the target's
+If a reply comes from `support` and not `billing`, the model chose not to transfer. Make the target's
 `toolDescription` more specific, or say in the prompt which requests must be transferred.
 
 ## Things to know

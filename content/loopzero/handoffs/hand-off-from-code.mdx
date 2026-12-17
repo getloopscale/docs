@@ -22,38 +22,59 @@ It resolves with the receiver's reply text. The sender is used for its `agentId`
 called and its history does not change.
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
 import { handoffTo } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({
-  steps: [{ text: "Order 42 was refunded on March 3." }, { text: "Yes, to the card ending 1111." }],
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-code-")) };
+
+const billing = await Agent.create({
+  apiKey,
+  model,
+  local,
+  name: "billing",
+  systemPrompt: "You handle billing. Start every reply with 'Billing:'. One sentence.",
 });
-
-const base = { apiKey: "test", model: model.model };
-const billing = await Agent.create({ ...base, name: "billing", systemPrompt: "You handle billing." });
-const support = await Agent.create({ ...base, name: "support" });
+const support = await Agent.create({ apiKey, model, local, name: "support" });
 
 // Your code picks the receiver. Here, a keyword rule.
 const route = (text: string) => (/refund|charge|invoice/i.test(text) ? billing : undefined);
 
-for (const message of ["Was order 42 refunded?", "Was the refund to my card?"]) {
+for (const message of ["Was order 42 refunded?", "Where is my parcel?", "Was the refund to my card?"]) {
   const target = route(message);
-  if (target === undefined) continue;
-  console.log(await handoffTo(support, target, message));
+  if (target === undefined) {
+    console.log(`${message} -> no handoff`);
+    continue;
+  }
+  const reply = await handoffTo(support, target, message);
+  console.log(`${message} -> answered by billing: ${reply.startsWith("Billing:") ? "yes" : "no"}`);
 }
-// Order 42 was refunded on March 3.
-// Yes, to the card ending 1111.
-
-console.log("billing's model got:", model.requests[1]?.messages.map((m) => m.role).join(", "));
-// billing's model got: system, user, assistant, user
 
 await support.dispose();
 await billing.dispose();
-await model.close();
+// billing keeps its own history: the second handoff saw the first exchange.
+const roles = (await Agent.transcript(billing.agentId)).map((message) => message.role);
+console.log("billing's transcript:", roles.join(", "));
+console.log("support's transcript:", (await Agent.transcript(support.agentId)).length, "messages");
 ```
 
-The receiver keeps its own history, so its second call saw the first exchange.
+It prints:
+
+```text
+Was order 42 refunded? -> answered by billing: yes
+Where is my parcel? -> no handoff
+Was the refund to my card? -> answered by billing: yes
+billing's transcript: user, assistant, user, assistant
+support's transcript: 0 messages
+```
+
+The receiver keeps its own history, so its second call saw the first exchange. The sender's model
+was never called and its history stayed empty.
 
 ## How it differs from the transfer tool
 
@@ -78,25 +99,32 @@ The receiver keeps its own history, so its second call saw the first exchange.
 | `isEnabled` is false | `Error`: `Handoff to <id> is disabled (isEnabled returned false)` |
 | `inputType` rejects `{}` | `Error`: `Handoff input validation failed: <first Zod issue>` |
 | `onHandoff` throws | Your error |
-| Called inside a chain that is already at its limit, or repeats a pair | `HandoffLoopError` or `HandoffPairLoopError` |
+| Called inside a chain that is already at its limit, repeats a pair, or goes back to an agent waiting in the chain | `HandoffLoopError` or `HandoffPairLoopError` |
 | `target` is missing or not an agent | `ConfigurationError` with `handoff_target_required` or `handoff_target_invalid` |
 
 A receiver whose run fails does not throw. Check the reply for the sentinel when the difference
 matters:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
 import { HandoffReceiverDisposedError, handoffTo } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({ steps: [{ error: { status: 400 } }] });
-const base = { apiKey: "test", model: model.model };
-const billing = await Agent.create({ ...base, name: "billing" });
-const support = await Agent.create({ ...base, name: "support" });
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+// A model server nobody listens on, so billing's run fails.
+const offline = { id: "lmstudio/offline", url: "http://127.0.0.1:9" };
 
-// The receiver's model call fails: handoffTo resolves with a sentinel string.
+const billing = await Agent.create({ apiKey, local, model: offline, name: "billing" });
+const support = await Agent.create({ apiKey, local, model, name: "support" });
+
+// The receiver's run fails: handoffTo resolves with a sentinel string.
 const reply = await handoffTo(support, billing, "Refund order 42.");
-if (reply.startsWith("(Handoff target ")) console.log("billing failed:", reply.replace(/agent-[0-9a-f-]+/, "<id>"));
+if (reply.startsWith("(Handoff target ")) console.log("billing failed:", reply.replace(billing.agentId, "<id>"));
 
 // A disposed receiver: handoffTo throws.
 await billing.dispose();
@@ -107,11 +135,10 @@ try {
 }
 
 await support.dispose();
-await model.close();
 ```
 
 ```text
-billing failed: (Handoff target <id> returned status=error: lmstudio API error: invalid_request (HTTP 400): scripted error 400)
+billing failed: (Handoff target <id> returned status=error: lmstudio transport failure on /v1/chat/completions: fetch failed)
 disposed: HandoffReceiverDisposedError
 ```
 
@@ -125,8 +152,15 @@ sees the earlier hops. Separate top-level calls never share a chain. A chain sta
 with the [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) is not
 seen: there `handoffTo` starts a new chain.
 
-A `handoffTo` back to an agent that is waiting earlier in the same chain does not return today; see
-[Chains and loops](/loopzero/handoffs/chains-and-loops#a-transfer-back-to-a-running-agent-never-returns).
+A `handoffTo` back to an agent that is waiting earlier in the same chain throws
+`HandoffPairLoopError`. The repeated-pair check runs first: if the same sender and receiver pair was
+already recorded in the chain, the error has `waitingChain` undefined; otherwise `waitingChain` holds
+the chain. Every receiver enters the chain under its own `agentId`, so this is detected for any
+receiver. The first sender is the one exception: it enters the chain under the `parentAgentId` of the
+first transfer, so a return to it is recognised only when that value is its `agentId`. Otherwise the
+transfer still fails with `HandoffLoopError` when it passes the depth limit, and within the limit it
+waits forever today; see
+[Chains and loops](/loopzero/handoffs/chains-and-loops#a-transfer-back-to-a-waiting-agent).
 
 ## Next
 
