@@ -12,6 +12,7 @@ Extend `SandboxBackend` and implement two methods, `execute` and `uploadFile`. T
 runs every command on another machine over `ssh`:
 
 ```ts
+// Needs: an ssh host you can log in to without a password, named in SSH_HOST
 import { execFile } from "node:child_process";
 import {
   type ExecuteResult,
@@ -22,7 +23,7 @@ import {
   shellEscapePosix,
 } from "loopzero-sdk/sandbox";
 
-export class SshSandbox extends SandboxBackend {
+class SshSandbox extends SandboxBackend {
   override readonly networkPolicy: SandboxNetworkPolicy = { mode: "unrestricted" };
 
   constructor(private readonly host: string, config: SandboxConfig = {}) {
@@ -67,6 +68,11 @@ export class SshSandbox extends SandboxBackend {
     if (result.exitCode !== 0) throw new Error(`uploadFile failed: ${result.stderr}`);
   }
 }
+
+const sandbox = new SshSandbox(process.env.SSH_HOST!, { workDir: "/tmp" });
+await sandbox.writeFile("ssh-demo/hello.txt", "hello over ssh\n");
+console.log(await sandbox.readFile("ssh-demo/hello.txt")); // inherited from SandboxBackend
+console.log(await sandbox.execute("uname -n; exit 3"));
 ```
 
 Two details in it matter. `execFile` keeps only 1 MiB of output unless you raise `maxBuffer`, and
@@ -111,22 +117,28 @@ called on every tool call with the tool context, so one agent can run each user'
 user's sandbox. Pass the user through `send(..., { context })`:
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
-import { DockerSandbox, type SandboxBackend } from "loopzero-sdk/sandbox";
+import { LocalSandbox, type SandboxBackend } from "loopzero-sdk/sandbox";
 import { createShellTool } from "loopzero-sdk-tools";
 
+// One folder per tenant. In production this could be a DockerSandbox with labels: { tenant }.
+const root = await mkdtemp(join(tmpdir(), "tenants-"));
 const sandboxes = new Map<string, SandboxBackend>();
-function sandboxFor(tenant: string): SandboxBackend {
+async function sandboxFor(tenant: string): Promise<SandboxBackend> {
   let sandbox = sandboxes.get(tenant);
   if (!sandbox) {
-    sandbox = new DockerSandbox({ workDir: `/srv/tenants/${tenant}`, labels: { tenant } });
+    sandbox = new LocalSandbox({ workDir: join(root, tenant) });
+    await sandbox.writeFile("owner.txt", `${tenant}\n`);
     sandboxes.set(tenant, sandbox);
   }
   return sandbox;
 }
 
 const shell = createShellTool({
-  projectRoot: "/srv/tenants",
+  projectRoot: root,
   sandbox: (ctx) => {
     const tenant = (ctx as { context?: { tenant?: string } }).context?.tenant;
     if (!tenant) throw new Error("No tenant on this run");
@@ -134,9 +146,23 @@ const shell = createShellTool({
   },
 });
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, tools: [shell] });
-await agent.send("Run the tests.", { context: { tenant: "acme" } });
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Use shell_exec to answer. Reply with the answer only.",
+  tools: [shell],
+});
+for (const tenant of ["acme", "globex"]) {
+  const run = await agent.send("What does owner.txt contain?", { context: { tenant } });
+  console.log(`${tenant}:`, (await run.wait()).result);
+}
+
+await agent.dispose();
+await rm(root, { recursive: true, force: true });
 ```
+
+Each run reads its own tenant's file, so it prints `acme: acme` and `globex: globex`, give or take
+the model's formatting.
 
 The tool context has `signal`, `context` (the value given to `send`), `messages` and `threadId`. A
 function that throws makes the tool call fail, and the model sees the error message.
@@ -149,20 +175,36 @@ the function. `SandboxProvider<Ctx>` is the type of either.
 `loopzero-sdk/testing` has the checks every hosted backend passes, for any test runner:
 
 ```ts
+import { it } from "node:test";
 import { HostedSandbox, type HostedSandboxDriver } from "loopzero-sdk/sandbox";
 import { createFakeSandboxHost, hostedSandboxConformanceCases } from "loopzero-sdk/testing";
 
-declare function it(name: string, run: () => Promise<void>): void; // from vitest, jest or node:test
-declare const myDriver: HostedSandboxDriver<string>; // your driver
-declare function endSandbox(sandboxId: string): Promise<void>; // ends a sandbox on the provider
+// The provider stand-in and the driver of the HostedSandbox example. Use your own driver here.
+const provider = createFakeSandboxHost();
+const myDriver: HostedSandboxDriver<string> = {
+  provider: "fake-cloud",
+  create: () => provider.create(),
+  find: async (id) => {
+    if (!provider.has(id)) throw new Error(`gone: ${id}`);
+    return id;
+  },
+  idOf: (id) => id,
+  run: (id, command, { cwd, env, timeoutMs }) => provider.run(id, command, { cwd, env, timeoutMs }),
+  write: (id, path, content) => provider.write(id, path, content),
+  destroy: (id) => provider.destroy(id),
+  isGone: (error) => error instanceof Error && /^(gone:|no sandbox)/.test(error.message),
+};
 
 for (const { name, run } of hostedSandboxConformanceCases({
   connect: (options) => HostedSandbox.connect(myDriver, options),
-  expire: (sandboxId) => endSandbox(sandboxId),
+  expire: (sandboxId) => provider.destroy(sandboxId), // ends a sandbox on the provider
 })) {
   it(name, run);
 }
 ```
+
+Run with `npx tsx`, `node:test` reports `# pass 9` and `# fail 0`. With vitest or jest, import their
+`it` instead.
 
 `connect` builds a backend the way your host does, and `expire` ends a sandbox behind the backend's
 back, as a provider does when its time is up. The nine cases are:

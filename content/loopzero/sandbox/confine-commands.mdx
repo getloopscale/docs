@@ -10,14 +10,27 @@ description: createSandboxBackend and LinuxSandbox, the three sandbox modes, net
 where the mode allows, has no network unless you allow it, and gets a short, fixed environment.
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSandboxBackend, resolveSandboxPosture } from "loopzero-sdk/sandbox";
 
-const sandbox = createSandboxBackend({ mode: "workspace-write", workDir: process.cwd() });
+// In your app, workDir is your project. A temporary one with a tiny test script here.
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-confine-"));
+const sandbox = createSandboxBackend({ mode: "workspace-write", workDir });
 const posture = resolveSandboxPosture({ mode: "workspace-write" });
 if (!posture.enforced) console.warn(`Commands are not confined: ${posture.detail}`);
 
-const result = await sandbox.execute("npm test");
+await sandbox.writeFile("package.json", '{ "scripts": { "test": "echo tests passed" } }\n');
+const result = await sandbox.execute("npm test --silent");
+console.log(result.exitCode, result.stdout.trim());
+
+await rm(workDir, { recursive: true, force: true });
 ```
+
+On a host without bubblewrap it prints the fallback warning shown under
+[Requirements](#requirements), then `Commands are not confined: tool-gating only — bwrap not found in PATH`
+and `0 tests passed`. With bubblewrap only the last line is printed.
 
 The returned object is a `LinuxSandbox` when bubblewrap works and a plain `LocalSandbox` when it
 does not. Both have the [same methods](/loopzero/sandbox/run-commands).
@@ -116,18 +129,29 @@ A write outside the writable folders fails in the command, with `exitCode: 1` an
 ### Allow a list of destinations
 
 ```ts
+// Needs: Linux with bubblewrap (bwrap) and curl
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSandboxBackend } from "loopzero-sdk/sandbox";
 
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-egress-"));
 const sandbox = createSandboxBackend({
   mode: "workspace-write",
-  workDir: process.cwd(),
+  workDir,
   network: {
     allow: [{ host: "registry.npmjs.org" }, { host: "*.github.com" }, { host: "api.example.com", ports: [8443] }],
   },
 });
 
-await sandbox.execute("npm install");
+// Allowed: the proxy forwards it. Not listed: the proxy answers 403.
+const allowed = await sandbox.execute("curl -s -o /dev/null -w '%{http_code}' https://registry.npmjs.org/");
+const denied = await sandbox.execute("curl -s -o /dev/null -w '%{http_code}' https://example.org/");
+console.log("networkPolicy:", sandbox.networkPolicy);
+console.log("allowed:", allowed.stdout, "denied:", denied.stdout, denied.stderr);
+
 await sandbox.dispose(); // stops the proxy
+await rm(workDir, { recursive: true, force: true });
 ```
 
 Each `EgressRule`:
@@ -160,11 +184,16 @@ Call `dispose()` when you are done. After it, a command on that backend fails wi
 The proxy replaces it with the real value in one header, for one host:
 
 ```ts
+// Needs: Linux with bubblewrap (bwrap), curl and a GITHUB_TOKEN
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSandboxBackend } from "loopzero-sdk/sandbox";
 
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-credentials-"));
 const sandbox = createSandboxBackend({
   mode: "workspace-write",
-  workDir: process.cwd(),
+  workDir,
   network: {
     allow: [{ host: "api.github.com" }],
     credentials: [
@@ -180,8 +209,13 @@ const sandbox = createSandboxBackend({
 });
 
 // Inside the sandbox, $GITHUB_AUTH is the placeholder. The proxy sends the real header.
-await sandbox.execute('curl -s -H "authorization: $GITHUB_AUTH" https://api.github.com/user');
+const placeholder = await sandbox.execute('echo "$GITHUB_AUTH"');
+const user = await sandbox.execute('curl -s -H "authorization: $GITHUB_AUTH" https://api.github.com/user');
+console.log("inside the sandbox:", placeholder.stdout.trim());
+console.log("GitHub answered:", user.stdout.slice(0, 200));
+
 await sandbox.dispose(); // closes the proxy, or the process does not exit
+await rm(workDir, { recursive: true, force: true });
 ```
 
 | Field | Type | What it does |
@@ -235,15 +269,24 @@ Rules that cannot be enforced throw
 home's `.ssh` or a folder of answer keys:
 
 ```ts
-import { createSandboxBackend } from "loopzero-sdk/sandbox";
-import { homedir } from "node:os";
+// Needs: Linux with bubblewrap (bwrap), and ~/.ssh and ~/.aws present (a missing path throws)
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createSandboxBackend } from "loopzero-sdk/sandbox";
 
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-deny-"));
 const sandbox = createSandboxBackend({
   mode: "workspace-write",
-  workDir: process.cwd(),
+  workDir,
   denyReadPaths: [join(homedir(), ".ssh"), join(homedir(), ".aws")],
 });
+
+// The folder is still there, and empty.
+const listing = await sandbox.execute(`ls -A ${join(homedir(), ".ssh")} | wc -l`);
+console.log("entries in ~/.ssh:", listing.stdout.trim());
+
+await rm(workDir, { recursive: true, force: true });
 ```
 
 A hidden folder is replaced by an empty one. A hidden file is replaced by `/dev/null`, so it is
@@ -266,8 +309,17 @@ once. To show the state in your UI or logs, ask:
 ```ts
 import { resolveSandboxPosture } from "loopzero-sdk/sandbox";
 
-const posture = resolveSandboxPosture({ mode: "workspace-write" });
-// { mode: "workspace-write", enforced: false, detail: "tool-gating only — bwrap not found in PATH" }
+console.log(resolveSandboxPosture({ mode: "workspace-write" }));
+```
+
+On a host without bubblewrap it prints:
+
+```text
+{
+  mode: 'workspace-write',
+  enforced: false,
+  detail: 'tool-gating only — bwrap not found in PATH'
+}
 ```
 
 | `detail` | When |

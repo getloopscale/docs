@@ -1,24 +1,108 @@
 ---
 title: Give an agent a sandboxed shell
-description: Run every shell command of an agent through a sandbox backend with createShellTool, end to end, with a scripted model and no API key.
+description: Run every shell command of an agent through a sandbox backend with createShellTool, end to end, with a real model.
 ---
 
 # Give an agent a sandboxed shell
 
 `createShellTool` from `loopzero-sdk-tools` builds a `shell_exec` tool. Pass it a backend as
 `sandbox` and every command the model sends runs through `sandbox.execute`. This example uses a
-`LocalSandbox` in a new temporary folder and a scripted model, so it runs offline, prints the same
-output every time and leaves your project's files alone.
+`LocalSandbox` that starts each command in a new temporary folder. `LocalSandbox` does not confine
+commands; [Swap the backend](#swap-the-backend) shows the backends that do.
 
 ```bash
 npm install loopzero-sdk loopzero-sdk-tools zod
 ```
 
+## Run an agent in a sandbox
+
+The agent gets the tool in `tools` of `Agent.create`. The model reads `package.json` and writes a
+file. The program then checks, without trusting the reply, how many times `shell_exec` ran and that
+the file the model asked for exists in the sandbox folder. It calls a real model, so it needs an
+OpenRouter key in `OPENROUTER_API_KEY`.
+
+<include cwd lang="ts" meta='title="sandbox-agent-run.ts"'>examples/sandbox-agent-run.ts</include>
+
+A real run printed the lines below. The reply's wording varies from run to run; it names `demo`.
+A model that follows the request makes two `shell_exec` calls.
+
+<include cwd lang="text">components/example-outputs/sandbox-agent-run.txt</include>
+
+`report.txt` was written by the model's command, in `workDir`. `workDir` is only where each
+command starts. `LocalSandbox` runs `/bin/sh` on the host with `workDir` as its working directory,
+so a command such as `cd / && ls` leaves it, and the files of the account running Node are within
+reach. To limit what commands may write, use a
+[`LinuxSandbox`](/loopzero/sandbox/confine-commands) in `workspace-write` mode. To keep the host's
+files out of the container, use a [`DockerSandbox`](/loopzero/sandbox/containers-and-cloud), which
+mounts only `workDir`.
+
+## See the tool results, with no model
+
+A tool is an object with a `handler`. The agent calls `handler(input)` for each `shell_exec` call the
+model sends, and the string it returns is the tool result the model reads. This program calls the
+handler itself with three inputs: a command that works, one that fails and one that runs past its
+timeout. It needs no model and no key.
+
 <include cwd lang="ts" meta='title="sandbox-agent-shell.ts"'>examples/sandbox-agent-shell.ts</include>
 
-## Output
+It prints:
 
 <include cwd lang="text">components/example-outputs/sandbox-agent-shell.txt</include>
+
+Called this way, the input skips the schema check the agent runs first (see
+[Input and results](#input-and-results)).
+
+## Watch each tool result in an agent run
+
+The same three commands, sent by a model. An `onToolEnd` hook prints each command and the JSON
+result the model received.
+
+```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { LocalSandbox } from "loopzero-sdk/sandbox";
+import { createShellTool } from "loopzero-sdk-tools";
+
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-agent-"));
+const sandbox = new LocalSandbox({ workDir, timeoutMs: 10_000 });
+await sandbox.writeFile("package.json", '{ "name": "demo", "version": "1.0.0" }\n');
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You run shell commands with the shell_exec tool exactly as the user lists them. Answer in one sentence.",
+  tools: [createShellTool({ projectRoot: workDir, sandbox })],
+  // Print the command and the JSON result the model receives for each tool call.
+  onToolEnd: ({ args, result }) => {
+    const { command, timeout_ms } = args as { command: string; timeout_ms?: number };
+    console.log(`tool: ${command}${timeout_ms ? ` (timeout_ms ${timeout_ms})` : ""} -> ${String(result)}`);
+  },
+});
+
+const run = await agent.send(
+  "Run these three commands, one shell_exec call each: `cat package.json`, then `ls missing-folder`, " +
+    "then `sleep 3` with timeout_ms 300. Then tell me the package name and version.",
+);
+const result = await run.wait();
+console.log("status:", result.status);
+console.log("reply: ", result.result);
+
+await agent.dispose();
+await rm(workDir, { recursive: true, force: true });
+```
+
+A real run printed these lines. The three `tool:` lines match the example above when the model
+follows the request; the wording of the reply varies, and it names `demo` and `1.0.0`.
+
+```text
+tool: cat package.json -> {"ok":true,"stdout":"{ \"name\": \"demo\", \"version\": \"1.0.0\" }\n","stderr":"","exit_code":0}
+tool: ls missing-folder -> {"ok":true,"stdout":"","stderr":"ls: cannot access 'missing-folder': No such file or directory\n","exit_code":1}
+tool: sleep 3 (timeout_ms 300) -> {"ok":false,"error":"timeout","timeout_ms":300}
+status: finished
+reply:  The package name is `demo` and its version is `1.0.0`.
+```
 
 ## What it shows
 
@@ -38,26 +122,46 @@ folder, so the `writeFile` that follows still lands there and never in your proj
 with bubblewrap:
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createSandboxBackend } from "loopzero-sdk/sandbox";
 import { createShellTool } from "loopzero-sdk-tools";
 
-declare const workDir: string; // the mkdtemp folder from the example
-
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-bwrap-"));
 const sandbox = createSandboxBackend({ mode: "workspace-write", workDir });
 const shell = createShellTool({ projectRoot: workDir, sandbox });
+
+// Without bubblewrap this is an unconfined LocalSandbox, and the command still runs.
+console.log("backend:", sandbox.constructor.name);
+console.log("tool:   ", shell.name);
+console.log("pwd:    ", (await sandbox.execute("pwd")).stdout.trim() === workDir);
+
+await rm(workDir, { recursive: true, force: true });
 ```
+
+It prints the backend class (`LinuxSandbox` with bubblewrap, `LocalSandbox` without), `shell_exec`
+and `true`.
 
 With Docker:
 
 ```ts
+// Needs: Docker running and the node:22-alpine image
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DockerSandbox } from "loopzero-sdk/sandbox";
 import { createShellTool } from "loopzero-sdk-tools";
 
-declare const workDir: string; // the mkdtemp folder from the example
-
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-docker-"));
 // workDir is mounted at /workspace, so package.json is written to <workDir>/package.json.
 const sandbox = new DockerSandbox({ image: "node:22-alpine", workDir });
 const shell = createShellTool({ projectRoot: workDir, sandbox });
+
+await sandbox.writeFile("package.json", '{ "name": "demo" }\n');
+console.log(shell.name, (await sandbox.execute("cat /workspace/package.json")).stdout.trim());
+
+await rm(workDir, { recursive: true, force: true });
 ```
 
 Point `workDir` at your project only when you mean the agent to change it.
@@ -137,16 +241,20 @@ A successful result is `{ ok: true, outcome, sandboxId, replaced }`, where `outc
 `"connected"` after a restart or `"created"` after a reset, and `sandboxId` is the id now in use.
 
 ```ts
+// Needs: the e2b package installed and an E2B_API_KEY
 import { E2BSandbox, type E2BSandboxClass } from "loopzero-sdk/sandbox";
 import { createRestartSandboxTool, createShellTool } from "loopzero-sdk-tools";
 
-declare const Sandbox: E2BSandboxClass; // in your app: import { Sandbox } from "e2b";
+// The e2b package's Sandbox class. A plain `import { Sandbox } from "e2b"` works the same.
+const { Sandbox } = (await import("e2b" as string)) as { Sandbox: E2BSandboxClass };
 
 const sandbox = await E2BSandbox.connect({ e2b: Sandbox, apiKey: process.env.E2B_API_KEY! });
 const tools = [
   createShellTool({ projectRoot: "/home/user", sandbox }),
   createRestartSandboxTool({ sandbox }),
 ];
+console.log("sandbox:", sandbox.sandboxId, "tools:", tools.map((tool) => tool.name).join(", "));
+await sandbox.dispose();
 ```
 
 The E2B path is checked against the code and has not been run against a live E2B account.
@@ -172,20 +280,36 @@ runs, including `cat /etc/passwd`. For
 isolation, leave `builtinTools` unset and give the agent `createShellTool` with a backend:
 
 ```ts
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 import { createSandboxBackend } from "loopzero-sdk/sandbox";
 import { createShellTool } from "loopzero-sdk-tools";
 
+// With bubblewrap, workDir and /tmp are the only folders a command may write. A temporary one here.
+const workDir = await mkdtemp(join(tmpdir(), "sandbox-agent-"));
+
 const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
   tools: [
     createShellTool({
-      projectRoot: process.cwd(),
-      sandbox: createSandboxBackend({ mode: "workspace-write", workDir: process.cwd() }),
+      projectRoot: workDir,
+      sandbox: createSandboxBackend({ mode: "workspace-write", workDir }),
     }),
   ],
 });
+
+const result = await (await agent.send("Use shell_exec to run `echo hi > hello.txt && ls`, then say what ls printed.")).wait();
+console.log("status:", result.status);
+console.log("reply: ", result.result);
+
+await agent.dispose();
+await rm(workDir, { recursive: true, force: true });
 ```
+
+It prints `status: finished` and a reply that names `hello.txt`.
 
 ## Next
 
