@@ -1,83 +1,237 @@
 ---
 title: Advanced
-description: AgentRunError's structured fields and codes, throwOnError vs the RunResult.error branch, Retry-After hints, and secret redaction in provider bodies.
+description: AgentRunError field by field, the closed set of run codes, keeping secrets out of logged errors, sending errors across a process boundary, and throwing SDK errors from your own code. Ends with the error codes table.
 ---
 
 # Advanced errors
 
-Verified against `loopzero-sdk` (`src/errors.ts`).
+## `AgentRunError`
 
-## `AgentRunError` — a run that ended in error
+`Agent.prompt(message, { throwOnError: true })` throws an `AgentRunError` when the run ends with
+`status: "error"` and the result has an `error`. It is the only entry point that wraps the failure;
+`run.wait()` and the agent helpers reject with the typed cause itself. A failed result with no
+`error`, which a cloud run can return today, resolves instead of throwing. You can also build one yourself, for example to rethrow
+a failure in the same shape.
 
-When a run started with `Agent.prompt(..., { throwOnError: true })` ends with `status: "error"`, it throws an `AgentRunError`.
-The class declares these fields. `Agent.prompt` copies the cause's `metadata` onto it, so `provider` and `providerError` are set when the provider answered with an HTTP error, `requestId` and `retryAfterMs` only when that response carried a request ID or a `Retry-After` header, while `conversationId` and `raw` stay `undefined`:
+| Field | Type | Set by `Agent.prompt` | What it holds |
+| --- | --- | --- | --- |
+| `code` | `string \| undefined` (declared on the base class) | Always | The run's code, or `"unknown"` when the run's code is not in the known set. Always a `KnownAgentRunErrorCode` value at run time |
+| `cause` | `unknown` | Always | The typed error from `result.error.cause` |
+| `metadata` | `ErrorMetadata \| undefined` | When the cause has it | Copied from the cause: status, `Retry-After`, provider code, body |
+| `provider` | `string \| undefined` | When `metadata` is set | `metadata.provider` |
+| `requestId` | `string \| undefined` | When the response had the header | `metadata.requestId` |
+| `retryAfterMs` | `number \| undefined` | When the response had `Retry-After` | `metadata.retryAfter` × 1000. `0` is valid: test `=== undefined` |
+| `providerError` | `unknown` | When `metadata.raw` is set | The response body, as a string, with known key formats masked |
+| `isRetryable`, `retriable` | `boolean` | Always | Same value. Derived from `code`: `true` for `rate_limit`, `timeout`, `server_error`, `network` and `provider_unreachable` |
+| `conversationId` | `string \| undefined` | Never | Set only when you pass it to the constructor |
+| `raw` | `string \| undefined` | Never | Set only when you pass it to the constructor |
 
-```ts
-declare class AgentRunError extends LoopZeroAgentError {
-  readonly code?: string;             // an AgentRunErrorCode (see below)
-  readonly provider?: string;         // which provider failed
-  readonly requestId?: string;        // provider x-request-id or request-id
-  readonly conversationId?: string;   // the SDK conversation it was raised in
-  readonly raw?: string;              // raw provider output, as stored (not redacted)
-  get providerError(): unknown;       // metadata.raw, secret-redacted at the getter
-  get retriable(): boolean;           // alias of isRetryable (handoff contract)
-  get retryAfterMs(): number | undefined; // provider Retry-After hint, in ms (0 is valid — use === undefined)
-}
-```
+The constructor takes `(message, { code, provider?, raw?, requestId?, conversationId?, retriable?, cause?, metadata? })`.
+`code` is required. `retriable` overrides the value derived from `code`. `provider` and `requestId`
+fall back to the matching `metadata` fields.
 
-### `AgentRunErrorCode`
+### The code set
 
-A closed union. `err.code` is typed `string`, so you can `switch` on it, but the compiler does not check that the switch is exhaustive:
+`KnownAgentRunErrorCode` (also exported as `AgentRunErrorCode`) is a closed union:
 
-```
+```text
 rate_limit · auth_failed · invalid_request · timeout · server_error · context_too_long ·
 content_filtered · model_unavailable · network · quota_exceeded · unknown ·
 tool_runtime_error · aborted · invalid_model · safety_blocked · provider_unreachable
 ```
 
-```ts
-catch (err) {
-  if (err instanceof AgentRunError) {
-    switch (err.code) {
-      case "auth_failed":   return rotateKey();
-      case "rate_limit": {  // honor the provider hint (seconds) from the cause
-        const s = (err.cause as LoopZeroAgentError | undefined)?.metadata?.retryAfter;
-        return backoff(s === undefined ? undefined : s * 1000);
-      }
-      case "context_too_long": return compactAndRetry();
-      default:              throw err;
-    }
+The first eleven are the provider codes of `ErrorCode`. The constructor requires a value of this
+union, but `AgentRunError` does not redeclare `code`: it keeps the base class's
+`code?: string`. So `err.code` cannot be assigned to `KnownAgentRunErrorCode` without a cast, and a
+`switch` on it is not checked for missing cases by the compiler. Pass it through
+`coerceToKnownAgentRunErrorCode(err.code)` to get the union type. To bring a code from
+outside, such as a deserialised `result.error.code`, into the union, use
+`coerceToKnownAgentRunErrorCode`. It is what `Agent.prompt` calls:
+
+```ts title="coerce.ts"
+import { coerceToKnownAgentRunErrorCode } from "loopzero-sdk/errors";
+
+for (const code of ["rate_limit", "context_too_long", "transport_failure", undefined]) {
+  console.log(`${String(code).padEnd(18)} -> ${coerceToKnownAgentRunErrorCode(code)}`);
+}
+```
+
+```text
+rate_limit         -> rate_limit
+context_too_long   -> context_too_long
+transport_failure  -> unknown
+undefined          -> unknown
+```
+
+Run codes outside the union, such as `transport_failure`, `iteration_limit_reached` and
+`model_fallback_exhausted`, become `unknown` on an `AgentRunError`. Read `err.cause` when you need
+them.
+
+## Keep secrets out of logs
+
+A provider sometimes echoes your key in its error body. The SDK masks known key formats in three
+places: the provider text that OpenAI-compatible providers add to `message` (the Anthropic
+message carries only the status and code), `metadata.raw` when the error is built, and the
+`providerError` getter. The Bedrock and Vertex mappers put the provider's message into `message`
+as it was sent, with no masking. The formats include OpenAI and Anthropic `sk-` keys, Google `AIza` keys,
+AWS access keys, GitHub, GitLab, Slack and Stripe tokens, and Bearer tokens. A credential in another
+format passes through.
+
+`AgentRunError.toJSON()` leaves `metadata.raw` out and masks `raw`. Set
+`LOOPZERO_DEBUG_RAW_ERRORS=1` to include a masked `metadata.raw`; the variable is read on every call:
+
+```ts title="redact.ts"
+import { AgentRunError } from "loopzero-sdk";
+
+const err = new AgentRunError("openai API error: rate_limit (HTTP 429): slow down", {
+  code: "rate_limit",
+  raw: "upstream said: key sk-proj-abcdefghijklmnopqrstuvwxyz was throttled",
+  metadata: {
+    provider: "openai",
+    endpoint: "/v1/chat/completions",
+    code: "rate_limit",
+    statusCode: 429,
+    retryAfter: 2,
+    raw: '{"error":{"message":"key sk-proj-abcdefghijklmnopqrstuvwxyz was throttled"}}',
+  },
+});
+
+console.log(`retryAfterMs: ${err.retryAfterMs}`);
+console.log(`providerError: ${err.providerError}`);
+console.log(`raw field: ${err.raw}`);
+console.log(`JSON: ${JSON.stringify(err)}`);
+
+process.env.LOOPZERO_DEBUG_RAW_ERRORS = "1";
+console.log(`JSON with LOOPZERO_DEBUG_RAW_ERRORS=1: ${JSON.stringify(err.toJSON().metadata)}`);
+```
+
+```text
+retryAfterMs: 2000
+providerError: {"error":{"message":"key sk-pro...wxyz was throttled"}}
+raw field: upstream said: key sk-proj-abcdefghijklmnopqrstuvwxyz was throttled
+JSON: {"name":"AgentRunError","message":"openai API error: rate_limit (HTTP 429): slow down","isRetryable":true,"code":"rate_limit","provider":"openai","raw":"upstream said: key sk-pro...wxyz was throttled","metadata":{"provider":"openai","endpoint":"/v1/chat/completions","code":"rate_limit","statusCode":429,"retryAfter":2}}
+JSON with LOOPZERO_DEBUG_RAW_ERRORS=1: {"provider":"openai","endpoint":"/v1/chat/completions","code":"rate_limit","statusCode":429,"retryAfter":2,"raw":"{\"error\":{\"message\":\"key sk-pro...wxyz was throttled\"}}"}
+```
+
+The `raw` field itself is returned as you stored it. Only `toJSON()` masks it. `message` is copied
+into the JSON as it is, for every error. It is masked only where the SDK masked it when it built
+the error: OpenAI-compatible provider text is, Bedrock and Vertex text and text you pass to the
+constructor yourself are not. If a Bedrock or Vertex error can reach your logs, run its message
+through your own redaction first.
+
+## Send an error across a boundary
+
+`instanceof` does not survive `JSON.stringify`, a worker message or an HTTP response. The other
+classes have no `toJSON`, so `JSON.stringify` keeps the fields set on the instance and leaves out
+`message`, which `Error` stores as a non-enumerable property:
+
+```ts title="wire.ts"
+import { RateLimitError } from "loopzero-sdk";
+
+const err = new RateLimitError("openai API error: rate_limit (HTTP 429): slow down", {
+  code: "openai_rate_limit",
+  metadata: { provider: "openai", endpoint: "/v1/chat/completions", code: "rate_limit", statusCode: 429, retryAfter: 2 },
+});
+
+// JSON.stringify keeps the fields set on the instance, not the message.
+console.log(JSON.stringify(err));
+
+// Send what the other side needs, then decide on code and isRetryable there.
+const wire = JSON.stringify({ name: err.name, message: err.message, code: err.code, isRetryable: err.isRetryable, retryAfter: err.metadata?.retryAfter });
+console.log(wire);
+```
+
+```text
+{"name":"RateLimitError","isRetryable":true,"code":"openai_rate_limit","metadata":{"provider":"openai","endpoint":"/v1/chat/completions","code":"rate_limit","statusCode":429,"retryAfter":2}}
+{"name":"RateLimitError","message":"openai API error: rate_limit (HTTP 429): slow down","code":"openai_rate_limit","isRetryable":true,"retryAfter":2}
+```
+
+`metadata.raw` is part of that first form when the error came from a provider. It is masked, but it
+is the provider's response body: drop it before you send the error to a browser.
+
+## Throw SDK errors from your own code
+
+`isTransientError` and `Retry.run` trust `isRetryable` and nothing else. A plain `Error` is never
+transient. To make your own failures follow the same rules, throw an SDK class or extend
+`LoopZeroAgentError`:
+
+```ts title="own-errors.ts"
+import { isTransientError, LoopZeroAgentError, NetworkError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+// Your own error, in the same hierarchy: callers can catch it with the SDK's errors.
+class InventoryUnavailableError extends LoopZeroAgentError {
+  override readonly name = "InventoryUnavailableError";
+  constructor(sku: string, cause?: unknown) {
+    super(`Inventory service did not answer for ${sku}`, { code: "inventory_unavailable", isRetryable: true, cause });
   }
 }
-```
 
-## Two ways to surface a run error — `throwOnError`
-
-By default (`throwOnError: false`), a failed run is **data**: `RunResult.status === "error"` with a
-structured `RunResult.error`. Set `throwOnError: true` (an `Agent.create` / `Agent.prompt` option) and the same failure is
-**thrown**: `Agent.prompt` throws an `AgentRunError`, so you catch once and branch on `code`, while `run.wait()` rejects with the typed error itself (for example `AuthenticationError`):
-
-```ts
-try {
-  await Agent.prompt("hi", { apiKey, model, throwOnError: true });
-} catch (err) {
-  if (err instanceof AgentRunError && err.code === "auth_failed") { /* bad key */ }
+let calls = 0;
+async function fetchStock(sku: string): Promise<number> {
+  calls++;
+  if (calls === 1) throw new NetworkError("connection reset", { code: "inventory_network" });
+  if (calls === 2) throw new InventoryUnavailableError(sku);
+  return 42;
 }
+
+const stock = await Retry.run(() => fetchStock("SKU-1"), { initialDelayMs: 10 });
+console.log(`stock: ${stock} after ${calls} calls`);
+
+const plain = new Error("connection reset");
+console.log(`plain Error transient: ${isTransientError(plain)}`);
+console.log(`wrapped transient: ${isTransientError(new NetworkError(plain.message, { cause: plain }))}`);
 ```
 
-Pick the style that fits: inspect `RunResult.error` inline, or `try/catch` at a boundary.
+```text
+stock: 42 after 3 calls
+plain Error transient: false
+wrapped transient: true
+```
 
-## `Retry-After` hints
+The subclasses fix `isRetryable` and ignore what you pass: `RateLimitError`, `NetworkError` and
+`CredentialPoolExhaustedError` are always retryable; `AuthenticationError`, `ConfigurationError`,
+`UnknownAgentError` and `ToolError` never are. Only the base class takes an `isRetryable`
+option, and `AgentRunError` a `retriable` one. Inside a tool handler, throw `ToolError` instead: the model receives its content and the run
+goes on ([Tool results and errors](/loopzero/tools/results-and-errors)).
 
-`retryAfterMs` surfaces the provider's `Retry-After` header (stored in `metadata.retryAfter` as
-seconds) multiplied to **milliseconds**, so it composes directly with `setTimeout` / `Date.now()`.
-`0` is a legitimate value — check `=== undefined`, not truthiness.
-## Secret safety
+## Errors table
 
-`providerError` (the provider response body in `metadata.raw`) is wrapped in `redactSecrets` **at the getter boundary**, so
-secret-shaped substrings in known formats (`sk-…`, Bearer JWTs) are masked before they reach you; a credential in another format passes through. The `raw` field is returned as stored.
-`toJSON()` redacts `raw` and leaves `metadata.raw` out, but it copies `message` as is, and that can contain credentials the provider echoed back, so `JSON.stringify(err)` is not guaranteed secret-free.
+The codes you are most likely to branch on, where they appear and what to do:
+
+| Code | Where you see it | Class | What to do |
+| --- | --- | --- | --- |
+| `auth_failed` | `result.error.code` | `AuthenticationError` | Fix or rotate the key. Not retried |
+| `missing_api_key` | Thrown by `Agent.create` | `AuthenticationError`; `ConfigurationError` for a cloud agent | Pass `apiKey`, set `LOOPZERO_API_KEY`, or, for a local agent, list keys in `providers.apiKeys`; a cloud agent does not read the pool. Provider variables such as `OPENAI_API_KEY` are not read |
+| `credential_pool_ambiguous` | Thrown by `Agent.create` | `ConfigurationError` | `apiKey` was passed together with a `providers.apiKeys` list that holds at least one non-empty key. Keep one of the two |
+| `malformed_api_key` | Thrown by `Agent.create` | `AuthenticationError` | The key has the wrong shape for the provider, for example an Anthropic key that does not start with `sk-ant-` |
+| `rate_limit` | `result.error.code` | `RateLimitError` | Already sent 3 times (2 retries) with one key. Wait `metadata.retryAfter` seconds before the next run |
+| `quota_exceeded` | `result.error.code` | `UnknownAgentError` (402 from an OpenAI-compatible or Anthropic API, or from Vertex with a Gemini model), `RateLimitError` (402 from Bedrock or from Vertex with a Claude model, or a 429 whose body says quota) | Add credit. Retrying does not help |
+| `server_error`, `timeout` | `result.error.code` | `NetworkError` | Already retried. Retry the run later or use `modelFallback` |
+| `transport_failure`, `response_headers_timeout` | `result.error.code`, `cause.code` | `NetworkError` | Check the URL and that the server is up |
+| `network` | `result.error.code` | `ConfigurationError` with `cause.code` `ollama_unreachable` | Start Ollama with `ollama serve` or set `OLLAMA_HOST`. Not retried |
+| `invalid_request` | `result.error.code` | `ConfigurationError` | Fix the request. Read `metadata.providerCode` and `message` |
+| `context_too_long` | `result.error.code` | `ConfigurationError` | Compact the conversation or start a new one |
+| `content_filtered` | `result.error.code` | `ConfigurationError` | Change the input. Retrying the same text fails again |
+| `model_unavailable` | `result.error.code` | `ConfigurationError` | Check the model ID with the provider |
+| `iteration_limit_reached` | `result.error.code` | `UnknownAgentError` | Raise `maxIterations` or continue the run |
+| `model_fallback_exhausted` | `result.error.code` | `ModelFallbackExhaustedError` | Read `attempts` for each model's error |
+| `mcp_init_failed` | `result.error.code` | The server's error | Check the MCP server's command and logs. The run may also have failed for another reason ([details](/loopzero/errors/model-call-failures#when-an-mcp-server-fails-to-start)) |
+| `budget_exceeded` | `err.code` | `BudgetExceededError` | Wait for the budget window to reset |
+| `agent_disposed` | `err.code` | `AgentDisposedError` | Create a new agent or `Agent.resume` it |
+| `unsupported_run_operation` | `err.code` | `UnsupportedRunOperationError` | Check `run.supports(operation)` first |
+| `credential_pool_exhausted` | `result.error.code`, `err.code` | `CredentialPoolExhaustedError` | Every pooled key failed. Fix the keys if they were refused; otherwise wait until `nextRetryAt` (epoch ms) when it is set |
+| `circuit_open` | `result.error.code` | `NetworkError` | A key pool failed repeatedly. Wait before the next run |
+| `invalid_retry_config` | Thrown by `Retry.run` | `ConfigurationError` | Pass `retries` as a non-negative integer |
+| `invalid_batch_item`, `invalid_concurrency` | Thrown by `Agent.batch` | `ConfigurationError` | Fix the prompt or `concurrency` named in the message |
+| `unknown` | `result.error.code`, `AgentRunError.code` | `UnknownAgentError` or `AgentRunError` | Read `message` and `cause` |
+
+## Next
+
+- [Catch typed errors](/loopzero/errors/catch-typed-errors): every class and its import path.
+- [Retries and fallback](/loopzero/errors/retries): the built-in retry and `Retry.run`.
+- [Handle a failed run](/loopzero/errors/handle-a-failed-run): the runnable example.
 
 ## Reference
 
-- [`LoopZeroAgentError`](/loopzero/reference/LoopZeroAgentError) · [`AgentRunError`](/loopzero/reference/AgentRunError) · [`RateLimitError`](/loopzero/reference/RateLimitError) · [`AuthenticationError`](/loopzero/reference/AuthenticationError) · [`isTransientError`](/loopzero/reference/isTransientError)
+- [`AgentRunError`](/loopzero/reference/AgentRunError) · [`KnownAgentRunErrorCode`](/loopzero/reference/KnownAgentRunErrorCode) · [`ErrorMetadata`](/loopzero/reference/ErrorMetadata) · [`LoopZeroAgentError`](/loopzero/reference/LoopZeroAgentError) · [`isTransientError`](/loopzero/reference/isTransientError)

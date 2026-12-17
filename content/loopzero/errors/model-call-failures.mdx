@@ -1,0 +1,216 @@
+---
+title: Model call failures
+description: Which HTTP status from a model provider becomes which error class and code, what ErrorMetadata carries, how the body changes the code, and the codes you can find on result.error.
+---
+
+# Model call failures
+
+When a provider answers with an HTTP error, the SDK turns the response into a typed error. The
+class tells you how to react, `metadata` keeps what the provider said, and the run reports a code
+that is the same for every provider.
+
+## From HTTP status to error
+
+Each provider has its own mapper. The table is the one of the OpenAI-compatible providers (OpenAI,
+OpenRouter, local servers and the other providers that speak the OpenAI API). Anthropic, Bedrock,
+Vertex and Ollama differ in the ways listed after it.
+
+| Response | Class | `result.error.code` | Retryable | Retried by the SDK |
+| --- | --- | --- | --- | --- |
+| 401, 403 | `AuthenticationError` | `auth_failed` | No | No |
+| 429 | `RateLimitError` | `rate_limit` | Yes | Yes, up to 3 attempts |
+| 408 | `NetworkError` | `timeout` | Yes | Yes |
+| 500 to 599 | `NetworkError` | `server_error` | Yes | Yes |
+| 400 | `ConfigurationError` | `invalid_request` | No | No |
+| 404 whose body names a missing model | `ConfigurationError` | `model_unavailable` | No | No |
+| 402 | `UnknownAgentError` | `quota_exceeded` | No | No |
+| Any other status, including any other 404 | `UnknownAgentError` | `unknown` | No | No |
+| No connection (refused, DNS, reset) | `NetworkError` | `transport_failure` | Yes | Yes |
+
+The error's own `code` adds the provider ID: `openai_rate_limit`, `openai_auth_failed`,
+`openrouter_invalid_request`. `result.error.code` has no prefix, so one `switch` works for every
+provider.
+
+### When the body and the status disagree
+
+The class always comes from the status. The code comes from the body first, and from the status
+only when the body names nothing the SDK knows:
+
+1. The SDK reads the body's `error.code`, or `error.type` when there is no `error.code`.
+2. A value containing `context_length`, `context_window`, `too_many_tokens` or `max_tokens` gives
+   `context_too_long`; `content_filter`, `content_policy` or `safety` gives `content_filtered`;
+   `model_not_found`, `model_unavailable` or `invalid_model` gives `model_unavailable`;
+   `insufficient_quota` or `quota_exceeded` gives `quota_exceeded`. This applies to any status.
+3. Otherwise a 404 whose `error.message` contains `no endpoints found` gives `model_unavailable`.
+4. Otherwise the status decides, as in the table.
+
+So the code and the class can point different ways. These are runs against a mock server. "Sent 3
+times" is the first request and 2 retries:
+
+| Response | Class | `result.error.code` | `cause.code` | `metadata.providerCode` |
+| --- | --- | --- | --- | --- |
+| 429, `error.code: "insufficient_quota"` | `RateLimitError`, sent 3 times | `quota_exceeded` | `openai_rate_limit` | `insufficient_quota` |
+| 400, `error.type: "insufficient_quota"` | `ConfigurationError` | `quota_exceeded` | `openai_quota_exceeded` | absent |
+| 500, `error.code: "context_length_exceeded"` | `NetworkError`, sent 3 times | `context_too_long` | `openai_server_error` | `context_length_exceeded` |
+| 404, `error.code: "model_not_found"` | `ConfigurationError` | `model_unavailable` | `openai_model_unavailable` | `model_not_found` |
+| 404, `error.message: "model not found"` | `UnknownAgentError` | `unknown` | `openai_unknown` | absent |
+
+`metadata.providerCode` is set only from a non-blank `error.code`. A body that has only
+`error.type` changes the code but leaves `providerCode` out.
+
+<Callout type="warn" title="A quota 429 is still retried">
+  OpenAI answers an account without credit with HTTP 429 and `insufficient_quota`. The run reports
+  `quota_exceeded`, but the cause is a `RateLimitError` with `isRetryable: true`, and the SDK sends
+  the call 3 times before it gives up. Check `result.error.code === "quota_exceeded"` before you
+  retry on `isRetryable` alone.
+</Callout>
+
+### Other providers
+
+- **Anthropic.** The class follows the status as above. A 400 is read from the whole body text:
+  `context_too_long` when it talks about the context being too long or tokens over a maximum,
+  `content_filtered` when it mentions filtering or the content policy, otherwise
+  `invalid_request`. It never gives `model_unavailable` or `quota_exceeded` for a 400 or a 429. A
+  404 becomes `ConfigurationError` with `model_unavailable` only when `error.type` is
+  `not_found_error` and `error.message` starts with `model`; any other 404 is `unknown`. The message
+  is `Anthropic API error: <code> (HTTP <status>)`, without the provider's text, and `metadata`
+  has no `providerCode`.
+- **Bedrock, and Vertex with a Claude model.** Vertex with a Gemini model goes through the
+  OpenAI-compatible mapping above. For the others, the class follows the provider's error type and the HTTP status, and `metadata.code` holds
+  the canonical code. The cause has no `code` of its own, so read `metadata.code`. A quota error
+  is a `RateLimitError` with `quota_exceeded`. The message includes the provider's text as it was
+  sent, with no masking (see [Keep secrets out of logs](/loopzero/errors/advanced#keep-secrets-out-of-logs)).
+- **Ollama.** When the Ollama server refuses the connection or its host name does not resolve, the
+  cause is a `ConfigurationError` with `code: "ollama_unreachable"` and the message
+  ``Ollama is not reachable. Run `ollama serve` to start the local runtime, or set OLLAMA_HOST to point at a remote Ollama server.``
+  The run code is `network`, `metadata.statusCode` is `0`, and the call is not retried. Other
+  connection failures to Ollama are a `NetworkError` with `transport_failure`, as for any provider.
+  Two HTTP answers from Ollama also replace the table's mapping. The SDK reads the body's error text
+  in lower case:
+
+  | Ollama answers | Class and `code` | `result.error.code` | Retried | Message |
+  | --- | --- | --- | --- | --- |
+  | 404 whose text contains `not found` and `pull` (a model that was never pulled) | `ConfigurationError`, `ollama_model_not_pulled` | `model_unavailable` | No | ``Ollama model is not pulled. Run `ollama pull <model>` to download it first.`` The SDK puts the model name in place of `<model>` only when the text has it in single quotes, such as `model 'llama3' not found`; otherwise the message keeps `<model>` |
+  | 503 whose text contains `model is loading` | `NetworkError`, `ollama_model_loading` | `server_error` | Yes, as any 503 | `Ollama model is loading. Retry in a few seconds — Ollama is warming up the model into memory.` |
+
+  Any other Ollama status follows the table above.
+
+## What a failure without a response looks like
+
+When the connection to an OpenAI-compatible server or Anthropic fails there is no status and no
+body, so `metadata` is `undefined`. Ollama is the exception described above. This program points an
+agent at a server it cannot reach, because Node's `fetch` refuses port 9:
+
+```ts title="no-server.ts"
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: "sk-local",
+  model: { id: "local-model", url: "http://127.0.0.1:9/v1" },
+});
+const result = await (await agent.send("Hello?")).wait();
+const cause = result.error?.cause;
+
+console.log(`status:        ${result.status}`);
+console.log(`error.code:    ${result.error?.code}`);
+console.log(`error.message: ${result.error?.message}`);
+console.log(`cause:         ${cause?.name}, code ${cause?.code}, retryable ${cause?.isRetryable}`);
+console.log(`metadata:      ${JSON.stringify(cause?.metadata)}`);
+await agent.dispose();
+```
+
+```text
+status:        error
+error.code:    transport_failure
+error.message: openai transport failure on /v1/chat/completions: fetch failed
+cause:         NetworkError, code transport_failure, retryable true
+metadata:      undefined
+```
+
+A model with a `url` and no provider prefix in its ID is called through the OpenAI-compatible
+client, which is why the message names `openai`. [Handle a failed run](/loopzero/errors/handle-a-failed-run)
+shows the same fields for a 401, a 429 and a 503, where `metadata` is set.
+
+## `metadata`
+
+A provider HTTP error carries `ErrorMetadata` on `cause.metadata`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `provider` | `string` | Provider ID, such as `openai` or `anthropic` |
+| `endpoint` | `string` | The path that failed, such as `/v1/chat/completions` or `/v1/messages` |
+| `code` | `ErrorCode` | The canonical code, the same value `result.error.code` reports. One of `rate_limit`, `auth_failed`, `invalid_request`, `timeout`, `server_error`, `context_too_long`, `content_filtered`, `model_unavailable`, `network`, `quota_exceeded`, `unknown` |
+| `statusCode` | `number \| undefined` | The HTTP status. `0` for an unreachable Ollama server |
+| `retryAfter` | `number \| undefined` | The `Retry-After` header in **seconds**, rounded up. An HTTP date is turned into seconds from now. Absent when the header is missing or unreadable |
+| `providerCode` | `string \| undefined` | The provider's own `error.code` from an OpenAI-compatible body, such as `rate_limit_exceeded` or `server_is_overloaded`. Absent when the body has only `error.type`, and never set by the Anthropic, Bedrock or Vertex mappers |
+| `requestId` | `string \| undefined` | The `x-request-id` or `request-id` header, for a support ticket |
+| `raw` | `unknown` | The response body as a string, cut at 2,048 characters, with known key formats masked |
+
+`retryAfter` is in seconds here. `AgentRunError.retryAfterMs` gives the same value in milliseconds.
+`0` is a valid value, so test it with `=== undefined`.
+
+## The code on `result.error`
+
+`result.error` is a `RunErrorDetail`:
+
+```text
+interface RunErrorDetail {
+  message: string;               // always set
+  code?: string;                 // the stable code to branch on
+  cause?: LoopZeroAgentError;    // the typed error; a foreign error is wrapped in UnknownAgentError
+}
+```
+
+`code` takes these values:
+
+| Code | Cause | Where it comes from |
+| --- | --- | --- |
+| `auth_failed`, `rate_limit`, `invalid_request`, `timeout`, `server_error`, `context_too_long`, `content_filtered`, `model_unavailable`, `quota_exceeded`, `unknown` | The class from the table above | A provider HTTP error. The value is `cause.metadata.code` |
+| `network` | `ConfigurationError` with `code: "ollama_unreachable"` | The Ollama server refused the connection or its host did not resolve. Not retried |
+| `transport_failure` | `NetworkError` | The model server could not be reached |
+| `response_headers_timeout` | `NetworkError` | No response headers within 30 seconds. Retried |
+| `stream_idle_timeout`, `stream_truncated` | `NetworkError` | The response stream went silent or ended without a finish |
+| `credential_pool_exhausted` | `CredentialPoolExhaustedError` | Every key in a `providers.apiKeys` pool failed or is cooling down ([details](/loopzero/errors/retries#with-a-pool-of-keys)) |
+| `circuit_open` | `NetworkError` | A key pool's circuit breaker is open after repeated failures, so the call fails at once without a request. Not retried |
+| `cloud_run_http_error` | `NetworkError` | A cloud agent's run endpoint answered with an HTTP error. The message is `Cloud Run endpoint returned <status>: <first 200 characters of the body>` |
+| `iteration_limit_reached` | `UnknownAgentError` | The model was still calling tools when `maxIterations` (default 8) ran out, and there was no reply. `result.stoppedAtIterationLimit` is `true` |
+| `model_fallback_exhausted` | `ModelFallbackExhaustedError` | The primary model and every `modelFallback` model failed |
+| `mcp_init_failed` | The server's error | An MCP server failed to start and the run then ended with `status: "error"`. The message starts with `MCP server <name> failed to initialize:` |
+| `build_inputs_failed` | The thrown error | The SDK could not prepare the run's inputs |
+| `agent_loop_failed` | The thrown error | An unexpected exception inside the agent loop |
+
+The list covers the codes of a local run that you are likely to meet; a budget or other plugin
+that stops the loop can add its own. When the cause was not a `LoopZeroAgentError`, the SDK wraps it in an `UnknownAgentError` with the
+same message and code, and keeps the original on that error's `cause`. So
+`result.error.cause` is always a `LoopZeroAgentError` when it is set.
+
+### When an MCP server fails to start
+
+A failed MCP server does not stop the run. The SDK records the failure with code
+`mcp_init_failed`, then runs the agent loop anyway:
+
+- If the run finishes, `result.status` is `"finished"` and there is no `result.error`. The failure
+  is not reported in the result.
+- If the run fails later for another reason, such as a 429 from the model, `result.error` is still
+  the MCP failure. The first error recorded in a run wins, so the model failure is hidden behind
+  `mcp_init_failed`.
+
+When the code is `mcp_init_failed`, read `result.error.message` for the server's error, and
+remember that the run may have failed for a second reason as well. See [MCP](/loopzero/mcp).
+
+## Partial output
+
+A failure after the model has started to stream is not retried, because the text you already
+received would be sent twice. The run ends with `status: "error"`, and `result.result` keeps the
+text that arrived before the failure. `result.usage` can be absent in that case, because the token
+counts arrive with the provider's last frame.
+
+## Next
+
+- [Retries and fallback](/loopzero/errors/retries): what the SDK retries, how long it waits and how to add your own retry.
+- [Handle a failed run](/loopzero/errors/handle-a-failed-run): these fields in a runnable example.
+- [Advanced](/loopzero/errors/advanced): secrets in error bodies and the codes table.
+
+## Reference
+
+- [`ErrorMetadata`](/loopzero/reference/ErrorMetadata) · [`ErrorCode`](/loopzero/reference/ErrorCode) · [`RunErrorDetail`](/loopzero/reference/RunErrorDetail) · [`RunResult`](/loopzero/reference/RunResult)

@@ -1,66 +1,120 @@
 ---
 title: Overview
-description: One typed error hierarchy. SDK errors extend LoopZeroAgentError, so you catch once and branch on code, isRetryable, and instanceof.
+description: How LoopZero reports failures, the two ways a failed run reaches your code, what the SDK retries for you, and which tool to reach for when something goes wrong.
 ---
 
 # Errors
 
-Every error class the SDK exports extends a single base class, **`LoopZeroAgentError`**. That means you catch
-once and branch on structured fields instead of parsing a message string. Today one exported class is outside it:
-`WorkflowParallelError` from `loopzero-sdk/workflow` extends `AggregateError`.
+Every error class `loopzero-sdk` exports extends one base class, `LoopZeroAgentError`, with one
+exception: `WorkflowParallelError` from `loopzero-sdk/workflow` extends `AggregateError`. Each error
+carries a class you can test with `instanceof`, an `isRetryable` flag set when it is built, and
+usually a machine `code`. You branch on those fields and never parse a message.
 
-```ts
-import { LoopZeroAgentError, AuthenticationError } from "loopzero-sdk";
+A failed agent run is different from a thrown error. By default `run.wait()` does not throw when the
+model call fails. It resolves with `status: "error"` and puts the failure in `result.error`:
 
-try {
-  const run = await agent.send("hi"); // agent created with throwOnError: true
-  await run.wait();
-} catch (err) {
-  if (err instanceof AuthenticationError) rotateKey();
-  else if (err instanceof LoopZeroAgentError && err.isRetryable) backoffAndRetry();
-  else throw err;
+```ts title="check-the-result.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY. The SDK does not read provider variables itself, so it is passed as apiKey.
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" } });
+const result = await (await agent.send("Name one prime number above 100.")).wait();
+
+if (result.status === "error") {
+  const cause = result.error?.cause;
+  console.log(`Failed: ${result.error?.code} (${cause?.name}), retryable: ${cause?.isRetryable}`);
+} else {
+  console.log(`${result.status}: ${result.result}`);
 }
+await agent.dispose();
 ```
 
-## The base — `LoopZeroAgentError`
+When the model answers, this prints `finished:` and the model's reply. When the call fails, it
+prints the code, the class and whether a retry could help, for example
+`Failed: rate_limit (RateLimitError), retryable: true`.
 
-```ts
-class LoopZeroAgentError extends Error {
-  readonly name: string;
-  readonly isRetryable: boolean;   // is this worth retrying?
-  readonly code?: string;          // stable machine code, e.g. "openai_auth_failed"
-  readonly protoErrorCode?: string;
-  readonly metadata?: ErrorMetadata;
-  // `cause` carries the underlying error when wrapping
-}
-```
+## Two ways a failure reaches you
 
-## The hierarchy
+| | Result (default) | Thrown (`throwOnError: true`) |
+| --- | --- | --- |
+| Set with | Nothing | `throwOnError: true` in `Agent.create` or `Agent.prompt` |
+| `run.wait()` | Resolves with `status: "error"` and `result.error` | Rejects with `result.error.cause`, the typed error, for example `RateLimitError`, when the result has an `error` |
+| `Agent.prompt` | Resolves with `status: "error"` | Rejects with an `AgentRunError` whose `cause` is the typed error, when the result has an `error` |
+| `Agent.batch` | The item has `ok: true` and a result with `status: "error"`. Items that never ran (agent not created, batch aborted) have `ok: false` in both styles | The item has `ok: false` and the error when the result has an `error`; otherwise `ok: true` with `status: "error"` |
+| Good for | Code that looks at every run anyway: a queue worker, an eval, a UI that shows the status | One `try/catch` at the edge of a request handler or a script |
 
-| Error | When |
+Pick one style per code path. Both carry the same information: the class, `code`, `isRetryable` and,
+for a provider HTTP error, `metadata` with the status, the `Retry-After` hint and the response body.
+
+`throwOnError` rejects only when the failed result carries `result.error`. A run that fails without
+any detail resolves with `status: "error"` and no `error`, even with `throwOnError: true`. Today a
+cloud run does this when its final frame says `error` and nothing else. If you run cloud agents,
+check `result.status` after the `await` as well.
+
+## What happens when a model call fails
+
+1. The provider answers with an HTTP error, or the connection fails.
+2. The SDK maps the response to a typed error. For OpenAI-compatible providers and Anthropic the
+   status picks the class: 401 and 403 become `AuthenticationError`, 429 becomes `RateLimitError`,
+   5xx and 408 become `NetworkError`, 400 becomes `ConfigurationError`. The response body can change
+   the code, for example to `context_too_long`. The error's `metadata` keeps the status code, the
+   `Retry-After` value and up to 2,048 characters of the response body, with known key formats
+   masked.
+3. If the error is retryable and the model has not streamed any output yet, the SDK sends the same
+   call again, up to 3 attempts in total (2 retries), waiting between attempts. With one key, a 401
+   is sent once and a 429 three times. With a pool of keys (`providers.apiKeys`) the counts differ
+   and the run can end with `credential_pool_exhausted`
+   ([details](/loopzero/errors/retries#with-a-pool-of-keys)).
+4. If the last attempt fails too, the run ends with `status: "error"`. `result.error.code` is the
+   provider-independent code (`rate_limit`, `auth_failed`, `context_too_long`, ...), and
+   `result.error.cause` is the typed error.
+5. With `throwOnError: true`, `run.wait()` rejects with that typed error instead.
+
+[Model call failures](/loopzero/errors/model-call-failures) has the full mapping, and
+[Retries and fallback](/loopzero/errors/retries) covers step 3 and what you can add on top of it.
+
+## What is not an error
+
+These end a run without `status: "error"`, so `throwOnError` does not throw for them:
+
+- **A tool that fails.** A handler that throws, a `ToolError`, invalid arguments or a tool timeout
+  go back to the model as a failed tool result, and the run goes on. See
+  [Tool results and errors](/loopzero/tools/results-and-errors).
+- **A cancelled run.** `run.cancel()` ends the run with `status: "cancelled"` and no `error`.
+- **A guardrail tripwire.** The run ends `cancelled` with `result.tripwire` set. See
+  [Blocked runs](/loopzero/guardrails/blocked-runs).
+- **Deferred tool calls.** The run ends `deferred` with `result.deferredToolCalls`.
+
+A run that hits its iteration limit while the model still calls tools, with no reply yet, does end
+with `status: "error"`, with code `iteration_limit_reached`.
+
+## Which tool to use
+
+| You want to | Use |
 | --- | --- |
-| `AuthenticationError` | Invalid API key, not logged in, insufficient permissions. |
-| `RateLimitError` | Provider 429 — retryable. |
-| `NetworkError` | Timeout, connection reset, transport failure — retryable. |
-| `ConfigurationError` | Invalid options (bad model id, malformed config). |
-| `IntegrationNotConnectedError` | A required integration isn't connected (extends `ConfigurationError`). |
-| `AgentRunError` | Thrown by `Agent.prompt` with `throwOnError: true` when the run ends with `status: "error"` (carries `code`). `run.wait()` rejects with the typed cause instead. |
-| `ToolError` | Thrown from your tool handler to report a failure to the model. |
-| `BudgetExceededError` | A `mode: "block"` budget would be exceeded by the next model call. |
-| `AgentDisposedError` | Used an agent after `dispose()`. |
-| `UnsupportedRunOperationError` | An operation the current runtime can't serve (e.g. artifacts on local). |
-| `TaskNotFoundError` · `InvalidTaskIdError` · `UnsupportedTaskOperationError` | Background-task errors. |
-| `MemoryAdapterError` · `CredentialPoolExhaustedError` | Subsystem-specific. |
-| `UnknownAgentError` | Catch-all for unclassified server or runtime errors, including a failed run with no typed cause. |
+| Know why a run failed | `result.error.code` and `result.error.cause` ([Handle a failed run](/loopzero/errors/handle-a-failed-run)) |
+| Catch failures in one place | `throwOnError: true` and `try/catch` |
+| Tell the model a tool call failed | Throw `ToolError` from the handler ([Tool results and errors](/loopzero/tools/results-and-errors)) |
+| Retry your own flaky call | `Retry.run` from `loopzero-sdk/retry` ([Retries and fallback](/loopzero/errors/retries)) |
+| Move to another model when one is down | `modelFallback` ([Retries and fallback](/loopzero/errors/retries#fall-back-to-another-model)) |
+| Watch the SDK retry | `setDiagnosticsSink` ([Retries and fallback](/loopzero/errors/retries#see-the-sdk-retry)) |
 
-Plus the helper **`isTransientError(err)`** — the SDK's own "is this a transient failure?" predicate,
-the same one [`Retry.run`](/loopzero/resilience) uses by default.
+## Where the classes come from
+
+The base class and the common classes are exported from `loopzero-sdk` and from
+`loopzero-sdk/errors`. The two lists overlap but are not the same: for example `ToolError` comes
+only from `loopzero-sdk`, and `CredentialPoolExhaustedError` only from `loopzero-sdk/errors`. Errors that belong to one area, such
+as the workflow, filesystem or sandbox errors, come from that area's subpath.
+[Catch typed errors](/loopzero/errors/catch-typed-errors) lists them.
 
 ## Next
 
-- [Catch typed errors](/loopzero/errors/catch-typed-errors): a runnable example that inspects four of these types.
-- [Advanced](/loopzero/errors/advanced) — `AgentRunError` fields, `throwOnError`, and retry integration.
+- [Handle a failed run](/loopzero/errors/handle-a-failed-run): a real run that fails, a model server that cannot be reached, and how to branch on the code.
+- [Catch typed errors](/loopzero/errors/catch-typed-errors): the classes, their `code`, whether they are retryable and where to import them.
+- [Model call failures](/loopzero/errors/model-call-failures): HTTP status to class, `metadata` and the run error codes.
+- [Retries and fallback](/loopzero/errors/retries): the built-in retry, `Retry.run` and `modelFallback`.
+- [Advanced](/loopzero/errors/advanced): `AgentRunError`, serialising errors safely and the codes table.
 
 ## Reference
 
-- [`LoopZeroAgentError`](/loopzero/reference/LoopZeroAgentError) · [`AgentRunError`](/loopzero/reference/AgentRunError) · [`isTransientError`](/loopzero/reference/isTransientError)
+- [`LoopZeroAgentError`](/loopzero/reference/LoopZeroAgentError) · [`AgentRunError`](/loopzero/reference/AgentRunError) · [`RunResult`](/loopzero/reference/RunResult) · [`isTransientError`](/loopzero/reference/isTransientError)

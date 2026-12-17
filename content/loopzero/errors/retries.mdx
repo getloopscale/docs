@@ -1,0 +1,314 @@
+---
+title: Retries and fallback
+description: What the SDK retries on its own, how long it waits, how to watch it, how to retry a whole run with Retry.run, and how modelFallback moves a failed turn to another model.
+---
+
+# Retries and fallback
+
+The SDK already retries a failed model call. Most code needs nothing more. Add your own retry when
+a whole run must succeed, and a fallback model when one provider may be down for longer than a few
+seconds.
+
+| Layer | What it retries | Set with |
+| --- | --- | --- |
+| Built-in retry | One model call, up to 3 attempts (2 retries), before any output | Always on |
+| `Retry.run` | Any async function you give it, such as a whole run | `loopzero-sdk/retry` |
+| `modelFallback` | A turn that failed before any output, on the next model in a list | `Agent.create({ modelFallback })` |
+
+## The built-in retry
+
+Every model call goes through a retry step. It sends the call again when:
+
+- the error is retryable (`RateLimitError`, `NetworkError`, or any SDK error with
+  `isRetryable: true`), and
+- the model has not streamed any text or tool call yet.
+
+It makes at most **3 attempts** in total, so 2 retries. It does not retry a
+`CredentialPoolExhaustedError`, an error with code `circuit_open`, or a `RateLimitError` with HTTP
+status 402.
+
+The wait between attempts:
+
+| Case | Wait |
+| --- | --- |
+| A `RateLimitError` with `Retry-After` greater than 0 | The `Retry-After` value, at least 500 ms and at most 32 s |
+| Any other retryable error | A random time between 0 and 500 ms × 2<sup>attempt</sup> (full jitter), at most 32 s |
+
+So a 429 with `Retry-After: 1` costs about two seconds before the run reports it, and a
+`Retry-After: 120` is cut to 32 s per wait. When a run is cancelled during a wait, the wait ends at
+once.
+
+A failure after the first streamed event is never retried: repeating the call would send you the
+same text or tool calls twice. The run ends with the error and keeps the partial text.
+
+### With a pool of keys
+
+When `providers.apiKeys` lists two or more keys for the provider, each call goes through the key
+pool first, and the counts above change. A single key in the list is used as a plain `apiKey`, with
+no pool. For each request the pool picks a healthy key with the strategy set in
+`providers.credentialPoolStrategy` for that provider: `"fill_first"` (the default, the first
+healthy key in list order), `"round_robin"`, `"least_used"` or `"random"`.
+
+- **A `RateLimitError`** gets one more request after a random wait of up to 500 ms. The pool picks
+  the key again, so with `"fill_first"` it is the same key, and with `"round_robin"` the next one.
+  The `Retry-After` header does not set this wait. If that request is also rate limited, the key
+  cools down and the pool picks another.
+- **An `AuthenticationError`** (401, 403) cools the key down at once and the pool picks another.
+- **A 402** depends on the provider. The OpenAI-compatible mapper and the Anthropic mapper turn it
+  into an `UnknownAgentError`, which leaves the pool before it can rotate, so the run fails after
+  one request. Vertex with a Gemini model goes through the OpenAI-compatible mapper, so it does
+  not rotate either. The run code is `quota_exceeded`. Only the OpenAI-compatible mapper reads the
+  body of a 402: there, a 402 whose `error.code` is `model_not_found` ends with `model_unavailable`
+  ([rules](/loopzero/errors/model-call-failures#when-the-body-and-the-status-disagree)). The
+  Anthropic mapper reads the body only for a 400 or a 404, so the same 402 still ends with
+  `quota_exceeded`.
+- **A 402 from Bedrock, or from Vertex with a Claude model**, becomes a `RateLimitError` with
+  `metadata.code` `quota_exceeded`, and the pool switches keys at once. The provider's error type
+  is checked before the status, though: a 402 whose body names a Bedrock `ValidationException` or
+  a Vertex `INVALID_ARGUMENT` becomes a `ConfigurationError` with `invalid_request`, and the key
+  does not rotate. This path is read from the code and checked against the mappers, not tested
+  live.
+- **A `NetworkError`** is passed on to the built-in retry. Any other error, such as a 400, ends the
+  call as it would with one key.
+
+A key cools down until the time a `Retry-After` of more than 0 seconds gives. Otherwise the cooldown is
+5 minutes after a 401 and 1 hour after a 429, a 402 or a 403. When no key is healthy, the pool
+waits up to 30 seconds for one to come back. If none does, it throws
+`CredentialPoolExhaustedError`, which the built-in retry does not retry. If one does, the pool uses
+it again, so a provider that keeps answering 429 with a short `Retry-After` gets more requests and
+the run does not end with `credential_pool_exhausted`.
+
+Against a mock server with two keys and the default `"fill_first"` strategy:
+
+| Responses | Keys used | Run ends with | Time |
+| --- | --- | --- | --- |
+| 401 every time | A, B | `credential_pool_exhausted` | About 30 s |
+| 429 every time, no `Retry-After` | A, A, B, B | `credential_pool_exhausted` | About 30 s |
+| 429 with `Retry-After: 1` four times, then 400 | A, A, B, B, A | `invalid_request` | About 1 s |
+
+With `"round_robin"` and the responses 429, 429, 400, the keys used are A, B, A and the run ends
+with `invalid_request`.
+
+So with a pool, a bad key or a lasting rate limit ends the run with `credential_pool_exhausted`, not
+`auth_failed` or `rate_limit`. The error's `nextRetryAt` is the earliest time, in epoch
+milliseconds, at which a key comes back, and `undefined` when the pool has no reset time for any
+key. Its message is `All <provider> credentials exhausted; next retry available at <nextRetryAt or "unknown">`.
+
+### See the SDK retry
+
+Two things report a retry as it happens.
+
+- **The `rate_limit` run event**, for one run. Pass `onRunEvent` to `agent.send`. Before each retry
+  of a `RateLimitError` it receives `{ type: "rate_limit", attempt, retryAfterMs }`, where
+  `retryAfterMs` is the wait the SDK chose. A 429 sent three times gives two events, with `attempt`
+  1 and 2. Other retryable errors, such as a 503, send no event. The key pool's own retry also
+  sends this event, always with `attempt: 1`.
+- **The diagnostics sink**, for the whole process. Each retry of the built-in retry sends a message
+  such as `retry 1/3 in 418ms — NetworkError`, with ` (Retry-After: 1000ms)` added when the error is a
+  `RateLimitError` whose `Retry-After` is more than 0 seconds. A 429 with `Retry-After: 0`, or
+  with a date that has already passed, gets no suffix, and neither does a 503 with the header. The key pool's retries send no message, so with a pool, watch the `rate_limit`
+  event. With no sink installed the SDK prints nothing.
+
+This program installs a sink:
+
+```ts title="watch-retries.ts"
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+// With no sink the SDK prints nothing. Install one to see each retry.
+// The model server cannot be reached: Node's fetch refuses port 9.
+setDiagnosticsSink((message) => {
+  if (message.startsWith("retry ")) console.log(`[sdk] ${message.trim()}`);
+});
+
+const agent = await Agent.create({
+  apiKey: "sk-local",
+  model: { id: "local-model", url: "http://127.0.0.1:9/v1" },
+});
+const result = await (await agent.send("Hello?")).wait();
+console.log(`${result.status}: ${result.error?.code}`);
+await agent.dispose();
+```
+
+The call cannot connect, so it prints two retries and then the failure. The wait times are
+random and change on every run:
+
+```text
+[sdk] retry 1/3 in 418ms — NetworkError
+[sdk] retry 2/3 in 268ms — NetworkError
+error: transport_failure
+```
+
+The retry messages are passed to the sink without a trailing newline, while most other diagnostics
+end with one. Trim the message before you print or log it. The sink receives every SDK diagnostic,
+not only retries; see [Diagnostics](/loopzero/observability/diagnostics).
+
+## Retry a whole run
+
+When the built-in attempts are spent, the run ends with `status: "error"`. To try the run again
+after a longer pause, wrap it in `Retry.run` from `loopzero-sdk/retry`. Its default `isRetryable`
+is `isTransientError`, which retries exactly the errors the SDK marks as retryable. This program
+also stops on `quota_exceeded`, because a quota 429 is marked retryable but a retry cannot add
+credit:
+
+```ts title="retry-run.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY, passed as apiKey.
+import { Agent, isTransientError, LoopZeroAgentError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+let attempts = 0;
+const result = await Retry.run(
+  async () => {
+    attempts++;
+    // A fresh agent per attempt, so a failed attempt leaves nothing behind.
+    const run = await Agent.prompt("Give me one word that rhymes with 'error'.", {
+      apiKey: process.env.OPENAI_API_KEY,
+      model: { id: "openai/gpt-4o-mini" },
+    });
+    // Throw the typed cause: Retry.run retries it only when it is transient.
+    if (run.status === "error" && run.error?.cause) throw run.error.cause;
+    return run;
+  },
+  {
+    retries: 2,
+    initialDelayMs: 2_000,
+    maxDelayMs: 20_000,
+    isRetryable: (err) =>
+      isTransientError(err) && !(err instanceof LoopZeroAgentError && err.metadata?.code === "quota_exceeded"),
+  },
+);
+
+console.log(`attempts: ${attempts}`);
+console.log(`${result.status}: ${result.result}`);
+```
+
+When the model answers on the first try, it prints `attempts: 1` and `finished:` with the model's
+word. When every attempt fails, `Retry.run` throws the last error, and an error that
+`isRetryable` refuses, such as `AuthenticationError`, is thrown at once, without a retry.
+
+Four choices in this program matter:
+
+- **It throws `run.error.cause`, not an `AgentRunError`.** `Agent.prompt` with `throwOnError: true`
+  turns codes it does not know, such as `transport_failure`, into `"unknown"` and marks them not
+  retryable, so `Retry.run` would give up on a network failure
+  ([details](/loopzero/errors/handle-a-failed-run#agentprompt-throws-agentrunerror)).
+- **It uses a fresh agent per attempt.** A failed `send` leaves the user message in the agent's
+  conversation. Sending the same message again on the same agent puts it in the conversation twice.
+- **It raises `initialDelayMs`.** Each attempt already includes up to 3 model calls. The wait is
+  random, though, so a larger base raises the longest wait, not the shortest (see below).
+- **It filters `quota_exceeded`.** `isRetryable` receives whatever the function threw.
+
+`Retry.run` does not read `Retry-After`. To honour it, read `err.metadata?.retryAfter` (seconds) in
+your own loop.
+
+### How long `Retry.run` waits
+
+Before retry number *n* (counting from 0), it waits a random time:
+
+```text
+wait = floor(rng() × min(maxDelayMs, initialDelayMs × backoffMultiplier^n))
+```
+
+This is full jitter. With the defaults the ceilings are 100, 200 and 400 ms. Any wait can be 0,
+also with `initialDelayMs: 2_000`; only the ceiling grows. If you need a minimum pause, wait
+yourself inside the function, or pass a `sleep` that adds one.
+
+- `retries` must be a non-negative integer. Anything else rejects with a `ConfigurationError`,
+  code `invalid_retry_config`, message `withRetry: retries must be a non-negative integer, got <value>`.
+  The other options are not checked.
+- The function always runs at least once, even when `signal` is already aborted. `signal` is
+  passed only to `sleep`. The default sleep rejects at once when the signal is aborted, so
+  `Retry.run` rejects instead of retrying. It rejects with the signal's reason when that reason is
+  an `Error` (an `AbortError` from `AbortController.abort()`), and otherwise with
+  `Error("withRetry: aborted")`: `abort("STOP")` does not give you `"STOP"` back. A custom `sleep` that ignores the signal keeps retrying: with
+  an aborted signal and `retries: 2`, the function runs 3 times.
+
+### `RetryOptions`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `retries` | `number` | `3` | Retries after the first attempt. `3` means up to 4 calls. Must be a non-negative integer |
+| `isRetryable` | `(err: unknown) => boolean` | `isTransientError` | Whether a thrown error is retried. A plain `Error` is not, by default |
+| `initialDelayMs` | `number` | `100` | Ceiling of the first wait. The wait is random between 0 and the ceiling |
+| `maxDelayMs` | `number` | `30000` | Cap on the ceiling of one wait |
+| `backoffMultiplier` | `number` | `2` | Growth of the ceiling per retry |
+| `rng` | `() => number` | `Math.random` | Jitter source, for tests |
+| `sleep` | `(ms, signal?) => Promise<void>` | A `setTimeout` sleep that rejects when `signal` aborts | Replace the wait, for tests. It must honour `signal` itself |
+| `signal` | `AbortSignal` | | Passed to `sleep`. With the default sleep, ends the waiting and retrying once aborted |
+
+[Retry a flaky call](/loopzero/resilience/retry-a-flaky-call) shows `Retry.run` on its own.
+
+## Fall back to another model
+
+`modelFallback` reruns a turn on the next model in a list when the current one fails before any
+output. The retry stays on the same agent, so the user message appears once in the conversation:
+
+```ts title="fallback.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY. One key serves both models.
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  modelFallback: { models: ["openai/gpt-4o"] },
+});
+const result = await (await agent.send("Reply with the word: ready")).wait();
+
+console.log(`status: ${result.status}`);
+console.log(`failed attempts: ${JSON.stringify(result.modelFallbackAttempts ?? [])}`);
+if (result.status === "error") console.log(`${result.error?.code}: ${result.error?.message}`);
+await agent.dispose();
+```
+
+When the primary model answers, this prints `status: finished` and `failed attempts: []`.
+
+```text
+interface ModelFallbackOptions {
+  models: string[];        // tried in order after the primary model
+  when?: "no-output";      // the only value: fall over only while nothing was streamed
+}
+```
+
+- Each model gets its own built-in retry first. A primary model that answers 503 three times is
+  called 3 times before the fallback model is tried.
+- A failure falls over only when the run ended with `status: "error"` before any output, and its
+  cause is not a `ConfigurationError` (or a subclass, such as the `ollama_unreachable` error). A
+  cancelled run never falls over.
+- A failure that does not fall over ends the run at once with its own code, on whichever model it
+  happened. A primary 400 ends the run with `invalid_request` and no fallback call.
+- `result.modelFallbackAttempts` lists only the failures that fell over, as
+  `{ model, errorCode?, message? }`. It is absent when none did. The failure that ended the run is
+  not in it: a primary 401 followed by a fallback 400 ends with `invalid_request`, and the list
+  holds only the primary's attempt.
+- Only when every model fails with a failure that falls over does the run end with code
+  `model_fallback_exhausted` and a `ModelFallbackExhaustedError` cause. Its `attempts` holds the
+  same list, including the last model, and its own `cause` is the primary model's error.
+
+To log every model's failure, read `result.modelFallbackAttempts` and `result.error` together.
+
+## Many prompts at once
+
+`Agent.batch(prompts, options)` runs each prompt on its own agent, four at a time by default. One
+failure does not stop the others: read each item's `ok` and its result.
+
+Before any prompt runs, the call checks its input, and a bad value rejects the whole call with a
+`ConfigurationError`, so there are no items to read:
+
+| Code | Message | When |
+| --- | --- | --- |
+| `invalid_concurrency` | `Agent.batch concurrency must be a positive integer, got <value>` | `concurrency` is not an integer of 1 or more |
+| `invalid_batch_item` | `Agent.batch prompt at index <i> must be a non-empty string` | A prompt, or the `prompt` of an item object, is empty or not a string |
+
+An empty `prompts` array resolves to `[]` without checking anything. Wrap the call in `try/catch`
+when the prompts come from users. The built-in retry applies
+to each prompt. When `options.providers.apiKeys` has two or more keys for a provider, the prompts
+share one key pool, so a rate-limited key cools down once for the whole batch.
+
+## Next
+
+- [Advanced](/loopzero/errors/advanced): `AgentRunError.retryAfterMs` and throwing retryable errors from your own code.
+- [Model call failures](/loopzero/errors/model-call-failures): which responses are retryable.
+- [Diagnostics](/loopzero/observability/diagnostics): the sink that shows the retries.
+
+## Reference
+
+- [`Retry`](/loopzero/reference/Retry) · [`RetryOptions`](/loopzero/reference/RetryOptions) · [`isTransientError`](/loopzero/reference/isTransientError) · [`BatchResult`](/loopzero/reference/BatchResult)

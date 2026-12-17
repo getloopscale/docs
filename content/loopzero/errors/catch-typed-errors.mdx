@@ -1,31 +1,352 @@
 ---
 title: Catch typed errors
-description: Most SDK errors extend LoopZeroAgentError. Inspect instanceof, isRetryable, and isTransientError to route failures. Deterministic, no LLM.
+description: The error classes loopzero-sdk exports, the code the SDK gives each, whether it is retryable, its extra fields with their types, and where to import it. Includes a runnable example that checks instanceof, isRetryable and isTransientError.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Catch typed errors
 
-Because most SDK errors extend `LoopZeroAgentError`, you can branch on `instanceof` and the structured
-`isRetryable` flag instead of matching strings. `isTransientError` is the SDK's own classification of
-"worth retrying".
+All error classes in `loopzero-sdk` extend `LoopZeroAgentError`, except `WorkflowParallelError`,
+which extends `AggregateError`. A class answers "what kind of failure"; `code` answers "which one
+exactly"; `isRetryable` answers "can trying again help".
+
+## The base class
+
+```text
+class LoopZeroAgentError extends Error {
+  readonly name: string;              // the class name, e.g. "RateLimitError"
+  readonly isRetryable: boolean;      // fixed when the error is built
+  readonly code?: string;             // machine code, e.g. "openai_rate_limit"
+  readonly protoErrorCode?: string;   // set for some server-originated errors
+  readonly metadata?: ErrorMetadata;  // set when the error came from a provider HTTP response
+  // cause: the underlying error, when this one wraps another
+}
+```
+
+| Field | Type | Default | What it is |
+| --- | --- | --- | --- |
+| `name` | `string` | The class name | Survives serialisation, so you can still tell classes apart after `JSON.stringify` |
+| `isRetryable` | `boolean` | Fixed per class (table below) | Whether retrying the same operation can succeed |
+| `code` | `string \| undefined` | Set by the class, or by whoever builds the error; `undefined` otherwise | Stable machine code. Provider errors prefix it with the provider: `openai_auth_failed` |
+| `protoErrorCode` | `string \| undefined` | `undefined` | Kept for errors that come from a server with its own code |
+| `metadata` | `ErrorMetadata \| undefined` | `undefined` | Status, provider code, `Retry-After`, request ID and body of a provider HTTP error ([fields](/loopzero/errors/model-call-failures#metadata)) |
+| `cause` | `unknown` | `undefined` | The error this one wraps. Standard `Error.cause` |
+
+`isTransientError(err)` returns `true` when `err` is a `LoopZeroAgentError` with
+`isRetryable === true`, and `false` for anything else, including a plain `Error`. It never reads the
+message.
+
+## See it run
 
 <RunInSandbox example="errors-catalog" title="Catch typed errors" description="Inspect instanceof / isRetryable / isTransientError" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/errors-catalog.ts</include>
 
-## Output
-
-Deterministic — the flags come from each error's own construction:
+It builds each error directly, so the output is always the same:
 
 <include cwd lang="text">components/example-outputs/errors-catalog.txt</include>
 
-## What it shows
+`isRetryable` comes from the class: a `RateLimitError` is retryable whatever you pass to its
+constructor, and an `AuthenticationError` never is. Retrying a bad key cannot succeed.
 
-- **`instanceof LoopZeroAgentError`** is `true` for most SDK errors, but not for `WorkflowParallelError` (an `AggregateError`)
-  or the plain `Error` that `generateImage` throws, so keep a fallback branch.
-- **`isRetryable`** is baked into each error at construction — `RateLimitError` / `NetworkError` are
-  retryable; `AuthenticationError` / `ConfigurationError` are not (retrying a bad key never helps).
-- **`isTransientError(err)`** is the SDK's transient-failure predicate — pair it with
-  [`Retry.run`](/loopzero/resilience/retry-a-flaky-call), which uses it as its default `isRetryable`.
+## Where to import them
+
+Most classes come from both `loopzero-sdk` and `loopzero-sdk/errors`, but not all:
+
+- **Only from `loopzero-sdk`:** `ToolError`, `GenerateObjectError`, `StreamObjectError`,
+  `JudgeCredentialError`, `LayerOrderError`, `LiveSessionError`, `RetentionPolicyError`,
+  `SessionForkError`, `SessionOwnerError`, `UngatedCapabilityError`.
+- **Only from `loopzero-sdk/errors`:** `CredentialPoolExhaustedError`, `StructuredOutputError`
+  (the parent of `GenerateObjectError` and `StreamObjectError`), `CompressionFailedError`,
+  `ProfileConflictError` (also from `loopzero-sdk/persistence`).
+- **From an area subpath only:** the errors of workflows, the file system, sandboxes and the
+  other areas in [the last section](#classes-in-other-subpaths).
+
+Importing a class from an entry point that does not export it is a TypeScript error, and Node
+refuses to load the file: `SyntaxError: The requested module 'loopzero-sdk/errors' does not provide an export named 'ToolError'`.
+
+## The classes a run produces
+
+These are the classes you meet when an agent runs.
+
+| Class | Retryable | `code` the SDK sets | Extra fields | When |
+| --- | --- | --- | --- | --- |
+| `AuthenticationError` | No | `<provider>_auth_failed`; `missing_api_key`, `malformed_api_key` from `Agent.create` | | Provider 401 or 403. `Agent.create` with no key, or a key of the wrong shape for the provider |
+| `RateLimitError` | Yes | `<provider>_rate_limit` | | Provider 429 |
+| `NetworkError` | Yes | `<provider>_server_error`, `<provider>_timeout`, `transport_failure`, `response_headers_timeout`, `stream_idle_timeout`, `stream_truncated`, `circuit_open`, `cloud_run_http_error` | | Provider 5xx or 408, or no connection at all |
+| `ConfigurationError` | No | `<provider>_invalid_request`, `<provider>_context_too_long`, `<provider>_model_unavailable`, `ollama_unreachable`, and many codes for invalid options | | Provider 400 or unknown model, an unreachable Ollama server, and invalid options found by the SDK itself |
+| `IntegrationNotConnectedError` | No | Whatever the caller passes | `provider: string`, `helpUrl: string` | A cloud agent for a repository whose source host is not connected. Extends `ConfigurationError` |
+| `UnknownAgentError` | No | `<provider>_quota_exceeded`, `<provider>_unknown`, `iteration_limit_reached`, `unknown_agent`, ... | | Any other status, a 402, and a failed run whose cause was not an SDK error |
+| `AgentRunError` | Follows `code` | The run's code, coerced into `KnownAgentRunErrorCode` | `provider?`, `requestId?`, `conversationId?`, `raw?`: `string`; `retriable: boolean`; `retryAfterMs: number \| undefined`; `providerError: unknown` | Thrown by `Agent.prompt` with `throwOnError: true` ([details](/loopzero/errors/advanced#agentrunerror)) |
+| `ModelFallbackExhaustedError` | No | `model_fallback_exhausted` | `attempts: readonly ModelFallbackAttempt[]` | The primary model and every `modelFallback` model failed ([details](/loopzero/errors/retries#fall-back-to-another-model)) |
+| `BudgetExceededError` | No | `budget_exceeded` | `budgetName: string`, `window: BudgetWindow`, `spentUsd: number`, `limitUsd: number`, `mode: BudgetMode` | A `mode: "block"` budget would be exceeded by the next model call |
+| `AgentDisposedError` | No | `agent_disposed` | `agentId: string` | A call on an agent after `dispose()` |
+| `UnsupportedRunOperationError` | No | `unsupported_run_operation` unless the caller passes another | `operation: RunOperation` | An operation the runtime does not serve. Check `run.supports(operation)` first |
+| `CredentialPoolExhaustedError` | Yes | `credential_pool_exhausted` unless the caller passes another | `provider: string`, `nextRetryAt: number \| undefined` | Every key in a `providers.apiKeys` pool failed or is cooling down. Only from `loopzero-sdk/errors` |
+| `ToolError` | No | Whatever the caller passes | `content: string \| ToolResultContentBlock[]` | You throw it from a tool handler. Only from `loopzero-sdk` ([Tool results and errors](/loopzero/tools/results-and-errors)) |
+| `ToolCallBlockedError` | No | None | `toolName: string`, `pluginMessage: string` | A tool wrapped with `guardTools` was vetoed by a `pre_tool_call` plugin |
+
+`<provider>` is the provider's ID, such as `openai`, `anthropic` or `openrouter`. The Bedrock and
+Vertex mappers set no `code` on the error; read `metadata.code` there.
+
+The column lists the codes the SDK passes when it builds the error. The six generic classes,
+`AuthenticationError`, `RateLimitError`, `NetworkError`, `ConfigurationError`,
+`UnknownAgentError` and `ToolError`, have no code of their own: `new RateLimitError("slow down").code`
+is `undefined` unless you pass `{ code }`. Their `isRetryable` is fixed by the class whatever you
+pass.
+
+Fields marked `| undefined` can be absent at run time. `nextRetryAt` is `undefined` when the pool
+has no reset time for any key, so test it before you wait on it. In `attempts`, each
+`ModelFallbackAttempt` is `{ model: string; errorCode?: string; message?: string }`.
+
+The messages of the classes that build their own:
+
+| Class | Message |
+| --- | --- |
+| `AgentDisposedError` | `Agent "<agentId>" has been disposed. Create a new agent or use Agent.resume().` |
+| `ModelFallbackExhaustedError` | `Every model failed before producing output: <model> (<errorCode or "unknown">), ...` |
+| `BudgetExceededError` | `Budget "<budgetName>" exceeded for window <window>: spent $<spentUsd> > limit $<limitUsd>`, amounts with 4 decimals |
+| `CredentialPoolExhaustedError` | `All <provider> credentials exhausted; next retry available at <nextRetryAt or "unknown">` |
+| `ToolCallBlockedError` | `Plugin blocked this tool call: <pluginMessage>` |
+
+Two of these come up before any model call. Both happen in this program, which needs no key:
+
+```ts title="before-the-call.ts"
+import { Agent, AgentDisposedError, AuthenticationError } from "loopzero-sdk";
+
+// 1. No key for a model that needs one: Agent.create throws before any call.
+//    It does not throw when LOOPZERO_API_KEY is set in your environment.
+try {
+  const agent = await Agent.create({ model: { id: "local-model", url: "http://127.0.0.1:9/v1" } });
+  console.log("LOOPZERO_API_KEY is set, so Agent.create did not throw");
+  await agent.dispose();
+} catch (err) {
+  if (!(err instanceof AuthenticationError)) throw err;
+  console.log(`${err.name} (${err.code}): ${err.message}`);
+}
+
+// 2. Using an agent after dispose(). Creating the agent makes no model call.
+const agent = await Agent.create({ apiKey: "sk-local", model: { id: "local-model", url: "http://127.0.0.1:9/v1" } });
+await agent.dispose();
+try {
+  await agent.send("Hello?");
+} catch (err) {
+  if (!(err instanceof AgentDisposedError)) throw err;
+  console.log(`${err.name} (${err.code}), agentId set: ${err.agentId === agent.agentId}`);
+}
+```
+
+```text
+AuthenticationError (missing_api_key): Missing API key — set LOOPZERO_API_KEY, or pass `apiKey` to Agent.create().
+AgentDisposedError (agent_disposed), agentId set: true
+```
+
+`Agent.create` takes the key from `apiKey`, then from `LOOPZERO_API_KEY`, then from the first key
+in `providers.apiKeys` for the model's provider. It does not read provider variables such as
+`OPENAI_API_KEY`. When one of those is set, the message adds that it is set but not read, and
+suggests `apiKey: process.env.<NAME>`.
+
+- **`apiKey` and a pool together are refused.** A non-empty `apiKey` with a list in
+  `providers.apiKeys` that holds at least one non-empty string throws a `ConfigurationError` with code `credential_pool_ambiguous` and the
+  message ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.``
+  A list of only empty strings, such as `[process.env.KEY ?? ""]` with the variable unset, does not count. `LOOPZERO_API_KEY` with a pool is allowed. Drop `apiKey` when you add a pool.
+- **A cloud agent reads only `apiKey` and `LOOPZERO_API_KEY`.** With `cloud` set and neither, it
+  throws a `ConfigurationError` with the same code `missing_api_key` and the message
+  `Missing API key for cloud agent`, even when `providers.apiKeys` has keys. Catch both classes, or
+  test `err.code`.
+
+## Other classes in `loopzero-sdk/errors`
+
+| Class | Retryable | `code` | Extra fields | Message or source |
+| --- | --- | --- | --- | --- |
+| `StructuredOutputError` | No | `no_tool_call`, `parse_failed`, `upstream_run_failed`, `run_cancelled`, `no_text_answer` | | Base of `GenerateObjectError` and `StreamObjectError`, which come from `loopzero-sdk` ([Retries and failures](/loopzero/structured-output/retries-and-failures)) |
+| `CompressionFailedError` | Yes | `compression_failed` | | Compacting a conversation failed |
+| `MemoryAdapterError` | For `rate_limited` and `network` | `auth_failed`, `rate_limited`, `not_found`, `network`, `invalid_input`, `unknown` | `adapterId: string` | A memory adapter |
+| `MemoryFactNotRemovableError` | No | `memory_fact_not_removable` | `factId: string`, `root: string` | `Memory fact "<factId>" is in <root>, outside the write root, so it is not removed.` |
+| `MemoryFactAmbiguousError` | No | `memory_fact_ambiguous` | `factId: string`, `roots: readonly string[]` | `Memory fact id "<factId>" is in more than one root (<roots>); nothing removed.` |
+| `PluginManifestError` | No | `plugin_manifest_invalid` | | `parsePluginManifest`, `installWorkspacePlugin`. Extends `ConfigurationError` |
+| `TrustRecordError` | No | `trust_record_invalid` | `path: string` | `Workspace plugin trust record <path> <reason>; it was left unchanged.` Extends `ConfigurationError` |
+| `ProfileConflictError` | No | `profile_conflict` | `variables: readonly string[]` | `Profile conflicts with variables already set: <variables>. Unset them or drop the profile.` Extends `ConfigurationError` |
+| `TaskNotFoundError` | No | `task_not_found` | `taskId: string` | `Task not found: <taskId>` |
+| `InvalidTaskIdError` | No | `invalid_task_id` | `taskId: string` | A task ID that breaks `^[a-z0-9][a-z0-9_-]*$` or starts with `wf-`, `b-` or `cron-` |
+| `TaskCancelWatchError` | Yes | `task_cancel_watch_failed` | | Passed to the `onError` of `TaskStore.subscribeCancelRequests`, never thrown into a task |
+| `UnsupportedTaskOperationError` | No | `task_op_unsupported` | `operation: string` | `Task operation "<operation>" is not supported on CloudAgent (pre-release; see ADR D370)` |
+| `UnsupportedBudgetOperationError` | No | `budget_op_unsupported` | `operation: string` | `Budget operation "<operation>" is not supported on CloudAgent (pre-release; see ADR D388)` |
+| `SessionPoolClosedError` | No | `session_pool_closed` | `key: string` | `session pool is closed: no new lease for <key>` |
+| `GenerationFileError` | No | `generation_file_invalid` | `file: string` | `generation file <file> is not a session-pool generation file: <reason>` |
+
+## Classes only in `loopzero-sdk`
+
+| Class | Retryable | `code` | Extra fields |
+| --- | --- | --- | --- |
+| `GenerateObjectError`, `StreamObjectError` | No | The `StructuredOutputError` codes | |
+| `JudgeCredentialError` | No | `judge_credential` | `httpStatus: number`, `judgeModel: string` |
+| `SessionForkError` | No | `session_fork_target_exists`, `session_fork_same_session`, `session_fork_invalid_options` | |
+| `SessionOwnerError` | No | `session_owner_invalid`, `session_owner_unsupported`, `session_owner_mismatch`, `session_transfer_no_policy`, `session_transfer_denied` | |
+| `LiveSessionError` | No | None | `sessionId: string`, `reason: "session-is-live" \| "liveness-undetermined"` |
+| `LayerOrderError`, `RetentionPolicyError`, `UngatedCapabilityError` | No | None | |
+
+`loopzero-sdk/persistence` also exports a class named `LiveSessionError`. It is a different class,
+the one also exported as `LiveTranscriptError`, with the name `LiveTranscriptError` and the code
+`live_session_protected`. An `instanceof` test against one does not match the other.
+
+## Classes in other subpaths
+
+Every class below extends `LoopZeroAgentError` except `WorkflowParallelError`. Import each from
+its subpath.
+
+### `loopzero-sdk/workflow`
+
+| Class | Retryable | `code` | Extra fields |
+| --- | --- | --- | --- |
+| `WorkflowAlreadyRunningError` | **Yes** | `workflow_already_running` | `workflowName: string`, `runId: string` |
+| `WorkflowInputError`, `WorkflowOutputError`, `WorkflowStateError` | No | `workflow_input_invalid`, `workflow_output_invalid`, `workflow_state_invalid` | `workflowName: string`, `detail: string` |
+| `WorkflowDefinitionError` | No | `workflow_definition_invalid` | `file: string \| undefined`, `field: string`, `detail: string`. Extends `ConfigurationError` |
+| `WorkflowDuplicateStepIdError` | No | `workflow_duplicate_step_id` | `stepId: string` |
+| `WorkflowCompensateNotImplementedError` | No | `workflow_compensate_not_implemented` | `stepId: string` |
+| `WorkflowMaxIterationsExceededError` | No | `workflow_max_iterations_exceeded` | `stepId: string`, `maxIterations: number` |
+| `WorkflowNestedError` | No | `workflow_nested_failed` | `stepId: string`, `childName: string`, `childStatus: "failed" \| "suspended" \| "cancelled" \| "running"`, `childError?: { name: string; message: string }` |
+| `WorkflowNotSerializableError` | No | `workflow_not_serializable` | `stepId: string`, `underlying: Error` |
+| `WorkflowLeaseLostError` | No | `workflow_lease_lost` | `runId: string` |
+| `WorkflowSnapshotNotFoundError` | No | `workflow_snapshot_not_found` | `runId: string` |
+| `WorkflowResumePayloadError` | No | `workflow_resume_payload_invalid` | `runId: string`, `stepId: string`, `detail: string` |
+| `WorkflowResumeStepNotFoundError` | No | `workflow_resume_step_not_found` | `stepId: string`, `workflowName: string` |
+| `WorkflowResumeWorkflowMismatchError` | No | `workflow_resume_workflow_mismatch` | `runId: string`, `snapshotWorkflowName: string`, `workflowName: string` |
+| `WorkflowToolError` | No | `workflow_tool_failed` | `toolName: string`, `workflowStatus: string`, `workflowError?` |
+| `WorkflowParallelError` | No `isRetryable` | No `code` | `stepId: string`, `errors` (from `AggregateError`). Extends `AggregateError` |
+
+`WorkflowAlreadyRunningError` is the one retryable workflow error: once the run in flight ends,
+the same call can succeed.
+
+`WorkflowNestedError.childStatus` is the child workflow's run status, any value but `"completed"`.
+`childError` is the child run's `error`, so it is absent when the child run has none. When it is set, the error's `cause` is a plain `Error` with that name
+and message: the child's original error object does not cross the run boundary.
+`WorkflowToolError.workflowError` is the same kind of optional `{ name, message }` value.
+
+The messages, with the fields in place:
+
+| Class | Message |
+| --- | --- |
+| `WorkflowDuplicateStepIdError` | `Duplicate step id "<stepId>" in workflow.` |
+| `WorkflowInputError`, `WorkflowOutputError`, `WorkflowStateError` | `Workflow "<workflowName>" input failed schema validation: <detail>`, with `output` or `state` in place of `input` |
+| `WorkflowDefinitionError` | `Invalid workflow definition in <file> at "<field>": <detail>`. `in <file>` is left out when `file` is `undefined`, and `at "<field>"` when `field` is empty |
+| `WorkflowAlreadyRunningError` | `Workflow "<workflowName>" run "<runId>" already in-flight.` |
+| `WorkflowMaxIterationsExceededError` | `Step "<stepId>" exceeded max iterations (<maxIterations>).` |
+| `WorkflowNestedError` | `Nested workflow "<childName>" (step "<stepId>") ended with status "<childStatus>"`, then `: <name>: <message>` of `childError` when it is set. A suspended child adds a note that nested suspend and resume are not supported |
+| `WorkflowSnapshotNotFoundError` | `No snapshot found for runId "<runId>". Configure persistence to enable resume.` |
+| `WorkflowLeaseLostError` | `This worker no longer holds workflow run "<runId>"; another one may be continuing it.` |
+| `WorkflowResumePayloadError` | `Cannot resume run "<runId>" at step "<stepId>": <detail>` |
+| `WorkflowResumeStepNotFoundError` | `Cannot resume: step "<stepId>" not found in workflow "<workflowName>". The Workflow definition diverged from the snapshot.` |
+| `WorkflowResumeWorkflowMismatchError` | `Cannot resume run "<runId>" with workflow "<workflowName>": the run was suspended by workflow "<snapshotWorkflowName>".` |
+| `WorkflowNotSerializableError` | `Workflow snapshot at step "<stepId>" failed to serialize as JSON: <underlying.message>.`, then a sentence on what persisted snapshots accept |
+| `WorkflowCompensateNotImplementedError` | `Step "<stepId>" defines compensate, but compensation works only on top-level steps, not inside parallel, branch, foreach or dowhile. Move the step to the top level or implement rollback manually.` |
+| `WorkflowToolError` | `workflowAsTool("<toolName>"): workflow <workflowStatus>`, then `: <workflowError.message>` when it is set |
+| `WorkflowParallelError` | `<n> branch(es) failed in parallel step "<stepId>".` |
+
+### `loopzero-sdk/decision`
+
+| Class | Retryable | `code` | Extra fields |
+| --- | --- | --- | --- |
+| `DecisionRunError` | When the run was not cancelled and its cause is a retryable SDK error | `decision_cancelled` or `decision_run_failed` | `model: string`, `status: string` |
+| `DecisionAnswerError` | No | `decision_invalid_answer` | `kind`, `model: string`, `violations: readonly DecisionViolation[]` |
+| `DecisionRequestError` | No | `decision_invalid_request` | `detail: string` |
+| `DecisionChecksumError` | No | `decision_checksum_mismatch` | `modelPath: string`, `expected: string`, `actual: string` |
+| `NativeDecisionError` | On a timeout, a network failure, or HTTP 408, 425, 429 or 500 and above | `native_decision_http_error`, `_timeout`, `_network_error`, `_invalid_response`, `_refused`, `_cancelled` (each after `native_decision`) | `provider: NativeDecisionProvider`, `reason`, `endpoint: string`, `model: string`, `detail: string`, `statusCode?: number`, `body?: string` |
+| `LiquidDecisionError` | As `NativeDecisionError` | The same endings after `liquid_decision` | `reason`, `endpoint: string`, `model: string`, `detail: string`, `statusCode?: number`, `body?: string` |
+| `RerankBackendError` | On a timeout, a network failure, or HTTP 408, 429 or 500 and above (not 425) | `rerank_http_error`, `rerank_timeout`, `rerank_network_error`, `rerank_invalid_response`, `rerank_cancelled` | `reason`, `endpoint: string`, `protocol: "tei" \| "cohere"`, `detail: string`, `statusCode?: number`, `body?: string` |
+| `NativeUnsupportedQuestionError` | No | `native_decision_unsupported_question` | `provider: NativeDecisionProvider`, `reason: NativeUnsupportedReason`, `detail: string` |
+| `LiquidUnsupportedQuestionError` | No | `liquid_unsupported_question` | `reason: LiquidUnsupportedReason`, `detail: string` |
+| `RerankUnsupportedQuestionError` | No | `rerank_unsupported_question` | `reason: RerankUnsupportedReason`, `detail: string` |
+
+These types are exported from `loopzero-sdk/decision`. `NativeDecisionProvider` is `"celeris" | "fastino" | "levanto" | "nace" | "subq"`. The three
+unsupported-question errors are thrown before any request, and their `reason` unions differ:
+
+| Error | `reason` values | Meaning |
+| --- | --- | --- |
+| `NativeUnsupportedQuestionError` | `"score_not_integer"`, `"too_many_options"`, `"too_many_levels"` | `score_not_integer`: a score without `integer: true`, or a range that holds fewer than two whole numbers, such as 0.5 to 1.5. `too_many_options`: a choice with more options than the provider accepts: SubQ 2,500 (255 on the retired `subq-snap-1.1` and `subq-snap-preview`), Celeris 512, Levanto 256 (20 when the question comes with an image), Fastino and Nace 255. `too_many_levels`: a score range with more whole numbers than the provider accepts: SubQ 10, Levanto 26, Celeris 64, Fastino and Nace 255 |
+| `LiquidUnsupportedQuestionError` | `"score_not_integer"` | A score without `integer: true`, or a range that holds fewer than two whole numbers |
+| `RerankUnsupportedQuestionError` | `"score_question"`, `"choice_instructions"` | A score question (there are no documents to rank), or a choice with instructions (a reranker cannot follow them) |
+
+Their messages are `<provider> decision cannot answer this question (<reason>): <detail>`,
+`liquid decision cannot answer this question (<reason>): <detail>` and
+`rerank decision cannot answer this question (<reason>): <detail>`.
+
+For the request failures, `reason` is one of `"http_status"`, `"timeout"`, `"network"`, `"invalid_response"`, `"cancelled"`,
+and `"refused"` for the native and Liquid errors; it picks the code. `statusCode` is set only when
+the server answered: on `http_status`, and on an `invalid_response` that came with a status. It is
+absent after a timeout, a network failure, a cancellation or a refusal. `body` is the start of the
+response text, set on `http_status` and on some `invalid_response` failures. The messages are
+`<provider> decision (<model>) to <endpoint> failed (<reason>): <detail>`,
+`liquid decision (<model>) to <endpoint> failed (<reason>): <detail>` and
+`rerank request to <endpoint> failed (<reason>): <detail>`. For an HTTP error the `detail` starts
+with `HTTP <status>: `.
+
+### `loopzero-sdk/filesystem`
+
+| Class | Retryable | `code` | Extra fields |
+| --- | --- | --- | --- |
+| `FilesystemError` | **Yes** | `filesystem_io` | `path: string` |
+| `FileNotFoundError` | No | `filesystem_not_found` | `path: string` |
+| `FilesystemReadOnlyError` | No | `filesystem_readonly` | |
+| `FilesystemSecurityError` | No | `filesystem_security` | |
+| `StaleFileError` | No | `filesystem_stale` | `path: string`, `expectedMtime: number`, `actualMtime: number` |
+| `FilesystemUnsupportedOperationError` | No | `filesystem_unsupported_operation` | `operation`, `backendName: string`, `consumer: string` |
+
+### `loopzero-sdk/a2a`
+
+| Class | Retryable | `code` | Extra fields |
+| --- | --- | --- | --- |
+| `A2ARequestTimeoutError` | **Yes** | `a2a_request_timeout` | `to: string`, `timeoutMs: number` |
+| `A2AMailboxError` | When `status` is absent or 500 and above | `a2a_mailbox_error` | `status?: number` |
+| `A2APeerNotRegisteredError` | No | `a2a_peer_not_registered` | `to: string` |
+| `A2ARemoteRequestUnsupportedError` | No | `a2a_remote_request_unsupported` | `to: string` |
+| `A2AUntrustedPeerError` | No | `a2a_untrusted_peer` | `peer: string` |
+| `MaxDelegationDepthError` | No | `max_delegation_depth` | `currentDepth: number`, `maxDepth: number` |
+| `A2AIdentityFileError` | No | `a2a_identity_file_invalid` | `file: string`. Extends `ConfigurationError` |
+
+### The other subpaths
+
+| Subpath | Class | Retryable | `code` |
+| --- | --- | --- | --- |
+| `loopzero-sdk/sandbox` | `SandboxNotAvailableError`, `SandboxSecurityError`, `SandboxDockerError`, `SandboxReattachError`, `RepoProvisionError` | No | `sandbox_not_available`, `sandbox_security`, `sandbox_docker_error`, `sandbox_reattach_failed`, `repo_provision_failed` |
+| `loopzero-sdk/persistence` | `SessionBusyError`, `InstanceLockedError`, `InsecureDirectoryError`, `JsonlParseError`, `LiveTranscriptError` (also as `LiveSessionError`), `ProfileConflictError` | No | `session_busy`, `instance_locked`, `insecure_directory`, `jsonl_parse_failed`, `live_session_protected`, `profile_conflict` |
+| `loopzero-sdk/eval` | `EvalThresholdError`, `EvalAlreadyRunningError`, `JsonlParseError` | No | `eval_threshold_failed`, `eval_already_running`, `jsonl_parse_failed` |
+| `loopzero-sdk/server/auth` | `AuthCallbackError`, `AuthCancelledError`, `AuthConfigError`, `AuthProviderNotFoundError`, `AuthSecretTooShortError` | No | The code passed in (for example the OAuth `error` value), `user_declined_consent`, the code passed in, `auth_provider_not_found`, `auth_secret_too_short` |
+| `loopzero-sdk/auth` | `CredentialError` (extends `AuthenticationError`), `ProviderCredentialError` (extends `ConfigurationError`) | No | None; `no_provider_credential`, `credential_provider_mismatch`, `pinned_credential_missing`, `model_provider_without_credential` |
+| `loopzero-sdk/subscription` | `SubscriptionError`, `SubscriptionDisconnectError`, `SubscriptionInputError` | No | Whatever is passed, `subscription_disconnected`, `subscription_input_invalid` |
+| `loopzero-sdk/interactive` | `InteractiveUnavailableError`, `NoSuchSessionError` | No | `interactive_unavailable`, `no_such_session` |
+| `loopzero-sdk/compaction` | `CompressionModelUnresolvedError`, `ContextWindowMarginError` | No | `compression_model_unresolved`, `invalid_context_window_margin` |
+| `loopzero-sdk/path-safety` | `PathTraversalError`, `ForbiddenPathError` (extend `ConfigurationError`) | No | `path_traversal`, `forbidden_path` |
+| `loopzero-sdk/testing` | `UnexpectedModelCallError`, `UnconsumedModelStepsError` | No | `unexpected_model_call`, `unconsumed_model_steps` |
+
+`EvalThresholdError` (thrown by `assertEval`) also has `evalName: string` and
+`failures: readonly { metric: string; threshold: number; actual: number }[]`, every unmet threshold
+in check order. `actual` is `NaN` when the scorer was absent. Its message is
+`Eval "<evalName>" failed <n> threshold(s):` followed by one line per failure,
+`  - <metric>: required <threshold>, got <actual or "n/a (scorer absent)">`.
+
+`EvalAlreadyRunningError` has `evalName: string`, the name already in use. It is thrown when an
+eval starts under a name another eval in the same process is still running, with the message
+`Eval "<evalName>" is already running in this process. Use a unique name per concurrent run (D213).`
+Give each concurrent run its own name.
+
+`ContextWindowMarginError` has no `name` of its own, so its `name` is `"LoopZeroAgentError"`; test
+it with `instanceof` or its `code`. `loopzero-sdk/server/errors-envelope` re-exports
+`MemoryAdapterError`, and `loopzero-sdk/internal/security` re-exports `PathTraversalError` and
+`ForbiddenPathError`, the same classes as `loopzero-sdk/path-safety`. The other subpaths not named
+here export no error classes.
+
+Because they share the base class, a single `instanceof LoopZeroAgentError` branch catches all of
+them. Keep a branch for other errors anyway: `WorkflowParallelError`, errors your own code throws,
+and errors from other libraries are not `LoopZeroAgentError`.
+
+## Next
+
+- [Model call failures](/loopzero/errors/model-call-failures): which HTTP status becomes which class.
+- [Advanced](/loopzero/errors/advanced): `AgentRunError` field by field, and throwing SDK errors from your own code.
+- [Handle a failed run](/loopzero/errors/handle-a-failed-run): the classes in a real failure.
+
+## Reference
+
+- [`LoopZeroAgentError`](/loopzero/reference/LoopZeroAgentError) · [`AuthenticationError`](/loopzero/reference/AuthenticationError) · [`RateLimitError`](/loopzero/reference/RateLimitError) · [`NetworkError`](/loopzero/reference/NetworkError) · [`ConfigurationError`](/loopzero/reference/ConfigurationError) · [`UnknownAgentError`](/loopzero/reference/UnknownAgentError) · [`AgentDisposedError`](/loopzero/reference/AgentDisposedError) · [`ToolError`](/loopzero/reference/ToolError) · [`isTransientError`](/loopzero/reference/isTransientError)

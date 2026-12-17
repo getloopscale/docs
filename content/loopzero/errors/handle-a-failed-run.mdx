@@ -1,0 +1,238 @@
+---
+title: Handle a failed run
+description: Read result.error from a real failed run, branch on its code, catch the typed error with throwOnError, and see what Agent.prompt throws. A second example calls a model server that is not running and reads the transport failure.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Handle a failed run
+
+A run that fails resolves with `status: "error"`. `result.error` says why: `code` is a stable,
+provider-independent string, `message` is readable text, and `cause` is the typed error behind it.
+This example makes a real model run fail: a tool keeps telling the model to call it again, and the
+run is allowed one turn. It prints what your code receives, first from the result and then as a
+thrown error.
+
+It uses the model `openai-chatgpt/gpt-6-luna` with a ChatGPT login: the provider reads `auth.json`
+from `~/.loopzero`, or from the directory in `LOOPZERO_AUTH_HOME`, so it needs no API key. To use
+another provider, change the model id. Local providers such as `ollama/...` and `lmstudio/...` need
+no key either. A provider that takes an API key, such as `openai/...`, reads it from `apiKey`, then
+from `LOOPZERO_API_KEY`, then from the first non-empty key in `providers.apiKeys` for that provider.
+Use one of the three; `apiKey` together with a non-empty pool throws `credential_pool_ambiguous`.
+The SDK does not read provider variables such as `OPENAI_API_KEY`, and `Agent.create` throws an
+`AuthenticationError` with the code `missing_api_key` when it finds no key
+([details](/loopzero/errors/catch-typed-errors)).
+
+<RunInSandbox example="errors-live-run" title="A run that fails" description="A real model run that hits maxIterations, read from result.error and caught with throwOnError" />
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/errors-live-run.ts</include>
+
+## Output
+
+Line 1 checks the reply instead of printing it, because its wording is the model's own and changes
+from run to run. The rest is the same each time the model calls the tool, as it is told to. This is
+the output of a real run:
+
+<include cwd lang="text">components/example-outputs/errors-live-run.txt</include>
+
+The program checks every value it prints, including both error names. If one differs from the
+output above, or step 3 does not throw, it sets exit code 1.
+
+## What it shows
+
+- **A failed run does not throw by default.** `run.wait()` resolves, `result.status` is `"error"` and
+  `result.error.code` is `iteration_limit_reached`: the model was still calling tools when
+  `maxIterations` ran out, and there was no reply. `result.stoppedAtIterationLimit` is `true`.
+- **The cause is typed.** A failure that did not come with an SDK error is wrapped in an
+  `UnknownAgentError` with the same code, so `result.error.cause` is always a `LoopZeroAgentError`
+  when it is set. Its `isRetryable` is `false`: the same request fails the same way.
+- **`throwOnError: true` turns the same failure into a rejection** of `run.wait()` with that cause,
+  so `instanceof UnknownAgentError` works in the `catch`.
+- **The agent stays usable.** Run 1 and run 2 use the same agent. A failed send does not dispose it.
+
+## A model server that cannot be reached
+
+The run above failed inside the SDK. A failed model call looks the same to your code. This second
+example opens a free port on your own machine, closes it, and points an agent at it. The connection
+is refused, so the call fails the same way every time, with no account and no network. It reads
+the failure from `result.error`, then catches it with `throwOnError`. The message says only
+`fetch failed`; the reason the connection failed is not in it.
+
+<RunInSandbox example="errors-failed-run" title="A model server that cannot be reached" description="A transport failure read from result.error and caught with throwOnError" />
+
+<include cwd lang="ts" meta='title="unreachable-server.ts"'>examples/errors-failed-run.ts</include>
+
+This is the output of a real run:
+
+<include cwd lang="text">components/example-outputs/errors-failed-run.txt</include>
+
+- **`result.error.code` is the code to branch on.** Here it is `transport_failure`, and the cause is
+  a `NetworkError` with the same code. For an HTTP error from a provider the two differ:
+  `result.error.code` is the canonical code, such as `auth_failed`, and the cause's `code` names the
+  provider, such as `openai_auth_failed` ([table](/loopzero/errors/model-call-failures#the-code-on-resulterror)).
+- **A `NetworkError` is retried before the run reports it.** It is retryable, so the SDK sends the
+  call up to 3 times with a short wait between tries. A non-retryable error such as a 401 is sent
+  once. With a pool of keys the counts differ ([details](/loopzero/errors/retries#with-a-pool-of-keys)).
+- **The thrown error is the same class.** With `throwOnError: true`, `wait()` rejects with the
+  `NetworkError` itself, which is also a `LoopZeroAgentError`.
+
+## Branch on the code
+
+`result.error.code` is the field to switch on. The provider codes are listed in
+[Model call failures](/loopzero/errors/model-call-failures#the-code-on-resulterror); a failure that
+did not come from a provider response has its own code, such as `transport_failure` when the server
+cannot be reached. This program points an agent at port 9, which Node's `fetch` refuses before it
+connects; the SDK reports that as `transport_failure` too:
+
+```ts title="explain.ts"
+import { Agent, type RunResult } from "loopzero-sdk";
+
+// A model server that cannot be reached: Node's fetch refuses port 9 ("bad port"),
+// so every call fails with transport_failure, as it does when the connection is refused.
+const agent = await Agent.create({
+  apiKey: "sk-local",
+  model: { id: "local-model", url: "http://127.0.0.1:9/v1" },
+});
+
+function explain(result: RunResult): string {
+  if (result.status !== "error") return `${result.status}: ${result.result ?? ""}`;
+  switch (result.error?.code) {
+    case "auth_failed":
+      return "The API key was refused. Check the key; retrying will not help.";
+    case "rate_limit":
+      return `Rate limited. The provider asked to wait ${result.error.cause?.metadata?.retryAfter ?? "?"} s.`;
+    case "context_too_long":
+      return "The conversation no longer fits the model. Compact it or start a new one.";
+    case "transport_failure":
+      return "The model server could not be reached.";
+    default:
+      return `Failed with ${result.error?.code}: ${result.error?.message}`;
+  }
+}
+
+const result = await (await agent.send("Hello?")).wait();
+console.log(explain(result));
+console.log(`retryable: ${result.error?.cause?.isRetryable}`);
+await agent.dispose();
+```
+
+It prints, after about a second of retries:
+
+```text
+The model server could not be reached.
+retryable: true
+```
+
+`result.error.code` is typed `string`, so the compiler does not check the `switch` for missing
+cases. Keep a `default` branch.
+
+## Catch it instead
+
+With `throwOnError: true` on `Agent.create`, `run.wait()` rejects with `result.error.cause`. The
+error you catch is the typed class itself, and its `code` is the class's own code:
+
+```ts title="catch.ts"
+import { Agent, NetworkError } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: "sk-local",
+  model: { id: "local-model", url: "http://127.0.0.1:9/v1" },
+  throwOnError: true,
+});
+
+try {
+  const result = await (await agent.send("Hello?")).wait();
+  console.log(result.result);
+} catch (err) {
+  if (err instanceof NetworkError) {
+    console.log(`${err.name} (${err.code}), retryable: ${err.isRetryable}`);
+    console.log(err.message);
+  } else {
+    throw err;
+  }
+} finally {
+  await agent.dispose();
+}
+```
+
+```text
+NetworkError (transport_failure), retryable: true
+openai transport failure on /v1/chat/completions: fetch failed
+```
+
+`throwOnError` applies to every way of reading a run from that agent: `run.wait()`,
+`agent.generate`, `agent.fork` and `agent.runToCompletion` reject, and `agent.runUntil` and
+`agent.streamToCompletion` throw from their iterator. A cancelled or finished run still resolves,
+and so does a failed run with no `result.error`, which a cloud run can return today.
+The rejection is created only when something calls `wait()`, so a failed run nobody awaits does
+not cause an unhandled rejection.
+
+## `Agent.prompt` throws `AgentRunError`
+
+`Agent.prompt(message, options)` creates an agent, sends one message and disposes the agent. With
+`throwOnError: true` it is the one entry point that wraps the failure: it throws an
+`AgentRunError` whose `code` is the run's code and whose `cause` is the typed error.
+
+`AgentRunError.code` only takes the values of `KnownAgentRunErrorCode`. Any other run code becomes
+`"unknown"`, and `AgentRunError.isRetryable` follows that code, not the cause. Today this means a
+network failure through `Agent.prompt` throws an error that says it is not retryable while its
+cause says it is:
+
+```ts title="prompt.ts"
+import { Agent, AgentRunError, isTransientError } from "loopzero-sdk";
+
+try {
+  await Agent.prompt("Hello?", {
+    apiKey: "sk-local",
+    model: { id: "local-model", url: "http://127.0.0.1:9/v1" },
+    throwOnError: true,
+  });
+} catch (err) {
+  if (!(err instanceof AgentRunError)) throw err;
+  console.log(`AgentRunError code: ${err.code}, retryable: ${isTransientError(err)}`);
+  const cause = err.cause;
+  console.log(`cause: ${cause instanceof Error ? cause.name : cause}, retryable: ${isTransientError(cause)}`);
+}
+```
+
+```text
+AgentRunError code: unknown, retryable: false
+cause: NetworkError, retryable: true
+```
+
+For provider HTTP errors the two disagree too:
+
+| Response | `AgentRunError` | Its `cause` |
+| --- | --- | --- |
+| 429 | `code: "rate_limit"`, retryable | `RateLimitError`, `code: "openai_rate_limit"`, retryable |
+| 429 with `insufficient_quota` in the body | `code: "quota_exceeded"`, not retryable | `RateLimitError`, `code: "openai_rate_limit"`, retryable |
+| No connection | `code: "unknown"`, not retryable | `NetworkError`, `code: "transport_failure"`, retryable |
+
+`AgentRunError.code` is the canonical code with no provider prefix. The cause's `code` carries the
+provider prefix, and its retryability comes from its class. Decide on `err.code` first: stop on
+`quota_exceeded`, which adding credit fixes and a retry does not. For the other codes, retry on
+`isTransientError(err.cause)`.
+
+## Where else a failure shows up
+
+- **The stream.** `run.stream()` yields a `status` event with `status: "ERROR"` and the error
+  message before it ends. The structured detail is only on `run.wait()`.
+- **`Agent.batch`.** Each prompt runs on its own agent and one failure does not stop the others.
+  An item has `ok: false` and `error`, with or without `throwOnError`, when the item never got a
+  result: its agent could not be created (for example `missing_api_key` or
+  `credential_pool_ambiguous`), `send` threw, or the batch `signal` was aborted before the item
+  started. That item's `error` is the abort reason itself when the reason is a
+  `LoopZeroAgentError`, with its own code; otherwise it is a `LoopZeroAgentError` with code
+  `aborted`, and an `Error` reason becomes its `cause`. A run that does start and fails gives `ok: true` and
+  `result.status === "error"` without `throwOnError`. With it, `wait()` rejects and the item has
+  `ok: false`, except a failed cloud run with no error detail, which still gives `ok: true`. So
+  check `ok` first and then `result.status`. Invalid input rejects the whole call before any
+  prompt runs ([details](/loopzero/errors/retries#many-prompts-at-once)).
+- **The tool hooks.** `onToolError` fires for each failed tool call, but a failed tool call does not
+  fail the run. See [Tool results and errors](/loopzero/tools/results-and-errors).
+
+## Next
+
+- [Model call failures](/loopzero/errors/model-call-failures): every HTTP status, the `metadata` fields and the run codes.
+- [Retries and fallback](/loopzero/errors/retries): what the SDK already retries and how to retry a whole run.
+- [Catch typed errors](/loopzero/errors/catch-typed-errors): all the classes you can catch.
