@@ -3,8 +3,6 @@ title: Experiments
 description: Save datasets as versions with saveDataset, run evals on them with runExperiment, keep every row in a store as it finishes, continue an interrupted experiment by id, and list past experiments.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Experiments
 
 `Eval.create().run()` gives you a result and forgets it. An experiment remembers: it runs on a
@@ -25,29 +23,78 @@ run is long enough that a crash would cost real money.
 
 ## Example
 
-<RunInSandbox example="evals-experiment" title="Experiments" description="saveDataset, an interrupted runExperiment, and continuing it by id" />
+```ts title="experiment.ts"
+// Needs: a model API key in LOOPZERO_API_KEY (an OpenAI or OpenRouter key for openai/gpt-4o-mini)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FileEvalStore, Scorers, runExperiment, saveDataset } from "loopzero-sdk/eval";
 
-<include cwd lang="ts" meta='title="evals-experiment.ts"'>examples/evals-experiment.ts</include>
+// A fresh folder each time: a finished experiment id runs nothing when it is opened again.
+const store = new FileEvalStore(mkdtempSync(join(tmpdir(), "eval-store-"))); // JSON files, one per dataset version and per row
 
-<include cwd lang="text">components/example-outputs/evals-experiment.txt</include>
+const v1 = await saveDataset(store, "capitals", [
+  { input: "What is the capital of France? Answer in one word.", expected: "Paris" },
+  { input: "What is the capital of Italy? Answer in one word.", expected: "Rome" },
+  { input: "What is the capital of Spain? Answer in one word.", expected: "Madrid" },
+]);
+console.log(`dataset ${v1.dataset} v${v1.version}, ${v1.entries.length} entries`);
+
+const stop = new AbortController();
+const options = {
+  id: "capitals-2026-12-16",
+  name: "capitals",
+  store,
+  dataset: { name: "capitals" },
+  scorers: [Scorers.containsExpected()],
+  agent: { model: { id: "openai/gpt-4o-mini" } },
+  concurrency: 1,
+  // Stop after the first row, as a crash or a Ctrl-C would.
+  hooks: { afterRow: () => stop.abort() },
+};
+
+const first = await runExperiment({ ...options, signal: stop.signal });
+console.log(`first run: complete=${first.complete}, rows stored=${first.rows.length}`);
+
+// The same id continues: the stored row is kept and only the missing ones run.
+const second = await runExperiment({ ...options, hooks: {} });
+console.log(`second run: complete=${second.complete}, rows stored=${second.rows.length}`);
+console.log(`meanScore=${second.aggregate.meanScore}, scorers=${second.scorers.map((s) => s.name).join(", ")}`);
+
+const [latest] = await store.listExperiments({ dataset: "capitals" });
+console.log(`stored: ${latest?.id} on v${latest?.datasetVersion}, finished=${latest?.endedAt !== undefined}`);
+```
+
+```text
+dataset capitals v1, 3 entries
+first run: complete=false, rows stored=1
+second run: complete=true, rows stored=3
+meanScore=1, scorers=contains-expected
+stored: capitals-2026-12-16 on v1, finished=true
+```
 
 The first call stops after one row and returns `complete: false`. The second call, with the same
 `id`, runs only the two missing rows and returns all three. The store now has the dataset, the
 experiment and one file per row, in a new temporary folder. The example makes a new folder each
 time on purpose. With a fixed folder, a second run of the script would find the experiment
-finished, run nothing, and leave the three scripted replies unused, so `assertConsumed()` would
-throw. In your own project, keep one folder and use a new `id` for each new experiment.
+finished and call the model for nothing. In your own project, keep one folder and use a new `id`
+for each new experiment. `meanScore=1` holds as long as the model names the three capitals,
+which it did on every run here.
 
 ## `saveDataset`
 
 ```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { FileEvalStore, saveDataset } from "loopzero-sdk/eval";
 
-const store = new FileEvalStore("./eval-store");
-const version = await saveDataset(store, "support", [
-  { input: "How do I reset my password?", expected: "reset link" },
-]);
-console.log(version.version); // 1, then 2 when the entries change
+const store = new FileEvalStore(mkdtempSync(join(tmpdir(), "eval-store-")));
+const rows = [{ input: "How do I reset my password?", expected: "reset link" }];
+
+console.log((await saveDataset(store, "support", rows)).version); // 1
+console.log((await saveDataset(store, "support", rows)).version); // 1: same entries, nothing saved
+console.log((await saveDataset(store, "support", [...rows, { input: "Hi", expected: "hello" }])).version); // 2
 ```
 
 `saveDataset(store, name, entries)` saves the entries as the next version of the dataset and
@@ -105,12 +152,21 @@ With an `id` the store already has:
   and gates from the value `runExperiment` resolves to.
 
 <Callout type="warn" title="Rows that failed stay failed once the experiment is complete">
-  "Every row stored" includes rows stored with an `error`. In `loopzero-sdk` 0.9.1, if the first
+  "Every row stored" includes rows stored with an `error`. In `loopzero-sdk` 0.10.0, if the first
   call reached every row and some failed, the experiment is marked finished with `complete: true`
   and later calls with the same id do not retry the failed rows. Failed rows run again only when
   the experiment was interrupted before every row was stored. Set `maxRetries` to retry failed rows
   within the call, and check `aggregate.errorRows` before you treat an experiment as final.
 </Callout>
+
+This example stops an experiment after its first row, then continues it under the same id. It
+uses the scripted model server from `loopzero-sdk/testing`, which replays one fixed answer per row,
+so it runs with no login and the stored outputs are exact. The first call stores one row and returns `complete: false`. The second keeps that row, runs only the
+other two (its `afterRow` hook fires twice), and returns all three.
+
+<include cwd lang="ts" meta='title="evals-experiment.ts"'>examples/evals-experiment.ts</include>
+
+<include cwd lang="text">components/example-outputs/evals-experiment.txt</include>
 
 An experiment can only continue with what it started with. A different dataset, an explicit
 `dataset.version` other than the stored one, another `trials`, or scorers that differ in number,
@@ -147,17 +203,36 @@ The hash cannot see what a scorer reads from outside its code, such as a prompt 
 or a file. Set `version` yourself on such a scorer, and change it when that input changes:
 
 ```ts
-import type { NamedScorer } from "loopzero-sdk/eval";
+// Needs: a model API key in LOOPZERO_API_KEY (an OpenAI or OpenRouter key for openai/gpt-4o-mini)
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { InMemoryEvalStore, runExperiment, saveDataset, type NamedScorer } from "loopzero-sdk/eval";
 
-declare const JUDGE_PROMPT: string;
-declare function gradeWith(prompt: string, output: string): Promise<{ score: number }>;
+// The words this scorer bans live in a file, which the version hash cannot see.
+const file = join(mkdtempSync(join(tmpdir(), "tone-")), "banned.txt");
+writeFileSync(file, "unfortunately\nsorry");
+const banned = readFileSync(file, "utf8").split("\n");
 
 const tone: NamedScorer = {
   name: "tone",
-  version: "tone-prompt-v3",
-  score: (output) => gradeWith(JUDGE_PROMPT, output),
+  version: "banned-words-v3", // change it when banned.txt changes
+  score: (output) => ({ score: banned.some((w) => output.toLowerCase().includes(w)) ? 0 : 1 }),
 };
+
+const store = new InMemoryEvalStore();
+await saveDataset(store, "greetings", [{ input: "Greet a new customer in one sentence." }]);
+const run = await runExperiment({
+  store,
+  name: "tone",
+  dataset: { name: "greetings" },
+  scorers: [tone],
+  agent: { model: { id: "openai/gpt-4o-mini" } },
+});
+console.log(run.scorers);
 ```
+
+It prints `[ { name: 'tone', version: 'banned-words-v3' } ]`.
 
 ## Stores
 
@@ -191,13 +266,23 @@ two processes saving the same row keep the first one without an error.
 ### `PostgresEvalStore`
 
 ```ts
+// Needs: a PostgreSQL database, its URL in DATABASE_URL, and a model API key in LOOPZERO_API_KEY
+import { Scorers, runExperiment, saveDataset } from "loopzero-sdk/eval";
 import { PostgresEvalStore } from "loopzero-storage-postgres";
 
 const store = new PostgresEvalStore({
   connectionString: process.env.DATABASE_URL!, // postgres:// or postgresql://
   schemaName: "evals",
 });
-// ... saveDataset(store, ...), runExperiment({ store, ... })
+await saveDataset(store, "capitals", [{ input: "Capital of France? One word.", expected: "Paris" }]);
+const run = await runExperiment({
+  store,
+  name: "capitals",
+  dataset: { name: "capitals" },
+  scorers: [Scorers.containsExpected()],
+  agent: { model: { id: "openai/gpt-4o-mini" } },
+});
+console.log(run.id, run.complete, run.aggregate.meanScore);
 await store.dispose();
 ```
 
@@ -219,14 +304,30 @@ The constructor checks were run here; queries were not, because they need a Post
 ### List experiments
 
 ```ts
-import { FileEvalStore } from "loopzero-sdk/eval";
+// Needs: a model API key in LOOPZERO_API_KEY (an OpenAI or OpenRouter key for openai/gpt-4o-mini)
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FileEvalStore, Scorers, runExperiment, saveDataset } from "loopzero-sdk/eval";
 
-const store = new FileEvalStore("./eval-store");
+const store = new FileEvalStore(mkdtempSync(join(tmpdir(), "eval-store-")));
+await saveDataset(store, "support", [{ input: "Capital of France? One word.", expected: "Paris" }]);
+await runExperiment({
+  id: "support-1",
+  store,
+  name: "support-nightly",
+  dataset: { name: "support" },
+  scorers: [Scorers.containsExpected()],
+  agent: { model: { id: "openai/gpt-4o-mini" } },
+});
+
 const recent = await store.listExperiments({ dataset: "support", limit: 10 });
 for (const e of recent) {
   console.log(e.id, e.name, `v${e.datasetVersion}`, e.aggregate?.meanScore ?? "unfinished");
 }
 ```
+
+It prints `support-1 support-nightly v1 1`.
 
 `listExperiments({ name?, dataset?, limit? })` returns the latest first, 100 at most by default.
 Each record has `id`, `name`, `dataset`, `datasetVersion`, `scorers`, `trials`, `metadata`,

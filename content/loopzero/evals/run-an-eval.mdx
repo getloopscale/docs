@@ -1,63 +1,110 @@
 ---
 title: Run an eval
-description: Build an eval with a dataset, two scorers and an agent, run it, read every row and the aggregate, and gate it with assertEval. Runs locally against a scripted model.
+description: Build an eval with a dataset, two scorers and an agent, run it against a model, read every row and the aggregate, and gate it with assertEval.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Run an eval
 
-This page runs a three-row eval end to end. The agent talks to `startScriptedModelServer` from
-`loopzero-sdk/testing`, a local server that answers with fixed replies, so the example needs no key
-and prints the same thing every time.
+This page runs a three-row eval end to end against a real model. One row has a wrong `expected` on
+purpose, so you see a failing row and a failing gate. The model id here is
+`openai/gpt-4o-mini`; any model id the [providers](/loopzero/providers-models) page lists works.
+The agent reads its key from `LOOPZERO_API_KEY`, or from `apiKey` in the agent options. A provider's
+own variable, such as `OPENAI_API_KEY`, is not read on its own: pass it as `apiKey`. Without a key,
+each row fails with `Missing API key` in its `error` and has no scores.
 
-<RunInSandbox example="evals-run" title="Run an eval" description="Eval.create, run, aggregate and assertEval against a scripted model" />
+```ts title="run.ts"
+// Needs: a model API key in LOOPZERO_API_KEY (an OpenAI or OpenRouter key for openai/gpt-4o-mini)
+import { Eval, EvalThresholdError, Scorers, assertEval } from "loopzero-sdk/eval";
 
-<include cwd lang="ts" meta='title="evals-run.ts"'>examples/evals-run.ts</include>
+const evaluation = Eval.create({
+  name: "capitals-and-sums",
+  dataset: [
+    { input: "What is the capital of France?", expected: "Paris" },
+    { input: "What is 2 + 2?", expected: "4" },
+    // A wrong expectation, on purpose, so one row fails.
+    { input: "What is the capital of Italy?", expected: "Milan" },
+  ],
+  scorers: [Scorers.containsExpected(), Scorers.exactMatch()],
+  agent: {
+    model: { id: "openai/gpt-4o-mini" },
+    systemPrompt: "Reply with the answer only: one word or one number, no punctuation.",
+  }, // a fresh agent for every row
+});
+
+const run = await evaluation.run();
+
+for (const row of run.rows) {
+  const scores = row.scores.map((s) => `${s.name}=${s.score}${s.reason ? ` (${s.reason})` : ""}`);
+  console.log(`row ${row.index} (${String(row.expected)}): ${scores.join(", ")}`);
+}
+
+const { meanScore, passRatio, perScorer, totalRows, errorRows } = run.aggregate;
+console.log("\nmeanScore:", meanScore.toFixed(2));
+console.log("passRatio:", passRatio.toFixed(2));
+console.log("perScorer:", Object.entries(perScorer).map(([n, s]) => `${n}=${s.mean.toFixed(2)}`).join(", "));
+console.log("rows:", totalRows, "errors:", errorRows);
+
+// The CI gate: throws with every threshold the run missed.
+try {
+  assertEval(run, { minMeanScore: 0.8, maxErrorRatio: 0, perScorer: { "contains-expected": 0.6 } });
+} catch (error) {
+  if (!(error instanceof EvalThresholdError)) throw error;
+  console.log(`\n${error.code}: ${error.message}`);
+}
+```
 
 ## Output
 
-<include cwd lang="text">components/example-outputs/evals-run.txt</include>
+```text
+row 0 (Paris): contains-expected=1, exact-match=1
+row 1 (4): contains-expected=1, exact-match=1
+row 2 (Milan): contains-expected=0 (not_found), exact-match=0 (mismatch)
+
+meanScore: 0.67
+passRatio: 0.67
+perScorer: contains-expected=0.67, exact-match=0.67
+rows: 3 errors: 0
+
+eval_threshold_failed: Eval "capitals-and-sums" failed 1 threshold:
+  - meanScore: required 0.8, got 0.6666666666666666
+```
 
 ## What it shows
 
 - **One row, one score per scorer.** `row.scores` holds one entry for each scorer, in the order of
   `scorers`, named after the scorer: `contains-expected`, `exact-match`. A score of 0 usually comes
-  with a `reason`.
-- **`meanScore` of a row** is the plain mean of its scores. Row 1 has `contains-expected=1` and
-  `exact-match=0`, so its mean is 0.5.
-- **`passRatio`** counts the rows whose mean is at least 0.5. Row 1 passes at exactly 0.5, so two
-  of three rows pass (0.67) while the mean of the whole run is only 0.5.
-- **`perScorer`** gives each scorer's mean over all rows. It tells you which check is failing:
-  `exact-match` fails "The answer is 4." because it compares whole strings.
+  with a `reason`: `not_found` and `mismatch` here.
+- **The system prompt keeps answers short.** `exact-match` compares the whole trimmed string, so
+  "Paris." or "The capital is Paris" would score 0 on it. Without that prompt, expect
+  `contains-expected` to pass where `exact-match` fails.
+- **`meanScore` of a row** is the plain mean of its scores. The run's `meanScore` is the mean of the
+  rows: (1 + 1 + 0) / 3.
+- **`passRatio`** counts the rows whose mean is at least 0.5. A row with one scorer at 1 and the
+  other at 0 passes at exactly 0.5, so `passRatio` can be higher than `meanScore`.
+- **`perScorer`** gives each scorer's mean over all rows. It tells you which check is failing.
 - **`assertEval`** checks only the thresholds you set and lists every one that is missed. Here the
   mean is below 0.8; the error ratio and `contains-expected` floors pass, so they are not listed.
-  The error is an `EvalThresholdError` with code `eval_threshold_failed`.
+  The `got` value is printed unrounded. The error is an `EvalThresholdError` with code
+  `eval_threshold_failed`.
+- **A model's wording varies.** The three answers here were the same on every run, but a different
+  model or prompt can turn a 1 into a 0. See [Trials](/loopzero/evals/run-options#trials).
 
-## With a real model
+## Without a system prompt
 
-Replace the scripted server with a model and a key, and drop `concurrency: 1`, which is there only
-so the scripted replies reach the rows in order:
+This example runs the same eval but asks for full sentences and sets no system prompt. `exactMatch`
+then fails every row, because a sentence is never equal to `"Paris"`. `containsExpected` still
+passes on the first two rows: the second prompt asks for the result as a digit, because a model that
+writes "four" fails `containsExpected` on `"4"`. The Milan row fails both scorers. With every
+`exact-match` at 0, the mean drops to 0.33 and `assertEval` reports the `meanScore` floor. The
+example prints scores rather than the model's sentences, which change from run to run; the scores
+were the same on every run here. It uses the model `openai-chatgpt/gpt-6-luna`, which signs in with the stored
+[ChatGPT login](/loopzero/providers-models/chatgpt-login) and needs no key.
 
-```ts
-import { Eval, Scorers, assertEval } from "loopzero-sdk/eval";
+<include cwd lang="ts" meta='title="evals-run.ts"'>examples/evals-run.ts</include>
 
-const run = await Eval.create({
-  name: "capitals-and-sums",
-  dataset: [
-    { input: "What is the capital of France?", expected: "Paris" },
-    { input: "What is 2 + 2?", expected: "4" },
-  ],
-  scorers: [Scorers.containsExpected()],
-  agent: {
-    apiKey: process.env.OPENROUTER_API_KEY,
-    model: { id: "openai/gpt-4o-mini" },
-    systemPrompt: "Answer in as few words as possible.",
-  },
-}).run();
+<include cwd lang="text">components/example-outputs/evals-run.txt</include>
 
-assertEval(run, { minMeanScore: 0.9, maxErrorRatio: 0 });
-```
+## The agent
 
 `agent` takes the same options as `Agent.create`: tools, a system prompt, skills, anything you
 would give the agent in production, except `agentId`. With an options object, every row gets a

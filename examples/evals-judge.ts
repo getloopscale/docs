@@ -1,34 +1,34 @@
 import { Scorers } from "loopzero-sdk/eval";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A scripted judge: each request takes the next reply. A real judge is a model you name in `model`.
-const judge = await startScriptedModelServer({
-  steps: [
-    { text: 'Here you go: {"score": 0.8, "reason": "Polite, but does not use the name."}' },
-    { text: '{"reason": "Polite.", "score": 1}' },
-    { text: '{"verdicts": [{"id": "greets", "pass": true}, {"id": "uses-name", "pass": false}]}' },
-  ],
+// The judge is a model you name, with its own key. apiKey is required by the type; an empty string
+// falls back to LOOPZERO_API_KEY. openai-chatgpt/gpt-6-luna signs in with the stored ChatGPT login.
+const judge = { model: { id: "openai-chatgpt/gpt-6-luna" }, apiKey: process.env.JUDGE_API_KEY ?? "" };
+// A judge that fails also scores 0, with a diagnostic reason such as "judge_parse_failed".
+const judgeFailed = (reason?: string) => /^(judge_|scorer_threw)/.test(reason ?? "");
+
+// With an expected value on the row, the judge also sees it as the reference answer.
+const correct = Scorers.llmJudge({
+  ...judge,
+  criteria: "The answer names the same city as the reference.",
+});
+const strict = Scorers.llmJudge({
+  ...judge,
+  criteria: "The answer names the same city as the reference.",
+  rubric: "discrete", // 1 when the judge's number is at least 0.5, else 0
 });
 
-const polite = Scorers.llmJudge({
-  criteria: "The reply is polite and addresses the user by name.",
-  model: judge.model,
-  apiKey: "test",
-});
-console.log("llmJudge:          ", await polite.score("Hello! How can I help?", undefined));
-console.log("llmJudge, reordered:", await polite.score("Hello! How can I help?", undefined));
-
-const rubric = Scorers.rubric({
-  model: judge.model,
-  apiKey: "test",
-  items: [
-    { id: "greets", description: "Opens with a greeting." },
-    { id: "uses-name", description: "Addresses the user by name.", weight: 3 },
-  ],
-});
-console.log("rubric:            ", await rubric.score("Hello! How can I help?", undefined));
-
-console.log("\nWhat the judge was asked first:\n" + String(judge.requests[0]?.messages.at(-1)?.content));
-
-judge.assertConsumed();
-await judge.close();
+for (const answer of ["The capital of France is Paris.", "It is Lyon."]) {
+  // Two separate judge calls: each one can fail on its own, so check each reason.
+  const continuous = await correct.score(answer, "Paris");
+  const discrete = await strict.score(answer, "Paris");
+  console.log(JSON.stringify(answer));
+  for (const [label, result] of [["continuous", continuous], ["discrete", discrete]] as const) {
+    if (judgeFailed(result.reason)) {
+      console.log(`  ${label}: judge failed (${result.reason}), score ignored`);
+    } else if (label === "continuous") {
+      console.log(`  continuous: score between 0 and 1: ${result.score >= 0 && result.score <= 1}, passes 0.5: ${result.score >= 0.5}`);
+    } else {
+      console.log(`  discrete:   score=${result.score}`);
+    }
+  }
+}

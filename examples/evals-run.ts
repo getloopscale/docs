@@ -1,28 +1,25 @@
 import { Eval, EvalThresholdError, Scorers, assertEval } from "loopzero-sdk/eval";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local stand-in for the model: it answers the three rows in order. No real model is called.
-const model = await startScriptedModelServer({
-  steps: [{ text: "Paris" }, { text: "The answer is 4." }, { text: "Madrid" }],
-});
-
+// Calls openai-chatgpt/gpt-6-luna through the stored ChatGPT login (no key). It prints scores, not
+// the model's words, which change from run to run.
+// No system prompt: the model answers in full sentences, so the two scorers disagree.
 const evaluation = Eval.create({
   name: "capitals-and-sums",
   dataset: [
-    { input: "What is the capital of France?", expected: "Paris" },
-    { input: "What is 2 + 2?", expected: "4" },
-    { input: "What is the capital of Italy?", expected: "Rome" },
+    { input: "What is the capital of France? Answer in a full sentence.", expected: "Paris" },
+    { input: "What is 2 + 2? Answer in a full sentence and write the result as a digit.", expected: "4" },
+    // A wrong expectation, on purpose, so one row fails on both scorers.
+    { input: "What is the capital of Italy? Answer in a full sentence.", expected: "Milan" },
   ],
   scorers: [Scorers.containsExpected(), Scorers.exactMatch()],
-  agent: { apiKey: "test", model: model.model }, // a fresh agent for every row
-  concurrency: 1, // one row at a time, so the scripted answers reach the rows in order
+  agent: { model: { id: "openai-chatgpt/gpt-6-luna" } }, // a fresh agent for every row
 });
 
 const run = await evaluation.run();
 
 for (const row of run.rows) {
   const scores = row.scores.map((s) => `${s.name}=${s.score}${s.reason ? ` (${s.reason})` : ""}`);
-  console.log(`row ${row.index}: ${JSON.stringify(row.output)} -> ${scores.join(", ")}`);
+  console.log(`row ${row.index} (${String(row.expected)}): ${scores.join(", ")}`);
 }
 
 const { meanScore, passRatio, perScorer, totalRows, errorRows } = run.aggregate;
@@ -38,6 +35,3 @@ try {
   if (!(error instanceof EvalThresholdError)) throw error;
   console.log(`\n${error.code}: ${error.message}`);
 }
-
-model.assertConsumed();
-await model.close();
