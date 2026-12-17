@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: Observable async work — Task.submit / list / get / cancel / subscribe.
+description: Observable async work with Task.submit / list / get / cancel / subscribe.
 ---
 
 The `Task` namespace gives every piece of asynchronous work in the SDK a stable id, a 5-state lifecycle, an event stream, and a way to cancel it. You do not write your own job queue.
@@ -16,39 +16,50 @@ queued ─▶ running ─▶ finished
 queued ──────────────▶ cancelled
 ```
 
-Closed enum (D362). Once a task is `finished` it stays `finished` until evicted. A task cancelled while queued still runs today; see [Cancelling](#cancelling).
+Closed enum (D362). Once a task is `finished` it stays `finished` until evicted.
 
 ## Submitting work
 
 ```ts
 import { Task } from "loopzero-sdk";
 
+import { setTimeout as sleep } from "node:timers/promises";
+
 const handle = await Task.submit("custom", async (ctx) => {
   ctx.emit({ step: "starting" });
-  await doSomeWork({ signal: ctx.signal });
+  await sleep(100, undefined, { signal: ctx.signal });
   return "result";
 });
 
-console.log(handle.id); // queued task id
+console.log(handle.id, handle.state); // a random UUID, then "queued"
 ```
 
 `Task.submit(kind, work, options?)` takes:
 
-- **`kind`** — one of `run | batch | workflow | cron | custom`. Discriminator only (D374); the registry does not branch on it.
-- **`work`** — `(ctx) => Promise<T> | T`. `ctx.signal` is the AbortSignal honored on cancel; `ctx.emit(payload)` produces a `progress` event observable via `subscribe`.
-- **`options`** — `{ id?: string; meta?: Record<string, unknown>; signal?: AbortSignal }`.
+- **`kind`**: one of `run | batch | workflow | cron | custom`. Discriminator only (D374); the registry does not branch on it.
+- **`work`**: `(ctx) => Promise<T> | T`. `ctx.signal` is the AbortSignal honored on cancel; `ctx.emit(payload)` produces a `progress` event observable via `subscribe`.
+- **`options`**: `{ id?: string; meta?: Record<string, unknown>; signal?: AbortSignal }`.
 
 Resolves to a `TaskHandle` in `state: "queued"`, once a concurrency slot is free (`maxConcurrent`, default 8). Transitions happen in the background.
 
 ## Querying
 
 ```ts
+import { Task } from "loopzero-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+await Task.submit("custom", () => sleep(500).then(() => "slow"), { id: "abc-123" });
+await Task.submit("cron", () => "fast");
+await sleep(50);
+
 // Single handle
 const handle = await Task.get("abc-123");
+console.log(handle?.id, handle?.state); // abc-123 running
 
 // All handles, optionally filtered
 const running = await Task.list({ state: "running" });
 const cronFires = await Task.list({ kind: "cron", limit: 50 });
+console.log(running.map((h) => h.id), cronFires.map((h) => h.state)); // [ 'abc-123' ] [ 'finished' ]
 ```
 
 `Task.list(filter?)` returns up to `filter.limit ?? 100` handles. `JsonFileTaskStore` returns the newest first; page deeper by passing the oldest `submittedAt` of a page as `submittedBefore`. Today that skips the tasks that share that exact millisecond, because `submittedBefore` excludes them.
@@ -56,6 +67,15 @@ const cronFires = await Task.list({ kind: "cron", limit: 50 });
 ## Subscribing to progress
 
 ```ts
+import { Task } from "loopzero-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const handle = await Task.submit("custom", async (ctx) => {
+  ctx.emit({ step: "starting" });
+  await sleep(100);
+  return "result";
+});
+
 events: for await (const event of Task.subscribe(handle.id)) {
   switch (event.type) {
     case "submitted":  console.log("queued", event.taskId);  break;
@@ -68,34 +88,56 @@ events: for await (const event of Task.subscribe(handle.id)) {
 }
 ```
 
+It prints `queued <id>`, `running`, `progress { step: 'starting' }` and `done result`.
+
 - **Late attach** is safe in the process that submitted the task: the ring buffer (cap 64, D372) replays buffered events before tailing live. When older events were dropped, the replay starts at the oldest kept event; today no event carries the `truncated: true` flag.
-- **Cleanup**: `break` inside the `for await` cleans up the subscriber (EC-10). A replayed terminal event closes the iterator, but today a terminal event that arrives live does not, so leave the loop on it as above.
+- **Cleanup**: `break` inside the `for await` cleans up the subscriber (EC-10). A terminal event (`finished`, `errored` or `cancelled`) also closes the iterator after it is delivered, whether it is replayed or arrives live, so the `break events` above is optional.
 
 ## Cancelling
 
 ```ts
+import { Task } from "loopzero-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+await Task.submit("custom", (ctx) => sleep(5000, undefined, { signal: ctx.signal }), { id: "abc-123" });
+await sleep(50);
+
 const { cancelled, alreadyTerminal } = await Task.cancel("abc-123");
+console.log({ cancelled, alreadyTerminal }); // { cancelled: true, alreadyTerminal: false }
+await sleep(50);
+console.log((await Task.get("abc-123"))?.state); // cancelled
+console.log(await Task.cancel("abc-123")); // { cancelled: false, alreadyTerminal: true }
+console.log(await Task.cancel("no-such-task")); // { cancelled: false, alreadyTerminal: false }
 ```
 
 `Task.cancel` is **idempotent** (D365):
 - Unknown id → `{ cancelled: false, alreadyTerminal: false }`. No throw.
 - Terminal task → `{ cancelled: false, alreadyTerminal: true }`.
-- Queued task → state transitions to `cancelled` immediately. AbortController not invoked. Today the work still runs once a slot frees, and the task ends `finished` or `error`.
+- Queued task → state transitions to `cancelled` immediately and its AbortController is aborted. The work function never runs, and the task stays `cancelled`.
 - Running task → `ctx.signal` is aborted; the work function unwinds naturally.
 
 ## Persistence
 
 ```ts
 import { Task } from "loopzero-sdk";
+import { mkdtempSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dir = mkdtempSync(join(tmpdir(), "tasks-"));
 
 Task.configure({
-  store: { backend: "json", dir: "/var/lib/myapp/tasks" },
+  store: { backend: "json", dir },
   maxConcurrent: 16,
   retentionMs: 7 * 24 * 60 * 60 * 1000, // 7 days
 });
+
+const handle = await Task.submit("custom", () => "saved");
+await new Promise((resolve) => setTimeout(resolve, 100));
+console.log((await Task.get(handle.id))?.state, readdirSync(dir)); // finished [ '<task id>.json' ]
 ```
 
-- **`memory`** (default) — transient, lost on process exit. Retention 1 hour.
+- **`memory`** (default): transient, lost on process exit. Retention 1 hour.
 - **`json`** (opt-in): one file per task. Handles survive restart, but events do not: in a new process `Task.subscribe` throws `TaskNotFoundError` for an earlier task. Retention also defaults to 1 hour; set `retentionMs` to keep tasks longer. **Single-process** (EC-15): concurrent writers from multiple Node processes may corrupt the store.
 
 > Configure once, before the first `submit`. Calls after the first `submit` are ignored, and today they print no warning (EC-13). A call before it replaces the whole configuration, including what an earlier call set.
@@ -122,6 +164,11 @@ The CLI reads the `JsonFileTaskStore` at `$LOOPZERO_HOME/tasks/` (fallback: `<cw
 The simplest pattern: caller envelops async work themselves.
 
 ```ts
+import { Agent, Task } from "loopzero-sdk";
+
+await using agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: "openai/gpt-4o-mini" });
+const prompt = "Name three primary colors.";
+
 const handle = await Task.submit("run", async (ctx) => {
   const run = await agent.send(prompt, { signal: ctx.signal });
   for await (const msg of run.stream()) {
@@ -129,11 +176,28 @@ const handle = await Task.submit("run", async (ctx) => {
   }
   return (await run.wait()).result;
 });
+
+for await (const event of Task.subscribe(handle.id)) {
+  if (event.type === "progress") console.log("progress", (event.payload as { chunk: { type: string } }).chunk.type);
+  if (event.type === "finished") { console.log("result:", event.result); break; }
+  if (event.type === "errored") { console.error("error:", event.error); break; }
+}
 ```
+
+It prints one `progress` line per streamed message (`system`, `user`, `assistant`), then `result:` and the model's reply.
 
 Fan-out batch with parent / children. The parent finishes once its children are queued; it does not wait for their results or errors:
 
 ```ts
+import { Task } from "loopzero-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const inputs = ["a", "b", "c"];
+async function processOne(input: string, signal: AbortSignal) {
+  await sleep(50, undefined, { signal });
+  return input.toUpperCase();
+}
+
 const parent = await Task.submit("batch", async (ctx) => {
   return Promise.all(
     inputs.map((input) =>
@@ -144,21 +208,37 @@ const parent = await Task.submit("batch", async (ctx) => {
     ),
   );
 }, { id: "batch-1" });
+
+await sleep(20);
+console.log("parent:", (await Task.get(parent.id))?.state); // parent: finished
+await sleep(200);
+const children = await Task.list({ kind: "run" });
+console.log("children:", children.map((h) => `${h.meta?.parentId} ${h.state} ${h.result}`));
+// children: [ 'batch-1 finished A', 'batch-1 finished B', 'batch-1 finished C' ]
 ```
 
 To track a single call, pass `task: true` to `agent.send`, `Agent.batch` or `workflow.run`. The
 SDK creates the task and ends it with a summary of the call: `{ status, result }` for `agent.send`, `{ total, succeeded, failed }` for `Agent.batch` and `{ status, runId, output }` for `workflow.run`. Today `workflow.run` submits its task only after the workflow has finished and can return while that task is still `queued`, so that task cannot be watched or cancelled while the workflow runs:
 
 ```ts
-const run = await agent.send("Summarize the report", { task: true });
+import { Agent, Task } from "loopzero-sdk";
+
+await using agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: "openai/gpt-4o-mini" });
+
+const run = await agent.send("Summarize the report in one line: sales rose 10% in Q3 and costs fell 2%.", { task: true });
+await run.wait();
+await new Promise((resolve) => setTimeout(resolve, 100));
+
+const [task] = await Task.list({ kind: "run" });
+console.log(task.state, task.result); // finished { status: 'finished', result: '<the reply>' }
 ```
 
 ## Telemetry
 
 Three OTel spans emitted via the existing seam (D34, D371):
-- `task.submit` — attrs: `task.id`, `task.kind`.
-- `task.transition` — attrs: `task.id`, `task.state.from`, `task.state.to`.
-- `task.cancel` — attrs: `task.id`, `task.cancel.reason`, `task.cancel.via`.
+- `task.submit`: attrs: `task.id`, `task.kind`.
+- `task.transition`: attrs: `task.id`, `task.state.from`, `task.state.to`.
+- `task.cancel`: attrs: `task.id`, `task.cancel.reason`, `task.cancel.via`.
 
 When OTel is absent, spans are no-ops (D34 safe-noop). No extra peer deps required.
 

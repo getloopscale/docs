@@ -39,12 +39,21 @@ const router = await Agent.create({
   plugins: [Handoff.asPlugin({ parentAgentId: routerId, targets: [billing] })],
 });
 
-await (await router.send("I was charged twice this month")).wait();
+const run = await router.send("I was charged twice this month");
+for await (const message of run.stream()) {
+  if (message.type === "tool_call" && message.status === "completed") console.log("tool:", message.name);
+}
+const result = await run.wait();
+console.log(result.status, result.result);
+
+await router.dispose();
+await billing.dispose();
 ```
 
-Each target becomes a tool named `transfer_to_<name>`. Today the name comes from the target's
-`agentId`, not its `name`, so here the tool is `transfer_to_` followed by billing's generated id without its `agent-` prefix. The model
-decides when to call it.
+Each target becomes a tool named `transfer_to_<name>`, built from the target's `name` (its
+`agentId` when it has none), so here the tool is `transfer_to_billing`. The model decides when to
+call it. This run prints `tool: transfer_to_billing`, then `finished` and the reply the router
+wrote from billing's answer (its wording varies from run to run).
 
 <Callout type="info">
   `Agent.create({ handoffs: [...] })` still works while `loopzero-sdk-handoff` is installed,
@@ -56,7 +65,20 @@ decides when to call it.
 `Handoff.create` sets the tool's name, description and input:
 
 ```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
 import { z } from "zod";
+
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const routerId = `router-${crypto.randomUUID()}`;
+
+await using billing = await Agent.create({
+  apiKey,
+  model,
+  name: "billing",
+  systemPrompt: "You handle billing questions.",
+});
 
 const escalation = Handoff.create(billing, {
   toolName: "escalate_to_billing",
@@ -66,13 +88,29 @@ const escalation = Handoff.create(billing, {
 });
 
 const plugin = Handoff.asPlugin({ parentAgentId: routerId, targets: [escalation] });
+
+await using router = await Agent.create({
+  apiKey,
+  model,
+  name: "router",
+  agentId: routerId,
+  systemPrompt: "Transfer to billing when the user mentions an invoice or a charge.",
+  plugins: [plugin],
+});
+
+const result = await (await router.send("I want a refund for a double charge")).wait();
+console.log(result.status);
 ```
+
+When the model calls `escalate_to_billing`, `onHandoff` prints billing's `agentId` and the input
+the model wrote, such as `{ reason: 'User requests a refund for a double charge.' }`, and the run
+ends with `finished`.
 
 ## What to know
 
 - The receiver gets the user's last message, not the whole conversation. Put anything else
   it needs in its system prompt.
-- `maxHandoffDepth` defaults to 5 and `0` turns handoffs off. Today it is checked per tool call, so it does not stop a chain of handoffs across agents.
+- `maxHandoffDepth` defaults to 5 and `0` turns handoffs off. A transfer the receiver makes continues the same chain, and the smallest limit in the chain applies.
 - A failed handoff does not throw. The model gets the error as the tool result.
 - Set `parentAgentId`. The check that stops an agent from transferring to itself uses it.
 

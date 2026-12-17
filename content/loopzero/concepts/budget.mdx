@@ -9,7 +9,7 @@ ADRs: **D375-D388**. Edge cases absorbed: **EC-1..EC-22**.
 
 ## The pieces
 
-```
+```text
 TokenUsage  ← 5 buckets (input/output/cacheRead/cacheWrite/reasoning)
 CostBreakdown ← amountUsd + status (actual/estimated/included/unknown) + source
 Budget      ← lifecycle + 3 modes (audit/warn/block) + stacked windows
@@ -39,8 +39,11 @@ console.log(handle.remainingIn("1d"));  // USD remaining
 
 // Snapshot all budgets
 const all = Budget.snapshot();
-// → [{ name, window, spentUsd, limitUsd, ratio, heldUsd }, ...]
+console.log(all); // one entry per window
 ```
+
+It prints `0`, then `5`, then two entries, one per window:
+`{ name: 'production-api', window: '1d', spentUsd: 0, limitUsd: 5, ratio: 0, heldUsd: 0 }` and the same for `30d` with `limitUsd: 100`.
 
 ## The 3 modes (D383)
 
@@ -54,18 +57,18 @@ Default mode is `warn` (D383).
 
 ## 4-status cost (D377)
 
-`CostBreakdown.status` is a closed 4-value enum — show, don't lie:
+`CostBreakdown.status` is a closed 4-value enum: show, don't lie:
 
 - `actual`: the provider reported the cost (OpenRouter `usage.cost` on each response).
-- `estimated` — computed from bundled pricing snapshot.
+- `estimated`: computed from bundled pricing snapshot.
 - `included`: subscription route (Codex).
-- `unknown` — no pricing data; `amountUsd` is `undefined`.
+- `unknown`: no pricing data; `amountUsd` is `undefined`.
 
-UI should render `~$1.23`, `$1.23`, `included`, or `n/a` accordingly. **Do not** default `unknown` to `$0` — that's a lie that hides untracked spend.
+UI should render `~$1.23`, `$1.23`, `included`, or `n/a` accordingly. **Do not** default `unknown` to `$0`: that's a lie that hides untracked spend.
 
 ## 5 token buckets (D376)
 
-```ts
+```text
 interface TokenUsage {
   inputTokens: number;
   outputTokens: number;
@@ -81,38 +84,57 @@ Cache buckets matter for Anthropic prompt-caching (5min cache write × 1.25 base
 
 ## Edge cases documented
 
-### EC-18 — Emergency stop
+### EC-18: Emergency stop
 Use `mode: 'block', limits: [{ window: '1d', limitUsd: 0 }]` so `preflightCheck` throws for any positive estimate. Functions as a kill switch.
 
-### EC-19 — Informational-only tracking
+### EC-19: Informational-only tracking
 Pass `limits: []` for pure registry-side tracking. Thresholds/onExceed never fire and `Budget.snapshot()` lists no entry for it, but `spentIn()` on the handle accumulates spend.
 
-### EC-20 — Delete-during-flight
+### EC-20: Delete-during-flight
 `Budget.delete()` is safe while a call is in flight; a later `chargeAndCheckThresholds` for that name is a silent no-op.
 
-### EC-22 — Pricing snapshot staleness
+### EC-22: Pricing snapshot staleness
 The bundled `pricing-data.json` is a hand-curated snapshot of [LiteLLM `model_prices_and_context_window.json`](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.json) as of 2026-05. The `pricingVersion` field on an estimated `CostBreakdown` names the pricing source (for example `litellm-2026-05-snapshot`) so UI can warn on staleness. For live OpenRouter pricing, see the [OpenRouter API](https://openrouter.ai/api/v1/models) (snapshot is fallback only).
 
 ## Charge a budget
 
-A `RunResult` has `usage` when the provider reported token counts, and `cost` when the SDK could price the run. A budget is not
-charged by itself: check it before the call and charge it after.
+A `RunResult` has `usage` when the provider reported token counts, and `cost`, whose `amountUsd` is set only when the SDK could price the run
+(otherwise `cost.status` is `unknown` and `amountUsd` is `undefined`). A budget is not charged by itself: check it before the call and charge it after.
 
 ```ts
-import { Budget, chargeAndCheckThresholds, preflightCheck } from "loopzero-sdk";
+import { Agent, Budget, chargeAndCheckThresholds, preflightCheck } from "loopzero-sdk";
 
-Budget.create({ name: "support", scope: "process", mode: "block", limits: [{ window: "1d", limitUsd: 1 }] });
+const handle = Budget.create({ name: "support", scope: "process", mode: "block", limits: [{ window: "1d", limitUsd: 1 }] });
 
 // Throws BudgetExceededError when this estimate would cross the limit.
 preflightCheck("support", 0.10);
 
-const run = await agent.send(prompt);
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: "openai/gpt-4o-mini" });
+const run = await agent.send("Say hello in three words.");
 const result = await run.wait();
 
+console.log("usage:", result.usage);
+console.log("cost:", result.cost?.status, result.cost?.amountUsd);
 if (result.cost?.amountUsd !== undefined) {
   await chargeAndCheckThresholds("support", result.cost.amountUsd);
 }
+console.log("spent today:", handle.spentIn("1d"));
+
+// An estimate above the $1 limit is refused before any model call.
+try {
+  preflightCheck("support", 5);
+} catch (err) {
+  console.log((err as Error).name, (err as Error).message);
+}
+await agent.dispose();
 ```
+
+It prints the token counts (`{ inputTokens, outputTokens, totalTokens }`), then the cost status: `estimated` with a small
+dollar amount for a model in the pricing snapshot, or `unknown undefined` for a model the SDK cannot price, in which case
+nothing is charged and `spent today` stays `0`. The last line is
+`BudgetExceededError Budget "support" exceeded for window 1d: spent $X > limit $1.0000`, where `$X` is the $5 estimate plus
+what the run already spent, rounded to four decimal places. A short run on a cheap model costs far less than $0.00005, so
+the line usually reads `$5.0000` even after a priced run; use `spent today` (or `spentIn()`) to see the exact amount charged.
 
 There is no CLI command for budgets. Read the current numbers with `Budget.snapshot()` or `spentIn()` on the handle.
 
