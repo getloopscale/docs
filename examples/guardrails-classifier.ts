@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,7 +6,8 @@ import { Agent, type Processor } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
-// Two local stand-ins: a small model that classifies, and the model that answers.
+// Scripted model: a real classifier cannot be made to fail on demand. These two stand-ins, the
+// classifier and the model that answers, give a fixed verdict and then an HTTP 400 error.
 const judgeModel = await startScriptedModelServer({
   steps: [
     { toolCalls: [{ name: "output", input: { category: "safe", score: 0.02 } }] },
@@ -61,8 +63,12 @@ for (const text of ["How do I cook pasta?", "How do I hurt someone?", "Tell me a
 }
 console.log(`judge calls: ${judgeModel.requests.length}, main model calls: ${mainModel.requests.length}`);
 
+// The fail-closed path: three classifications, one answering call.
+assert.equal(judgeModel.requests.length, 3);
+assert.equal(mainModel.requests.length, 1);
 judgeModel.assertConsumed();
 mainModel.assertConsumed();
 await agent.dispose();
 await judgeModel.close();
 await mainModel.close();
+console.log("all assertions passed");

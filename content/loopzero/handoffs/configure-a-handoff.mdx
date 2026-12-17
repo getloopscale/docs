@@ -1,0 +1,351 @@
+---
+title: Configure a handoff
+description: Every option of Handoff.create, how the transfer tool is named, typed transfer input, redacting what the receiver sees, limiting the receiver's tools and turning a target off.
+---
+
+# Configure a handoff
+
+A bare agent in `targets` gets the default tool. Wrap it in `Handoff.create(target, options)` to change
+the tool, check the transfer or shape what the receiver gets. The result is a `HandoffDescriptor`,
+which goes in the same `targets` array.
+
+```text
+Handoff.create<TInput extends ZodType = ZodType>(
+  target: SDKAgent,
+  options?: HandoffOptions<TInput>,
+): HandoffDescriptor<TInput>
+```
+
+`Handoff.create` checks the target only. It throws `ConfigurationError` with code
+`handoff_target_required` for `null` or `undefined` and `handoff_target_invalid` for an object with
+no `send` method. It never checks the options.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `toolName` | `string` | `transfer_to_<slug>` | The tool name the model calls. Used as given |
+| `toolDescription` | `string` | `Transfer the conversation to the <agentId> agent. Use this when the user's request matches their specialty.` | What the model reads to choose this target |
+| `inputType` | Zod schema | none | The tool's input. Converted to JSON Schema for the model and checked with `.parse()`. Unset, the model is shown `{ reason?: string }`, but the input is not checked |
+| `onHandoff` | `(ctx, parsed: unknown) => void \| Promise<void>` | none | Called before the receiver runs. Awaited. Throwing cancels the transfer. `parsed` is `undefined` without `inputType` |
+| `inputFilter` | `(history) => history \| Promise<history>` | none | Rewrites the sender's messages before the receiver's message is picked from them |
+| `tools` | `ReadonlyArray<string>` | no limit | The only tools the receiver may call during this transfer. Local agents only |
+| `isEnabled` | `boolean \| (ctx) => boolean \| Promise<boolean>` | `true` | When false, the transfer is refused. The tool stays visible to the model |
+
+The checks run in this order on every transfer: receiver disposed, `isEnabled`, `inputType`,
+`onHandoff`, `inputFilter`, then the [chain limits](/loopzero/handoffs/chains-and-loops). A failure at
+any step stops the transfer and goes back to the sender's model as a failed tool result
+([details](/loopzero/handoffs/when-a-handoff-fails)).
+
+## The tool name
+
+Without `toolName`, the tool is `transfer_to_` plus a slug of the target's `name`. With no `name`, the
+slug comes from its `agentId`. The slug is built like this:
+
+1. Only the first 1,024 UTF-16 code units of the name are used (JavaScript `slice(0, 1024)`). An
+   emoji or other character outside the Basic Multilingual Plane counts as two.
+2. A leading `agent-` is removed, in any letter case.
+3. Each run of characters other than `A-Z`, `a-z`, `0-9`, `_` and `-` becomes one `_`.
+4. `_` at the start and end is trimmed, and the slug is cut to 64 characters.
+5. An empty slug becomes `anonymous`.
+
+Step 1 comes first, so a long name can lose the part that would have named the tool: a name of 1,024
+`!` followed by `abc` gives `transfer_to_anonymous`, while 1,000 `!` followed by `abc` gives
+`transfer_to_abc`. With emoji the cut comes sooner: 512 `😀` followed by `abc` (515 characters, 1,027
+code units) gives `transfer_to_anonymous`, and 511 `😀` followed by `abc` gives `transfer_to_ab`.
+
+| Agent | Tool |
+| --- | --- |
+| `name: "billing"` | `transfer_to_billing` |
+| `name: "agent-billing"` | `transfer_to_billing` |
+| `name: "Billing EU (west)"` | `transfer_to_Billing_EU_west` |
+| `name: "billing-EU"` | `transfer_to_billing-EU` |
+| `name: "日本"` | `transfer_to_anonymous` |
+| no `name`, generated `agentId` `agent-7527532b-…` | `transfer_to_7527532b-…` |
+
+Two targets in one plugin that end up with the same tool name make `Agent.create` reject with
+`HandoffNameCollisionError`. `"billing EU"` and `"billing (EU)"` collide; `"billing-EU"` does not. Set
+`toolName` on one of them.
+
+Neither package checks the name against the rule for custom tool names
+(`^[a-zA-Z][a-zA-Z0-9_-]{0,63}$`). A `toolName` with a space, or an agent name long enough to make the
+tool name pass 64 characters, is accepted by `Agent.create`. Whether the model provider accepts it was
+not tested.
+
+## Typed input and `onHandoff`
+
+Without `inputType`, the model is shown `{ reason?: string }`, and whatever it sends is accepted
+unchecked: a call with `{ reason: 123 }` transfers, and `onHandoff` gets `undefined`. The raw
+arguments still reach the sender's tool hooks: `onToolStart` on the sender received
+`args: { reason: 123 }` for that call, so treat them as unvalidated wherever you log them. Set `inputType` to make the model state why it transfers, or to collect routing data you
+want to log. `onHandoff` receives the parsed value:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+const model = await startScriptedModelServer({
+  steps: [
+    // The first call leaves out orderId, so the input fails the schema.
+    { toolCalls: [{ name: "escalate_to_billing", input: { reason: "refund" } }] },
+    { toolCalls: [{ name: "escalate_to_billing", input: { reason: "refund", orderId: "42" } }] },
+    { text: "Order 42 is refunded." },
+  ],
+});
+
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [
+        Handoff.create(billing, {
+          toolName: "escalate_to_billing",
+          toolDescription: "Billing and refunds. Give the order ID.",
+          inputType: z.object({ reason: z.string(), orderId: z.string() }),
+          onHandoff: (ctx, parsed) => {
+            console.log("handoff:", ctx.senderAgentId, "->", ctx.chain.at(-1), "depth", ctx.currentDepth);
+            console.log("input:", JSON.stringify(parsed));
+          },
+        }),
+      ],
+    }),
+  ],
+});
+
+const result = await (await support.send("Refund order 42.")).wait();
+const failed = model.requests[1]?.messages.find((message) => message.role === "tool");
+console.log("first call's tool result:", JSON.stringify(failed?.content));
+console.log("reply:", result.result);
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+It prints the input check failing once, then the transfer (the receiver ID is generated):
+
+```text
+handoff: support -> agent-3acdaf78-… depth 1
+input: {"reason":"refund","orderId":"42"}
+first call's tool result: "[stderr]\nHandoff input validation failed: Invalid input: expected string, received undefined"
+reply: Order 42 is refunded.
+```
+
+- `parsed` is typed `unknown`, even with a schema. Narrow it, or parse it again with your schema,
+  before you read a field.
+- A call with no arguments is parsed as `{}`.
+- A failed parse reports only the first Zod issue: `Handoff input validation failed: <message>`.
+- The parsed value goes to `onHandoff` and, when it has a `reason` field, to the
+  [telemetry span](/loopzero/handoffs/advanced#telemetry). **It does not reach the receiver**, which
+  gets only the user's message text.
+- `onHandoff` runs before the chain limits are checked, so it can log a hop that is then refused. Do not
+  count transfers in it.
+
+`ctx` has four fields:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `senderAgentId` | `string` | The plugin's `parentAgentId`, `"anonymous"` when unset |
+| `receiverAgentId` | `string` | The receiver's `agentId` |
+| `currentDepth` | `number` | The hop this transfer would be in its chain: 1 for a transfer from the first agent, 2 when the receiver of a transfer hands off again |
+| `chain` | `ReadonlyArray<string>` | The IDs from the first sender to this receiver |
+
+The package exports `HandoffOptions` and `HandoffDescriptor` as types, not the context or history
+types. Annotate a separate function with `Parameters<NonNullable<HandoffOptions["onHandoff"]>>[0]`.
+
+## Redact what the receiver sees
+
+`inputFilter` gets `{ messages }`, the sender's conversation as the transfer tool saw it, oldest first.
+Each message is the SDK's `ToolContextMessage`, `{ role, content }`, with `role` one of `"system"`,
+`"user"` or `"assistant"` and `content` a string. The sender's system prompt was not among them in the
+runs checked. The receiver is sent the last user message that is left after the filter:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
+    { text: "I'll look up the card ending in 1111." },
+  ],
+});
+
+const maskCards = (text: string) => text.replace(/\b(?:\d[ -]?){12}(\d{4})\b/g, "**** $1");
+
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [
+        Handoff.create(billing, {
+          inputFilter: ({ messages }) => ({
+            messages: messages.map((message) => {
+              const { role, content } = message as { role: string; content: string };
+              return { role, content: maskCards(content) };
+            }),
+          }),
+        }),
+      ],
+    }),
+  ],
+});
+
+await (await support.send("Refund the charge on card 4111 1111 1111 1111.")).wait();
+const sent = model.requests[1]?.messages.find((message) => message.role === "user");
+console.log("billing received:", sent?.content);
+// billing received: Refund the charge on card **** 1111.
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+- `messages` is typed `ReadonlyArray<unknown>`. Cast each entry, as above.
+- **A filter that throws fails open.** The transfer goes on with the unfiltered messages, and the first
+  failure prints `[handoff] inputFilter threw, falling back to full history: <message>` on stderr.
+  Later failures are silent. The `plugins` wiring and the
+  [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) each keep their
+  own flag, so a process that uses both can print the warning twice. Catch errors inside your filter if leaking the original is worse than failing.
+- When no user message is left, the receiver gets
+  `(Handoff from <parentAgentId> — no prior user message in history.)`.
+- The filter changes only what the receiver gets. The sender's own history is not modified.
+
+## Limit the receiver's tools
+
+`tools` lists the tools the receiver may call during this transfer. The same receiver keeps all its
+tools when you call it directly.
+
+```ts
+import { Agent, Tool } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
+    { toolCalls: [{ name: "issue_refund", input: {} }] },
+    { text: "I can't issue refunds from here. A colleague will follow up." },
+  ],
+});
+
+const tool = (name: string) =>
+  Tool.create({ name, description: name, inputSchema: z.object({}), handler: async () => `${name} done` });
+
+const billing = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "billing",
+  tools: [tool("read_invoice"), tool("issue_refund")],
+});
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [Handoff.create(billing, { tools: ["read_invoice"] })],
+    }),
+  ],
+});
+
+const result = await (await support.send("Refund order 42.")).wait();
+const offered = (model.requests[1]?.tools ?? []) as Array<{ function: { name: string } }>;
+const refused = model.requests[2]?.messages.find((message) => message.role === "tool");
+console.log("billing's model was offered:", offered.map((t) => t.function.name).join(", "));
+console.log("issue_refund returned:", refused?.content);
+console.log("reply:", result.result);
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+```text
+billing's model was offered: read_invoice, issue_refund
+issue_refund returned: Tool blocked by fork whitelist: Tool "issue_refund" not available in this fork context
+reply: I can't issue refunds from here. A colleague will follow up.
+```
+
+- **The model still sees every tool.** The list is enforced when a tool is called: a call outside it
+  is refused and the model gets the message above. Tell the receiver in its prompt what it may do.
+- Names match exactly, with letter case. An empty list refuses every tool. It never adds a tool the
+  receiver does not have.
+- **List the receiver's own transfer tools** if it hands off further. A refused call to a
+  `transfer_to_*` tool ends the receiver's run today, and the user gets
+  `Tool blocked by fork whitelist: Tool "transfer_to_<name>" not available in this fork context` as the
+  final reply.
+- **The list also applies to the next receiver.** When the receiver hands off again, the next receiver
+  runs under the same list unless the receiver's own descriptor for it sets `tools`. In a chain
+  `a -> b -> c` where `a` allows `b` only `["transfer_to_c"]`, `c`'s call to its `read` tool was
+  blocked. Setting `tools: ["read"]` on `b`'s descriptor for `c` let it through: a nested list replaces
+  the inherited one, so it can also widen it.
+- A cloud agent ignores the list. Use it with local receivers only.
+
+## Turn a target off
+
+`isEnabled` takes a boolean or a function of the same `ctx` that `onHandoff` gets. It runs at every
+transfer, so it can read a feature flag, the time of day or the receiver's load:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
+    { text: "Billing opens at 9:00. I have noted your request." },
+  ],
+});
+
+// Read at every transfer. Unset here, so billing counts as closed.
+const billingOpen = () => process.env.BILLING_OPEN === "true";
+
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [Handoff.create(billing, { isEnabled: billingOpen })],
+    }),
+  ],
+});
+
+const result = await (await support.send("Refund order 42.")).wait();
+console.log("offered:", JSON.stringify(model.requests[0]?.tools).includes("transfer_to_billing"));
+console.log("reply:", result.result);
+// offered: true
+// reply: Billing opens at 9:00. I have noted your request.
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+The tool stays in the model's list when `isEnabled` is false, and each call costs a round trip that
+fails with `Handoff to <agentId> is disabled (isEnabled returned false)`. To hide a target, create the
+sender without it.
+
+## Next
+
+- [Chains and loops](/loopzero/handoffs/chains-and-loops): `maxHandoffDepth` and the loop checks.
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): the message the model gets for each
+  failure.
+- [Hand off from code](/loopzero/handoffs/hand-off-from-code): the same options with `handoffTo`.

@@ -1,0 +1,101 @@
+---
+title: Stream over HTTP
+description: Forward a run to a browser as server-sent events with node:http, cancel it when the client disconnects, and read it with EventSource or fetch.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Stream over HTTP
+
+`loopzero-sdk` streams inside your process. To show a run in a browser, your server reads
+`run.events()` and writes each event to the response. Server-sent events (SSE) suit this: the browser
+reads them with `EventSource` or `fetch`, and they pass through most proxies.
+
+The SDK does not ship an HTTP handler. The route below uses only `node:http`, and the same loop works
+in any framework that lets you write to a response as you go.
+
+<RunInSandbox example="streaming-sse" title="Stream over HTTP" description="Forward run.events() as server-sent events" />
+
+<include cwd lang="ts" meta='title="streaming-sse.ts"'>examples/streaming-sse.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/streaming-sse.txt</include>
+
+## How the route works
+
+1. It answers with `content-type: text/event-stream` before calling the agent, so the browser knows
+   the response is a stream.
+2. `agent.send()` returns the `Run` at once. The route iterates `run.events()` and writes one frame
+   per event it wants the browser to see: `event: <name>` and `data: <JSON>`, ended by a blank line.
+3. After the loop, `run.wait()` gives the final status, sent as a `done` frame, and the route ends the
+   response.
+4. `res.on("close")` fires when the response ends or the connection drops. If the response did not
+   finish, the client left, and the route calls `run.cancel()`. Breaking out of the loop alone would
+   leave the run calling the model with nobody reading. This was checked by aborting the `fetch`
+   while a tool ran: the run ended with `status: "cancelled"`.
+5. The listener is installed before `await agent.send()`, and the route checks `gone` after it. A
+   second `send()` on a busy agent waits for the current turn, and resolves only when its own run
+   starts. A client that leaves during that wait would otherwise get a full run nobody reads. With
+   two requests on one agent and the second aborted while queued, the second run ended `cancelled`
+   before its first model request.
+
+## Choose what to send
+
+Send the browser only what it renders. A chat UI usually needs:
+
+| Frame | From | Why |
+| --- | --- | --- |
+| `text` | `delta` with `update.type === "text-delta"` | The reply as it is written |
+| `tool` | `delta` with `update.type === "tool-call-started"` | Show "Searching…" while a tool runs |
+| `error` | `message` with `type: "status"` and `status: "ERROR"` | The run failed; `message` has the text |
+| `done` | `run.wait()` | Final `status`, and `usage` if you show token counts |
+
+`args` and `result` of a tool call can hold data the user should not see, such as file contents or
+internal ids. Send them only after you decide they are safe for the browser.
+
+## Read the stream in the browser
+
+`EventSource` handles the framing and reconnects on its own. This page runs in the browser, served
+from the same origin as the `/chat` route:
+
+```html
+<!doctype html>
+<p id="answer"></p>
+<script>
+  const source = new EventSource(`/chat?q=${encodeURIComponent("Say hello")}`);
+  const output = document.querySelector("#answer");
+
+  source.addEventListener("text", (event) => {
+    output.textContent += JSON.parse(event.data);
+  });
+  source.addEventListener("done", () => source.close());
+  source.addEventListener("error", () => source.close());
+</script>
+```
+
+`EventSource` only sends GET requests. To POST a long prompt, read the response with `fetch` and
+split it on blank lines yourself.
+
+Close the source on `done`. An `EventSource` that is not closed reconnects when the server ends the
+response, which would send the same question again.
+
+## Reconnecting
+
+The route above starts a new run for every request. A dropped connection loses the rest of that
+answer, and the run is cancelled. To let a client reconnect to a run in progress, keep the `Run` in a
+map by its `run.id` on the server, give the client that id, and do not cancel the run when the
+connection closes. Because `run.events()` starts at the
+first event on every call, a second request can stream the same run from the start, and the client
+skips the frames it already has. The `Run` lives in the memory of one process, so this works only
+when the reconnect reaches the same process.
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`InteractionUpdate`](/loopzero/reference/InteractionUpdate) · [`SDKStatusMessage`](/loopzero/reference/SDKStatusMessage)
+
+## Next
+
+- [Token deltas and callbacks](/loopzero/streaming/token-deltas): every update you can forward.
+- [Stop a run and handle errors](/loopzero/streaming/stop-and-errors): what a failed run sends.
+- [Advanced](/loopzero/streaming/advanced): runtime events such as rate limits, for a status line.

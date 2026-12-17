@@ -1,56 +1,162 @@
 ---
 title: Transfer control
-description: Wire a handoff plugin so a front-line agent hands a question to a specialist and replies with its answer.
+description: Wire a front-line agent to hand billing questions to a specialist, tell its model when to transfer, and check what each agent received. Runs with no model key.
 ---
 
 # Transfer control
 
-Give the front-line agent a `Handoff.asPlugin({ targets })`. The SDK exposes each target as a
-`transfer_to_<slug>` tool, where the slug comes from the target's `name`.
-When the model calls it, the receiver answers the user's last message, and that answer becomes
-the front-line agent's reply; its model is not called again. This drives real models, so it needs a working key.
+This page builds the common setup: a `support` agent that answers what it can and hands billing
+questions to a `billing` agent. Three things make it work:
 
-```ts title="run.ts"
+- `Handoff.asPlugin({ targets })` on the sender, which gives its model a `transfer_to_<name>` tool per
+  target.
+- A `toolDescription` per target, which is how the model knows when to pick it.
+- A system prompt that tells the model it may transfer. Nothing adds one for you.
+
+The example uses the scripted model server from `loopzero-sdk/testing`, so it calls no model and prints
+the same output on every run.
+
+<include cwd lang="ts" meta='title="run.ts"'>examples/handoffs-transfer.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/handoffs-transfer.txt</include>
+
+## What it shows
+
+- **The receiver's reply is the result.** `result.result` is `billing`'s text and the status is
+  `finished`. `support`'s model was called once, to choose the transfer.
+- **The stream shows the transfer as a tool call.** `run.stream()` on the sender yields a `tool_call`
+  event for `transfer_to_billing` with status `running`, then `completed`. The receiver's own events
+  are not in the sender's stream.
+- **`billing` got one user message.** Its model saw its own system prompt and the user's question,
+  nothing of `support`'s prompt or tools.
+- **The follow-up goes back to `support`.** A handoff moves one answer, not the whole conversation.
+  `support`'s history holds the tool call, `billing`'s reply as the tool result and the same reply as
+  an assistant message, so its model sees what the customer was told.
+
+## Tell the model when to transfer
+
+Neither `Handoff.asPlugin` nor `Handoff.create` changes the system prompt. Without a line saying that
+transfers exist, a model often answers by itself. The package exports a ready-made paragraph:
+
+```ts
+import { RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+
+console.log(RECOMMENDED_HANDOFF_PROMPT_PREFIX);
+```
+
+It prints:
+
+```text
+You can transfer the conversation to other specialist agents when their
+expertise matches the user's request. Invoke the appropriate
+transfer_to_<agent> tool with a short reason. The receiving agent will
+take over the conversation; do not duplicate their work.
+```
+
+Put it in the sender's prompt. The receiver does not need it.
+
+Then describe each target. The default tool description is `Transfer the conversation to the
+<agentId> agent. Use this when the user's request matches their specialty.`, and an agent created
+without an `agentId` has a generated one such as `agent-92dc6e4e-…`. With more than one target, the
+model has nothing to choose by. Set `toolDescription` on each:
+
+```ts
 import { Agent } from "loopzero-sdk";
 import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// The specialist that will take over.
-const billing = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  model: { id: "openai/gpt-4o-mini" },
-  name: "billing",
-  systemPrompt: "You are the billing specialist. Answer billing questions precisely.",
-});
+const model = await startScriptedModelServer({ steps: [] });
+const base = { apiKey: "test", model: model.model };
 
-// Front-line support, wired to hand off to billing.
+const billing = await Agent.create({ ...base, name: "billing" });
+const shipping = await Agent.create({ ...base, name: "shipping" });
 const support = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  model: { id: "openai/gpt-4o-mini" },
+  ...base,
   name: "support",
-  systemPrompt:
-    "You are front-line support. For any billing or refund question you MUST transfer to the billing agent.",
-  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing] })],
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [
+        Handoff.create(billing, { toolDescription: "Charges, refunds, invoices and payment methods." }),
+        Handoff.create(shipping, { toolDescription: "Delivery dates, tracking and lost parcels." }),
+      ],
+    }),
+  ],
 });
 
-const result = await (await support.send("I was double-charged — can I get a refund?")).wait();
+console.log(Handoff.create(billing).resolvedToolName, Handoff.create(shipping).resolvedToolName);
+// transfer_to_billing transfer_to_shipping
+
+for (const agent of [support, billing, shipping]) await agent.dispose();
+await model.close();
+```
+
+## With a real model
+
+The same wiring against a hosted model. What the model replies depends on the model, so this block is
+not part of the recorded output.
+
+```ts title="real-model.ts"
+// Needs: OPENROUTER_API_KEY, an OpenRouter key
+import { Agent } from "loopzero-sdk";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+
+const billing = await Agent.create({
+  apiKey,
+  model,
+  name: "billing",
+  systemPrompt: "You are the billing specialist. Answer billing and refund questions precisely.",
+});
+
+const support = await Agent.create({
+  apiKey,
+  model,
+  name: "support",
+  systemPrompt: `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support for an online shop.`,
+  plugins: [
+    Handoff.asPlugin({
+      parentAgentId: "support",
+      targets: [Handoff.create(billing, { toolDescription: "Charges, refunds and invoices." })],
+    }),
+  ],
+});
+
+const result = await (await support.send("I was double-charged. Can I get a refund?")).wait();
 console.log("Status:", result.status);
-console.log("Reply: ", result.result); // billing's answer
+console.log("Reply: ", result.result);
 
 await support.dispose();
 await billing.dispose();
 ```
 
-## What it shows
+If the reply comes from `support` and not `billing`, the model chose not to transfer. Make the target's
+`toolDescription` more specific, or say in the prompt which requests must be transferred.
 
-- **`Handoff.asPlugin({ targets: [billing] })`** registers a transfer tool for `billing` on `support`.
-  The model calls it to hand off; `billing` answers, and that answer is `support`'s final reply.
-- **The receiver answers for the sender.** A handoff does not set `RunResult.origin`; the
-  `handoff.transfer` OpenTelemetry span records `handoff.from`, `handoff.to` and `handoff.depth`
-  when `@opentelemetry/api` is installed and a tracer provider is registered; with the API alone the span is a no-op.
-- **`maxHandoffDepth`** (default 5) counts every hop of a chain such as A→B→C, and a handoff failure
-  is returned to the model as a tool result instead of being thrown.
+## Things to know
 
-<Callout type="info">
-Install both packages with `pnpm add loopzero-sdk@0.9.0 loopzero-sdk-handoff@0.3.0`. The example calls a real
-model, so it needs a provider key.
-</Callout>
+- **Create the receiver first.** A target must be an agent object when the plugin is built, so
+  receivers are created before senders. A receiver can itself have a handoff plugin; see
+  [Chains and loops](/loopzero/handoffs/chains-and-loops).
+- **Keep the receiver alive.** Disposing a receiver does not remove the tool from the sender. A later
+  transfer fails with `HandoffReceiverDisposedError`, which the sender's model gets as a failed tool
+  result.
+- **Pass `parentAgentId`.** It defaults to `"anonymous"`. It is the sender's name in the loop checks,
+  the `onHandoff` context and telemetry. Use the sender's `agentId` when you set one.
+- **Use one plugin per sender.** Put every target in its `targets`. The check for two targets with the
+  same tool name runs inside one plugin only. Across two plugins, the model is offered two tools with
+  the same name and the first target registered receives every call.
+- **`maxHandoffDepth: 0` or `targets: []` registers no tool.** The plugin then does nothing, with no
+  warning.
+
+## Next
+
+- [Configure a handoff](/loopzero/handoffs/configure-a-handoff): typed input, redaction, a tool
+  allowlist for the receiver and a switch to turn a target off.
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): what the sender's model gets when the
+  transfer does not happen.
+- [Chains and loops](/loopzero/handoffs/chains-and-loops): receivers that hand off again.

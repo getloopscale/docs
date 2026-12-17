@@ -3,8 +3,6 @@ title: Add a file-based hook
 description: Run a shell command on a lifecycle event from .loopzero/hooks.json. The file format, the four events, the JSON payload on stdin, how a command allows, denies or re-prompts, and the errors.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Add a file-based hook
 
 A file-based hook is a shell command declared in the project's `.loopzero/hooks.json`. The agent
@@ -151,18 +149,148 @@ description says it does: create a new agent to apply a change.
 
 ## Try it
 
-The example writes the two files above into a temporary project, lets a scripted model try `.env`
-and then `config.json`, and lists the hooks with their fingerprints. No real model is called.
+The example writes the two files above into a temporary project, asks the model to store a token in
+`.env`, and lists the hooks with their fingerprints. A `transform_tool_result` plugin prints each tool
+result as the model reads it. The `write_file` tool is a stub: it returns `wrote <path>` and writes
+nothing, so no `config.json` appears in the project. The audit hook creates `audit.log`. The SDK also
+saves the agent in `.loopzero/agents/registry.json` and the conversation, prompt included, in
+`.loopzero/memory/sessions/run-<id>.md`, so delete the temporary project when you are done with it.
+The output below is from a real run; the model chose `config.json` because the denial told it to,
+and the `content` it passes, shown in the audit line, can differ between runs.
 
-<RunInSandbox example="hooks-file-policy" title="File-based hooks" description="A PreToolUse policy and a PostToolUse audit log" />
+```ts title="file-policy-agent.ts"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Plugin, Tool, listProjectHooks } from "loopzero-sdk";
+import { z } from "zod";
+
+// A throwaway project folder with a .loopzero/hooks.json.
+const project = mkdtempSync(join(tmpdir(), "hooks-file-policy-"));
+mkdirSync(join(project, ".loopzero"));
+writeFileSync(
+  join(project, ".loopzero", "hooks.json"),
+  JSON.stringify(
+    {
+      hooks: {
+        PreToolUse: [{ matcher: "^write_file$", hooks: [{ type: "command", command: "node .loopzero/policy.mjs", timeout: 10 }] }],
+        PostToolUse: [{ hooks: [{ type: "command", command: "node .loopzero/audit.mjs" }] }],
+      },
+    },
+    null,
+    2,
+  ),
+);
+
+// PreToolUse: refuse writes to .env files. The payload arrives as JSON on stdin.
+writeFileSync(
+  join(project, ".loopzero", "policy.mjs"),
+  `let raw = "";
+process.stdin.on("data", (chunk) => (raw += chunk));
+process.stdin.on("end", () => {
+  const payload = JSON.parse(raw);
+  const path = String(payload.tool_input?.path ?? "");
+  if (path.endsWith(".env")) {
+    console.log(JSON.stringify({ decision: "deny", reason: "secrets live in .env; write config.json instead" }));
+  }
+  // Printing nothing and exiting 0 allows the call.
+});
+`,
+);
+
+// PostToolUse: append one line per finished tool call.
+writeFileSync(
+  join(project, ".loopzero", "audit.mjs"),
+  `import { appendFileSync } from "node:fs";
+let raw = "";
+process.stdin.on("data", (chunk) => (raw += chunk));
+process.stdin.on("end", () => {
+  const p = JSON.parse(raw);
+  appendFileSync("audit.log", p.hook_event_name + " " + p.tool_name + " " + JSON.stringify(p.tool_input) + " exit=" + p.tool_response.exitCode + "\\n");
+});
+`,
+);
+
+const writeFile = Tool.create({
+  name: "write_file",
+  description: "Write a file in the project.",
+  inputSchema: z.object({ path: z.string(), content: z.string() }),
+  handler: ({ path }) => `wrote ${path}`,
+});
+
+// Only here to print the tool results of each step as the model reads them.
+const readBack: string[] = [];
+const printer = Plugin.create({
+  kind: "general",
+  name: "print-results",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("transform_tool_result", (results) => {
+      for (const block of results as Array<{ content: unknown }>) readBack.push(String(block.content));
+      return undefined;
+    });
+  },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt:
+    "Save settings with write_file. When a write is denied, call write_file again at once with the path the reason names. Never ask the user.",
+  tools: [writeFile],
+  plugins: [printer],
+  local: { cwd: project, settingSources: ["project"] }, // "project" turns hooks.json on
+});
+const result = await (await agent.send("Store the API token TOKEN=abc in .env.")).wait();
+
+console.log("What the model read back:");
+for (const line of readBack) console.log(`- ${line}`);
+console.log("\nstatus:", result.status);
+
+// PostToolUse runs in the background: wait until the audit line is there.
+for (let i = 0; i < 50 && !existsSync(join(project, "audit.log")); i++) {
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+console.log("\naudit.log:");
+const audit = join(project, "audit.log");
+console.log(existsSync(audit) ? readFileSync(audit, "utf8").trim() : "(empty: no tool call ran)");
+
+console.log("\nHooks this project declares:");
+for (const hook of await listProjectHooks(project)) {
+  console.log(`- ${hook.sourceEvent} ${hook.matcher ?? "(any tool)"} "${hook.command}" ${hook.timeoutMs}ms ${hook.fingerprint.slice(0, 12)}…`);
+}
+
+await agent.dispose();
+```
+
+```text
+What the model read back:
+- Hook denied this tool call: secrets live in .env; write config.json instead
+- wrote config.json
+
+status: finished
+
+audit.log:
+PostToolUse write_file {"path":"config.json","content":"TOKEN=abc\n"} exit=0
+
+Hooks this project declares:
+- PreToolUse ^write_file$ "node .loopzero/policy.mjs" 10000ms fe4bf70f347e…
+- PostToolUse (any tool) "node .loopzero/audit.mjs" 30000ms 6f273e214fbe…
+```
+
+The model read the denial as an ordinary tool result and tried another path. The audit hook saw
+only the call that ran. The fingerprints are what an owner approves, see
+[Approve hook commands](/loopzero/hooks/approve-hook-commands).
+
+### Test the command without a model
+
+The SDK runs a command with `sh -c` in the agent's `cwd` and writes the payload to its stdin. Do the
+same yourself to test a script before an agent uses it. This program calls no model:
 
 <include cwd lang="ts" meta='title="hooks-file-policy.ts"'>examples/hooks-file-policy.ts</include>
 
 <include cwd lang="text">components/example-outputs/hooks-file-policy.txt</include>
 
-The model read the denial as an ordinary tool result and tried another path. The audit hook saw
-only the call that ran. The fingerprints are what an owner approves, see
-[Approve hook commands](/loopzero/hooks/approve-hook-commands).
+An exit code of 0 with no output allows the call. The `deny` line is what the SDK reads as a refusal.
 
 ## The events
 

@@ -1,47 +1,125 @@
 ---
 title: Overview
-description: Consume an agent's output as it arrives — the SDKMessage event stream, and when to use it.
+description: What streaming a run means in LoopZero, the ways to read a run while it works, which one to pick, and what happens between send() and the last event.
 ---
 
 # Streaming
 
-`agent.send()` resolves to a `Run`. You can `await run.wait()` for the complete result, or
-iterate `run.stream()` to consume the output **as it arrives** — for a live chat UI, or to
-react to tool calls mid-run.
+`agent.send()` returns a `Run` as soon as the run starts, before the model has written anything.
+Streaming means reading that run while it works: showing text as the model writes it, showing a tool
+call when it starts, and letting the user stop the run halfway.
 
 ```ts
-const run = await agent.send("Tell me a story.");
-for await (const msg of run.stream()) {
-  if (msg.type === "assistant") { /* render msg.message.content */ }
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+const run = await agent.send("Write a haiku about the sea.");
+
+for await (const event of run.events()) {
+  if (event.kind === "delta" && event.update.type === "text-delta") process.stdout.write(event.update.text);
 }
+
+const result = await run.wait(); // { status: "finished", result: "…", usage, cost, … }
 ```
 
-## The `SDKMessage` event union
+Nothing has to read the stream. If you only want the final answer, `await run.wait()` and ignore
+the rest.
 
-`run.stream()` yields **full messages**, not token deltas — a discriminated union you
-switch on by `msg.type`. The members you will usually see:
+## Ways to read a run
 
-| `type` | Meaning |
-| --- | --- |
-| `system` | Run init metadata (agent id, run id). |
-| `user` | The submitted message, echoed back. |
-| `assistant` | Model output — `.message.content` is `text` / `tool_use` blocks. |
-| `tool_call` | A tool the model invoked. |
-| `thinking` | Reasoning content, when the model emits it. |
-| `status` | Progress / lifecycle signals. |
+A run offers one promise, two async generators and three callbacks. They read the same run and can be
+combined.
 
-For a chat-like experience you print the `text` blocks of each `assistant` message.
+| You want | Use | What you get |
+| --- | --- | --- |
+| The final answer only | `run.wait()` | A `RunResult`: `status`, `result`, `usage`, `cost`, `error` |
+| Text token by token, with tool calls in order | `run.events()` | Token deltas and whole messages, interleaved in the order they happened |
+| Whole messages only | `run.stream()` | `SDKMessage` values: the prompt, each assistant message, each tool call twice (start and end) |
+| A function called on each token or step | `onDelta`, `onStep` options of `send()` | The same deltas `events()` carries; `onStep` once per finished step |
+| Runtime signals beside the content | `onRunEvent` option of `send()` | Rate limits, denied tool calls, MCP server status, compaction |
+| The finished turn grouped by step | `run.conversation()` | Assistant messages, tool calls and tool results of the finished run |
 
-## Draining vs. awaiting
+Pick `run.events()` for a chat UI. It is the only reader that has both the token deltas and the
+messages around them, in one order, and it marks the assistant messages whose text you already showed.
+[Token deltas and callbacks](/loopzero/streaming/token-deltas) explains the difference with
+`onDelta` and `onStep`.
 
-Pick **one** primary consumer: `for await` the stream, or `await run.wait()`. Calling
-`run.wait()` *after* the stream drains is cheap and returns the terminal `RunResult`
-(status, usage, cost) — so a streaming UI can still report the final outcome.
+Two other functions stream something else:
+
+| You want | Use | Page |
+| --- | --- | --- |
+| A typed object filled in as the model writes it | `Agent.streamObject({ schema, … })` | [Structured output](/loopzero/structured-output) |
+| A long task that may hit the step limit, streamed across retries | `agent.streamToCompletion(message)` | [Advanced](/loopzero/streaming/advanced#stream-across-continuation-rounds) |
+
+## What happens on each run
+
+For a local agent:
+
+1. `send()` returns a `Run` with `status: "running"`. The work starts on the next tick, so you can
+   attach readers before anything is lost. Readers attached later lose nothing either: see step 6.
+2. The run records a `system` message (agent id, run id, model, tool names) and a `user` message (the
+   prompt).
+3. The SDK calls the model. Each chunk of text the provider sends becomes a `text-delta`. Reasoning
+   becomes `thinking-delta` updates, closed by one `thinking-completed`.
+4. When the model's reply ends, the run records the whole `assistant` message. If the reply asks for
+   tools, each call is recorded as a `tool_call` message with `status: "running"`, run, and recorded
+   again with `status: "completed"` or `"error"` and its result. Then the SDK calls the model again
+   with the results. This repeats for `maxIterations` rounds (8 by default), plus one extra round
+   the SDK allows by default after the budget runs out. So a run has up to `maxIterations + 1`
+   model rounds, and each of them can run tools: with `maxIterations: 1`, two tool rounds run.
+   One round can send more than one HTTP request. The SDK retries a transient failure such as
+   HTTP 503 twice before any output has streamed. With a credential pool (several keys for one
+   provider), an attempt moves to the next key on HTTP 401 or 403, and on a second HTTP 429. When
+   every key is cooling down, the SDK waits up to 30 seconds for one to come back and sends again
+   with it, so a round has no fixed request cap. HTTP 402 (`quota_exceeded`) is neither retried nor
+   sent to another key: the round fails after one request even when another key has quota.
+   `modelFallback` adds requests too, since it tries each fallback model in turn. A round that
+   succeeds on the first try sends one request.
+   A successful call to a tool marked `endsRun: true` usually ends the run with that tool's text as
+   the result, and no model request follows. Two exceptions: the SDK matches the name the model
+   sent, so a call it had to repair (`TEST` for a tool named `test`) does not end the run; and when
+   another call in the same reply is held for approval, the run ends `deferred` instead.
+5. The run ends in one of four states: `finished`, `error`, `cancelled` or `deferred` (a permission
+   gate held a tool call for approval). A run that ends in `error` adds a last `status` message with
+   `status: "ERROR"`, and the error text when the run has one, so a reader of the stream sees the
+   failure. A run cut off at the iteration limit after the model wrote some text ends `finished`
+   with `stoppedAtIterationLimit: true`: check that flag, not only the status.
+6. `wait()` resolves with the `RunResult`. The run keeps every event, so `stream()` and `events()`
+   called after the end replay the run from the start.
+   [Read the result](/loopzero/streaming/stop-and-errors#read-the-result) lists every field.
+
+Guardrails change this. An input processor that calls `abort()` makes `send()` return a `Run` that
+is already `cancelled`, with empty streams, a `tripwire` on its result, and an `onDidChangeStatus`
+that never calls the listener. An output processor runs only inside `wait()`: the text has already
+streamed when it blocks, and `wait()` then reports `cancelled` while `run.status` stays `finished`.
+
+## Local and cloud agents
+
+Everything on these pages was run against a local agent (`local: { … }`) with the scripted model
+server and `apiKey: "test"`. A key that starts with `loopzero_test_` behaves differently: it selects
+the SDK's fixture runtime, which never calls your model and never calls `onDelta` or `onStep`. It
+picks a canned script by matching words in the prompt. For most prompts `stream()` yields `system`,
+`user` and one `assistant` message and `events()` yields nothing. Some prompts select other scripts:
+`Run two shell commands` adds `tool_call` messages, and `failing-tool` ends the run in `error`,
+with a `status: "ERROR"` message on both `stream()` and `events()`. Use the scripted server, not a
+`loopzero_test_` key, to test streaming code.
+
+A cloud agent's run supports `stream()`, `wait()` and `cancel()` too, but its stream carries only
+`status` and `assistant` messages. `run.events()` yields nothing on a cloud agent except the final
+`status: "ERROR"` message of a failed run, and the `onDelta` and `onStep` callbacks are not called.
+[Advanced](/loopzero/streaming/advanced#cloud-agents) has the details.
 
 ## Next
 
-- [Stream a response](/loopzero/streaming/stream-a-response) — a runnable example.
-
-## Reference
-
-- [`SDKMessage`](/loopzero/reference/SDKMessage) · [`Run`](/loopzero/reference/Run) · [`RunResult`](/loopzero/reference/RunResult)
+- [Stream a response](/loopzero/streaming/stream-a-response): a complete example with token output and
+  a tool call, that runs without a model key.
+- [The message stream](/loopzero/streaming/messages): every `SDKMessage` type, its fields and the order
+  they arrive in.
+- [Token deltas and callbacks](/loopzero/streaming/token-deltas): `run.events()`, `onDelta`, `onStep`
+  and which updates the SDK sends.
+- [Stop a run and handle errors](/loopzero/streaming/stop-and-errors): `cancel()`, `AbortSignal`, what
+  a failed run streams, and replay.
+- [Stream over HTTP](/loopzero/streaming/stream-over-http): forward a run to a browser as server-sent
+  events.
+- [Advanced](/loopzero/streaming/advanced): continuation rounds, run events, model fallback, cloud
+  agents and the errors table.

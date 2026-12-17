@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import './global.css';
+import SearchDialog from '@/components/search-dialog';
 
 // Hanken Grotesk and JetBrains Mono come from `loopzero-ui/fonts.css`, imported in global.css.
 
@@ -29,9 +30,7 @@ export default function Layout({ children }: LayoutProps<'/'>) {
             attribute: 'class',
           }}
           search={{
-            options: {
-              type: 'static',
-            },
+            SearchDialog,
           }}
         >
           {children}

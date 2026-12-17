@@ -1,0 +1,197 @@
+---
+title: Token deltas and callbacks
+description: run.events() and its timeline events, every InteractionUpdate type and which ones the SDK sends, the onDelta and onStep callbacks, and what happens when a callback is slow or throws.
+---
+
+# Token deltas and callbacks
+
+A token delta is a piece of the model's reply as the provider sends it, before the reply is complete.
+There are two ways to receive deltas: iterate `run.events()`, or pass an `onDelta` callback to
+`send()`. Both carry the same `InteractionUpdate` values.
+
+## `run.events()`
+
+`run.events()` yields every event of the run in the order it happened: token deltas and the
+`SDKMessage` values of [`run.stream()`](/loopzero/streaming/messages), interleaved.
+
+```ts
+import type { Run } from "loopzero-sdk";
+
+async function render(run: Run) {
+  for await (const event of run.events()) {
+    if (event.kind === "delta") {
+      if (event.update.type === "text-delta") process.stdout.write(event.update.text);
+    } else if (event.message.type === "assistant" && !event.textAlreadyStreamed) {
+      // A reply whose text no delta carried: print it whole.
+      for (const block of event.message.message.content) if (block.type === "text") process.stdout.write(block.text);
+    }
+  }
+}
+```
+
+Each value is one of two shapes:
+
+| `kind` | Fields | What it is |
+| --- | --- | --- |
+| `"delta"` | `update: InteractionUpdate` | A token delta or a tool lifecycle update |
+| `"message"` | `message: SDKMessage`, `textAlreadyStreamed?: boolean` | A whole message, the same one `run.stream()` yields |
+
+`textAlreadyStreamed` is set only on `assistant` messages that contain text:
+
+- `true` when `text-delta` updates for this text were delivered before the message. Skip the
+  message's text, or replace what you drew with it.
+- `false` when no delta was delivered for it.
+- absent on every other message.
+
+A run with one tool call produces this timeline (from the [Stream a response](/loopzero/streaming/stream-a-response) example):
+
+```text
+message  system
+message  user
+delta    text-delta            "Let me check the forecast."
+message  assistant             textAlreadyStreamed: true
+message  tool_call             status: running
+delta    tool-call-started
+delta    tool-call-completed   result: "Lisbon: sunny, 24 °C"
+message  tool_call             status: completed
+delta    text-delta            "Lisbon will be sunny, 24 °C."
+message  assistant             textAlreadyStreamed: true
+```
+
+Like `stream()`, every call to `events()` starts at the first event, a `break` ends only your loop,
+and a failed run ends with a `status` message with `status: "ERROR"`.
+
+The timeline above comes from a scripted model server and `apiKey: "test"`. With a key that starts
+with `loopzero_test_`, the SDK uses its fixture runtime instead: `onDelta` and `onStep` are never
+called, no request reaches your model server, and the run plays a canned script picked by words in
+the prompt. For most prompts `stream()` has `system`, `user` and `assistant` and `events()` yields
+nothing. A prompt containing `failing-tool` ends the run in `error`, and then `events()` yields one
+`status: "ERROR"` message.
+
+## Update types
+
+`InteractionUpdate` is a union of fifteen types. A local agent sends five of them. The others are
+declared in the type, and no code in `loopzero-sdk` 0.9.1 sends them; do not wait for them.
+
+| `type` | Fields | Sent by a local run |
+| --- | --- | --- |
+| `text-delta` | `text: string` | Yes, for each chunk of reply text |
+| `thinking-delta` | `text: string` | Yes, for each chunk of reasoning, when the model reasons |
+| `thinking-completed` | `thinkingDurationMs: number` | Yes, once per reply with reasoning, when the first answer text arrives or the reply ends |
+| `tool-call-started` | `callId`, `toolCall: { callId, name, args }`, `modelCallId` | Yes, right before the tool runs, for a call that passed every permission check |
+| `tool-call-completed` | `callId`, `toolCall: { callId, name, args, result?: unknown }`, `modelCallId` | Yes, when that tool returns, fails or is aborted |
+| `partial-tool-call` | `callId`, `toolCall`, `modelCallId` | No |
+| `token-delta` | `tokens: number` | No |
+| `step-started` | `stepId: number` | No |
+| `step-completed` | `stepId: number`, `stepDurationMs: number` | No |
+| `turn-ended` | `usage?: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }` | No. Read `usage` from `run.wait()` |
+| `user-message-appended` | `userMessage: { text }` | No |
+| `summary`, `summary-started`, `summary-completed` | `summary: string` on `summary` | No |
+| `shell-output-delta` | `event: Record<string, unknown>` | No |
+
+Details of the five that arrive:
+
+- **Text.** The size of a `text-delta` is whatever the provider sent in one chunk. Join them in
+  order to get the reply.
+- **Tool calls.** `callId` is the SDK's id, the same as `call_id` on the `tool_call` messages.
+  `modelCallId` holds the same value. `toolCall.result` on `tool-call-completed` is typed `unknown`
+  and holds the tool's raw output: a string for a tool that returns text, such as
+  `"Lisbon: sunny, 24 °C"`, the content-block array for a tool that returns blocks, and
+  `"[stderr]\n<message>"` for a call that failed. It is taken before `toolResultGuard` runs, so with
+  `delimit: true` the delta shows `ok` while the model receives it wrapped in
+  `<untrusted-tool-output>` tags. Do not treat it as what the model saw. The `tool_call` message
+  carries `{ stdout, stderr, exitCode }` instead, with an empty `stdout` for a tool that returned
+  blocks.
+- **Calls without lifecycle deltas.** A call that a permission check refuses (a permission plugin, a
+  file hook, the protected-path floor, or `activeTools`) or that a gate defers never runs, so it has
+  no `tool-call-started` or `tool-call-completed`. It still has its `tool_call` messages, and a
+  refusal also sends a `permission_denied` [run event](/loopzero/streaming/advanced#runtime-events-beside-the-stream).
+  An activity display built from deltas alone misses these calls.
+- **Reasoning.** `thinking-delta` updates usually come before the reply's first `text-delta`, and
+  `thinking-completed` is sent once, when the first answer text arrives or the reply ends. A
+  provider can still send reasoning after the answer started: those `thinking-delta` updates arrive
+  after `thinking-completed`, and no second `thinking-completed` follows. Keep appending them
+  instead of closing the reasoning panel for good. Afterwards the run records a `thinking` message
+  with the whole reasoning text. The scripted test server sends no reasoning, so this path was read
+  in the code and its tests (`thinking-completed-timing.test.ts`) and not run for this page.
+
+## `onDelta` and `onStep`
+
+The same updates reach a callback if you pass `onDelta` to `send()`. `onStep` is called once per
+finished step instead.
+
+```ts
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
+
+const run = await agent.send("Summarize README.md", {
+  onDelta: ({ update }) => {
+    if (update.type === "text-delta") process.stdout.write(update.text);
+  },
+  onStep: async ({ step }) => {
+    if (step.type === "toolResult" && step.message.isError) console.error(`\n${step.message.name} failed`);
+  },
+});
+await run.wait();
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `onDelta` | `(args: { update: InteractionUpdate }) => void \| Promise<void>` | none | Called with each update, in the order of `run.events()`. Local agents only |
+| `onStep` | `(args: { step: ConversationStep }) => void \| Promise<void>` | none | Called after each finished step. The run waits for it. Local agents only |
+| `onRunEvent` | `(event: RunEvent) => void` | none | Runtime signals beside the content. See [Advanced](/loopzero/streaming/advanced#runtime-events-beside-the-stream) |
+
+`onStep` receives one of these steps:
+
+| `step.type` | `step.message` | When |
+| --- | --- | --- |
+| `assistantMessage` | `{ text }` | A reply with text is complete |
+| `toolCall` | `{ callId, name, args }` | After the tools of a reply ran, one per call, in the model's order |
+| `toolResult` | `{ callId, name, result, isError }` | Right after its `toolCall`. `result` is the string the model received, after `toolResultGuard` |
+
+`onStep` never receives `thinkingMessage`, though `run.conversation()` includes it. Its `callId` is the
+provider's id for the call, which differs from the `callId` of `onDelta` and `run.events()`. Its
+`name` and `args` are the provider's originals, before the SDK repaired the call.
+
+Two cases need care. A deferred call gets a `toolCall` step and no `toolResult`. That step carries
+the repaired name and arguments, and it comes after the steps of every call that ran, even when the
+model asked for it first. A call refused by
+a permission check gets a `toolResult` with `isError: false` and the refusal text as `result`, so
+`isError` alone does not catch a denial: listen for `permission_denied` too.
+
+### Slow and failing callbacks
+
+- **`onStep` is awaited.** An async `onStep` that takes 1 s delays the run by 1 s. Use it when the
+  run must not go on until you have saved the step.
+- **`onDelta` is not awaited.** The run moves on at once, and `wait()` can resolve before an async
+  `onDelta` has settled. Keep it fast and synchronous, or queue the work.
+- **A callback that throws does not stop the run.** The SDK catches the error and reports it through
+  the diagnostics sink, which is silent until you call `setDiagnosticsSink`. A throw during a text or
+  reasoning delta reports `[loopzero-sdk] SendOptions.onDelta failed: <message>` (or
+  `SendOptions.onStep failed` for `onStep`). A throw during a tool lifecycle delta reports
+  `[loopzero-sdk] onDelta tool-lifecycle emit error (swallowed): <message>`.
+- **Today a synchronous throw in `onDelta` also removes that delta from `run.events()`.** The
+  `assistant` message that follows still reports `textAlreadyStreamed: true` if any other text delta
+  of that reply got through. With chunks `A` and `B` and a throw on `A` only, `events()` carries
+  `B` and the message `AB` with `textAlreadyStreamed: true`, so a renderer that skips it shows `B`
+  alone. Do not throw from `onDelta`.
+- **Today an async `onDelta` that rejects crashes the Node process** with an unhandled rejection. Wrap
+  its body in `try`/`catch`.
+
+## `events()` or `onDelta`
+
+Use `run.events()` when one piece of code renders the run: it has the messages and the deltas in one
+order, and the `textAlreadyStreamed` flag. Use `onDelta` when the code that sends is not the code that
+renders, for example to forward deltas to a socket from a helper that only returns the `Run`. Both can
+be used on the same run.
+
+## Reference
+
+- [`InteractionUpdate`](/loopzero/reference/InteractionUpdate) · [`TextDeltaUpdate`](/loopzero/reference/TextDeltaUpdate) · [`ToolCallStartedUpdate`](/loopzero/reference/ToolCallStartedUpdate) · [`ToolCallCompletedUpdate`](/loopzero/reference/ToolCallCompletedUpdate) · [`ConversationStep`](/loopzero/reference/ConversationStep) · [`SendOptions`](/loopzero/reference/SendOptions) · [`Run`](/loopzero/reference/Run)
+
+## Next
+
+- [Stop a run and handle errors](/loopzero/streaming/stop-and-errors): cancel a run you are streaming.
+- [Stream over HTTP](/loopzero/streaming/stream-over-http): forward the timeline to a browser.
+- [Advanced](/loopzero/streaming/advanced): runtime events, continuation rounds and cloud agents.

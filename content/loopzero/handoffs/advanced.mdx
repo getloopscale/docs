@@ -1,70 +1,180 @@
 ---
 title: Advanced
-description: Handoff.create descriptor options, the onHandoff hook, input filtering and tool scoping, depth control, the handoff result, and typed errors.
+description: The handoffs option of Agent.create, building a descriptor by hand, the handoff.transfer telemetry span, cloud agents, the internal subpath, and every handoff error with its fields.
 ---
 
 # Advanced handoffs
 
-Verified against `loopzero-sdk-handoff`.
+## The `handoffs` option of `Agent.create`
 
-## `Handoff.create` — a configured descriptor
+`Agent.create` has two options that wire handoffs without a plugin. They need `loopzero-sdk-handoff`
+installed, and build the same transfer tools:
 
-`asPlugin` accepts bare agents or `HandoffDescriptor`s. Build one with `Handoff.create(target,
-options)` to customize the transfer tool:
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `handoffs` | `ReadonlyArray<SDKAgent \| unknown>` | none | Agents or `Handoff.create` descriptors this agent may transfer to |
+| `maxHandoffDepth` | `number` | `5` | As in `Handoff.asPlugin`. `0` adds no tool |
+
+The sender's ID in the chain is the agent's own `agentId`, else its `name`, else `"anonymous"`. With
+the plugin you pass it as `parentAgentId` yourself.
 
 ```ts
 import { Agent } from "loopzero-sdk";
 import { Handoff } from "loopzero-sdk-handoff";
-import { z } from "zod";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const toBilling = Handoff.create(billing, {
-  toolName: "escalate_to_billing",          // default: transfer_to_<slug of the agent name>
-  toolDescription: "Hand off billing and refund questions.",
-  inputType: z.object({ reason: z.string() }), // typed structured input the model must supply
-  onHandoff: (ctx, parsed) => log("handoff", ctx.senderAgentId, "→", ctx.receiverAgentId, ctx.currentDepth, parsed),
-  inputFilter: ({ messages }) => ({ messages: messages.slice(-4) }), // runs before the transfer
-  tools: ["read_invoice"],                     // scope a local receiver to a subset of tools
-  isEnabled: () => billingIsOpen(),            // gate the handoff dynamically
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
+    { text: "Refund issued." },
+  ],
 });
 
-await Agent.create({ apiKey, model, plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [toBilling] })] });
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  handoffs: [
+    Handoff.create(billing, { onHandoff: (ctx) => console.log("sender:", ctx.senderAgentId) }),
+  ],
+});
+
+console.log("reply:", (await (await support.send("Refund order 42.")).wait()).result);
+// sender: support
+// reply: Refund issued.
+
+await support.dispose();
+await billing.dispose();
+await model.close();
 ```
 
-## `HandoffOptions`
+The package README calls this option deprecated in favour of `plugins: [Handoff.asPlugin(...)]`, and
+both work in the versions on this page. When `loopzero-sdk-handoff` is not installed, `Agent.create`
+rejects with `ConfigurationError` code `handoff_package_missing`. That path was read in the SDK's code,
+not run here. It is reached only when `handoffs` has at least one entry and `maxHandoffDepth` is not
+`0`; otherwise the package is never imported.
 
-| Option | Effect |
+This option loads `loopzero-sdk-handoff/internal/tool-injector`, a separate bundle from the package
+root. Two things follow:
+
+- **Chains do not cross wirings.** The two bundles keep separate chain state. An agent wired with
+  `handoffs` that hands off to an agent wired with `Handoff.asPlugin` starts a fresh chain at the
+  second hop, so the depth limit and the pair check of the first agent do not apply there
+  ([details](/loopzero/handoffs/chains-and-loops#how-a-chain-is-counted)).
+- **`instanceof` fails for its errors.** The bundle defines its own error classes. A duplicate target
+  in `handoffs` rejects with an error whose `name` is `HandoffNameCollisionError`, but
+  `error instanceof HandoffNameCollisionError` is `false` for the class you import from the package.
+  Check `error.name` with this option.
+
+Use one wiring for every agent in a chain. The name collision check does not look across the two
+either.
+
+## Descriptors
+
+`Handoff.create` returns a plain record:
+
+```text
+interface HandoffDescriptor<TInput extends ZodType = ZodType> {
+  readonly target: SDKAgent;
+  readonly options: HandoffOptions<TInput>;
+  readonly resolvedToolName: string;   // toolName, or transfer_to_<slug>
+}
+```
+
+`targets` tells a descriptor from an agent by the presence of all three fields. You can build one by
+hand, for example to read `resolvedToolName` ahead of time or to set it from your own naming rule.
+A hand-built descriptor skips the target check of `Handoff.create`, so make sure `target` is an agent.
+
+## Telemetry
+
+Each transfer that passes the checks opens an OpenTelemetry span named `handoff.transfer`, from a
+tracer named `loopzero-sdk-handoff`. The span closes when the receiver's run ends.
+
+| Attribute | Value |
 | --- | --- |
-| `toolName` / `toolDescription` | Override the synthetic transfer tool's name / description. |
-| `inputType` (Zod) | Require typed structured input the model fills when transferring. |
-| `onHandoff(ctx, parsed)` | Side-effect hook fired at the transfer (telemetry, logging). |
-| `inputFilter(history)` | Rewrite the messages before the transfer. The receiver gets the last user message that is left. |
-| `tools` | Restrict a local receiver to a subset of tool names. A cloud receiver does not get the restriction. |
-| `isEnabled` | Boolean or predicate. When false, the model still sees the tool, but the transfer fails. |
+| `handoff.from` | `parentAgentId`, or `sender.agentId` for `handoffTo` |
+| `handoff.to` | The receiver's `agentId` |
+| `handoff.depth` | The hop number in the chain |
+| `handoff.tool_name` | The transfer tool's name |
+| `handoff.reason` | The `reason` field of the parsed `inputType` value, else `""` |
 
-## Depth control
+A span recorded with a test tracer provider:
 
-`Handoff.asPlugin({ maxHandoffDepth })` caps the number of hops in one chain, **5** by default. Set it to `0`
-to turn handoffs off. A transfer made by the receiver of another one continues its chain, and the smallest limit in the chain applies.
-
-## The handoff result
-
-Each transfer produces a `HandoffResult` internally. The package does not export it, and the model does not see it: the tool returns only the receiver's reply, which ends the sender's run.
-
-```ts
-interface HandoffResult { from: string; to: string; depth: number; toolName: string; reasonFromLlm?: string; }
+```text
+handoff.transfer {"handoff.from":"support","handoff.to":"agent-4f83f39e-…","handoff.reason":"","handoff.depth":1,"handoff.tool_name":"transfer_to_billing"}
 ```
 
-## Typed errors
+- The span exists only when `@opentelemetry/api` can be loaded from the folder of
+  `loopzero-sdk-handoff`. It is an optional peer dependency, so install it next to the package. When it
+  is missing, every span is a no-op and nothing is printed.
+- With the API and no registered tracer provider, the spans go nowhere. Register a provider as the
+  [telemetry page](/loopzero/concepts/telemetry) describes.
+- `handoff.reason` is empty for the default tool, even when the model filled in `reason`. Today the
+  value is read only from a custom `inputType` that has a `reason` field.
+- The attributes are set as they are, with no redaction of secrets.
+- The span carries no status and no error. A refused transfer opens no span, because the checks run
+  first. A receiver run that fails still closes its span normally.
 
-Except for `HandoffNameCollisionError`, which rejects `Agent.create`, these are thrown only when you
-call `handoffTo(...)` yourself. When the model calls the tool, it gets the error message in the tool result instead.
+Spans are the only record of transfers the package emits. To follow transfers without OpenTelemetry,
+read the sender's `tool_call` events, as in
+[When a handoff fails](/loopzero/handoffs/when-a-handoff-fails#spot-a-failed-transfer-from-your-code),
+or log from `onHandoff`.
 
-- **`HandoffLoopError`** — the chain exceeded `maxHandoffDepth`.
-- **`HandoffPairLoopError`**: the same `parentAgentId` transferred to the same receiver twice in one chain. Senders that leave out `parentAgentId` all count as `"anonymous"`, so give each one its own. Today a transfer back to a local agent that is still running in the chain waits forever when neither this check nor `maxHandoffDepth` rejects it first.
-- **`HandoffNameCollisionError`** — two targets resolved to the same transfer-tool name.
-- **`HandoffReceiverDisposedError`** — the target agent was disposed before it could take over.
+## Cloud agents
 
-## Read more
+**A cloud agent's model cannot call transfer tools today.** Its configuration is sent to the service
+as data, and the transfer tools are local code that is not part of it. `Handoff.asPlugin` in `plugins`
+is never registered for a cloud agent: even two targets with the same tool name create it without
+`HandoffNameCollisionError`. The `handoffs` option builds the tools, but the cloud agent does not send
+them. In fixture mode, the `cloudPayload` of both kinds of sender held neither plugins nor tools, and
+`Agent.create` raised no error. For model-driven transfers, keep the sender local.
 
-- [Handoffs](/loopzero/concepts/handoffs)
-- [`loopzero-sdk-handoff` on npm](https://www.npmjs.com/package/loopzero-sdk-handoff)
+[`handoffTo`](/loopzero/handoffs/hand-off-from-code) does work with a cloud agent as sender, because
+it reads only the sender's `agentId`. In fixture mode, `handoffTo(cloudAgent, localReceiver, "hi")`
+passed the cloud agent's ID to `onHandoff` and resolved with the receiver's reply.
+
+As a receiver, a cloud agent can work: the handoff code calls only `send()` and `wait()` on the
+receiver, which any agent object has. Two parts depend on the runtime:
+
+- `tools` on a descriptor becomes the receiver's `activeTools`, which a cloud agent ignores.
+- Disposal is detected through a `disposed` flag on the receiver. When an agent does not have it, the
+  receiver counts as alive.
+
+Handoffs to or from cloud agents were not run for this page.
+
+## The internal subpath
+
+`loopzero-sdk-handoff/internal/tool-injector` is exported for `loopzero-sdk`, which loads it for the
+`handoffs` option. Its README says it has no compatibility promise. Import from the package root.
+
+## Errors
+
+The five handoff errors extend `Error` directly, not the SDK's `LoopZeroAgentError`, and have no `code`.
+Check them with `error.name`. `instanceof` works for errors from `Handoff.asPlugin` and `handoffTo`,
+and fails for errors from the [`handoffs` option](#the-handoffs-option-of-agentcreate).
+
+| Class | Fields | Thrown by | Through the transfer tool |
+| --- | --- | --- | --- |
+| `HandoffLoopError` | `depth` (the limit), `chain` | `handoffTo` inside a chain | Failed tool result |
+| `HandoffPairLoopError` | `senderAgentId`, `receiverAgentId` | `handoffTo` inside a chain | Failed tool result |
+| `HandoffReceiverDisposedError` | `receiverAgentId` | `handoffTo` | Failed tool result |
+| `HandoffSelfReferenceError` | `agentId` | `Agent.create` of the sender | Not reached |
+| `HandoffNameCollisionError` | `conflictingName` | `Agent.create` of the sender | Not reached |
+
+Errors with a code, all `ConfigurationError` from `loopzero-sdk/errors`:
+
+| Code | Message | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `handoff_target_required` | `Handoff.create: target agent is required` | `Handoff.create`, `handoffTo` | The target is `null` or `undefined` |
+| `handoff_target_invalid` | `Handoff.create: target must be an SDKAgent instance` | `Handoff.create`, `handoffTo` | The target has no `send` method |
+| `handoff_package_missing` | `Agent.create({ handoffs: [...] }) requires loopzero-sdk-handoff. Install it: pnpm add loopzero-sdk-handoff. Or migrate to the preferred plugin pattern: plugins: [Handoff.asPlugin({ targets: [...] })] (see docs/migration/1-x-to-2-0.md#handoff).` | `Agent.create` | `handoffs` has an entry, `maxHandoffDepth` is not `0`, and `loopzero-sdk-handoff` cannot be imported |
+
+The messages of the other errors are listed in
+[When a handoff fails](/loopzero/handoffs/when-a-handoff-fails#what-the-model-gets).
+
+## Next
+
+- [Overview](/loopzero/handoffs): how a transfer runs, step by step.
+- [Configure a handoff](/loopzero/handoffs/configure-a-handoff): every option of `Handoff.create`.
+- [Observability](/loopzero/observability): run events and traces for the rest of the agent.

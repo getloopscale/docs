@@ -1,7 +1,9 @@
+import assert from "node:assert/strict";
 import { Agent, Security, TokenLimiter, UnicodeNormalizer, type Processor } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local stand-in for the model: it answers the first send with a reply that leaks a key.
+// Scripted model: a test needs a reply that leaks a key on every run, and the list of requests
+// the model received, so it can assert that redaction and blocking worked.
 const model = await startScriptedModelServer({
   steps: [{ text: "Order 1042 ships today. Ask ana@example.com. Debug key: sk-proj-abcdefghijklmnopqrstuvwxyz123456" }],
 });
@@ -55,7 +57,11 @@ console.log(`  tripwire        ${JSON.stringify(second.tripwire)}`);
 // Test server only.
 console.log(`  model calls     ${model.requests.length}`);
 
-// With a real model, keep only agent.dispose().
+// The assertions a test suite would make.
+assert.equal(model.requests[0]?.messages.at(-1)?.content, "Where is my order 1042?");
+assert.ok(!first.result?.includes("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+assert.equal(second.tripwire?.processorId, "no-passwords");
 model.assertConsumed();
+console.log("all assertions passed");
 await agent.dispose();
 await model.close();

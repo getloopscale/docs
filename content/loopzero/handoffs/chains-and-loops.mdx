@@ -1,0 +1,145 @@
+---
+title: Chains and loops
+description: Receivers that hand off again, how maxHandoffDepth and the pair check count a chain, why parentAgentId should match the agentId, several transfers in one step, and the cycle that is not caught.
+---
+
+# Chains and loops
+
+A receiver can have its own handoff plugin. When it transfers during a handoff, the second transfer
+continues the chain the first one started. The plugin options limit how long a chain may get.
+
+## `Handoff.asPlugin` options
+
+```text
+Handoff.asPlugin(options: AsPluginOptions): Plugin
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `targets` | `ReadonlyArray<SDKAgent \| HandoffDescriptor>` | required | The agents this one may transfer to. A bare agent gets the default options |
+| `parentAgentId` | `string` | `"anonymous"` | The sender's ID in the chain, the loop checks, `onHandoff` and telemetry |
+| `maxHandoffDepth` | `number` | `5` | The most hops one chain may have. `0` registers no tool at all |
+
+The plugin is named `handoff-<parentAgentId>`. Its tools exist when `Agent.create` resolves, and
+`HandoffSelfReferenceError` or `HandoffNameCollisionError` make `Agent.create` reject.
+
+## A chain of two hops
+
+`triage` hands off to `billing`, and `billing` hands off to `refunds`. The second run gives `triage` a
+`maxHandoffDepth` of 1:
+
+<include cwd lang="ts" meta='title="chain.ts"'>examples/handoffs-chain.ts</include>
+
+<include cwd lang="text">components/example-outputs/handoffs-chain.txt</include>
+
+- **The last receiver's reply goes all the way back.** `refunds` answered `billing`'s transfer, which
+  ended `billing`'s run, which answered `triage`'s transfer. Each sender's model was called once.
+- **The smallest limit in the chain wins.** `billing` has the default of 5, but the chain started at
+  `triage` with 1, so `billing`'s transfer was refused. `billing`'s model got the error and answered
+  itself, and that answer became `triage`'s reply.
+- **`onHandoff` fired for the refused hop.** It runs before the limits are checked.
+
+## How a chain is counted
+
+- **A hop is one transfer.** `triage -> billing -> refunds` is two hops. A transfer that would make the
+  hop count larger than `maxHandoffDepth` fails with `HandoffLoopError`:
+  `Handoff loop exceeded max depth <limit>. Chain: <ids>. Use Agent.create({ maxHandoffDepth: N }) to raise the cap.`
+  The `<limit>` is the limit, not the depth reached.
+- **A chain lives inside one `send()`.** A transfer made while a receiver runs continues the chain of
+  the transfer that started that receiver. The next `send()` to the first agent starts a new chain.
+- **Use the same wiring on every agent of a chain.** `Handoff.asPlugin` and `handoffTo` share chain
+  state. The [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) of
+  `Agent.create` loads a separate copy of the code with its own state, so a chain does not continue
+  across the two. With `handoffs: [b]` and `maxHandoffDepth: 1` on `a`, and a plugin on `b` that
+  targets `c`, the transfer to `c` ran, and its `onHandoff` reported `currentDepth` 1. With plugins on
+  both agents, the same transfer is refused.
+- **Several transfers from one run are separate branches.** Each starts from a copy of the chain as it
+  was, so siblings do not count against each other.
+- **The pair check.** The same `sender -> receiver` pair may appear once per chain. A repeat fails with
+  `HandoffPairLoopError`:
+  `Handoff loop: <sender> -> <receiver> already invoked in this send() call. Likely a ping-pong loop; revisit your handoff conditions.`
+
+## Give each agent an ID and use it as `parentAgentId`
+
+The chain starts with the first sender's `parentAgentId` and then adds each receiver's `agentId`. A
+later sender's `parentAgentId` never enters the chain. It is used only as `senderAgentId` in `ctx`, as
+`handoff.from` on the span, and in the pair check. When it differs from that agent's `agentId`, those
+places name a different agent than the chain does. With `b`'s `agentId` set to `"b"` and its
+`parentAgentId` to `"alias"`, `c`'s `onHandoff` gets `senderAgentId` `"alias"` and the chain
+`["anonymous", "b", "c"]`. The checks compare different strings too:
+
+- `HandoffSelfReferenceError` compares each target's `agentId` with `parentAgentId`. With the default
+  `"anonymous"`, an agent that lists itself is not caught.
+- The pair check keys on `parentAgentId`. Every sender without one is `"anonymous"`, so two different
+  senders handing off to the same receiver count as the same pair.
+
+The [chain example](#a-chain-of-two-hops) creates each agent with `agentId` and passes the same string
+as `parentAgentId`, so the chain reads `triage -> billing -> refunds`. An agent with a fixed
+`agentId` also keeps its conversation between program runs, as any agent does; see
+[Sessions](/loopzero/sessions). The example uses a fresh `sessionDir` for that reason, and
+`Agent.delete` frees the IDs at the end.
+
+## A transfer back to a running agent never returns
+
+Plugins are built in `Agent.create`, and a target must exist first, so two agents cannot list each
+other through `Handoff.asPlugin`. A cycle is still possible in other ways, for example a receiver's
+tool that calls [`handoffTo`](/loopzero/handoffs/hand-off-from-code) back to the sender. Today that
+transfer waits forever: the sender's run is waiting for the receiver, and neither the depth limit nor
+the pair check stops a first return to an earlier agent. Keep handoffs flowing one way, from general
+agents to more specific ones, and put a timeout around `wait()` if a cycle is possible in your setup.
+
+## Several transfers in one step
+
+A model can call two transfer tools in the same response. The SDK runs the tool calls of one step
+concurrently, up to four at a time, so both receivers run at once and either one can act first. The
+sender's run ends with the reply of the first successful transfer in call order, not the first to
+finish. With a 160 ms delay in `billing`'s `onHandoff`, `shipping`'s model was called first and
+`billing`'s reply was still the result. Do not rely on transfer order to sequence side effects.
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [
+    {
+      toolCalls: [
+        { name: "transfer_to_billing", input: {} },
+        { name: "transfer_to_shipping", input: {} },
+      ],
+    },
+    { text: "Billing: the refund is issued." },
+    { text: "Shipping: the parcel arrives Friday." },
+  ],
+});
+
+const base = { apiKey: "test", model: model.model };
+const billing = await Agent.create({ ...base, name: "billing" });
+const shipping = await Agent.create({ ...base, name: "shipping" });
+const support = await Agent.create({
+  ...base,
+  name: "support",
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing, shipping] })],
+});
+
+const result = await (await support.send("Refund my order, and where is my parcel?")).wait();
+console.log("reply:", result.result);
+console.log("model requests:", model.requests.length);
+// reply: Billing: the refund is issued.
+// model requests: 3
+
+for (const agent of [support, billing, shipping]) await agent.dispose();
+await model.close();
+```
+
+The user never sees `shipping`'s answer, although `shipping` ran. It stays in `support`'s history as a
+tool result. If a question can need two specialists, use [subagents](/loopzero/subagents) so the first
+agent can combine the answers.
+
+## Next
+
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): the depth and pair errors as the
+  model receives them.
+- [Hand off from code](/loopzero/handoffs/hand-off-from-code): `handoffTo` and how it joins a chain.
+- [Advanced](/loopzero/handoffs/advanced): every error class and its fields.

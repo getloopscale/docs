@@ -1,101 +1,201 @@
 ---
 title: Advanced
-description: The delegation lifecycle hooks, parent-context forwarding, tool-result inclusion, and recursion depth control.
+description: Watch and cancel a delegation, parallel delegations, what a delegation costs, subagents on cloud agents, the building blocks in loopzero-sdk/a2a and loopzero-sdk/subagents, and every error code of the section.
 ---
 
 # Advanced subagents
 
-The advanced `SubAgentSpec` fields, verified against the SDK. Every field beyond `name` / `description` /
-`instructions` is opt-in.
+## Watch a delegation
 
-## Credential inheritance
+The supervisor's `run.stream()` shows a delegation as a `tool_call` event with the subagent's name,
+`args: { input }` and status `running`, then `completed` or `error`. Its `result` has the shape the
+run's events use for every custom tool, `{ stdout, stderr, exitCode }`, with the child's answer in
+`stdout` or its error in `stderr`.
 
-A delegated child is a full agent that must authenticate. It **inherits the supervisor's `apiKey` and
-the model the supervisor was created with automatically**, so you don't pass them to the subagent. A model
-passed in the supervisor's send options is not passed on to the child today. A `model` on the spec
-overrides just the model; the key always comes from the parent.
+The child's own events, its tool calls and text, are not in the supervisor's stream. To follow a
+child, use [`onDelegationStart` and `onDelegationComplete`](/loopzero/subagents/control-delegation),
+or log from the tools you give it.
 
-The parent's key is threaded **only to first-party subagent tools** through a private per-run channel;
-it never appears on the `ctx` handed to your own custom tools.
+## Cancel a delegation
 
-## Declarative form — `agents: { name: AgentDefinition }`
+Cancelling the supervisor's run cancels the child: the SDK passes the run's abort signal to the
+child's `send()`, and the child passes it on to its tools.
 
-Instead of building tools with `SubAgent.create`, declare subagents on the supervisor. Each entry is
-converted to a delegation tool for the local runtime:
+```ts title="cancel.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { SubAgent } from "loopzero-sdk/a2a";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-```ts
-agents: {
-  reviewer: {
-    description: "Reviews code for bugs and security issues.",
-    prompt: "You are a senior code reviewer. Be terse. Flag correctness and security first.",
-    model: "inherit",            // or { id: "…" }; omit to inherit the supervisor's creation model
-    tools: ["read_file"],         // limit the child to this subset of the parent's own tools
-  },
-}
+let childToolAborted = false;
+const slowSearch: CustomTool = {
+  name: "slow_search",
+  description: "A search that takes 10 seconds.",
+  inputSchema: { type: "object", properties: {} },
+  handler: (_input, ctx) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(() => resolve("results"), 10_000);
+      ctx?.signal?.addEventListener("abort", () => {
+        childToolAborted = true;
+        clearTimeout(timer);
+        resolve("aborted");
+      });
+    }),
+};
+
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "researcher", input: { input: "Search the archive." } }] },
+    { toolCalls: [{ name: "slow_search", input: {} }] },
+  ],
+});
+const supervisor = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  tools: [SubAgent.create({ name: "researcher", description: "Search the archive.", instructions: "You search.", tools: [slowSearch] })],
+});
+
+const run = await supervisor.send("Find last year's report.");
+setTimeout(() => void run.cancel(), 500);
+const result = await run.wait();
+console.log(result.status, "| child tool aborted:", childToolAborted); // cancelled | child tool aborted: true
+
+await supervisor.dispose();
+await model.close();
 ```
 
-Mapping to a `SubAgentSpec`: `prompt` → `instructions`; `model` accepts `"inherit"` (or a
-`ModelSelection`); `tools` is a **whitelist** of the parent's own tools (absent or empty → the parent's full toolset);
-tools added by the parent's plugins still reach the child. Subagents committed at `.loopzero/agents/*.md` are picked
-up too when `local.settingSources` includes `"project"`; inline definitions override file-based ones with the same name.
+## Parallel delegations
 
-## Delegation lifecycle hooks
+When the supervisor's model calls two subagent tools in one turn, the two children run at the same
+time, and the supervisor's model gets both results before its next turn. Each child is a separate
+agent with its own conversation; they share nothing but what they inherit from the supervisor.
 
-Wrap each delegation with `onDelegationStart` (before the child runs) and `onDelegationComplete`
-(after it settles).
+## Cost and usage
 
-### `onDelegationStart` — reject, rewrite, or cap
+Each delegation costs the child's model calls: at least one, plus one per tool round. The
+supervisor's `result.usage` and `result.cost` count only the supervisor's own calls. The SDK does
+not report the child's usage to the supervisor. To bound it, pick a smaller `model` for the child,
+[cap its steps](/loopzero/subagents/control-delegation#what-a-step-cap-does) and forward only the
+context it needs.
 
-```ts
-onDelegationStart: (ctx) => {
-  if (isDisallowed(ctx.input)) return { proceed: false, rejectionReason: "not permitted" }; // child never runs
-  return { modifiedInput: sanitize(ctx.input), modifiedMaxSteps: 3 }; // rewrite the prompt + cap the child's iterations
-}
+## Cloud agents
+
+On a cloud agent (`cloud` set in `Agent.create`), the SDK sends each `agents` entry to the platform
+as its `description`, its `prompt` as the system prompt and its `model` id when it is not `inherit`.
+`tools`, `sandbox`, `withheldBuiltinTools`, `memory` and `mcpServers` are not sent.
+`SubAgent.create` returns a tool with a handler, and a cloud agent refuses every such tool at
+`Agent.create` with `ConfigurationError` code `cloud_custom_tools_rejected` and the message
+`Custom inline tools are local-only in SDK v1.0`, followed by the reason that cloud agents cannot serialize handler functions. How the platform runs the subagents it receives
+was checked in the SDK's code only and is untested live here.
+
+## Building blocks
+
+| Export | From | What it does |
+| --- | --- | --- |
+| `agentOptionsFromDefinition(definition, parent)` | `loopzero-sdk/a2a` | The `Agent.create` options for a child running `definition` under `parent`: key, model, tools whitelist, withheld builtins, plugins, setting sources and `parent.local.cwd` |
+| `withSubagentToolScope(definition, fn)` | `loopzero-sdk/subagents` | Runs `fn` with the definition's `tools` whitelist enforced on every tool call made inside it. A call to another tool gets the error `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context` |
+| `subagentToolWhitelist(definition)` | `loopzero-sdk/subagents` | The whitelist as a `Set<string>`, or `undefined` when `tools` is absent or empty |
+| `discoverSubagents`, `loadSubagentDefinition` | `loopzero-sdk/subagents-loader` | Read `.loopzero/agents/*.md` ([details](/loopzero/subagents/subagent-files#read-the-files-from-your-code)) |
+| `Agent.describe(agentId)` | `loopzero-sdk` | The agent's resolved subagents, as `{ name, description, model?, tools? }` |
+
+Use them to run a subagent outside a delegation, for example from a job queue, with the same
+inheritance rules:
+
+```ts title="run-a-definition.ts"
+// Scripted model: the local server answers in a fixed order, so the run is offline and prints the same thing each time.
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { agentOptionsFromDefinition } from "loopzero-sdk/a2a";
+import { withSubagentToolScope } from "loopzero-sdk/subagents";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const tool = (name: string): CustomTool => ({
+  name,
+  description: `${name} in the repository`,
+  inputSchema: { type: "object", properties: { path: { type: "string" } } },
+  handler: async () => `${name}: ok`,
+});
+
+const reviewer = { description: "Review a change for bugs.", prompt: "You review code.", tools: ["read_file"] };
+const model = await startScriptedModelServer({ steps: [{ text: "No bugs found." }] });
+
+// The options this child gets under this parent.
+const options = agentOptionsFromDefinition(reviewer, {
+  apiKey: "test",
+  model: model.model,
+  tools: [tool("read_file"), tool("write_file")],
+  local: { cwd: process.cwd() },
+});
+console.log("tools:", options.tools?.map((t) => t.name).join(", ")); // read_file
+console.log("withheld:", options.withheldBuiltinTools?.join(", ")); // shell, memory_search, memory_get
+console.log("system prompt:", options.systemPrompt); // You review code.
+
+// Run the child yourself, with the whitelist enforced.
+const child = await Agent.create(options);
+const result = await withSubagentToolScope(reviewer, async () => (await child.send("Review src/cart.ts")).wait());
+console.log(result.status, result.result); // finished No bugs found.
+
+await child.dispose();
+await model.close();
 ```
 
-- Return **`{ proceed: false, rejectionReason }`** — the child never runs; `rejectionReason` becomes
-  the tool result.
-- Return **`{ modifiedInput }`** — rewrite the delegated prompt.
-- Return **`{ modifiedMaxSteps }`** (SE13) — cap the child's iteration count for this delegation.
-- `ctx.iteration` (SE15) is the 1-based count of calls to this subagent tool, rejected ones included. Use it to reject after N delegations.
-- A throwing hook **surfaces** (never silently swallowed).
+`agentOptionsFromDefinition` differs from a delegation in two ways. It sets the child's
+`local.cwd` to `parent.local.cwd`, where a delegated child runs in `process.cwd()`. And when the
+parent is sandboxed, it forces the child sandboxed even if the definition says `sandbox: false`.
 
-### `onDelegationComplete` — feedback or observe
+`parent` is a `SubagentParent`, exported as a type from `loopzero-sdk/a2a`. Every field is
+optional:
 
-```ts
-onDelegationComplete: (ctx) => {
-  if (ctx.result) return { feedback: "verified" }; // appended to the successful result
-  // ctx.error is set on failure — the original error is ALWAYS re-thrown after this hook
-}
-```
+| Field | Type | Default | What the child gets from it |
+| --- | --- | --- | --- |
+| `apiKey` | `string` | none | The child's `apiKey`. Without it, the child's `Agent.create` resolves a key the usual way |
+| `model` | `string \| ModelSelection` | none | The child's model when the definition has none or `"inherit"`. A string becomes `{ id }`. With neither set, the child gets no `model`. If the child's options then have a `local` block (from `parent.local.cwd`, `settingSources`, `compatSources` or a sandbox setting), `Agent.create` throws `missing_model`: `Local agents require a model selection`. Set a model on the parent or the definition |
+| `tools` | `readonly CustomTool[]` | `[]` | The tools the definition's `tools` whitelist selects from. Without a whitelist the child gets all of them |
+| `withheldBuiltinTools` | `readonly BuiltinToolName[]` | none | Builtins the child must not get, joined with the definition's own and those a whitelist leaves out |
+| `builtinTools` | `readonly "shell"[]` | none | The builtin opt-in, copied to the child |
+| `plugins` | `readonly Plugin[]` | none | Code plugins, copied to the child whole |
+| `local` | `Pick<LocalOptions, "cwd" \| "settingSources" \| "compatSources" \| "sandboxOptions">` | none | `cwd` becomes the child's `local.cwd`; `settingSources` and `compatSources` are copied; `sandboxOptions.enabled` becomes the child's sandbox setting when the definition has no `sandbox`, and `true` wins over the definition's `sandbox: false`. Other `sandboxOptions` fields are not copied |
 
-- On **success** `ctx.result` is set; return `{ feedback }` to append to it. A throw here propagates.
-- On **failure** `ctx.error` is set and the original error is **always re-thrown** after the hook —
-  a throw on the error path is suppressed so it can't mask the real failure. `ctx.iteration` matches
-  the `onDelegationStart` that opened this delegation.
+`BuiltinToolName` is `"shell" | "memory_search" | "memory_get"`.
 
-## Parent-context forwarding — `messageFilter` (SE12)
+## Errors
 
-By default the child sees only the delegated prompt. Opt in to forward a **slice** of the supervisor's
-transcript as a role-tagged preamble:
+| Code | Class | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `subagent_missing_description` | `ConfigurationError` | `Agent.create` | An `agents` entry with an empty `description` |
+| `subagent_missing_prompt` | `ConfigurationError` | `Agent.create` | An `agents` entry with an empty `prompt` |
+| `subagent_unknown_field` | `ConfigurationError` | `Agent.create`, `agent.reload()`, `discoverSubagents` | A subagent file with an unknown frontmatter field |
+| `subagent_mcp_unsupported_local` | `ConfigurationError` | the same | A subagent file with `mcp` |
+| `subagent_model_not_string` | `ConfigurationError` | the same | A subagent file whose `model` is not one id |
+| `subagent_reasoning_effort_without_model` | `ConfigurationError` | the same | `reasoning_effort` without a concrete `model` |
+| `subagent_sandbox_not_boolean` | `ConfigurationError` | the same | `sandbox` that is not `true` or `false` |
+| `subagent_missing_frontmatter` | `ConfigurationError` | the same | A frontmatter block that is never closed |
+| `subagents_read_error` | `ConfigurationError` | the same | A subagents folder that exists and cannot be read |
+| `subagent_unknown_setting_source` | `ConfigurationError` | `discoverSubagents` | A `settingSources` entry other than `"project"` |
+| `tool_missing_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` tool with an empty `name`: `Custom tool requires a non-empty name` |
+| `tool_invalid_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` name that does not match `/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/` |
+| `tool_reserved_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` name that is a builtin's or starts with `mcp_`: `Custom tool name "<name>" collides with a reserved SDK tool name` |
+| `invalid_max_iterations` | `ConfigurationError`, as the `cause` of a `build_inputs_failed` run error | not thrown: the child's run ends with status `error`, and the supervisor's model gets it as a tool error | `modifiedMaxSteps` that is not a positive integer: `SendOptions.maxIterations must be a positive integer, got <value>` |
+| `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` | `apiKey` and `providers.apiKeys` together. A supervisor that delegates needs `apiKey` ([why](/loopzero/subagents/define-subagents#the-childs-key)) |
+| `max_delegation_depth` | `MaxDelegationDepthError` | the subagent tool; `SubAgent.create` when `parentDepth` is already past the limit | A delegation chain longer than `maxDelegationDepth` |
+| `cloud_custom_tools_rejected` | `ConfigurationError` | `Agent.create` | A `SubAgent.create` tool on a cloud agent: `Custom inline tools are local-only in SDK v1.0`, followed by the reason that cloud agents cannot serialize handler functions |
 
-```ts
-messageFilter: ({ messages, input }) => messages.filter((m) => m.role === "user").slice(-2)
-```
+`ConfigurationError` comes from `loopzero-sdk/errors`, `MaxDelegationDepthError` from
+`loopzero-sdk/a2a`; it has `currentDepth` and `maxDepth`. A file with a field written for another
+runtime, such as `permissionMode`, is skipped with a diagnostic instead of throwing.
 
-`messages` is a read-only text projection of the supervisor transcript; return the subset to forward.
+A child that fails does not throw out of the supervisor's `send()`. Its error reaches the
+supervisor's model as a tool error. A child's failed run gives `subagent "<name>" run failed:` and
+the child's message, `invalid_max_iterations` included. An error thrown before the child runs, while
+creating it (a missing key, `missing_model`) or by the depth check (`MaxDelegationDepthError`),
+reaches the model with its own message and no prefix.
 
-## Tool-result inclusion — `includeToolResults` (SE14)
+## Next
 
-By default the delegation result is the child's final answer. Set `includeToolResults: true` to also
-surface the child's intermediate tool results to the supervisor.
-
-## Recursion — `maxDelegationDepth`
-
-A subagent can itself have subagents. `maxDelegationDepth` caps how deep delegation can nest, so a
-supervisor → child → grandchild chain can't recurse without bound. Today each subagent checks only its own
-limit (default 3), so a lower limit on a child does not stop a grandchild that has a higher one.
+- [Overview](/loopzero/subagents): how a delegation runs and what the child inherits.
+- [Control each delegation](/loopzero/subagents/control-delegation): hooks, forwarded context and
+  depth.
+- [Errors](/loopzero/errors): `ConfigurationError` and the other error classes.
 
 ## Reference
 
-- [`SubAgent`](/loopzero/reference/SubAgent) · [`SubAgentSpec`](/loopzero/reference/SubAgentSpec) · [`CustomTool`](/loopzero/reference/CustomTool)
+- [`SubAgent`](/loopzero/reference/SubAgent) · [`SubAgentSpec`](/loopzero/reference/SubAgentSpec) · [`AgentDefinition`](/loopzero/reference/AgentDefinition) · [`MaxDelegationDepthError`](/loopzero/reference/MaxDelegationDepthError) · [`subagentToolWhitelist`](/loopzero/reference/subagentToolWhitelist) · [`withSubagentToolScope`](/loopzero/reference/withSubagentToolScope)
