@@ -23,38 +23,45 @@ The `SquadRun` is the workflow run reduced to three fields: `output` becomes `re
 `error` are dropped.
 
 Writing that workflow yourself gives the same steps and the same result, and from there you can
-add anything a workflow supports. This program runs both on the same local model:
+add anything a workflow supports. This program runs both on the same two agents:
 
 ```ts title="squad-as-workflow.ts"
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent, Squad, Workflow, agentStep } from "loopzero-sdk";
-import { startFakeModelServer } from "loopzero-sdk/testing";
 
-const model = await startFakeModelServer({
-  reply: (request) => `${String(request.messages.find((m) => m.role === "system")?.content)} done`,
+const draft = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Write two sentences about the topic you are given.",
 });
-const draft = await Agent.create({ apiKey: "test", model: model.model, systemPrompt: "draft" });
-const edit = await Agent.create({ apiKey: "test", model: model.model, systemPrompt: "edit" });
+const edit = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Shorten the text you are given to one sentence. Reply with that sentence only.",
+});
 
-const viaSquad = await Squad.create({ agents: [draft, edit] }).run("A post about tides.");
+const viaSquad = await Squad.create({ agents: [draft, edit] }).run("Tides");
 
 const workflow = Workflow.create({ name: "squad" })
   .then(agentStep("agent-0", draft, (input) => String(input)))
   .then(agentStep("agent-1", edit, (input) => String(input), { origin: { kind: "peer", from: "agent-0" } }))
   .commit();
-const viaWorkflow = await workflow.run("A post about tides.");
+const viaWorkflow = await workflow.run("Tides");
 
-console.log("squad:   ", viaSquad.status, viaSquad.steps.map((s) => s.stepId), viaSquad.result);
-console.log("workflow:", viaWorkflow.status, viaWorkflow.stepResults.map((s) => s.stepId), viaWorkflow.output);
+console.log("squad:   ", viaSquad.status, viaSquad.steps.map((s) => s.stepId), typeof viaSquad.result);
+console.log("workflow:", viaWorkflow.status, viaWorkflow.stepResults.map((s) => s.stepId), typeof viaWorkflow.output);
 
 await draft.dispose();
 await edit.dispose();
-await model.close();
 ```
 
 ```text
-squad:    completed [ 'agent-0', 'agent-1' ] edit done
-workflow: completed [ 'agent-0', 'agent-1' ] edit done
+squad:    completed [ 'agent-0', 'agent-1' ] string
+workflow: completed [ 'agent-0', 'agent-1' ] string
 ```
+
+The two results are each the editor's one sentence. Their wording differs, because each is a new
+model call.
 
 ## Give every agent the original input
 
@@ -65,7 +72,7 @@ message it received, now or at an earlier position, repeated it. In a workflow, 
 `agentStep` builds its own prompt, so it can add the original request:
 
 ```ts title="original-input.ts"
-// Needs: an OpenRouter key in OPENROUTER_API_KEY
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent, Workflow, agentStep } from "loopzero-sdk";
 
 const outliner = await Agent.create({
@@ -100,22 +107,19 @@ The workflow is built inside the function, so the template can read `request` fr
 
 A squad never retries an agent and reports nothing until the run ends. An `agentStep` takes a
 `retry` policy, and `workflow.stream()` yields an event as each step starts and finishes. Here the
-writer's first model call fails and its second succeeds:
+writer points at a local model server that is not running, so each of its two attempts fails:
 
 ```ts title="retry-and-stream.ts"
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent, Workflow, agentStep } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// Three model turns: the outline, a failed call, the draft.
-const model = await startScriptedModelServer({
-  steps: [
-    { text: "1. What tides are 2. Why the moon matters" },
-    { error: { status: 400, body: { error: { message: "flaky provider" } } } },
-    { text: "Tides rise and fall twice a day." },
-  ],
+const outliner = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Reply with a numbered outline of two points for the request.",
 });
-const outliner = await Agent.create({ apiKey: "test", model: model.model });
-const writer = await Agent.create({ apiKey: "test", model: model.model });
+// Nothing listens on this port, so every call this agent makes fails.
+const writer = await Agent.create({ model: { id: "lmstudio/local-model", url: "http://127.0.0.1:9" } });
 
 const workflow = Workflow.create({ name: "post" })
   .then(agentStep("outline", outliner, (input) => String(input)))
@@ -127,21 +131,24 @@ for await (const event of stream) {
   console.log(event.type, "stepId" in event ? event.stepId : "");
 }
 const run = await stream.result;
-console.log(run.status, run.stepResults.map((s) => `${s.stepId}: ${s.attempts} attempt(s)`));
+console.log(run.status, run.stepResults.map((s) => `${s.stepId}: ${s.status}, ${s.attempts} attempt(s)`));
 
 await outliner.dispose();
 await writer.dispose();
-await model.close();
 ```
 
 ```text
 step_started outline
 step_completed outline
 step_started draft
-step_completed draft
-workflow_completed
-completed [ 'outline: 1 attempt(s)', 'draft: 2 attempt(s)' ]
+step_failed draft
+failed [ 'outline: completed, 1 attempt(s)', 'draft: failed, 1 attempt(s)' ]
 ```
+
+The writer is called twice, 10 ms apart, and there is no event between the attempts. Today a step
+that fails on its last attempt reports `attempts: 1` whatever `maxAttempts` was; a step that
+succeeds on a retry reports the true count. With a provider that comes back, the second attempt
+succeeds and the run completes.
 
 Always read the outcome from `stream.result`: a failed or cancelled run does not end with
 `workflow_completed`. The retry policy fields and limits are on [Steps](/loopzero/workflows/steps#retry-a-step);
