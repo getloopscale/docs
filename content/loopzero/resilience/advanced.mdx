@@ -1,111 +1,272 @@
 ---
 title: Advanced
-description: Retry backoff tuning and abort, the semaphore acquire/release contract, ordered bounded map, and the distinct workflow-step RetryPolicy.
+description: Predictable retries in tests, honouring Retry-After in your own calls, which SDK errors are transient, combining the primitives, workflow step retries compared with Retry.run, and the errors table.
 ---
-
-import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Advanced resilience
 
-Verified against `loopzero-sdk/retry` and `loopzero-sdk/concurrency`.
+## Predictable retries in tests
 
-## `Retry.run`: full options
+`Retry.run` takes its randomness from `rng` and its waiting from `sleep`. Inject both and a test runs
+in no time and sees the exact waits:
 
 ```ts
-import { Retry } from "loopzero-sdk/retry";
+import assert from "node:assert/strict";
 import { NetworkError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
 
-await Retry.run(task, {
-  retries: 3,               // retries AFTER the first attempt (total = retries + 1). Default 3.
-  isRetryable: (err) => err instanceof NetworkError, // which errors to retry. Default: transient only (isTransientError)
-  initialDelayMs: 100,      // base backoff for the first retry. Default 100.
-  maxDelayMs: 30_000,       // cap for a single backoff sleep. Default 30_000.
-  backoffMultiplier: 2,     // exponential multiplier per retry. Default 2.
-  rng: Math.random,         // [0,1) source for full-jitter. Inject for deterministic tests.
-  sleep: (ms, signal) => new Promise((r, j) => { // sleep fn. Default an abortable setTimeout. Inject in tests; it must honor signal.
-    if (signal?.aborted) return j(signal.reason);
-    const t = setTimeout(r, ms);
-    signal?.addEventListener("abort", () => { clearTimeout(t); j(signal?.reason); }, { once: true });
-  }),
-  signal: abortController.signal, // once aborted, the backoff sleep rejects and the loop stops.
-});
-```
+const waits: number[] = [];
+let calls = 0;
 
-- **Backoff** is exponential with **full jitter**: attempt *n* sleeps a random value in
-  `[0, min(maxDelayMs, initialDelayMs * backoffMultiplier ** n))`. The `rng` + `sleep` seams make it
-  fully deterministic under test.
-- **`isRetryable` default is `isTransientError`**: it retries SDK errors marked retryable
-  (such as network and rate-limit errors), *not* arbitrary errors. Override it to retry a domain error.
-- **`signal`** cooperatively aborts mid-backoff: the pending sleep rejects and no further attempts run. A custom `sleep` must reject on abort itself, or retries continue.
-
-## Semaphore — the acquire / release contract
-
-```ts
-import { Semaphore } from "loopzero-sdk/concurrency";
-
-const sem = Semaphore.create(2);       // N permits (positive integer, else ConfigurationError)
-const release = await sem.acquire();   // waits for a free permit; returns a release fn
-try {
-  await doWork();
-} finally {
-  release();                            // MUST be called exactly once — always in finally
-}
-```
-
-The contract is deliberate: `acquire()` resolves to a **release function** you call once when done.
-Releasing in a `finally` guarantees the permit returns even if the work throws. A leaked release
-permanently loses that permit.
-
-## Ordered bounded map — `mapWithConcurrency`
-
-```ts
-import { mapWithConcurrency } from "loopzero-sdk/concurrency";
-
-const out = await mapWithConcurrency(
-  items,
-  2,                                    // at most 2 invocations in flight
-  async (item, index, signal) => transform(item),
-  { signal },                           // optional AbortSignal for the whole map
+const value = await Retry.run(
+  async () => {
+    calls += 1;
+    if (calls < 4) throw new NetworkError("down");
+    return "up";
+  },
+  {
+    retries: 5,
+    initialDelayMs: 1_000,
+    maxDelayMs: 5_000,
+    rng: () => 0.5, // half of each upper bound
+    sleep: async (ms) => {
+      waits.push(ms); // record instead of waiting
+    },
+  },
 );
+
+assert.equal(value, "up");
+assert.deepEqual(waits, [500, 1_000, 2_000]);
+console.log(`${value} after ${calls} calls, waits ${waits.join(", ")} ms`);
+// up after 4 calls, waits 500, 1000, 2000 ms
 ```
 
-`mapWithConcurrency(items, concurrency, fn, options?)` runs `fn` over `items` with at most
-`concurrency` in flight and returns results **in input order** (not completion order). The peak
-concurrency never exceeds the cap:
+`rng: () => 0.999999` gives the longest waits, just under each upper bound. `rng: () => 0` makes
+every wait 0.
 
-<RunInSandbox example="concurrency-basics" title="Bound concurrency" description="Semaphore + mapWithConcurrency cap in-flight work" />
+## Honour a Retry-After hint
 
-```text
-Results: 10, 20, 30, 40, 50
-Peak concurrency: 2 (cap was 2)
-```
-
-## Workflow-step retry is a *different* shape — `RetryPolicy`
-
-Retry *inside a workflow step* is declarative and uses its own field names — do **not** confuse it
-with standalone `Retry.run`:
+`Retry.run` computes its own waits and does not read headers. When a service tells you how long to
+wait, keep the hint from the error in `isRetryable`, which runs just before the wait, and use it in
+`sleep`:
 
 ```ts
-// on a workflow fn/agent step
-retry: {
-  maxAttempts: 3,             // TOTAL attempts (MIN 1, MAX 20). 1 = no retry.
-  initialBackoffMs: 200,
-  backoffCoefficient: 2,
-  maximumBackoffMs: 10_000,
-  nonRetryableErrors: ["ValidationError"], // error names that skip retry
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { setTimeout as wait } from "node:timers/promises";
+import { Retry } from "loopzero-sdk/retry";
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterMs?: number,
+  ) {
+    super(`HTTP ${status}`);
+  }
+}
+
+// A local service that rate-limits the first request and asks for 1 second.
+let hits = 0;
+const server = createServer((_req, res) => {
+  hits += 1;
+  if (hits === 1) {
+    res.writeHead(429, { "Retry-After": "1" }).end();
+    return;
+  }
+  res.end("ok");
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+let hintMs: number | undefined;
+const started = Date.now();
+const body = await Retry.run(
+  async () => {
+    const res = await fetch(url);
+    if (!res.ok) {
+      const seconds = Number(res.headers.get("retry-after"));
+      throw new HttpError(res.status, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined);
+    }
+    return res.text();
+  },
+  {
+    isRetryable: (err) => {
+      hintMs = err instanceof HttpError ? err.retryAfterMs : undefined;
+      return err instanceof HttpError && (err.status === 429 || err.status >= 500);
+    },
+    sleep: (ms, signal) => wait(hintMs ?? ms, undefined, { signal }),
+  },
+);
+
+console.log(`${body} after ${hits} requests, ${Math.round((Date.now() - started) / 1000)} s`);
+// ok after 2 requests, 1 s
+server.close();
+```
+
+For an SDK error, the hint is already parsed: a `RateLimitError` from a provider that sent the
+header carries it in `metadata.retryAfter`, in seconds. `AgentRunError.retryAfterMs` gives the same value in
+milliseconds.
+
+## Which SDK errors are transient
+
+`isTransientError(err)` from `loopzero-sdk` is the default `isRetryable` of `Retry.run`. It returns
+`true` when `err` is a `LoopZeroAgentError` whose `isRetryable` is `true`, and never looks at the
+message:
+
+| Error | `isRetryable` |
+| --- | --- |
+| `NetworkError` | `true` |
+| `RateLimitError` | `true` |
+| `CredentialPoolExhaustedError` | `true`. Wait until `nextRetryAt` (epoch ms) before you try again |
+| `CompressionFailedError` | `true` |
+| `MemoryAdapterError` | `true` for codes `rate_limited` and `network` |
+| `AgentRunError` | `true` for codes `rate_limit`, `timeout`, `server_error`, `network`, `provider_unreachable`, unless the provider's mapper set it |
+| `AuthenticationError`, `ConfigurationError`, `UnknownAgentError` (which includes a 402 from an OpenAI-compatible provider, code `quota_exceeded` unless the body names another), `BudgetExceededError`, `ModelFallbackExhaustedError`, `StructuredOutputError`, `AgentDisposedError` | `false` |
+
+A `NetworkError` with code `circuit_open` is transient by this rule. If you retry SDK calls with
+`Retry.run` behind a key pool, leave it out, or your retries undo the breaker:
+
+```ts
+import { NetworkError, isTransientError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+const isRetryable = (err: unknown) =>
+  isTransientError(err) && !(err instanceof NetworkError && err.code === "circuit_open");
+
+let calls = 0;
+try {
+  await Retry.run(
+    async () => {
+      calls += 1;
+      throw new NetworkError("openrouter circuit open — failing fast", { code: "circuit_open" });
+    },
+    { isRetryable },
+  );
+} catch (err) {
+  console.log(`${(err as NetworkError).code} after ${calls} call`); // circuit_open after 1 call
 }
 ```
 
-| | Standalone `Retry.run` | Workflow-step `RetryPolicy` |
-| --- | --- | --- |
-| Count field | `retries` (after the first) | `maxAttempts` (total, incl. first) |
-| Base backoff | `initialDelayMs` | `initialBackoffMs` |
-| Multiplier | `backoffMultiplier` | `backoffCoefficient` |
-| Cap | `maxDelayMs` | `maximumBackoffMs` |
-| Non-retry | `isRetryable` predicate | `nonRetryableErrors` name list |
+## Combine the primitives
 
-See [Workflows › Advanced](/loopzero/workflows/advanced) for where a `RetryPolicy` attaches.
+A client for one upstream service often needs all three: a cap on calls in flight, a retry for
+blips, and a breaker for outages. Take the permit inside each attempt, so a caller that is waiting to
+retry does not hold a slot. Check the breaker after the permit is yours: a job can wait in the queue
+while the breaker opens, and a check made before the wait would let it call the upstream anyway.
+
+```ts
+import { NetworkError } from "loopzero-sdk";
+import { Semaphore } from "loopzero-sdk/concurrency";
+import { CircuitBreaker, Retry } from "loopzero-sdk/retry";
+
+class CircuitOpenError extends Error {}
+
+const slots = Semaphore.create(4);
+const breaker = new CircuitBreaker({ maxTimeouts: 5, cooldownMs: 30_000 });
+
+async function callUpstream<T>(key: string, attempt: () => Promise<T>): Promise<T> {
+  return Retry.run(
+    async () => {
+      const release = await slots.acquire();
+      try {
+        if (breaker.shouldSkip(key)) throw new CircuitOpenError(`${key} is down`);
+        const value = await attempt();
+        breaker.recordSuccess(key);
+        return value;
+      } catch (err) {
+        if (err instanceof NetworkError) breaker.recordTimeout(key);
+        throw err;
+      } finally {
+        release();
+      }
+    },
+    { retries: 3, initialDelayMs: 200, isRetryable: (err) => err instanceof NetworkError },
+  );
+}
+
+// A flaky upstream: every third call fails.
+let n = 0;
+const lookup = async (id: number) => {
+  n += 1;
+  if (n % 3 === 0) throw new NetworkError("reset");
+  return `item ${id}`;
+};
+
+const results = await Promise.all([1, 2, 3, 4, 5, 6].map((id) => callUpstream("catalog", () => lookup(id))));
+console.log(results.join(", "));
+// item 1, item 2, item 3, item 4, item 5, item 6
+```
+
+Every call succeeds: each failure is retried, and the breaker never sees five failures in a row.
+
+## Workflow step retries
+
+A workflow step takes a declarative `retry` policy instead of `Retry.run`. It is a separate
+implementation with its own names and defaults. [Workflow steps](/loopzero/workflows/steps#retry-a-step)
+documents it in full; this is how it differs:
+
+| | `Retry.run` | Step `retry` (`RetryPolicy`) |
+| --- | --- | --- |
+| How many | `retries`: retries after the first call. Default 3 | `maxAttempts`: all attempts, the first included, 1 to 20. Required |
+| First wait | `initialDelayMs`, default 100 | `initialBackoffMs`, default 1000 |
+| Growth | `backoffMultiplier`, default 2 | `backoffCoefficient`, default 2 |
+| Cap | `maxDelayMs`, default 30 000 | `maximumBackoffMs`, default 30 000 |
+| Jitter | Full jitter: random between 0 and the bound | None: waits exactly the bound |
+| Which errors | `isRetryable(err)`, default `isTransientError` | Every error except the names in `nonRetryableErrors`, default `AbortError`, `WorkflowSnapshotNotFoundError`, `ConfigurationError` |
+
+Passing `nonRetryableErrors` replaces the default list. Include `"AbortError"` and
+`"ConfigurationError"` in yours to keep them out of the retry.
+
+## Errors
+
+| Code | Class | Thrown or reported by | Cause |
+| --- | --- | --- | --- |
+| `invalid_retry_config` | `ConfigurationError` | `Retry.run` | `retries` is negative or not an integer. Message: `withRetry: retries must be a non-negative integer, got <value>` |
+| `invalid_concurrency` | `ConfigurationError` | `Semaphore.create`, `mapWithConcurrency` | The limit is not a positive integer. Message: `async-semaphore: permits must be a positive integer, got <value>` |
+| `circuit_open` | `NetworkError` | A run, as `result.error.code` | The key pool's breaker is open. Message: `<provider> circuit open — failing fast` |
+| `credential_pool_exhausted` | `CredentialPoolExhaustedError` | A run | Every key of the pool is in cooldown after a 30 s wait. Message: `All <provider> credentials exhausted; next retry available at <epoch ms or unknown>` |
+| `model_fallback_exhausted` | `ModelFallbackExhaustedError` | A run with `modelFallback` | Every model failed before output. Message: `Every model failed before producing output: <model> (<code>), ...` |
+| `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` | Both `apiKey` and a non-empty `providers.apiKeys` list were given. Message: ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.`` |
+| `malformed_api_key` | `AuthenticationError` | `Agent.create` | The one key `Agent.create` checks has the wrong shape: `apiKey`, else `LOOPZERO_API_KEY`, else the first non-empty key of the model's provider in `providers.apiKeys`. No other key is checked. Messages: `API key must be at least 4 chars (got <n>).`, `API key must be at least 16 chars (got <n>).`, `API key for provider "openai" expected to start with "sk-".` |
+
+A run that fails at the provider ends with the provider's code in `result.error.code`. For the
+OpenAI-compatible providers the class comes from the HTTP status, and for a 404 also from the
+resolved code:
+
+| Response | Cause class | Retried |
+| --- | --- | --- |
+| 5xx, 408, no connection | `NetworkError` | Yes |
+| 429 | `RateLimitError` | Yes |
+| 401, 403 | `AuthenticationError` | No |
+| 400 | `ConfigurationError` | No |
+| 404 whose code is `model_unavailable` | `ConfigurationError` | No |
+| 402, any other 404, any other status | `UnknownAgentError` | No |
+
+The code comes from the body first. The SDK takes `error.code`, or `error.type` when `error.code` is
+not a string, lowercases it, and uses the first row whose fragment it contains:
+
+| Fragment in the body code | `result.error.code` |
+| --- | --- |
+| `context_length`, `context_window`, `too_many_tokens`, `max_tokens` | `context_too_long` |
+| `content_filter`, `content_policy`, `safety` | `content_filtered` |
+| `model_not_found`, `model_unavailable`, `invalid_model` | `model_unavailable` |
+| `insufficient_quota`, `quota_exceeded` | `quota_exceeded` |
+
+With no match, a 404 whose message contains "no endpoints found" gives `model_unavailable`. Otherwise
+the code comes from the status: `invalid_request` (400), `auth_failed` (401, 403), `quota_exceeded`
+(402), `timeout` (408), `rate_limit` (429), `server_error` (5xx), `unknown` (anything else). A
+refused or dropped connection gives `transport_failure`. Codes and classes combine: a 429 with body
+code `insufficient_quota` is a `RateLimitError` with code `quota_exceeded`, and is retried.
+
+The class decides model fallback: a `ConfigurationError` never falls over to the next model, an
+`UnknownAgentError` does. [Errors](/loopzero/errors) lists the rest.
 
 ## Reference
 
-- [`Retry`](/loopzero/reference/Retry) · [`Semaphore`](/loopzero/reference/Semaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency) · [`RetryPolicy`](/loopzero/reference/RetryPolicy) · [`NetworkError`](/loopzero/reference/NetworkError)
+- [`RetryOptions`](/loopzero/reference/RetryOptions) · [`RetryPolicy`](/loopzero/reference/RetryPolicy) · [`isTransientError`](/loopzero/reference/isTransientError) · [`AsyncSemaphore`](/loopzero/reference/AsyncSemaphore) · [`CredentialPoolExhaustedError`](/loopzero/reference/CredentialPoolExhaustedError) · [`RateLimitError`](/loopzero/reference/RateLimitError) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)
+
+## Next
+
+- [Overview](/loopzero/resilience): which tool for which failure.
+- [Test failure handling](/loopzero/resilience/test-failure-handling): scripted model errors in tests.
+- [Workflow steps](/loopzero/workflows/steps#retry-a-step): the step `retry` policy in full.
