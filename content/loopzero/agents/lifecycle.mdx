@@ -3,8 +3,6 @@ title: Agent lifecycle
 description: Keep one agent per user or conversation across requests and restarts. create, getOrCreate, resume, lease and sessionPool; the live cache and its eviction; dispose and close; listing, renaming and deleting agents.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Agent lifecycle
 
 A server that talks to many users needs the same agent back for each user's next message, and
@@ -68,47 +66,112 @@ Two consequences:
   per-send `model` is applied, though, and the agent keeps it: pass the whole model on the first
   send after a restart, and later sends use the same address.
 
+The usual pattern after a restart is to try `resume` and create on `UnknownAgentError`:
+
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 import { UnknownAgentError } from "loopzero-sdk/errors";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local model server whose url changes on every run. resume rebuilds the model from its ID only.
-const server = await startScriptedModelServer({
-  steps: [{ text: "We were checking order 1042." }, { text: "It shipped on 3 March." }],
-});
-const model = server.model; // { id, url }
+const apiKey = process.env.OPENROUTER_API_KEY;
 
 let agent;
 try {
-  agent = await Agent.resume("support-7", { apiKey: "test" }); // after a restart: the model has its ID, no url
-  console.log("resumed support-7");
+  agent = await Agent.resume("support-7", { apiKey }); // after a restart: the stored model, no history lost
+  console.log("resumed support-7, model", agent.model?.id);
 } catch (error) {
   if (!(error instanceof UnknownAgentError)) throw error;
-  agent = await Agent.create({ agentId: "support-7", apiKey: "test", model }); // first run in this folder
+  agent = await Agent.create({ agentId: "support-7", apiKey, model: "openai/gpt-4o-mini" });
   console.log("created support-7");
 }
-const first = await (await agent.send("Where were we?", { model })).wait(); // restores the url
-const next = await (await agent.send("Go on.")).wait(); // still uses it
-console.log(first.result, "|", next.result);
-console.log("requests the local server got:", server.requests.length);
+const result = await (await agent.send("How many messages have I sent you so far, this one included? Answer with the number only.")).wait();
+console.log("model says:", result.result);
+console.log("stored messages:", (await Agent.transcript("support-7")).length);
 await agent.dispose();
-await server.close();
 ```
 
-Run it twice in the same folder. The first run creates `support-7`, the second resumes it, and
-both print `requests the local server got: 2`: the second send went to the new url without a
-`model`.
+Run it twice in the same folder. The first run prints `created support-7`; the second prints
+`resumed support-7` with the stored model ID, and the model counts the message of the first run
+too, because the resumed handle loaded the transcript. `Agent.getOrCreate()` does the same in one
+call.
 
-<RunInSandbox example="agents-lifecycle" title="Agent lifecycle" description="getOrCreate, dispose, resume, list and delete against a scripted model" />
+```ts title="lifecycle.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent } from "loopzero-sdk";
+import { UnknownAgentError } from "loopzero-sdk/errors";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-<include cwd lang="ts" meta='title="lifecycle.ts"'>examples/agents-lifecycle.ts</include>
+// Work in a new temporary folder. The registry lives in .loopzero/ under the current folder, so
+// this keeps the example away from agents registered in your project.
+process.chdir(mkdtempSync(join(tmpdir(), "lifecycle-")));
+const local = { sessionDir: join(process.cwd(), "sessions") };
+const apiKey = process.env.OPENROUTER_API_KEY;
+const options = {
+  apiKey,
+  model: "openai/gpt-4o-mini",
+  name: "concierge",
+  systemPrompt: "You are a concierge. Answer in one short sentence.",
+  local,
+};
 
-<include cwd lang="text">components/example-outputs/agents-lifecycle.txt</include>
+// getOrCreate: the first call creates the agent, the second returns the same live handle.
+const first = await Agent.getOrCreate("customer-42", options);
+const again = await Agent.getOrCreate("customer-42", options);
+console.log("same handle:", first === again);
+await (await first.send("Hi, I am Ada.")).wait();
 
-The last line shows that `delete()` left the transcript: the agent created again under the same ID
-found the four stored messages. The example writes transcripts to a new temporary `sessionDir` on
-each run, so it starts from empty storage every time.
+// dispose() releases the handle. The agent and its conversation stay on disk.
+await first.dispose();
+const listed = await Agent.list({ runtime: "local" });
+console.log("registered:", listed.items.map((info) => `${info.agentId} (${info.name}, ${info.status})`).join(", "));
+console.log("stored roles:", (await Agent.transcript("customer-42")).map((m) => m.role).join(", "));
+
+// resume() builds a new handle with the stored history and model. Pass sessionDir again.
+const resumed = await Agent.resume("customer-42", { apiKey, local });
+console.log("resumed is a new handle:", resumed !== first);
+const reply = await (await resumed.send("What is my name? Answer with the name only.")).wait();
+console.log("reply after resume:", reply.result);
+
+const runs = await Agent.listRuns("customer-42");
+console.log("runs in this process:", runs.items.map((run) => run.status).join(", "));
+await resumed.dispose();
+
+// delete() removes the agent from the registry. Resuming it afterwards fails.
+await Agent.delete("customer-42");
+try {
+  await Agent.resume("customer-42", { apiKey, local });
+} catch (error) {
+  if (error instanceof UnknownAgentError) console.log("after delete:", error.code);
+}
+
+// delete() leaves the transcript. A new agent with the same ID and sessionDir picks it up again.
+const recreated = await Agent.create({ agentId: "customer-42", ...options });
+console.log("recreated after delete, stored messages:", (await Agent.transcript("customer-42")).length);
+await recreated.dispose();
+await Agent.delete("customer-42");
+```
+
+```text
+same handle: true
+registered: customer-42 (concierge, finished)
+stored roles: user, assistant
+resumed is a new handle: true
+reply after resume: Ada
+runs in this process: finished, finished
+after delete: unknown_agent
+recreated after delete, stored messages: 4
+```
+
+The reply after `resume` names Ada, so the resumed handle had the first exchange. The last line
+shows that `delete()` left the transcript: the agent created again under the same ID found the four
+stored messages. The example first moves into a new temporary folder. The registry is stored under
+`.loopzero/` in the current folder (`process.cwd()`). `delete()` and `list()` read it there unless
+you pass a top-level `cwd`. `getOrCreate()`, `create()` and `resume()` ignore a top-level `cwd` and
+use `local.cwd` instead. Without the `chdir` the example would resume and then delete a
+`customer-42` agent that your project already has. Transcripts go to a `sessionDir` inside that
+folder, and the example passes it to `resume` again.
 
 ## Release a handle
 
@@ -136,6 +199,7 @@ and `Agent.resume` do not add to it.
 | `onEvict` | none | `(id, reason) => void`, with `reason` `"lru"`, `"idle"` or `"explicit"` |
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 Agent.registry.configure({
@@ -144,6 +208,14 @@ Agent.registry.configure({
   onEvict: (id, reason) => console.log(`agent ${id} evicted (${reason})`),
 });
 process.on("SIGTERM", () => void Agent.registry.evictAll());
+
+const agent = await Agent.getOrCreate(`user-${Date.now()}`, {
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+});
+await (await agent.send("Hello")).wait();
+console.log("cached:", Agent.registry.size());
+await Agent.registry.evictAll(); // prints "agent user-... evicted (explicit)"
 ```
 
 - The idle check starts only once `configure()` has been called. Without a call, handles are
@@ -160,6 +232,7 @@ process.on("SIGTERM", () => void Agent.registry.evictAll());
 eviction disposes that agent; it waits for the last `release()`. Release in a `finally`:
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 async function handleMessage(userId: string, text: string) {
@@ -192,6 +265,7 @@ returns a handle that is already disposed and whose first send throws `agent_dis
 channel, a thread), with a way to start that key over.
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 const pool = Agent.sessionPool<{ userName: string }>({
@@ -211,7 +285,12 @@ try {
   lease.release();
 }
 
+console.log("held:", pool.heldIds()); // [ 'channel-7-g0' ]
+
 await pool.reset("channel-7"); // the next lease gets a new, empty agent
+const next = await pool.lease("channel-7", { userName: "Ada" });
+console.log("after reset:", next.agentId); // channel-7-g1
+next.release();
 await pool.disposeAll({ drainMs: 30_000 });
 ```
 
@@ -291,11 +370,19 @@ item in one page and ignore `cursor`. With it, pass the `nextCursor` of one page
 of the next; the last page has no `nextCursor`. `list` pages in agent ID order.
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
+
+// Register three agents in this folder, without calling the model.
+for (const name of ["alpha", "beta", "gamma"]) {
+  const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini", name });
+  await agent.dispose();
+}
 
 let cursor: string | undefined;
 do {
-  const page = await Agent.list({ runtime: "local", cwd: process.cwd(), limit: 50, cursor });
+  const page = await Agent.list({ runtime: "local", cwd: process.cwd(), limit: 2, cursor });
+  console.log(`page of ${page.items.length}:`);
   for (const info of page.items) console.log(info.agentId, info.name);
   cursor = page.nextCursor;
 } while (cursor !== undefined);
@@ -316,17 +403,22 @@ Errors:
 human operator. A live handle of the agent sees it at its next send, and so does a resumed one.
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 // injectSessionTurn needs a registered local agent in this folder.
-const agent = await Agent.create({ agentId: "customer-42", model: "openai/gpt-4o-mini" });
+const agent = await Agent.create({
+  agentId: `customer-${Date.now()}`, // a new ID on every run
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+});
 
-await Agent.injectSessionTurn("customer-42", {
+await Agent.injectSessionTurn(agent.agentId, {
   userText: "Can I change my delivery address?",
   assistantText: "An operator changed it to 12 Rue Lafayette.",
 });
 
-for (const message of await Agent.transcript("customer-42")) {
+for (const message of await Agent.transcript(agent.agentId)) {
   console.log(`${message.role}: ${message.text}`);
 }
 await agent.dispose();

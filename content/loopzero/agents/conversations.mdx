@@ -3,8 +3,6 @@ title: Conversations
 description: What the next send sees, which per-send overrides last, how messages sent while a run is busy are queued or steered into it, and how to start over.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Conversations
 
 An agent handle holds one conversation. Each send adds the user's message and, when the run
@@ -18,12 +16,14 @@ them, so `Agent.transcript()` shows them
 ([Runs and results](/loopzero/agents/runs#long-tasks-the-iteration-budget)).
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
 await (await agent.send("My name is Ada.")).wait();
 const reply = await (await agent.send("What is my name?")).wait();
 console.log(reply.result); // the model sees the first exchange, so it can answer "Ada"
+await agent.dispose();
 ```
 
 The conversation is kept in memory for the life of the handle and appended to a transcript on disk
@@ -68,19 +68,107 @@ for each other.
 
 The example starts a turn whose tool waits, sends two more messages in each mode, then lets the
 tool finish. It shows which sends resolved early, which run each message joined, and the user
-messages each model request contained.
+messages stored in the transcript.
 
-<RunInSandbox example="agents-queue" title="Send while a run is going" description="followup, steer and collect against a scripted model" />
+```ts title="queue.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Tool, type QueueMode } from "loopzero-sdk";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
 
-<include cwd lang="ts" meta='title="queue.ts"'>examples/agents-queue.ts</include>
+// Transcripts go to a new temporary folder, so every run of this program starts empty.
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "queue-sessions-")) };
 
-<include cwd lang="text">components/example-outputs/agents-queue.txt</include>
+// Each pass: a turn starts and its tool waits. Two more messages arrive while it waits.
+for (const queueMode of ["followup", "steer", "collect"] satisfies QueueMode[]) {
+  let toolStarted!: () => void;
+  const started = new Promise<void>((resolve) => (toolStarted = resolve));
+  let finishTool: (() => void) | undefined;
+  const search = Tool.create({
+    name: "search_flights",
+    description: "Search flights to a city.",
+    inputSchema: z.object({ to: z.string() }),
+    // The first call waits until finishTool() is called. Later calls answer at once.
+    handler: () =>
+      new Promise<string>((resolve) => {
+        const answer = () => resolve("3 flights found: 07:10 direct, 09:45 direct, 13:20 one stop");
+        if (finishTool) return answer();
+        finishTool = answer;
+        toolStarted();
+      }),
+  });
+  const agentId = `travel-${queueMode}-${Date.now()}`; // a new ID on every run of this program
+  const agent = await Agent.create({
+    agentId,
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: "openai/gpt-4o-mini",
+    systemPrompt: "You book flights. Call search_flights once for the first request. Answer in one short sentence.",
+    tools: [search],
+    local,
+  });
 
-- `followup`: three runs and three replies. The second request is the model's answer to the tool
-  result of the first turn.
-- `steer`: one run. Both messages reached the model in the request after the tool result, and all
-  three sends got the same reply.
-- `collect`: two runs. The two messages became one user message.
+  const first = await agent.send("Find me a flight to Oslo.");
+  // Wait for the tool to start. If the turn ends first (a provider error, or no tool call), say so.
+  const endedEarly = await Promise.race([started.then(() => undefined), first.wait()]);
+  if (endedEarly) {
+    console.log(`${queueMode}: the turn ended (${endedEarly.status}) before search_flights started:`,
+      endedEarly.error?.message ?? endedEarly.result);
+    await agent.dispose();
+    await Agent.delete(agentId);
+    continue;
+  }
+  // Do not await these yet: a followup or collect send resolves only when the running turn ends.
+  let sendsResolved = 0;
+  const count = <T,>(promise: Promise<T>) => promise.then((value) => (sendsResolved++, value));
+  const secondSend = count(agent.send("Only direct flights.", { queueMode }));
+  const thirdSend = count(agent.send("Morning departures.", { queueMode }));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const resolvedEarly = sendsResolved;
+  finishTool?.();
+  const [second, third] = await Promise.all([secondSend, thirdSend]);
+  await Promise.all([first.wait(), second.wait(), third.wait()]);
+  const runIds = new Set([first.id, second.id, third.id]);
+
+  console.log(`${queueMode}:`);
+  console.log("  sends resolved while the first turn ran:", resolvedEarly);
+  console.log("  runs:", runIds.size, "|", second.id === first.id ? "2nd joined the 1st" : "2nd is its own run", "|",
+    third.id === second.id ? "3rd shares the 2nd's run" : "3rd is its own run");
+  await agent.dispose(); // the transcript is complete once the agent is disposed
+  // The transcript stores tool results as user entries whose text starts with "[tool result]". Skip them.
+  const users = (await Agent.transcript(agentId))
+    .filter((m) => m.role === "user" && !m.text.startsWith("[tool result]"))
+    .map((m) => JSON.stringify(m.text));
+  console.log("  stored user messages:", users.join(", "));
+  await Agent.delete(agentId);
+}
+```
+
+```text
+followup:
+  sends resolved while the first turn ran: 0
+  runs: 3 | 2nd is its own run | 3rd is its own run
+  stored user messages: "Find me a flight to Oslo.", "Only direct flights.", "Morning departures."
+steer:
+  sends resolved while the first turn ran: 2
+  runs: 1 | 2nd joined the 1st | 3rd shares the 2nd's run
+  stored user messages: "Find me a flight to Oslo."
+collect:
+  sends resolved while the first turn ran: 0
+  runs: 2 | 2nd is its own run | 3rd shares the 2nd's run
+  stored user messages: "Find me a flight to Oslo.", "Only direct flights.\n\nMorning departures."
+```
+
+- `followup`: three runs, one per message, in the order they were sent.
+- `steer`: one run. Both sends resolved at once with the running `Run`, so all three share its
+  reply. The model reads the two messages in the request after the tool result.
+- `collect`: two runs. The two messages became one user message, joined by a blank line.
+- The transcript stores each tool result as a `user` entry whose text starts with
+  `[tool result]`; the example skips those.
+
+Today a steered message is not written to the transcript: after the `steer` pass, the transcript
+holds only the first message, so `Agent.transcript()` and a later `Agent.resume()` do not see it.
 
 `queueMode` applies to local agents. A cloud agent always queues as `"followup"`.
 
@@ -106,6 +194,7 @@ and continues the old conversation. To start over for real, use a new ID.
 send. Throw from it to cap a conversation:
 
 ```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({
@@ -116,6 +205,10 @@ const agent = await Agent.create({
     if (previousMessageCount >= 40) throw new Error("This conversation is full. Start a new one.");
   },
 });
+
+const result = await (await agent.send("Hello")).wait();
+console.log(result.status); // finished: the conversation held 0 messages before this send
+await agent.dispose();
 ```
 
 A send refused this way rejects with your error; nothing is added to the conversation.
