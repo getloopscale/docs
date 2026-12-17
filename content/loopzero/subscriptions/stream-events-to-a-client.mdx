@@ -1,0 +1,205 @@
+---
+title: Stream events to a client
+description: Define a subscription, serve it from a Node http server over SSE and WebSocket, read it with subscribe, push events from the rest of your app, and stop it cleanly. Runs locally, with no model call.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Stream events to a client
+
+This page builds a subscription end to end: a `countdown` the server defines, serves over HTTP and a
+client reads until it ends. Then it pushes events from elsewhere in the app, adds WebSocket and shows
+how to stop.
+
+```sh
+npm install loopzero-sdk zod
+npm install ws   # only to serve WebSocket; version 8.23 or later
+```
+
+## The whole flow in one file
+
+The server and the client run in the same process here so the example can exit on its own. In an
+application the client runs in another process and points `baseUrl` at your server.
+
+<RunInSandbox example="subscriptions-countdown" title="Stream events to a client" description="Subscription.create, mountSubscriptions and subscribe over SSE" />
+
+<include cwd lang="ts" meta='title="subscriptions-countdown.ts"'>examples/subscriptions-countdown.ts</include>
+
+## Output
+
+The handler and the client are both local and the timing is fixed, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/subscriptions-countdown.txt</include>
+
+## What it shows
+
+- `Subscription.create` takes the input schema, the frame schema and the handler. The handler is an
+  `async function*`: each `yield` sends one frame, and `return` ends the stream.
+- `mountSubscriptions({ subscriptions: { countdown } })` serves it under the key, `countdown`.
+  `loaded` lists the names served.
+- `handleSseRequest` answers `GET /api/subscriptions/<name>`. It answers 404 to any other path, so
+  the request listener sends only subscription paths to it.
+- `subscribe<TInput, TOutput>(name, input, options)` returns an async generator. The type parameters
+  type the frames for your code; nothing checks them at run time.
+- `{ from: 0 }` fails `.min(1)`. The handler never runs and, over SSE, the client throws at once with
+  code `sse_http_error` and the HTTP status in the message.
+- Aborting the signal ends the client's loop without an error. The handler's `ctx.signal` aborts, so
+  the run for `{ from: 100 }` stops at its next check, before it sends `left: 98`.
+
+## Push events from the rest of your app
+
+A handler often waits for events that something else produces: an order service, a queue consumer,
+a webhook. Here an `EventEmitter` stands in for that source. `on(emitter, name, { signal })` from
+`node:events` turns it into an async iterator that stops when the client goes away:
+
+```ts
+import { EventEmitter, on } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+type OrderEvent = { orderId: string; status: string };
+const orders = new EventEmitter(); // your app emits "status" here
+
+const orderStatus = Subscription.create({
+  input: z.object({ orderId: z.string() }),
+  output: z.object({ orderId: z.string(), status: z.string() }),
+  async *handler(input, ctx) {
+    try {
+      for await (const [event] of on(orders, "status", { signal: ctx.signal })) {
+        const order = event as OrderEvent;
+        if (order.orderId !== input.orderId) continue;
+        yield order;
+        if (order.status === "delivered") return; // ends the client's loop
+      }
+    } catch (error) {
+      if (!ctx.signal.aborted) throw error; // on() throws AbortError when the client leaves
+    }
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { orderStatus } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+// Elsewhere in the app, events happen over time.
+setTimeout(() => {
+  for (const status of ["paid", "shipped", "delivered"]) {
+    orders.emit("status", { orderId: "B-9", status: "ignored" });
+    orders.emit("status", { orderId: "A-17", status });
+  }
+}, 200);
+
+for await (const frame of subscribe("orderStatus", { orderId: "A-17" }, { baseUrl, transport: "sse" })) {
+  console.log(frame);
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+{ orderId: 'A-17', status: 'paid' }
+{ orderId: 'A-17', status: 'shipped' }
+{ orderId: 'A-17', status: 'delivered' }
+```
+
+Events emitted before the client connects are lost: an `EventEmitter` keeps no history. To let a client
+catch up, read past events from a store and mark frames with `tracked`, as in
+[Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect).
+
+## Serve SSE and WebSocket from one server
+
+A long-running server attaches both handlers. WebSocket upgrades go to `handleWsUpgrade`, which loads
+the `ws` package on the first upgrade:
+
+```ts
+// Runs until you stop it.
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const clock = Subscription.create({
+  input: z.object({}),
+  output: z.object({ now: z.string() }),
+  async *handler(_input, ctx) {
+    while (!ctx.signal.aborted) {
+      yield { now: new Date().toISOString() };
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { clock } });
+const server = createServer((req, res) => {
+  if (req.url?.startsWith("/api/subscriptions/")) return void mounted.handleSseRequest(req, res);
+  res.writeHead(404).end();
+});
+server.on("upgrade", (req, socket, head) => {
+  mounted.handleWsUpgrade(req, socket, head).catch((error) => {
+    console.error("WebSocket upgrade failed:", error);
+    socket.destroy(); // the SDK leaves the socket open when the upgrade fails
+  });
+});
+server.on("listening", () => {
+  const { port } = server.address() as AddressInfo;
+  console.log(`subscriptions on http://localhost:${port}`);
+});
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE") throw error;
+  console.log("port 3000 is busy, using a free port");
+  server.listen(0); // the OS picks a free port
+});
+server.listen(Number(process.env.PORT ?? 3000));
+```
+
+The server prints its URL. If port 3000 is taken, it picks a free port and prints that one instead.
+Read it from another terminal with `curl -N 'http://localhost:3000/api/subscriptions/clock?input=%7B%7D'`
+(use the printed port), or from a client over WebSocket, which needs the server above to be running:
+
+```ts
+// Needs: the server above running (set BASE_URL if it printed a port other than 3000), with ws 8.23 or later installed
+import { subscribe } from "loopzero-sdk/subscription";
+
+const baseUrl = process.env.BASE_URL ?? "http://localhost:3000";
+const controller = new AbortController();
+setTimeout(() => controller.abort(), 3500);
+
+for await (const frame of subscribe("clock", {}, { baseUrl, transport: "ws", signal: controller.signal })) {
+  console.log(frame); // { now: '…' } once a second, until the abort
+}
+```
+
+With the default `transport: "auto"`, a Node 22 client picks WebSocket, because Node has a global
+`WebSocket`. If the server has no upgrade handler, the client does not fall back to SSE: it retries
+and fails with `SubscriptionDisconnectError`. Pass `transport: "sse"` to a server that serves SSE only.
+
+## Stop a subscription
+
+| Who stops | How | What happens |
+| --- | --- | --- |
+| The handler | `return` | An end frame is sent and the client's loop ends |
+| The client | `signal` aborts, or `break` out of the loop | The connection closes and `ctx.signal` aborts on the server |
+| The server, for one client | `ctx.disconnect(code?, reason?)` | Over WebSocket the socket closes and the client's loop ends. Over SSE only `ctx.signal` aborts: the stream stays open and later yields are still sent |
+| The server, for everyone | `server.closeAllConnections()`, and `destroy()` on every upgraded socket | The `ctx.signal` of every SSE run, and of every WebSocket run the server still tracks, aborts. SSE clients see a network error and reconnect. WebSocket clients on Node's global `WebSocket` see the socket close and their loop ends |
+
+`server.close()` alone stops new connections and leaves open streams running.
+`server.closeAllConnections()` does not reach WebSocket subscriptions, because Node leaves upgraded
+sockets out of it; [Shut down](/loopzero/subscriptions/serve-subscriptions#shut-down) shows how to
+close them and the two cases this does not reach. A handler that never
+checks `ctx.signal` keeps running after its client is gone, on both transports, so check it in every
+loop and pass it to whatever the handler waits on.
+
+## Next
+
+- [Define a subscription](/loopzero/subscriptions/define-a-subscription): every option, `ctx`,
+  and what a frame can be.
+- [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions): routing, files,
+  authentication and limits.
+- [Subscribe from a client](/loopzero/subscriptions/subscribe-from-a-client): transports,
+  reconnects and errors.
