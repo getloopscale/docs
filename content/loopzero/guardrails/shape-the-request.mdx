@@ -3,8 +3,6 @@ title: Shape the request
 description: Use processRequest to see and change what each model call sends, tool rounds included, add a system block, or call a model for the processor's own use.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Shape the request
 
 `processInput` sees the user message once per send. `processRequest` sees the whole request before
@@ -19,28 +17,91 @@ it.
 
 ## Example
 
-This agent keeps the request short and adds one line of instructions. The third send makes two
-tool calls in a row, so `processRequest` runs three times for it:
+This agent sends only the current turn to the model and adds one line of instructions. It runs
+against a real model. The third send asks for a name given in the first, which the model no longer
+gets:
 
-<RunInSandbox example="guardrails-request" title="Shape the request" description="processRequest trims each model call and adds a system block" />
+The example uses the model `openai-chatgpt/gpt-6-luna`, which signs in with the stored ChatGPT login
+in the directory `LOOPZERO_AUTH_HOME` names, so it needs no API key. To use another provider, change
+the model id and give that provider's key.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/guardrails-request.ts</include>
+```ts title="run.ts"
+import { Agent, type Processor, type RequestMessage } from "loopzero-sdk";
+
+// A user message that is not a tool result opens a turn.
+const opensTurn = (m: RequestMessage) =>
+  m.role === "user" && !m.content.some((part) => part.type === "tool_result");
+
+// Keep at most `max` messages, cut where a turn opens. The current turn is always kept whole,
+// even when it alone is longer than `max`, so the question and its tool results stay together.
+function keepRecent(messages: readonly RequestMessage[], max: number): readonly RequestMessage[] {
+  let start = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (!opensTurn(messages[i]!)) continue;
+    if (start !== -1 && messages.length - i > max) break;
+    start = i;
+  }
+  return start === -1 ? messages : messages.slice(start);
+}
+
+let lastSent: readonly RequestMessage[] = [];
+const recentOnly: Processor = {
+  id: "recent-only",
+  processRequest: (ctx) => {
+    const messages = keepRecent(ctx.messages, 1);
+    console.log(`  processRequest saw ${ctx.messages.length} messages, sends ${messages.length}`);
+    lastSent = messages;
+    return { messages, system: "Answer in one short sentence. Never guess a name you were not told." };
+  },
+};
+
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  systemPrompt: "You are a support agent.",
+  inputProcessors: [recentOnly],
+});
+
+for (const text of ["Hi, my name is Ana.", "I ordered a lamp last week.", "What is my name?"]) {
+  console.log(`send "${text}"`);
+  const result = await (await agent.send(text)).wait();
+  console.log(`  status: ${result.status}`);
+  if (text === "What is my name?") console.log(`  reply names Ana: ${/\bAna\b/.test(result.result ?? "")}`);
+}
+
+console.log(`Last request: ${lastSent.map((m) => m.role).join(", ")}`);
+await agent.dispose();
+```
 
 ## Output
 
-<include cwd lang="text">components/example-outputs/guardrails-request.txt</include>
+A real run printed:
 
-- `processRequest` saw 1, 3, 5, 7 and 9 messages: the conversation keeps growing, because a returned
+```text
+send "Hi, my name is Ana."
+  processRequest saw 1 messages, sends 1
+  status: finished
+send "I ordered a lamp last week."
+  processRequest saw 3 messages, sends 1
+  status: finished
+send "What is my name?"
+  processRequest saw 5 messages, sends 1
+  status: finished
+  reply names Ana: false
+Last request: user
+```
+
+- `processRequest` saw 1, 3 and 5 messages: the conversation keeps growing, because a returned
   `messages` changes only the call it was returned for. The transcript and the next call start from
   the full history again.
-- Each tool round counts as a model call. Its request holds the `tool_use` parts and their
-  `tool_result` parts.
+- Each call sent one message, the question of that turn, so the model could not name Ana. The
+  history the agent keeps in memory still holds the first turn.
+- `ctx.messages` never holds the system prompt. The text in `system` is added after the agent's
+  `systemPrompt`, so the model got both.
 - `keepRecent` cuts only where a turn opens, at a user message that is not a tool result. A request
   that opens with a tool result, or holds a `tool_use` without its result, is rejected by most
-  providers.
-- On the last call the current turn alone is 5 messages, more than the limit of 3. `keepRecent`
-  sends it whole: cutting inside it would drop the question or a tool result.
-- The text in `system` was added after the system prompt.
+  providers. When the current turn has tool rounds, each round is its own model call: its request
+  holds the `tool_use` parts and their `tool_result` parts, and `keepRecent` keeps the whole turn
+  even when it is longer than `max`.
 
 ## The context
 
@@ -79,8 +140,7 @@ image is always base64. To shorten a result, handle both shapes of `content` and
 blocks:
 
 ```ts
-import { Agent, Tool, type RequestMessagePart } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Agent, Tool, type Processor, type RequestMessagePart } from "loopzero-sdk";
 import { z } from "zod";
 
 const MAX = 2_000;
@@ -95,6 +155,11 @@ function shortenResult(part: RequestMessagePart): RequestMessagePart {
   };
 }
 
+const resultLength = (part: RequestMessagePart) =>
+  part.type !== "tool_result" ? 0
+  : typeof part.content === "string" ? part.content.length
+  : part.content.reduce((n, block) => n + (block.type === "text" ? block.text.length : 0), 0);
+
 const readLog = Tool.create({
   name: "read_log",
   description: "Read the server log.",
@@ -102,32 +167,29 @@ const readLog = Tool.create({
   handler: () => "x".repeat(10_000),
 });
 
-// A local stand-in for the model: it calls the tool, then answers.
-const model = await startScriptedModelServer({
-  steps: [{ toolCalls: [{ name: "read_log", input: {} }] }, { text: "The log is all x." }],
-});
+const shortenResults: Processor = {
+  id: "shorten-results",
+  processRequest: (ctx) => {
+    const messages = ctx.messages.map((m) => ({ ...m, content: m.content.map(shortenResult) }));
+    for (const part of messages.flatMap((m) => m.content)) {
+      if (part.type === "tool_result") console.log("tool result the model gets:", resultLength(part), "characters");
+    }
+    return { messages };
+  },
+};
+
 const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  model: "openai-chatgpt/gpt-6-luna",
   tools: [readLog],
-  inputProcessors: [
-    {
-      id: "shorten-results",
-      processRequest: (ctx) => ({
-        messages: ctx.messages.map((m) => ({ ...m, content: m.content.map(shortenResult) })),
-      }),
-    },
-  ],
+  inputProcessors: [shortenResults],
 });
 
-await (await agent.send("What is in the log?")).wait();
-const toolMessage = model.requests[1]?.messages.find((m) => m.role === "tool");
-console.log("tool result the model got:", String(toolMessage?.content).length, "characters");
+await (await agent.send("Call read_log once, then tell me in one sentence what the log contains.")).wait();
 await agent.dispose();
-await model.close();
 ```
 
-It prints `tool result the model got: 2006 characters`: the first 2,000 characters and ` [cut]`.
+It prints `tool result the model gets: 2006 characters`, the first 2,000 characters and ` [cut]`,
+once for each model call that follows the tool call.
 
 ## What to return
 
@@ -167,7 +229,6 @@ This processor summarizes the older part of a long conversation before each call
 
 ```ts
 import { Agent, type Processor, type RequestMessage } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 const text = (m: RequestMessage) =>
   m.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -176,6 +237,7 @@ const opensTurn = (m: RequestMessage | undefined) =>
 
 // One entry per run: the tool rounds of a send reuse its cut and its summary.
 const summaries = new Map<string, { cut: number; summary: string }>();
+let summaryCalls = 0;
 
 const summarizeOld: Processor = {
   id: "summarize-old",
@@ -187,6 +249,7 @@ const summarizeOld: Processor = {
       let cut = ctx.messages.length - 10;
       while (cut > 0 && !opensTurn(ctx.messages[cut])) cut -= 1;
       if (cut === 0) return undefined;
+      summaryCalls += 1;
       const summary = await ctx.complete({
         system: "Summarize this conversation in five bullet points.",
         prompt: ctx.messages.slice(0, cut).map((m) => `${m.role}: ${text(m)}`).join("\n"),
@@ -194,41 +257,32 @@ const summarizeOld: Processor = {
       saved = { cut, summary };
       summaries.set(ctx.runId, saved);
     }
+    console.log(`send sends ${ctx.messages.length - saved.cut} of ${ctx.messages.length} messages, plus the summary`);
     return { messages: ctx.messages.slice(saved.cut), system: `Earlier in this conversation:\n${saved.summary}` };
   },
 };
 
-// A local stand-in for the model: 10 replies, then the summary call and the 11th reply.
-const model = await startScriptedModelServer({
-  steps: [
-    ...Array.from({ length: 10 }, (_, i) => ({ text: `reply ${i + 1}` })),
-    { text: "- The user asked ten questions." },
-    { text: "reply 11" },
-  ],
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  systemPrompt: "Answer in at most five words.",
+  inputProcessors: [summarizeOld],
 });
-const agent = await Agent.create({ apiKey: "test", model: model.model, inputProcessors: [summarizeOld] });
 
-for (let i = 1; i <= 11; i++) await (await agent.send(`question ${i}`)).wait();
-
-const last = model.requests.at(-1)?.messages ?? [];
-console.log("model calls:", model.requests.length);
-console.log("last request:", last.filter((m) => m.role !== "system").length, "messages");
-console.log("its system prompt ends with:", JSON.stringify(String(last.find((m) => m.role === "system")?.content).split("\n").slice(-2)));
-model.assertConsumed();
+for (let i = 1; i <= 11; i++) await (await agent.send(`Name a fruit that starts with letter ${"ABCDEFGHIJK"[i - 1]}.`)).wait();
+console.log("summary calls:", summaryCalls);
 await agent.dispose();
-await model.close();
 ```
 
-It prints `model calls: 12`, `last request: 11 messages`, and a system prompt that ends with
-`Earlier in this conversation:` and the summary.
+It prints `send sends 11 of 21 messages, plus the summary` for the 11th send and
+`summary calls: 1`.
 
 In a plain text conversation, the first 10 sends go through unchanged. From the 11th send on, the
 request holds the last 11 messages and the summary, and each send pays for one summary call.
 
 `processRequest` runs again before each tool round, and every round adds two messages. Computed
 afresh each round, `length - 10` moves forward and can land on a later turn, so each round would pay
-for a new summary. The cache keeps the first cut of the run instead: in a test run, a send with two
-tool rounds made one summary call, and its three requests kept 11, 13 and 15 messages.
+for a new summary. The cache keeps the first cut of the run instead, so a send with tool rounds
+makes one summary call, and each of its requests starts at the same message.
 The map grows by one entry per send; clear it when a conversation ends.
 
 ## Next
@@ -237,6 +291,7 @@ The map grows by one entry per send; clear it when a conversation ends.
   `onViolation`.
 - [Classifiers and redaction](/loopzero/guardrails/classifiers): check text with a model.
 - [Advanced](/loopzero/guardrails/advanced): where `processRequest` runs against hooks and memory.
+- [Test guardrails](/loopzero/guardrails/test-guardrails): assert what each request sends, with no model.
 
 ## Reference
 

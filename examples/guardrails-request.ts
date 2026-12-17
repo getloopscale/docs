@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { Agent, Tool, type Processor, type RequestMessage } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
@@ -9,7 +10,8 @@ const lookup = Tool.create({
   handler: ({ id }) => `Order ${id}: shipped`,
 });
 
-// Three sends. The third one makes two tool calls in a row, so it takes three model calls.
+// Scripted model: the test reads model.requests, the exact messages each call sent, and needs the
+// same two tool calls on every run. Three sends; the third takes three model calls.
 const model = await startScriptedModelServer({
   steps: [
     { text: "Hello." },
@@ -64,6 +66,10 @@ console.log(`\nLast request: ${last?.messages.length} messages`);
 console.log(`  system: ${JSON.stringify(last?.messages[0]?.content)}`);
 console.log(`  roles:  ${last?.messages.map((m) => m.role).join(", ")}`);
 
+// What a test would assert: the trimmed call starts at a user message and keeps every tool result.
+assert.equal(last?.messages[1]?.role, "user");
+assert.equal(last?.messages.filter((m) => m.role === "tool").length, 2);
 model.assertConsumed();
+console.log("all assertions passed");
 await agent.dispose();
 await model.close();
