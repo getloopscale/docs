@@ -1,0 +1,409 @@
+---
+title: When a model call fails
+description: The retry every model call gets, how to watch it, key pools and their circuit breaker, provider fallback, model fallback, and how to retry a whole run.
+---
+
+# When a model call fails
+
+A local agent protects each model call in layers. The first layer is always on. The others are
+options you add to `Agent.create`.
+
+| Layer | Turn it on with | Acts on |
+| --- | --- | --- |
+| Retry of the call | Always on | `NetworkError`, `RateLimitError` before any output |
+| Key pool | `providers.apiKeys: { <provider>: [key1, key2, ...] }` | 429 and 401 from one key, and a provider that keeps failing |
+| Provider fallback | `providers.fallback: ["openrouter", ...]` | A provider that still fails with a network, rate-limit or authentication error |
+| Model fallback | `modelFallback: { models: [...] }` | A run that ended in error before any output |
+
+## The retry every call gets
+
+Each model call is made up to 3 times. The SDK makes it again only when all of these hold:
+
+- No output has arrived yet. Once a token or a tool call has streamed, a failure ends the run.
+- The error is transient: a `NetworkError` (a 5xx, a 408, a refused or dropped connection) or a
+  `RateLimitError` (a 429).
+- It is not a `CredentialPoolExhaustedError` or a `NetworkError` with code `circuit_open`.
+
+Other errors are not retried, and the run ends at once. For the OpenAI-compatible providers the
+class comes from the HTTP status, and for a 404 also from the resolved code below: a 404 whose code
+is `model_unavailable` is a `ConfigurationError`, and any other 404 is an `UnknownAgentError`. So a
+404 with the message "no endpoints found" is a `ConfigurationError`, while a 404 whose body code is
+`safety` resolves to `content_filtered` and is an `UnknownAgentError`. The code comes from the
+response body first, and from the status only when the body names no code the SDK knows:
+
+| Response | Cause class |
+| --- | --- |
+| 400 | `ConfigurationError` |
+| 401, 403 | `AuthenticationError` |
+| 402 | `UnknownAgentError` |
+| 404 whose code is `model_unavailable` | `ConfigurationError` |
+| Any other 404 | `UnknownAgentError` |
+
+`result.error.code` is found in this order, and the first match wins:
+
+1. The body's code, read from `error.code`, or from `error.type` when `error.code` is not a string,
+   matched by fragment: `too_many_tokens` gives `context_too_long`, `safety` gives
+   `content_filtered`, `invalid_model` gives `model_unavailable`, `insufficient_quota` gives
+   `quota_exceeded`. This holds for any status, so a 401 whose body code is `insufficient_quota`
+   gives `quota_exceeded`, and a 402 whose body code is `too_many_tokens` gives `context_too_long`.
+   [Advanced](/loopzero/resilience/advanced#errors) lists every fragment.
+2. A 404 whose message contains "no endpoints found" gives `model_unavailable`.
+3. The status: 401 and 403 give `auth_failed`, 402 gives `quota_exceeded`, 400 gives
+   `invalid_request`, any other 404 gives `unknown`.
+
+To catch every authentication or billing failure, check the cause class or the HTTP status as well
+as `result.error.code`.
+
+Before each retry the SDK waits a random time up to 500 ms for the first retry and up to 1 s for the
+second. When a 429 carries a `Retry-After` header of more than 0 seconds, the SDK waits that long
+instead, kept between 500 ms and 32 s. A fractional value is rounded up to whole seconds, so `0.2`
+waits 1 s. `Retry-After: 0` counts as no header, and the wait is random. Outside a key pool, a
+`Retry-After` on any other status, a 503 included, is ignored; inside one it sets how long a key
+stays exhausted (see [Key pools](#key-pools)). The 3 attempts and these waits are fixed; there is no
+option to change them.
+
+With a key pool, these 3 attempts are calls to the pool, and the pool sends its own retries inside
+each one (see [Key pools](#key-pools)). Three is then not a ceiling on requests to the provider.
+
+### Watch the retries
+
+Two channels report retries:
+
+- `onRunEvent` in `send()` options receives a `rate_limit` event before a 429 is retried.
+- The diagnostics channel receives one line per retry of the 3 attempts, of any kind, such as
+  `retry 1/3 in 107ms — NetworkError`. It is silent until you install a sink with
+  `setDiagnosticsSink`. Once a sink is installed, it receives every SDK diagnostic, so filter for the
+  lines you want.
+
+The `rate_limit` event (`RunRateLimitEvent`):
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `type` | `"rate_limit"` | Always present |
+| `attempt` | `number` | The retry about to wait, from 1. Always present. A pool's own retry always reports `1` |
+| `retryAfterMs` | `number`, optional | The wait about to start, in ms. The type allows it to be missing, so guard it. Without a pool it is the wait set by the 429's `Retry-After` when it sent one above 0, as described above; with a pool it is the pool's random wait, whatever the header said |
+
+A pool's own retries and key changes write no diagnostic line. Only the 3 outer attempts do.
+
+This program points the model at a local port it has just closed, so each attempt fails to connect:
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+setDiagnosticsSink((message) => {
+  if (message.startsWith("retry ")) console.log(`[sdk] ${message}`);
+});
+
+// Take a free port and close it again, so nothing listens there and each connection is refused.
+const probe = createServer();
+await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+const port = (probe.address() as AddressInfo).port;
+await new Promise((resolve) => probe.close(resolve));
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini", url: `http://127.0.0.1:${port}/v1` },
+});
+const run = await agent.send("Reply with the word ready.", {
+  onRunEvent: (event) => {
+    if (event.type === "rate_limit") console.log(`rate limited, retry ${event.attempt} in ${event.retryAfterMs} ms`);
+  },
+});
+const result = await run.wait();
+
+console.log(result.status, result.error?.code, (result.error?.cause as Error).name);
+await agent.dispose();
+```
+
+It prints two retry lines, then the error. The waits vary, and the code depends on the provider:
+
+```text
+[sdk] retry 1/3 in 107ms — NetworkError
+[sdk] retry 2/3 in 466ms — NetworkError
+error transport_failure NetworkError
+```
+
+No `rate_limit` line appears because no 429 happened. [Test failure handling](/loopzero/resilience/test-failure-handling)
+makes a scripted model return a 429 and shows the event.
+
+## Key pools
+
+Give a provider two or more keys in `providers.apiKeys` and the agent pools them:
+
+```ts
+// Needs: two OpenRouter API keys in OPENROUTER_KEY_1 and OPENROUTER_KEY_2.
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  model: { id: "openrouter/openai/gpt-4o-mini" },
+  providers: {
+    routes: [{ capability: "chat", provider: "openrouter" }],
+    apiKeys: { openrouter: [process.env.OPENROUTER_KEY_1!, process.env.OPENROUTER_KEY_2!] },
+    credentialPoolStrategy: { openrouter: "round_robin" },
+  },
+});
+
+const result = await (await agent.send("Say hello in French.")).wait();
+console.log(result.status, result.result);
+await agent.dispose();
+```
+
+The pool options live in `providers` (`ProviderRoutingSettings`):
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `routes` | `ProviderRoute[]` | required | `{ capability, provider, model? }` rules. The provider of the first route in the list serves the model, whatever that route's `capability` says, so put the `"chat"` route first |
+| `fallback` | `string[]` | none | Providers to try in order when the routed one fails. See [Provider fallback](#provider-fallback) |
+| `apiKeys` | `Record<string, string[]>` | none | Keys per provider. Empty strings are dropped. Two or more keys make a pool; one key is used as a plain key. A local provider that needs no key, such as `lmstudio`, `ollama` or `llamacpp`, ignores its list and logs a warning |
+| `credentialPoolStrategy` | `Record<string, "fill_first" \| "round_robin" \| "least_used" \| "random">` | `"fill_first"` per provider | How the pool picks a key for each request. Read only for a provider with two or more keys |
+
+The strategies: `"fill_first"` uses the first healthy key until it is exhausted, `"round_robin"`
+takes the next healthy key on every pick, `"least_used"` the healthy key with the fewest picks, and
+`"random"` any healthy key.
+
+What the pool does with each error, before the outer retry sees it:
+
+| Error from a key | The pool |
+| --- | --- |
+| 429 | Waits a random time up to 500 ms, ignoring `Retry-After`, and picks a key again. With `fill_first` that is the same key; with `round_robin` it is usually the next one. After that retry, the next 429 on any key, a different one included, marks that key exhausted and picks again. Any exhausted key (after a 429, 401 or 403) makes the next 429 a retry again. So back-to-back 429s go retry, exhaust, retry, exhaust, and a 429 that follows a 401 or 403 is always retried. With `round_robin` and three keys, the replies 429, 401, 429, success give two retries and no 429 exhaustion |
+| 401, 403 | Marks the key exhausted and picks the next key at once |
+| 402 | Nothing. The OpenAI-compatible providers report it as `UnknownAgentError`, which the pool does not handle, so today the call fails at once without trying another key, and the outer retry does not retry it |
+| 5xx, 408, connection error | Passes the error on. Another key would not help. Counts one failure toward the breaker |
+| Every key exhausted | Waits up to 30 s for a key to come back, then throws `CredentialPoolExhaustedError` (`credential_pool_exhausted`) with `nextRetryAt`, and counts one failure |
+
+A call to the pool has no fixed request budget. A 429 is retried unless the error just before it
+in the same call was a retried 429. Every key marked exhausted, by a 429, 401 or 403, resets that,
+so the 429 after it is retried again. One call can
+therefore report several `rate_limit` events and several random waits. Each time
+every key is exhausted the pool waits up to 30 s for one to come back and sends to it again, so a
+call can return to a key it already used. Against a scripted server with two keys, all inside the
+first of the 3 outer attempts: three 429s and a reply took 4 requests with `round_robin`; four 429s
+carrying `Retry-After: 1` and a reply took 5 requests with `fill_first`, in about 1.1 s; two 401s
+carrying `Retry-After: 1` and a reply took 3 requests. Do not budget requests from the number of
+keys or from the 3 attempts.
+
+An exhausted key is skipped until the `Retry-After` time of the 429, 401 or 403 that exhausted it
+has passed, or, without one, for 5 minutes after a 401 and 1 hour after a 403 or a 429. Today that holds only within one `send()`:
+the SDK builds the pool again for each send, so the next send starts with the first key, exhausted
+or not.
+
+A provider with one key in `apiKeys` has no pool, no rotation and no breaker; the retry above still
+applies.
+
+### Keys that `Agent.create` refuses
+
+`apiKey` and `providers.apiKeys` are two ways to give keys. Passing both, with at least one non-empty
+key in `apiKeys`, throws `ConfigurationError` with code `credential_pool_ambiguous`:
+
+```text
+Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.
+```
+
+`Agent.create` checks the shape of one key only: `apiKey`, or else the `LOOPZERO_API_KEY`
+environment variable, or else the first non-empty key in `apiKeys` for the model's provider. When
+`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. For a built-in provider such as `openai` that key must be at
+least 16 characters and start with the provider's prefix (`sk-` for OpenAI, `sk-or-` for
+OpenRouter), or `Agent.create` throws `AuthenticationError` with code `malformed_api_key`. The other
+keys of a pool are not checked: a malformed key is accepted and sent to the provider when the pool
+picks it.
+
+### The pool's circuit breaker
+
+After 3 failures in a row that the pool counts, the provider's breaker opens. For the next 60
+seconds every call to it fails at once, without a request, with this error:
+
+```text
+NetworkError  code: "circuit_open"  message: "openrouter circuit open — failing fast"
+```
+
+The run ends with `result.error.code === "circuit_open"`. The SDK does not retry it, because the
+breaker exists to fail fast. A successful call closes the breaker and resets the count. After the
+cooldown, the next call goes through; three more failures open it again.
+
+The breaker is shared by every agent in the process. It counts per provider, per endpoint and per
+set of keys, so two tenants with their own keys do not open each other's breaker. The 3 failures and
+60 seconds are fixed. To use a breaker with your own settings in your own code, see
+[Circuit breaker](/loopzero/resilience/circuit-breaker).
+
+## Provider fallback
+
+`providers.fallback` lists providers to try, in order, when the primary provider still fails with a
+`NetworkError`, `RateLimitError` or `AuthenticationError` before any output:
+
+```text
+providers: {
+  routes: [{ capability: "chat", provider: "openai" }],
+  fallback: ["openrouter"],
+}
+```
+
+Each provider in the chain gets its own retry and its own key pool, and its own endpoint: it is not
+sent the primary's `url`.
+
+Which providers join the chain: a provider that needs an API key joins when it has one, in
+`apiKeys` or in its environment variable, and is left out otherwise. A local provider that needs no
+key joins with a placeholder. A provider that gets its credentials at request time (Bedrock, Vertex,
+an OAuth login) joins without a key and fails on its first request if it has none.
+
+Which model id each provider receives: when the id's prefix names that provider, the provider gets
+the id without the prefix; otherwise it gets the full id. With the model `openai/gpt-4o-mini`, a route
+to `openrouter` and `fallback: ["openai"]`, OpenRouter receives `openai/gpt-4o-mini` and OpenAI
+receives `gpt-4o-mini`. To switch to a model with another name, use model fallback.
+
+## Model fallback
+
+`modelFallback` reruns the turn on the next model in its list when the run ended in error before any
+output. The turn is the same: same user message, same history. The user message appears once in the
+conversation, and the agent's own model is unchanged for the next `send()`.
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `models` | `string[]` | required | Model ids to try in order after the agent's model |
+| `when` | `"no-output"` | `"no-output"` | When to fall over. `"no-output"` is the only value |
+
+This program gives the agent a primary model whose endpoint does not answer, and a working fallback:
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
+import { Agent } from "loopzero-sdk";
+
+// Take a free port and close it again, so nothing listens there and each connection is refused.
+const probe = createServer();
+await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+const port = (probe.address() as AddressInfo).port;
+await new Promise((resolve) => probe.close(resolve));
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  // The primary's endpoint refuses the connection, so it fails before any output.
+  model: { id: "openai/gpt-4o-mini", url: `http://127.0.0.1:${port}/v1` },
+  modelFallback: { models: ["openai/gpt-4o-mini"] },
+});
+
+const result = await (await agent.send("Reply with the word ready.")).wait();
+console.log(result.status, "-", result.result);
+console.log(result.modelFallbackAttempts);
+await agent.dispose();
+```
+
+The run finishes with the fallback model's reply, usually the word `ready`. `modelFallbackAttempts`
+lists each model that failed before it, with the error code and message:
+
+```text
+finished - ready
+[
+  {
+    model: 'openai/gpt-4o-mini',
+    errorCode: 'transport_failure',
+    message: 'openai transport failure on /v1/chat/completions: fetch failed'
+  }
+]
+```
+
+Each entry is a `ModelFallbackAttempt`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `model` | `string` | The model id the attempt ran on. Always present |
+| `errorCode` | `string`, optional | The code the attempt ended with. Missing when the error had none |
+| `message` | `string`, optional | The attempt's error message. Missing when the error had none |
+
+Guard the two optional fields before you use them. The code and message come from the provider's
+client, so another provider words them differently.
+
+The fallback list is tried only after the primary's own retries. The SDK does not fall over:
+
+- when the run streamed text or a tool call before it failed;
+- when the error is a `ConfigurationError`: a 400, a 400 for a context that is too long, or a 404
+  for a model the provider does not have (`model_unavailable`), because another model would not fix
+  the request;
+- when the run was cancelled or its `signal` aborted.
+
+Any other error that ends the run before output falls over, an `UnknownAgentError` included: a 402
+or a 404 whose code is not `model_unavailable` moves on to the next model.
+
+When every model fails, the run ends with code `model_fallback_exhausted`, and `result.error.cause` is a
+`ModelFallbackExhaustedError` whose `attempts` lists every model:
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
+import { Agent, ModelFallbackExhaustedError } from "loopzero-sdk";
+
+// Take a free port and close it again, so nothing listens there and each connection is refused.
+const probe = createServer();
+await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+const port = (probe.address() as AddressInfo).port;
+await new Promise((resolve) => probe.close(resolve));
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini", url: `http://127.0.0.1:${port}/v1` },
+  // With no LM Studio server running on this machine, the fallback cannot connect either.
+  modelFallback: { models: ["lmstudio/qwen2.5-7b-instruct"] },
+});
+
+const result = await (await agent.send("Reply with the word ready.")).wait();
+console.log(result.error?.code);
+console.log(result.error?.message);
+if (result.error?.cause instanceof ModelFallbackExhaustedError) {
+  for (const attempt of result.error.cause.attempts) console.log(`- ${attempt.model}: ${attempt.errorCode ?? "no code"}`);
+}
+await agent.dispose();
+```
+
+```text
+model_fallback_exhausted
+Every model failed before producing output: openai/gpt-4o-mini (transport_failure), lmstudio/qwen2.5-7b-instruct (transport_failure)
+- openai/gpt-4o-mini: transport_failure
+- lmstudio/qwen2.5-7b-instruct: transport_failure
+```
+
+`modelFallback` is read by local agents. A cloud agent runs its turns on the platform and ignores it.
+
+## Retry a whole run
+
+A run that failed after it streamed output is not retried by any layer. If your application can
+start the turn again, wrap the run in `Retry.run`. With `throwOnError: true`, `run.wait()` rejects
+with the typed error behind the failure, and `Retry.run` retries it when it is transient:
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { Agent } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  throwOnError: true,
+});
+
+const result = await Retry.run(
+  async () => (await agent.send("Name one planet with rings. Reply with the name only.")).wait(),
+  { retries: 2, initialDelayMs: 2_000 },
+);
+
+console.log(result.status, "-", result.result);
+await agent.dispose();
+```
+
+It prints `finished` and a planet name. Each retry is a new `send()` on the same agent. A cancelled
+run resolves even with `throwOnError`, so it is not retried.
+
+## Next
+
+- [Test failure handling](/loopzero/resilience/test-failure-handling): see each of these paths with a
+  scripted model that returns errors.
+- [Circuit breaker](/loopzero/resilience/circuit-breaker): the breaker class, for your own calls.
+- [Errors](/loopzero/errors): every error class and code a run can end with.
+- [Advanced](/loopzero/resilience/advanced): the errors table for this section.
+
+## Reference
+
+- [`RunRateLimitEvent`](/loopzero/reference/RunRateLimitEvent) · [`ProviderRoutingSettings`](/loopzero/reference/ProviderRoutingSettings) · [`CredentialPoolExhaustedError`](/loopzero/reference/CredentialPoolExhaustedError) · [`RateLimitError`](/loopzero/reference/RateLimitError) · [`RunResult`](/loopzero/reference/RunResult)

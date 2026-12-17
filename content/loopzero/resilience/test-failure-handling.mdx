@@ -1,0 +1,188 @@
+---
+title: Test failure handling
+description: Make a scripted model return 503, 429 and 400 errors, and check in a test what your agent retries, which events it emits and how a run ends. Runs locally, with no real model.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test failure handling
+
+A real provider fails when it wants to, not when your test runs. `startScriptedModelServer` from
+`loopzero-sdk/testing` starts a local model server that answers each request with the next step of a
+script, and a step can be an HTTP error. Point an agent at it and you can check, on every CI run,
+what your code does when the model returns a 503, a 429 or a 400.
+
+A step is one of:
+
+| Step | The server answers |
+| --- | --- |
+| `{ text: "..." }` | A streamed assistant reply |
+| `{ toolCalls: [{ name, input, id? }], text? }` | A turn that calls tools. `id` sets the tool call id the agent sees, so a test can match a result to its call. The `"ollama"` wire ignores it and numbers calls itself |
+| `{ error: { status, body?, retryAfterSeconds? } }` | An HTTP error with that status, and a `Retry-After` header when `retryAfterSeconds` is set |
+
+`startScriptedModelServer` takes two options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `steps` | `readonly ScriptedStep[]` | required | The answers, one per model request, in order |
+| `wire` | `"openai" \| "ollama"` | `"openai"` | The protocol it speaks. `"openai"` serves `POST /v1/chat/completions` as server-sent events and `server.model.id` is `lmstudio/fake-model`; `"ollama"` serves `POST /api/chat` as NDJSON and `server.model.id` is `ollama/fake-model` |
+
+`server.model` is a `ModelSelection`, `{ id, url }`, to pass as the agent's `model`; compare `server.model.id`, not `server.model`, with the ids above.
+
+Each model request takes the next step. A request after the last step gets a 500, which the agent
+retries like any 500. `server.requests` lists every request the server received, so the count of
+requests is the count of attempts.
+
+## Check that the script was used exactly
+
+`server.assertConsumed()` throws when the run and the script do not match, with one of two errors
+from `loopzero-sdk/testing`:
+
+| Error | `code` | Extra field | Message |
+| --- | --- | --- | --- |
+| `UnconsumedModelStepsError` | `unconsumed_model_steps` | `remaining`: steps never requested | `<n> scripted model step remain unconsumed.` (`steps` when n is more than 1) |
+| `UnexpectedModelCallError` | `unexpected_model_call` | `callIndex`: the first request with no step, from 1 | `Unexpected model call <i>: the script has only <n> step.` (`steps` when n is more than 1) |
+
+The first says the agent made fewer requests than you planned, for example a retry you expected did
+not happen. The second says it made more, for example a retry you did not plan for:
+
+```ts
+// Scripted model: the test needs a script that is too short and one that is too long.
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer, UnconsumedModelStepsError, UnexpectedModelCallError } from "loopzero-sdk/testing";
+
+async function check(label: string, steps: Parameters<typeof startScriptedModelServer>[0]["steps"]) {
+  const server = await startScriptedModelServer({ steps });
+  const agent = await Agent.create({ apiKey: "test", model: server.model });
+  const result = await (await agent.send("Hello")).wait();
+  console.log(`${label}: ${result.status}, ${server.requests.length} request(s)`);
+  try {
+    server.assertConsumed();
+    console.log("  every step used, no extra request");
+  } catch (err) {
+    if (err instanceof UnexpectedModelCallError) console.log(`  ${err.code} at call ${err.callIndex}: ${err.message}`);
+    else if (err instanceof UnconsumedModelStepsError) console.log(`  ${err.code}, ${err.remaining} left: ${err.message}`);
+    else throw err;
+  } finally {
+    await agent.dispose();
+    await server.close();
+  }
+}
+
+// The 503 is retried, and the retry finds no step: the server answers 500, which is retried too.
+await check("one 503 step", [{ error: { status: 503 } }]);
+// The run ends after the first reply, so the second step is never requested.
+await check("two text steps", [{ text: "Hi." }, { text: "never requested" }]);
+await check("503 then a reply", [{ error: { status: 503 } }, { text: "Hi." }]);
+```
+
+```text
+one 503 step: error, 3 request(s)
+  unexpected_model_call at call 2: Unexpected model call 2: the script has only 1 step.
+two text steps: finished, 1 request(s)
+  unconsumed_model_steps, 1 left: 1 scripted model step remain unconsumed.
+503 then a reply: finished, 2 request(s)
+  every step used, no extra request
+```
+
+## Example
+
+The example runs four scenarios against a scripted model with `apiKey: "test"`, then a fifth with a
+pool of two keys:
+
+<RunInSandbox example="resilience-model-errors" title="Test failure handling" description="A scripted model returns HTTP errors" />
+
+<include cwd lang="ts" meta='title="resilience-model-errors.ts"'>examples/resilience-model-errors.ts</include>
+
+<include cwd lang="text">components/example-outputs/resilience-model-errors.txt</include>
+
+What each line shows:
+
+- **503 then a reply**: the SDK retried the 503 and the run finished. Two requests reached the
+  server. No event is emitted for a retry that is not a rate limit.
+- **429 with Retry-After: 1**: the SDK emitted a `rate_limit` event with `attempt: 1` and
+  `retryAfterMs: 1000`, waited the second the header asked for, and retried.
+- **400**: not retried. One request, and the run ended with code `invalid_request` and a
+  `ConfigurationError` as the cause.
+- **500 three times**: three attempts, then the run ended with `server_error` and a `NetworkError`.
+  A fourth step would never be requested.
+- **pool send 1 and 2**: with two keys, the pool's breaker counted the three 500s and opened. The
+  second send failed with `circuit_open` and made no request: the count stayed at 3.
+
+The pool's breaker is shared by the whole process and stays open for 60 seconds. In a test file,
+give each pool test its own server, so its URL, and so the breaker's key, is new.
+
+## Write it as a test
+
+The same checks fit a test runner. This file uses `node:test`, which runs with `npx tsx` as it is:
+
+```ts
+// Scripted model: the test needs the model to fail with a 503 on its first request.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+test("a 503 before any output is retried once and the run finishes", async () => {
+  const server = await startScriptedModelServer({
+    steps: [{ error: { status: 503 } }, { text: "Your order has shipped." }],
+  });
+  const agent = await Agent.create({ apiKey: "test", model: server.model });
+  try {
+    const result = await (await agent.send("Where is my order?")).wait();
+    assert.equal(result.status, "finished");
+    assert.equal(result.result, "Your order has shipped.");
+    assert.equal(server.requests.length, 2);
+    server.assertConsumed();
+  } finally {
+    await agent.dispose();
+    await server.close();
+  }
+});
+
+test("a 400 is not retried and the run ends with invalid_request", async () => {
+  const server = await startScriptedModelServer({ steps: [{ error: { status: 400 } }] });
+  const agent = await Agent.create({ apiKey: "test", model: server.model });
+  try {
+    const result = await (await agent.send("Where is my order?")).wait();
+    assert.equal(result.status, "error");
+    assert.equal(result.error?.code, "invalid_request");
+    assert.equal(server.requests.length, 1);
+  } finally {
+    await agent.dispose();
+    await server.close();
+  }
+});
+```
+
+`node:test` prints a report that ends with `# pass 2` and `# fail 0`.
+
+## Things to know
+
+- The retry waits are real. A 503 retry waits up to 500 ms. For an agent with one key, a 429 step
+  with `retryAfterSeconds` above 0 waits that many seconds rounded up, at least 500 ms and at most
+  32 s: `0.2` waits 1 s, and `0` counts as no header, so the wait is random. A pool ignores the
+  header for its own 429 retry, but a `Retry-After` on the 429, 401 or 403 that exhausts a key sets
+  how long that key rests. There is no option to shorten the waits.
+- The 3 attempts are counted per model call. A run that calls a tool makes one call per turn, and
+  each turn gets its own 3 attempts. With a pool of keys, one attempt can send several requests, so
+  count `server.requests` rather than assume 3.
+- `apiKey: "test"` is accepted by the scripted server. Keys that start with `loopzero_test_` switch
+  the SDK to a fixture mode that never calls the server, so do not use them with a scripted server.
+- A pool needs a real-looking first key: for `openai`, at least 16 characters starting with `sk-`,
+  or `Agent.create` throws `AuthenticationError` with code `malformed_api_key`. Only that first key
+  is checked, and none at all when `LOOPZERO_API_KEY` is set, because that variable is checked
+  instead. The other keys are sent as they are. The scripted server's own `lmstudio` model ignores
+  `apiKeys`, so a pool test points an `openai/...` model id at `server.model.url`.
+- To test your own code that uses `Retry.run`, inject `sleep` and `rng` instead of waiting. See
+  [Advanced](/loopzero/resilience/advanced#predictable-retries-in-tests).
+
+## Next
+
+- [When a model call fails](/loopzero/resilience/model-failures): what each of these paths does in
+  production.
+- [Advanced](/loopzero/resilience/advanced): predictable `Retry.run` waits and the errors table.
+
+## Reference
+
+- [`RunRateLimitEvent`](/loopzero/reference/RunRateLimitEvent) · [`RunResult`](/loopzero/reference/RunResult) · [`NetworkError`](/loopzero/reference/NetworkError) · [`ConfigurationError`](/loopzero/reference/ConfigurationError)

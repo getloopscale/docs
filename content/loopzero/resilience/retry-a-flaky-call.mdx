@@ -1,36 +1,207 @@
 ---
 title: Retry a flaky call
-description: Wrap a function that fails intermittently in Retry.run so transient errors are retried with exponential backoff and full jitter.
+description: Wrap a call that fails now and then in Retry.run, choose which errors to retry, tune the backoff, and stop retrying with an AbortSignal. Runs locally, with no model call.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Retry a flaky call
 
-`Retry.run(fn, options)` runs `fn` and, if it throws a *retryable* error, retries with exponential
-backoff and full jitter until it succeeds or the budget is spent. It resolves to `fn`'s result — there
-is no `Retry` instance to hold.
+`Retry.run(fn, options)` calls `fn`. When `fn` throws an error worth retrying, it waits and calls
+`fn` again, until a call succeeds or the retries run out. It resolves to the value of the call that
+succeeded. There is no retry object to keep: each `Retry.run` call is one complete retry loop.
 
-<RunInSandbox example="retry-primitive" title="Retry a flaky call" description="Retry.run runs a function with exponential backoff" />
+The example below runs three cases: a call that succeeds on the third try, an error that is never
+retried, and a call that fails every time. It calls no model, so the output is the same on every run.
 
-<include cwd lang="ts" meta='title="run.ts"'>examples/retry-primitive.ts</include>
+<RunInSandbox example="resilience-retry" title="Retry a flaky call" description="Retry.run with the default transient-error predicate" />
+
+<include cwd lang="ts" meta='title="resilience-retry.ts"'>examples/resilience-retry.ts</include>
 
 ## Output
 
-Deterministic — the third attempt succeeds:
-
-<include cwd lang="text">components/example-outputs/retry-primitive.txt</include>
+<include cwd lang="text">components/example-outputs/resilience-retry.txt</include>
 
 ## What it shows
 
-- **`Retry.run(fn, options)`** retries on failure: `retries: 3` means up to 4 total attempts.
-- **`isRetryable`** decides *which* errors are worth retrying. The **default** predicate only retries
-  *transient* errors (SDK errors marked retryable, such as network or rate-limit errors), so this example passes
-  `isRetryable: () => true` to retry its plain `Error`.
-- **`initialDelayMs`** is the base backoff; each retry multiplies it by `backoffMultiplier` (default 2)
-  up to `maxDelayMs`, with full jitter applied.
+- `NetworkError` is retried and `ConfigurationError` is not. The default predicate is
+  `isTransientError`, which returns `true` only for an SDK error whose `isRetryable` is `true`.
+- `isRetryable` is called once for each failure that still has a retry left. It is not called for
+  the last failure. Case 1 passes a logging `isRetryable`, so it logs one line for each of its two
+  failures. Case 3 passes none and uses the default, so its retries print nothing; its one line comes
+  from the `catch`.
+- With `retries: 2`, case 3 calls `fn` three times. The error that comes out is the last one,
+  unchanged: same class, same message. `Retry.run` does not wrap it.
 
-<Callout type="warn">
-Without a custom `isRetryable`, a plain `new Error(...)` is **not** retried — only transient errors
-are. Pass your own predicate to retry a domain error.
-</Callout>
+## Options
+
+All options are optional.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `retries` | `number` | `3` | Retries after the first call, so `fn` runs at most `retries + 1` times. `0` calls `fn` once. Must be a non-negative integer |
+| `isRetryable` | `(err: unknown) => boolean` | `isTransientError` | Whether a thrown error is worth another call. Return `false` to throw it at once |
+| `initialDelayMs` | `number` | `100` | The upper bound of the wait before the first retry |
+| `backoffMultiplier` | `number` | `2` | How much the upper bound grows for each further retry |
+| `maxDelayMs` | `number` | `30_000` | The largest upper bound any wait can have |
+| `rng` | `() => number` | `Math.random` | A source of numbers in `[0, 1)` for the jitter. Inject it to make waits predictable in tests |
+| `sleep` | `(ms, signal?) => Promise<void>` | an abortable `setTimeout` | How to wait. Inject it in tests, or to log each wait |
+| `signal` | `AbortSignal` | none | Stops the loop during a wait. See [Stop retrying](#stop-retrying) |
+
+### How long it waits
+
+Each wait is random, between 0 and an upper bound that grows with each retry ("full jitter"). For
+retry number *n*, counting from 0:
+
+```text
+upper bound = min(maxDelayMs, initialDelayMs * backoffMultiplier ** n)
+wait        = floor(rng() * upper bound)
+```
+
+With the defaults the upper bounds are 100, 200 and 400 ms, so three retries wait 0.7 s at most
+in total. The randomness spreads out the retries of many clients that failed at the same moment, so
+they do not hit the service together again.
+
+Only `retries` is checked. `Retry.run` rejects with `ConfigurationError`, code
+`invalid_retry_config`, when it is negative or not an integer:
+
+```ts
+import { Retry } from "loopzero-sdk/retry";
+
+try {
+  await Retry.run(async () => "never called", { retries: 1.5 });
+} catch (err) {
+  console.log((err as { code?: string }).code, "-", (err as Error).message);
+}
+// invalid_retry_config - withRetry: retries must be a non-negative integer, got 1.5
+```
+
+The delay options are not checked. A negative or `NaN` delay makes `setTimeout` wait about 1 ms.
+
+## Choose which errors to retry
+
+Your own code rarely throws SDK errors. Pass `isRetryable` to decide from the error you do throw,
+such as an HTTP status. This program starts a local server that answers 503 twice and then 200,
+and retries the `fetch` on a 429, a 5xx, or a `TypeError`, which is what `fetch` throws when it
+cannot connect at all:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Retry } from "loopzero-sdk/retry";
+
+class HttpError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`);
+  }
+}
+
+// A local service that is unavailable for its first two requests.
+let hits = 0;
+const server = createServer((_req, res) => {
+  hits += 1;
+  res.statusCode = hits <= 2 ? 503 : 200;
+  res.end(hits <= 2 ? "busy" : JSON.stringify({ temperature: 21 }));
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/weather`;
+
+const weather = await Retry.run(
+  async () => {
+    const res = await fetch(url);
+    if (!res.ok) throw new HttpError(res.status);
+    return (await res.json()) as { temperature: number };
+  },
+  {
+    retries: 4,
+    initialDelayMs: 200,
+    isRetryable: (err) =>
+      err instanceof HttpError ? err.status === 429 || err.status >= 500 : err instanceof TypeError, // TypeError: fetch could not connect
+  },
+);
+
+console.log(`temperature ${weather.temperature} after ${hits} requests`); // temperature 21 after 3 requests
+server.close();
+```
+
+Retry only what is safe to repeat. A `GET` is; a `POST` that charges a card is not, unless the
+service accepts an idempotency key and you send the same key on every attempt.
+
+## Stop retrying
+
+Pass `signal` to stop the loop from outside, for example when the user cancels or a deadline
+passes. When the signal fires during a wait, the wait rejects and `Retry.run` rejects with the
+signal's reason, or with `Error("withRetry: aborted")` when the reason is not an `Error`.
+`AbortSignal.timeout(ms)` gives a deadline for the whole loop:
+
+```ts
+import { NetworkError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+let calls = 0;
+const started = Date.now();
+try {
+  await Retry.run(
+    async () => {
+      calls += 1;
+      throw new NetworkError("still down");
+    },
+    { retries: 10, initialDelayMs: 400, signal: AbortSignal.timeout(1000) },
+  );
+} catch (err) {
+  console.log(`${(err as Error).name} after ${calls} calls, ${Date.now() - started} ms`);
+}
+// TimeoutError after 3 calls, 1001 ms   (the count and the time vary with the jitter)
+```
+
+Three limits to know:
+
+- The signal is checked only while waiting. `Retry.run` does not pass it to `fn` and does not
+  interrupt a call in progress. To cancel the call too, give the same signal to the work inside
+  `fn`, such as `fetch(url, { signal })`.
+- A signal that is already aborted does not prevent the first call. `fn` runs once, and if it
+  succeeds, `Retry.run` resolves to its value.
+- A custom `sleep` receives the signal and must reject on abort itself. One that ignores it keeps
+  retrying.
+
+## Log each retry
+
+There is no `onRetry` option. `isRetryable` runs once before each retry, so it is the place to log
+the error, as the example above does. To log the wait as well, wrap the sleep. `setTimeout` from
+`node:timers/promises` rejects on abort, so the wrapped sleep still honours `signal`:
+
+```ts
+import { setTimeout as wait } from "node:timers/promises";
+import { NetworkError } from "loopzero-sdk";
+import { Retry } from "loopzero-sdk/retry";
+
+let calls = 0;
+const value = await Retry.run(
+  async () => {
+    calls += 1;
+    if (calls < 3) throw new NetworkError("connection reset");
+    return "done";
+  },
+  {
+    sleep: async (ms, signal) => {
+      console.log(`retry ${calls} in ${ms} ms`);
+      await wait(ms, undefined, { signal });
+    },
+  },
+);
+console.log(value);
+// retry 1 in 37 ms
+// retry 2 in 152 ms
+// done                (the waits vary from run to run)
+```
+
+## Next
+
+- [When a model call fails](/loopzero/resilience/model-failures): what the agent retries for you.
+- [Circuit breaker](/loopzero/resilience/circuit-breaker): stop retrying a remote that is down.
+- [Advanced](/loopzero/resilience/advanced): predictable waits in tests and `Retry.run` together
+  with a breaker and a semaphore.
+
+## Reference
+
+- [`Retry`](/loopzero/reference/Retry) · [`RetryOptions`](/loopzero/reference/RetryOptions) · [`isTransientError`](/loopzero/reference/isTransientError) · [`NetworkError`](/loopzero/reference/NetworkError)
