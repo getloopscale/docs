@@ -1,56 +1,123 @@
 ---
 title: Overview
-description: Run work in the background and observe it — a task registry with submit/list/get/cancel/subscribe, batch fan-out, and a durable JSON store.
+description: What a task is, when to use the Task registry and when to use something else, how a task moves from submit to its end, and which SDK features register tasks for you.
 ---
 
 # Tasks
 
-For work that runs alongside — or instead of — a single interactive turn. The **`Task`** registry
-tracks any background work through a clean state machine and an event stream.
+A task is a piece of asynchronous work that your process runs in the background and records in a
+registry. The registry gives each task an ID, a state, timings, a result or an error, and a stream
+of events. Any code in the process that loads `loopzero-sdk` the same way can look a task up by ID,
+watch it, or cancel it, without holding the promise that runs it. With a file store, other processes and the `loopzero-sdk tasks` command
+can read and cancel it too.
+
+`Task` from `loopzero-sdk` is the registry. Every operation is a static method:
 
 ```ts
 import { Task } from "loopzero-sdk";
 
-const handle = await Task.submit("custom", async () => doWork(), { id: "my-task" });
-// handle is a snapshot in state "queued"; read later states with Task.get(handle.id) or the events below
+const handle = await Task.submit("custom", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 50)); // stands in for real work
+  return 21 * 2;
+}, { id: "compute-answer" });
+console.log("submitted:", handle.state);
 
-for await (const ev of Task.subscribe(handle.id)) {
-  /* observe */
-  if (ev.type === "finished" || ev.type === "errored" || ev.type === "cancelled") break;
-}
+for await (const event of Task.subscribe(handle.id)) console.log("event:", event.type);
+
+const done = await Task.get(handle.id);
+console.log("final:", done?.state, done?.result);
 ```
 
-## The registry — `Task`
+It prints:
 
-- **`Task.submit(kind, work, options)`** enqueues work and returns a `TaskHandle` in `state: "queued"`. The returned object does not update, so call `Task.get(id)` for the current state.
-- **`Task.list(filter)` / `Task.get(id)`** — query handles (state, result, timings, meta).
-- **`Task.subscribe(id)`** — an `AsyncIterable<TaskEvent>` that replays buffered events then streams
-  live ones until the task settles. Today the stream only closes by itself when the terminal event was
-  already buffered, so a loop that is attached while the task runs must `break` on `finished`, `errored` or `cancelled`.
-- **`Task.cancel(id, reason?)`** is an idempotent cancel and never throws. Today, cancelling a task that is still queued marks it `cancelled`, but its work still starts later, and the task can still end `finished` or `error`.
-- **`Task.configure({ store, maxConcurrent, retentionMs })`** — set the store, concurrency cap, and
-  retention window.
+```text
+submitted: queued
+event: submitted
+event: started
+event: finished
+final: finished 42
+```
 
-The five `TaskKind`s — `run`, `batch`, `workflow`, `cron`, `custom` — let you attribute every
-background task to what spawned it. Scheduled cron fires after `Cron.start` go through the same registry,
-and agent runs and batches do when you pass `{ task: true }`. `workflow.run(input, { task: true })` records a
-`workflow` task only after the run has finished, and `Cron.run` and `workflow.stream` add no task.
+The handle that `submit` returns is a snapshot taken when the task was queued. It never changes.
+Read the current state with `Task.get(id)` or follow it with `Task.subscribe(id)`.
 
-## Batch fan-out — `Agent.batch`
+## When to use a task
 
-- **`Agent.batch(prompts, options)`** — run many prompts with **bounded concurrency**. The fan-out
-  primitive for evaluating a dataset or processing a queue (see [Agents › Advanced](/loopzero/agents/advanced)).
+Use a task when the code that starts the work is not the code that needs its outcome: an HTTP
+handler starts an import and a status endpoint reports on it later, a dashboard lists what is
+running, an operator cancels a job from a terminal. If the caller simply awaits the result, a task
+adds nothing.
 
-## Durability
+| You want to | Use |
+| --- | --- |
+| Run one piece of work and await it in the same function | A plain `await`, or [`run.wait()`](/loopzero/agents/runs) for an agent run |
+| Look work up by ID, watch its progress, cancel it from elsewhere, or list everything in flight | `Task` |
+| Send many prompts to one agent configuration with a concurrency limit | [`Agent.batch`](/loopzero/agents/advanced), optionally registered as one task |
+| Run several steps in order, with retries, suspend and resume | A [workflow](/loopzero/workflows), optionally registered as a task |
+| Start work on a schedule | [`Cron`](/loopzero/schedules); each scheduled fire is registered as a task |
+| A small in-process queue you poll, with no events, IDs of your own or store | [`JobQueue`](/loopzero/reference/JobQueue) |
 
-- **Task store** (`loopzero-sdk/task-store`) — a JSON-backed store so a task's status **survives a
-  process restart** and is observable across processes.
+## How a task runs
 
-## Next
+1. **Submit.** `Task.submit(kind, work, options)` checks the ID. A task with the same ID already in
+   the store is returned as it is, and `work` is not called again.
+2. **Queue.** The registry stores a handle with `state: "queued"` and emits `submitted`.
+3. **Wait for a slot.** At most `maxConcurrent` tasks run at once, 8 by default. The promise
+   `submit` returns resolves once the task has a slot, so with every slot taken, `await
+   Task.submit(...)` waits. The handle it returns still says `"queued"`.
+4. **Start.** The task moves to `running` and emits `started`, unless it was cancelled meanwhile.
+5. **Work.** The registry calls `work(ctx)`. `ctx.signal` aborts when the task is cancelled, and
+   `ctx.emit(payload)` sends a `progress` event.
+6. **End.** A returned value makes the task `finished` with that `result`. A throw makes it `error`
+   with `{ code, message }`. A cancel makes it `cancelled`. Each end emits one last event, and the
+   slot is released.
+7. **Retention.** An hour after it ended (`retentionMs`), a sweep that runs every five minutes
+   removes the task from the store. After that `Task.get` returns `undefined`.
 
-- [Run work in the background](/loopzero/tasks/run-work-in-the-background) — a runnable `Task.submit` example.
-- [Advanced](/loopzero/tasks/advanced) — the state machine, event types, cancellation, and configuration.
+| State | Meaning | Ends here? |
+| --- | --- | --- |
+| `queued` | Stored, waiting for a slot | No |
+| `running` | `work` has been called | No |
+| `finished` | `work` returned; `result` holds the value | Yes |
+| `error` | `work` threw; `error` holds `{ code, message }` | Yes |
+| `cancelled` | Cancelled before or during the work | Yes |
+
+## What registers a task
+
+`kind` says what started the work. You choose `"custom"` (or any kind) for your own work; the SDK
+uses the others when you ask it to register its work:
+
+| Kind | Registered by | ID |
+| --- | --- | --- |
+| `custom` | `Task.submit("custom", ...)` | Yours, or a random UUID |
+| `run` | `agent.send(message, { task })` on a local agent | Yours, or a random UUID |
+| `batch` | `Agent.batch(prompts, { task })` | Yours, or `b-<uuid>` |
+| `workflow` | `workflow.run(input, { task })`, after the run ended | Yours, or `wf-<runId>` |
+| `cron` | Each scheduled fire after `Cron.start()` | `cron-<jobId>-<fire time in ms>` |
+
+[Track agent runs, batches and workflows](/loopzero/tasks/track-agent-runs) covers each of them.
+
+## Limits to know first
+
+- The default store is a `Map` in the process. A restart loses every task. Use the
+  [JSON store](/loopzero/tasks/persist-tasks) to keep them.
+- `Task.configure` takes effect only before the first task of the process is submitted, even one
+  that `submit` rejected. A later call is ignored without an error.
+- The ESM and CommonJS builds of `loopzero-sdk` each hold their own registry. Code that `import`s the
+  package and code that `require`s it in the same process do not see each other's tasks.
+- A cancel stops nothing by force. Work stops early only when it watches `ctx.signal`
+  ([Cancel a task](/loopzero/tasks/cancel-a-task)).
+- Cloud agents do not register tasks: `send` with `task` throws `UnsupportedTaskOperationError`.
 
 ## Reference
 
-- [`Task`](/loopzero/reference/Task) · [`TaskHandle`](/loopzero/reference/TaskHandle) · [`TaskEvent`](/loopzero/reference/TaskEvent)
+- [`Task`](/loopzero/reference/Task) · [`TaskHandle`](/loopzero/reference/TaskHandle) · [`TaskEvent`](/loopzero/reference/TaskEvent) · [`TaskState`](/loopzero/reference/TaskState) · [`TaskKind`](/loopzero/reference/TaskKind)
+
+## Next
+
+- [Run work in the background](/loopzero/tasks/run-work-in-the-background): submit work, report progress, read the result.
+- [Track agent runs, batches and workflows](/loopzero/tasks/track-agent-runs): the `task` option of the SDK's own work.
+- [Watch and query tasks](/loopzero/tasks/watch-and-query): events, handles, filters and the run-event bridge.
+- [Cancel a task](/loopzero/tasks/cancel-a-task): what a cancel does in each state.
+- [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): the JSON store, a shared store and the CLI.
+- [Advanced](/loopzero/tasks/advanced): configuration, concurrency, IDs, your own store and every error.

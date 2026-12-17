@@ -1,0 +1,411 @@
+---
+title: Serve subscriptions
+description: mountSubscriptions and its handlers for a Node http server, the responses it sends, WebSocket and the ws package, subscriptions kept in files with scanSubscriptions, authenticating callers, shutdown and limits.
+---
+
+# Serve subscriptions
+
+`loopzero-sdk/subscription/server` serves subscriptions from a Node `http.Server`. It has two
+functions: `mountSubscriptions`, which returns the request handlers, and `scanSubscriptions`, which
+finds subscriptions in files. Both are marked experimental in the published types.
+
+## `mountSubscriptions`
+
+```text
+mountSubscriptions(options: {
+  subscriptions?: Record<string, SubscriptionDescriptor>;
+  manifest?: SubscriptionManifest | string;
+  appDir?: string;
+}): Promise<{
+  readonly loaded: ReadonlyArray<string>;
+  handleSseRequest(req, res): Promise<void>;
+  handleWsUpgrade(req, socket, head): Promise<void>;
+}>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `subscriptions` | `Record<string, SubscriptionDescriptor>` | `{}` | Descriptors to serve. The key is the name clients subscribe to |
+| `manifest` | `SubscriptionManifest` or the path of its JSON file | none | A manifest from [`scanSubscriptions`](#subscriptions-in-files). Each entry's file is imported when you mount |
+| `appDir` | `string` | none | The folder the manifest's paths are relative to. Required with `manifest` |
+
+| Returned | What it is |
+| --- | --- |
+| `loaded` | `ReadonlyArray<string>`: the names served, those of `subscriptions` first, then those of the manifest. Read it; TypeScript refuses `push` or assignment |
+| `handleSseRequest(req, res)` | A `request` listener for `GET /api/subscriptions/<name>` |
+| `handleWsUpgrade(req, socket, head)` | An `upgrade` listener that accepts the WebSocket and dispatches its subscribe messages |
+
+Each call creates its own registry. Two subscriptions with the same name, from `subscriptions` and
+the manifest or twice in a manifest, make the call throw `SubscriptionError` with code
+`subscription_duplicate` (`Subscription already registered: <name>`).
+
+## Route requests
+
+`handleSseRequest` answers every request you give it, including with a 404 for other paths. Send it
+only the subscription paths and keep the rest of your routes:
+
+```ts
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { z } from "zod";
+import { Subscription } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const uptime = Subscription.create({
+  input: z.object({}),
+  output: z.object({ seconds: z.number() }),
+  async *handler(_input, ctx) {
+    for (let seconds = 0; !ctx.signal.aborted; seconds++) {
+      yield { seconds };
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { uptime } });
+const server = createServer((req, res) => {
+  if (req.url?.startsWith("/api/subscriptions/")) return void mounted.handleSseRequest(req, res);
+  if (req.url === "/health") return void res.end("ok");
+  res.writeHead(404).end();
+});
+server.listen(0, () => console.log("listening on", server.address()));
+```
+
+What `handleSseRequest` answers:
+
+| Request | Status | Body |
+| --- | --- | --- |
+| A path other than `/api/subscriptions/<name>` | 404 | `not a subscription path` |
+| `input` is not valid JSON | 400 | `invalid input JSON` |
+| No subscription with that name | 400 | `Unknown subscription: <name>` |
+| Input fails the schema | 400 | `Invalid input for subscription: <name>` |
+| Valid | 200 | An event stream, with `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `connection: keep-alive` and `x-accel-buffering: no` |
+
+The `subscribe` client treats these 400s as final and throws at once with code `sse_http_error`. It
+does not check the method: a `POST` to the same path is served like a `GET`.
+
+## WebSocket
+
+`handleWsUpgrade` needs the `ws` package, which `loopzero-sdk` declares as an optional peer
+dependency, version 8.23 or later:
+
+```sh
+npm install ws
+```
+
+It loads `ws` on the first upgrade. Without it the promise rejects with `SubscriptionError`, code
+`ws_peer_missing`. With `ws` 7 installed it rejects with `TypeError: mod.WebSocketServer is not a
+constructor`. In both cases the SDK leaves the socket open and the client waits, so catch the
+rejection and destroy the socket, as the server on
+[Stream events to a client](/loopzero/subscriptions/stream-events-to-a-client#serve-sse-and-websocket-from-one-server) does.
+
+- The `subscribe` client connects to `<baseUrl>/api/ws`, but `handleWsUpgrade` does not look at the
+  path: every upgrade you pass it is accepted. Check `req.url` in your `upgrade` listener if other
+  WebSocket endpoints share the server.
+- An upgrade whose `Upgrade` header is not `websocket` is destroyed.
+- One socket can carry several subscriptions, each started by a `subscribe` message. The `subscribe`
+  client opens one socket per call.
+- When the socket closes, the server aborts the `ctx.signal` of each subscription it tracks on that
+  socket. It tracks them by name, so a second `subscribe` message with a name already running on the
+  socket replaces the first entry without aborting it. That first handler keeps running after the
+  socket closes, until it returns. The `subscribe` client sends one message per socket and never
+  does this; a client you write yourself must not reuse a name on one socket.
+
+## Subscriptions in files
+
+Instead of passing descriptors, keep one subscription per file under `app/subscriptions/` and let
+the SDK find them. Each file default-exports a descriptor:
+
+```ts title="app/subscriptions/ticker.ts"
+import { z } from "zod";
+import { Subscription } from "loopzero-sdk/subscription";
+
+export default Subscription.create({
+  input: z.object({ symbol: z.string() }),
+  output: z.object({ symbol: z.string(), price: z.number() }),
+  async *handler(input) {
+    yield { symbol: input.symbol, price: 101 };
+  },
+});
+```
+
+`scanSubscriptions({ appDir })` walks `<appDir>/app/subscriptions/`, writes a manifest and returns it.
+The name comes from the path:
+
+| File | Name |
+| --- | --- |
+| `app/subscriptions/ticker.ts` | `ticker` |
+| `app/subscriptions/rooms/members.ts` | `rooms.members` |
+| `app/subscriptions/rooms/chat/index.ts` | `rooms.chat` |
+| `app/subscriptions/ticker.test.ts`, `*.spec.*` | skipped |
+
+It reads files ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs` or `.jsx`. It does
+not open them, so the `name` option of `Subscription.create` has no effect on the name. A missing
+`app/subscriptions/` gives an empty manifest.
+
+| `scanSubscriptions` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `appDir` | `string` | required | The folder that contains `app/subscriptions/` |
+| `outFile` | `string` | `<appDir>/.loopscale/subscriptions.json` | Where to write the manifest. Its folder is created |
+
+It returns `{ manifest, outFile, count }`. The manifest lists each entry's name, path relative to
+`appDir`, and export:
+
+| `SubscriptionManifest` field | Type | What it is |
+| --- | --- | --- |
+| `version` | `1` | The only version |
+| `subscriptions` | `ReadonlyArray<SubscriptionManifestEntry>` | One entry per subscription, in the order the folders were read |
+
+| `SubscriptionManifestEntry` field | Type | What it is |
+| --- | --- | --- |
+| `name` | `string` | The name clients subscribe to |
+| `path` | `string` | The file, relative to `appDir` |
+| `exportName` | `string` | The export that holds the descriptor. `scanSubscriptions` always writes `"default"` |
+
+```json title=".loopscale/subscriptions.json"
+{
+  "version": 1,
+  "subscriptions": [
+    { "name": "rooms.chat", "path": "app/subscriptions/rooms/chat/index.ts", "exportName": "default" },
+    { "name": "ticker", "path": "app/subscriptions/ticker.ts", "exportName": "default" }
+  ]
+}
+```
+
+You can also write a manifest yourself, as an object or a JSON file. `mountSubscriptions` reads
+`module[exportName]`, so an entry can point at a named export, such as
+`{ "name": "prices", "path": "lib/live.ts", "exportName": "prices" }`.
+
+`mountSubscriptions({ manifest, appDir })` imports each file when you call it. The process must be
+able to import those files: run the server with `tsx` for `.ts` files, or scan a folder of compiled
+`.js`. A file whose export named by `exportName` has no `input`, `output` and `handler` makes the call throw
+`subscription_descriptor_invalid`, and a manifest without `appDir` throws
+`subscription_app_dir_missing`.
+
+This program builds such a folder in a temporary directory, scans it and serves it:
+
+```ts
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions, scanSubscriptions } from "loopzero-sdk/subscription/server";
+
+// The files live outside this project, so they import the packages by resolved URL.
+// In your project they import "zod" and "loopzero-sdk/subscription" as usual.
+const zod = JSON.stringify(import.meta.resolve("zod"));
+const sdk = JSON.stringify(import.meta.resolve("loopzero-sdk/subscription"));
+const file = (text: string) => `import { z } from ${zod};
+import { Subscription } from ${sdk};
+export default Subscription.create({
+  input: z.object({}),
+  output: z.string(),
+  async *handler() { yield ${JSON.stringify(text)}; },
+});
+`;
+
+const appDir = await mkdtemp(join(tmpdir(), "subscriptions-"));
+await mkdir(join(appDir, "app/subscriptions/rooms/chat"), { recursive: true });
+await writeFile(join(appDir, "app/subscriptions/ticker.ts"), file("hello from ticker.ts"));
+await writeFile(join(appDir, "app/subscriptions/rooms/chat/index.ts"), file("hello from rooms/chat/index.ts"));
+
+const { manifest, count } = await scanSubscriptions({ appDir });
+console.log(count, "found:", manifest.subscriptions.map((entry) => entry.name));
+
+const mounted = await mountSubscriptions({ manifest, appDir });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for (const name of mounted.loaded) {
+  for await (const frame of subscribe(name, {}, { baseUrl, transport: "sse" })) console.log(name, "->", frame);
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+2 found: [ 'rooms.chat', 'ticker' ]
+rooms.chat -> hello from rooms/chat/index.ts
+ticker -> hello from ticker.ts
+```
+
+## Authenticate callers
+
+The handler's `ctx` has no request headers, cookies or user, so the subscription cannot check who
+is calling. Do it in your listener, before the request reaches `handleSseRequest`. A refusal with
+401 or 403 is final for the `subscribe` client: it throws at once and does not retry.
+
+The listener can also read the input from the `input` query parameter, to check that a caller asks
+only for what is theirs:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, SubscriptionError, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const tokens = new Map([["token-alice", "alice"]]); // your session store
+
+const inbox = Subscription.create({
+  input: z.object({ user: z.string() }),
+  output: z.object({ to: z.string(), text: z.string() }),
+  async *handler(input) {
+    yield { to: input.user, text: "Welcome back" };
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { inbox } });
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const user = tokens.get(req.headers.authorization?.replace(/^Bearer /, "") ?? "");
+  if (user === undefined) return void res.writeHead(401).end();
+  let input: { user?: unknown } | null;
+  try {
+    input = JSON.parse(url.searchParams.get("input") ?? "null");
+  } catch {
+    return void mounted.handleSseRequest(req, res); // the SDK answers 400 invalid input JSON
+  }
+  if (input?.user !== user) return void res.writeHead(403).end();
+  void mounted.handleSseRequest(req, res);
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+async function read(label: string, input: { user: string }, headers?: Record<string, string>) {
+  try {
+    for await (const frame of subscribe("inbox", input, { baseUrl, headers, transport: "sse" })) console.log(label, frame);
+  } catch (error) {
+    if (error instanceof SubscriptionError) console.log(label, error.code, error.message);
+  }
+}
+
+await read("no token:", { user: "alice" });
+await read("other user:", { user: "bob" }, { authorization: "Bearer token-alice" });
+await read("alice:", { user: "alice" }, { authorization: "Bearer token-alice" });
+
+const bad = await fetch(`${baseUrl}/api/subscriptions/inbox?input={oops`, { headers: { authorization: "Bearer token-alice" } });
+console.log("bad JSON:", bad.status, await bad.text());
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+no token: sse_http_error SSE subscribe failed: HTTP 401 Unauthorized
+other user: sse_http_error SSE subscribe failed: HTTP 403 Forbidden
+alice: { to: 'alice', text: 'Welcome back' }
+bad JSON: 400 invalid input JSON
+```
+
+Parse the input inside a `try`. A `JSON.parse` that throws in a `request` listener is an uncaught
+exception and stops the Node process.
+
+Over WebSocket the `subscribe` client sends no headers: with `transport: "ws"`, passing `headers`
+throws `ws_headers_unsupported`, and with `"auto"` any header makes the client pick SSE. A browser
+sends its cookies with the upgrade request, so an `upgrade` listener can check a session cookie
+before it calls `handleWsUpgrade`. Otherwise carry a credential in the input and check it in the
+handler. Over SSE, keep credentials out of the input: it is part of the URL, which proxies and
+access logs record.
+
+## Shut down
+
+`server.close()` stops new connections and leaves open streams running. Nothing in the SDK aborts
+handlers on its own when the process exits. Close the connections yourself:
+
+| Connections | How to close them | What happens |
+| --- | --- | --- |
+| SSE | `server.closeAllConnections()` | Every SSE handler's `ctx.signal` aborts. Clients see a network error and start reconnecting |
+| WebSocket | `destroy()` on each socket your `upgrade` listener received | The server aborts the `ctx.signal` of each subscription it still tracks on the socket. With Node's global `WebSocket`, the `subscribe` client sees the socket close and its loop ends |
+
+Two cases escape this. A run whose name was reused on the same socket is no longer tracked, so its
+signal does not abort ([WebSocket protocol](/loopzero/subscriptions/advanced#websocket)
+explains when). And a `WebSocket` implementation that fires `error` before `close` makes the
+`subscribe` client treat the close as a failure and reconnect, up to `maxReconnectAttempts` times.
+
+`server.closeAllConnections()` alone leaves WebSocket subscriptions running: Node does not count an
+upgraded socket as one of the server's connections. Keep the sockets in a `Set` as they arrive:
+
+```ts
+// Needs: the ws package, 8.23 or later (npm install ws)
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const handlerSignals: AbortSignal[] = [];
+const ticks = Subscription.create({
+  input: z.object({}),
+  output: z.number(),
+  async *handler(_input, ctx) {
+    handlerSignals.push(ctx.signal);
+    for (let n = 0; !ctx.signal.aborted; n++) {
+      yield n;
+      await sleep(50);
+    }
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { ticks } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+const upgraded = new Set<Duplex>();
+server.on("upgrade", (req, socket, head) => {
+  upgraded.add(socket);
+  socket.on("close", () => upgraded.delete(socket));
+  mounted.handleWsUpgrade(req, socket, head).catch(() => socket.destroy());
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+const client = (async () => {
+  for await (const _ of subscribe("ticks", {}, { baseUrl, transport: "ws" })) {}
+  console.log("client: loop ended");
+})();
+await sleep(200);
+
+// Shut down: refuse new connections, then close SSE streams and upgraded sockets.
+server.close();
+server.closeAllConnections();
+for (const socket of upgraded) socket.destroy();
+await client;
+await sleep(100); // the server sees the socket close a moment after the client does
+console.log("handler signals aborted:", handlerSignals.map((signal) => signal.aborted));
+```
+
+```text
+client: loop ended
+handler signals aborted: [ true ]
+```
+
+Without the `for` loop over `upgraded`, the program never prints: the client's loop does not end,
+so it waits at `await client` while the handler keeps yielding to the open socket.
+
+## Limits
+
+- The input travels in the URL over SSE. Node's default header limit of 16 KB applies: a larger
+  input gets HTTP 431, which the client throws at once. Over WebSocket the input is a message and
+  this limit does not apply.
+- No keep-alive comments are sent while a handler is quiet. A proxy that closes idle connections
+  ends the stream; if it closes cleanly, the `subscribe` client ends its loop without reconnecting.
+  Yield something periodically if a stream can stay quiet for long.
+- `handleSseRequest` adds no CORS headers. A browser on another origin needs your listener to add
+  them and to answer preflight requests.
+- Responses are written without waiting for slow clients to drain, so a handler that yields faster
+  than a client reads fills the server's memory.
+- Each subscriber runs its own handler. To serve the same events to many subscribers or across
+  processes, have each handler read from your own store or message bus.
+
+## Next
+
+- [Subscribe from a client](/loopzero/subscriptions/subscribe-from-a-client): the client side of
+  these responses.
+- [Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect): what a client
+  sends back after a drop.
+- [Advanced](/loopzero/subscriptions/advanced): the wire protocol, for clients you write yourself.

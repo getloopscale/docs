@@ -1,0 +1,241 @@
+---
+title: Subscribe from a client
+description: Every option of subscribe, how it picks SSE or WebSocket, when it reconnects and with what delays, what ends the loop, the errors it throws, cancelling, and reading a subscription without the SDK.
+---
+
+# Subscribe from a client
+
+`subscribe` from `loopzero-sdk/subscription` opens a subscription and returns an async generator of
+its frames. It uses only `fetch`, `TextDecoder` and `WebSocket`, so the same code runs in Node and,
+untested here, in a browser.
+
+```text
+subscribe<TInput, TOutput>(name: string, input: TInput, options: SubscribeOptions): AsyncGenerator<TOutput, void, void>
+```
+
+`TInput` and `TOutput` only type your code. Frames are not checked against them or against the
+server's `output` schema.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | required | The server's URL, such as `https://api.example.com`. A trailing `/` is removed. A path is kept, so `https://example.com/app` reads `https://example.com/app/api/subscriptions/<name>` |
+| `transport` | `"auto" \| "sse" \| "ws"` | `"auto"` | How to connect. See [Transports](#transports) |
+| `maxReconnectAttempts` | `number` | `10` | Reconnects allowed after a failure. `0` turns reconnecting off |
+| `retryDelayMs` | `(attempt: number) => number` | `min(30000, 1000 * 2 ** attempt)` | The wait before each reconnect. `attempt` starts at 0, so the default waits 1, 2, 4, 8 and 16 seconds, then 30 |
+| `signal` | `AbortSignal` | none | Stops the subscription |
+| `headers` | `Record<string, string>` | none | Request headers for SSE, such as `Authorization`. WebSocket cannot send them |
+| `fetch` | `typeof fetch` | `globalThis.fetch` | The `fetch` used for SSE |
+| `WebSocket` | `typeof WebSocket` | `globalThis.WebSocket` | The `WebSocket` constructor used for WebSocket |
+
+The call checks two things before it connects. An empty `name` throws `SubscriptionError` with code
+`subscribe_name_invalid`, and options without a string `baseUrl` throw `subscribe_baseUrl_missing`.
+Both are thrown by the first `next()`, that is when the loop starts, not by the `subscribe` call.
+
+## Transports
+
+| `transport` | Connects with |
+| --- | --- |
+| `"sse"` | `GET <baseUrl>/api/subscriptions/<name>?input=<JSON>`, with `accept: text/event-stream` and your `headers` |
+| `"ws"` | A WebSocket to `<baseUrl>/api/ws` (`http` becomes `ws`, `https` becomes `wss`), then a `subscribe` message with the name and input. Throws `ws_headers_unsupported` when `headers` has an entry, and `ws_global_missing` when there is no `WebSocket` |
+| `"auto"` | SSE when `headers` has an entry. Otherwise WebSocket when a `WebSocket` constructor exists, which is the case in Node 22 and in browsers. Otherwise SSE |
+
+`"auto"` chooses before it connects. If the WebSocket connection then fails, it does not try SSE: it
+reconnects over WebSocket and, after the last attempt, throws. Choose `"sse"` for a server that
+serves SSE only, or when a proxy between client and server blocks WebSocket.
+
+## What ends the loop
+
+| What happens | Over SSE | Over WebSocket |
+| --- | --- | --- |
+| The handler returns | The loop ends | The loop ends |
+| The handler throws | Reconnects. Then throws `SubscriptionError`, code `sse_server_error` | Reconnects. Then throws `SubscriptionError` with the `code` of a `SubscriptionError` the handler threw, or `ws_server_error` |
+| Input fails the schema | Throws at once: `sse_http_error`, HTTP 400 | Reconnects. Then throws `subscription_input_invalid` |
+| No subscription has that name | Throws at once: `sse_http_error`, HTTP 400 | Reconnects. Then throws `subscription_not_found` |
+| Any other error status except 408, 425, 429 and 5xx | Throws at once: `sse_http_error` | |
+| A 2xx status with no body, such as 204 | Reconnects. Then throws `sse_http_error` (`SSE subscribe failed: HTTP 204 with no body`) | |
+| HTTP 408, 425, 429 or 5xx, connection refused, connection reset | Reconnects. Then throws the `SubscriptionError`, or `SubscriptionDisconnectError` (`subscription_disconnected`) for a network error | Reconnects. Then throws `SubscriptionDisconnectError` |
+| The server closes the connection cleanly without an end frame | The loop ends | The loop ends. This includes `ctx.disconnect()` and a server that destroys the socket |
+| The `WebSocket` fires `error` before `close` | | Reconnects. Then throws `SubscriptionDisconnectError` |
+| `signal` aborts while connected | The loop ends | The loop ends |
+| `signal` aborts while waiting to reconnect | Throws `Error("aborted")` | Throws `Error("aborted")` |
+| `signal` aborts while the WebSocket is still connecting | | Missed: the subscription goes on, and aborting again does nothing. Leave the loop with `break` |
+
+Over WebSocket the client tells the two kinds of drop apart by the events it gets. A `close` event
+alone ends the loop. An `error` event followed by `close` throws inside the client, which reconnects.
+With Node 22's `WebSocket`, a server that destroys an open socket gives a `close` alone. A
+`WebSocket` you pass in `options.WebSocket` may report drops with `error`, and then the client
+reconnects. Handle both: catch the error, and subscribe again when the loop ends while you still want events.
+
+"Then" means once `maxReconnectAttempts` reconnects have failed. The count starts again after every
+frame received, so a stream that keeps delivering frames between failures reconnects without limit.
+
+The errors carry the server's words in `message`: `SSE server emitted error: {"message":"…"}` over SSE
+and `WS server emitted error: …` over WebSocket. Every one is a `SubscriptionError`, except the
+plain `Error("aborted")`. `SubscriptionInputError` is thrown on the server only; a client sees a
+plain `SubscriptionError` and must branch on `code`.
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, SubscriptionError, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+let runs = 0;
+const flaky = Subscription.create({
+  input: z.object({}),
+  output: z.unknown(),
+  async *handler() {
+    runs++;
+    throw new Error("upstream unavailable");
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { flaky } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+const options = { transport: "sse" as const, maxReconnectAttempts: 2, retryDelayMs: () => 50 };
+
+async function show(label: string, name: string, url = baseUrl) {
+  try {
+    for await (const _ of subscribe(name, {}, { ...options, baseUrl: url })) {}
+  } catch (error) {
+    if (error instanceof SubscriptionError) console.log(`${label}: ${error.name} ${error.code}: ${error.message}`);
+  }
+}
+
+await show("handler throws", "flaky");
+console.log("handler runs:", runs); // the first attempt and two reconnects
+await show("unknown name", "nope");
+server.close();
+server.closeAllConnections();
+await show("server gone", "flaky");
+```
+
+```text
+handler throws: SubscriptionError sse_server_error: SSE server emitted error: {"message":"upstream unavailable"}
+handler runs: 3
+unknown name: SubscriptionError sse_http_error: SSE subscribe failed: HTTP 400 Bad Request
+server gone: SubscriptionDisconnectError subscription_disconnected: subscription "flaky" disconnected; reconnect exhausted
+```
+
+`SubscriptionDisconnectError` keeps the network error in `cause`, here `TypeError: fetch failed`. Its
+`closeCode` and `closeReason` fields are never set by the client.
+
+## Stop a subscription
+
+Abort the `signal`, or leave the loop with `break` or `return`. Either closes the connection, and the
+handler's `ctx.signal` aborts on the server. One exception, over WebSocket, is at the end of this
+section.
+
+An abort that lands while the client waits to reconnect throws `Error("aborted")` instead of ending
+the loop, so a loop you cancel needs a `try` that checks the signal:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { subscribe } from "loopzero-sdk/subscription";
+
+// A port with nothing listening, so the client keeps waiting to reconnect.
+const probe = createServer();
+await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(probe.address() as AddressInfo).port}`;
+probe.close();
+
+const controller = new AbortController();
+setTimeout(() => controller.abort(), 300);
+
+try {
+  for await (const frame of subscribe("prices", {}, { baseUrl, transport: "sse", signal: controller.signal })) {
+    console.log(frame);
+  }
+  console.log("loop ended");
+} catch (error) {
+  if (!controller.signal.aborted) throw error;
+  console.log("cancelled:", (error as Error).message);
+}
+```
+
+```text
+cancelled: aborted
+```
+
+Over WebSocket, an abort before the socket opens is not seen. The client adds its abort listener
+only once the socket is open, and an `AbortSignal` fires once, so aborting again after the first
+frame does nothing either. The client keeps reading and the handler keeps running. Check the signal
+inside the loop and leave with `break`, which closes the socket:
+
+```text
+for await (const frame of subscribe(name, input, { baseUrl, transport: "ws", signal })) {
+  if (signal.aborted) break;
+  // use frame
+}
+```
+
+## Replace `fetch` or `WebSocket`
+
+`fetch` and `WebSocket` let you put your own implementation under the client: an instrumented
+`fetch`, a proxy agent, a `WebSocket` polyfill on a runtime without one. This `fetch` logs each SSE
+request:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const hello = Subscription.create({
+  input: z.object({ name: z.string() }),
+  output: z.string(),
+  async *handler(input) {
+    yield `hello ${input.name}`;
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { hello } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+const loggingFetch: typeof fetch = (url, init) => {
+  console.log("GET", String(url).replace(baseUrl, ""));
+  return fetch(url, init);
+};
+
+for await (const frame of subscribe("hello", { name: "Ada" }, { baseUrl, transport: "sse", fetch: loggingFetch })) {
+  console.log(frame);
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+GET /api/subscriptions/hello?input=%7B%22name%22%3A%22Ada%22%7D
+hello Ada
+```
+
+## Without the SDK
+
+The SSE endpoint speaks standard Server-Sent Events, so a browser's `EventSource` can read it. Each
+frame is a `message` event whose `data` is JSON. Two differences from `subscribe` matter:
+
+- `EventSource` reconnects on its own and sends the last `id` as a `Last-Event-ID` header, which the
+  handler reads as `ctx.lastEventId`.
+- It also reconnects after a normal end. Listen for the `end` event and call `close()`, or the
+  handler runs again.
+
+[Advanced](/loopzero/subscriptions/advanced#the-wire-protocol) lists every event and WebSocket
+message, for a client in another language.
+
+## Next
+
+- [Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect): what the client
+  sends back after a failure, and how the handler uses it.
+- [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions): the responses behind these
+  errors.
+- [Advanced](/loopzero/subscriptions/advanced#errors): every error code.

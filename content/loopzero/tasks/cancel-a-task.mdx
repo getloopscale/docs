@@ -1,0 +1,164 @@
+---
+title: Cancel a task
+description: What Task.cancel returns and does for a queued task, a running task, a task in another process and a finished one, how to write work that stops on cancel, and cancelling with your own AbortSignal.
+---
+
+# Cancel a task
+
+`Task.cancel(id, reason?)` asks a task to stop. It never throws for a task that does not exist or
+has already ended, so you can call it twice or from several places. What it does depends on where
+the task is:
+
+| The task is | What happens | `Task.cancel` returns |
+| --- | --- | --- |
+| `queued`, in this process or another one sharing the store | It becomes `cancelled` at once and its work never runs. `reason` is stored as `cancelReason` | `{ cancelled: true, alreadyTerminal: false }` |
+| `running` in this process | `ctx.signal` aborts. The task stays `running` until the work returns or throws, then becomes `cancelled` | `{ cancelled: true, alreadyTerminal: false }` |
+| `running` in another process sharing the store | `cancelRequested: true` and `reason` are written to the store. The owning process stops it | `{ cancelled: false, alreadyTerminal: false, requested: true }` |
+| `finished`, `error` or `cancelled` | Nothing | `{ cancelled: false, alreadyTerminal: true }` |
+| Unknown, removed by retention, or a malformed ID | Nothing | `{ cancelled: false, alreadyTerminal: false }` |
+| `running` in another process, and the store failed to write the request | Nothing. The failure goes to the [diagnostics sink](/loopzero/observability/diagnostics) | `{ cancelled: false, alreadyTerminal: false }` |
+
+`cancelled: true` means this process acted on the task. For a queued task, that can be only a
+change of the stored state to `cancelled`: when the task is queued by another process, no signal in
+the owning process is aborted, and that process sees the stored state when it gets a slot and does not start the work. If the store fails
+to write that `cancelled` state, `Task.cancel` still returns `cancelled: true` today: the failure
+goes only to the [diagnostics sink](/loopzero/observability/diagnostics) as
+`[task] store.update failed for <id>: <message>`, the task stays `queued`, and another process
+that owns it runs the work when it gets a slot. Call `Task.get(id)` after cancelling a task you do
+not own to confirm it reads `cancelled`. For a task running
+here, it means `ctx.signal` was aborted; it does not mean the work has already stopped, nor that the
+task will end `cancelled`. When the work returns just before the
+cancel lands, the task can still end `finished` with its `result`. Wait for the terminal event and
+read its type to know which.
+
+The all-false result looks the same for a missing task and for a request the store could not take.
+To tell them apart, call `Task.get(id)`: a handle still `running` without `cancelRequested` means
+the request was lost and you can retry it. `undefined` means the store returned nothing: either
+there is no such task, or, with the JSON store, its file could not be read or parsed. The JSON store
+reports that case only to the [diagnostics sink](/loopzero/observability/diagnostics), as
+`[task-store] failed to read <id>: <message>`.
+
+## Try it
+
+Two tasks share one slot, so the second waits in the queue. The example cancels the queued one, the
+running one, a running one whose work ignores the signal, and one whose signal was aborted before
+submit. It calls no model.
+
+<include cwd lang="ts" meta='title="cancel.ts"'>examples/tasks-cancel.ts</include>
+
+<include cwd lang="text">components/example-outputs/tasks-cancel.txt</include>
+
+## Write work that stops
+
+The registry cannot stop a function from the outside. Cancel aborts `ctx.signal`, and the work has
+to notice. Pass the signal to everything that accepts one (`fetch`, `setTimeout` from
+`node:timers/promises`, child processes, database drivers), or check `ctx.signal.aborted` between
+steps:
+
+```ts
+import { setTimeout as sleep } from "node:timers/promises";
+import { Task } from "loopzero-sdk";
+
+await Task.submit("custom", async (ctx) => {
+  for (let page = 1; page <= 100; page++) {
+    await sleep(20, undefined, { signal: ctx.signal }); // rejects with an AbortError on cancel
+    ctx.emit({ page });
+  }
+  return "all pages";
+}, { id: "crawl-docs" });
+
+await new Promise((resolve) => setTimeout(resolve, 70));
+await Task.cancel("crawl-docs", "operator stopped it");
+
+let pages = 0;
+for await (const event of Task.subscribe("crawl-docs")) {
+  if (event.type === "progress") pages++;
+  if (event.type === "cancelled") console.log("cancelled after", pages > 0 ? "some pages" : "no pages");
+}
+console.log("state:", (await Task.get("crawl-docs"))?.state);
+```
+
+```text
+cancelled after some pages
+state: cancelled
+```
+
+Once the signal has aborted, the task ends `cancelled` however the work settles. A value it returns
+is dropped, and an error it throws is not recorded. While the work keeps going it keeps its slot, so
+work that ignores the signal and never settles holds a slot for the life of the process.
+
+## Cancel with your own signal
+
+Pass `signal` to `Task.submit` to tie the task to something you already cancel, such as a request
+that the client closed:
+
+```ts
+import { Task } from "loopzero-sdk";
+
+const controller = new AbortController();
+await Task.submit("custom", (ctx) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => resolve("report ready"), 10_000);
+  ctx.signal.addEventListener("abort", () => { clearTimeout(timer); reject(ctx.signal.reason); }, { once: true });
+}), { id: "build-report", signal: controller.signal });
+
+setTimeout(() => controller.abort(new Error("client disconnected")), 50);
+for await (const event of Task.subscribe("build-report")) console.log(event.type);
+```
+
+```text
+submitted
+started
+cancelled
+```
+
+Aborting your signal does the same as `Task.cancel` on a running task. A signal that is already
+aborted when you call `submit` makes the task `cancelled` at once, without a slot and without calling
+the work; its `cancelled` event carries the abort reason's message.
+
+A signal that aborts while the task is `queued` does not end it at once. The task stays `queued`, and
+the `submit` promise stays pending, until a slot frees; then the task becomes `cancelled` without
+running its work. If the running tasks never end, neither does this one. To drop a queued task at
+once, call `Task.cancel(id)` from the signal's `abort` listener as well.
+
+## A task another process runs
+
+With a [shared store](/loopzero/tasks/persist-tasks), `Task.cancel` in one process, or
+`loopzero-sdk tasks cancel <id>`, can cancel a task that another process runs. Neither can abort a
+signal in another process, so they write `cancelRequested: true` on the stored handle, and the owner
+does the rest:
+
+1. The owner watches the store for that flag while it has tasks. The JSON store uses a file watcher
+   on its folder and `PostgresTaskStore` uses `LISTEN`/`NOTIFY`, so the owner hears of it within
+   moments, whether or not the work calls `ctx.emit`.
+2. The owner aborts the task's `ctx.signal`, as for a local cancel.
+3. The task ends `cancelled` in the store once the work settles.
+
+The owner also checks the flag when the task starts and each time the work calls `ctx.emit`, which
+covers a store that cannot be watched. If the owning process has died, nobody acts on the flag: the
+task stays `running` with `cancelRequested: true`. See [cleaning up after a
+crash](/loopzero/tasks/persist-tasks#what-survives-a-restart).
+
+A task that is still `queued` in the store is cancelled directly by the other process, and the owner
+sees that before it starts the work. A `running` task cancelled from this process keeps no
+`cancelReason`; one cancelled from another process keeps the reason that came with the request.
+
+## Cancel the SDK's own tasks
+
+| Kind | What `Task.cancel` does |
+| --- | --- |
+| `run` | `running`: cancels the agent run, `run.wait()` resolves with `status: "cancelled"` and the task ends `cancelled`. `queued`: marks the task `cancelled` while the run keeps going to `finished`. Call `run.cancel()` to stop the run itself |
+| `batch` | `queued`: no prompt runs, and `Agent.batch` rejects with `batch_task_cancelled` once a slot frees. `running`: does not stop the batch today; every prompt still runs, then `Agent.batch` rejects. Abort the batch's `signal` option instead |
+| `workflow` | The workflow has already completed. If the task is still `queued` or `running` right after `run()` returns, it usually ends `cancelled` and its recorded `result` is lost; a cancel that comes too late leaves it `finished` |
+| `cron` | `queued`: the job does not run for that fire. `running`: cancels an agent run once `send()` has returned it, and misses one still being started; a workflow target keeps running and its result is not recorded |
+
+Details for each kind are in [Track agent runs, batches and workflows](/loopzero/tasks/track-agent-runs).
+
+## Reference
+
+- [`Task`](/loopzero/reference/Task) · [`TaskCancelResult`](/loopzero/reference/TaskCancelResult) · [`TaskWorkContext`](/loopzero/reference/TaskWorkContext) · [`TaskSubmitOptions`](/loopzero/reference/TaskSubmitOptions)
+
+## Next
+
+- [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): share a store so other processes and the CLI can cancel.
+- [Watch and query tasks](/loopzero/tasks/watch-and-query): the `cancelled` event and the `cancelReason` field.
+- [Advanced](/loopzero/tasks/advanced): every error the registry raises.

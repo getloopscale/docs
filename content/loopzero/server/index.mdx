@@ -1,35 +1,188 @@
 ---
 title: Overview
-description: The ways to expose a loopzero-sdk agent as a server — pick the surface that matches your client (an editor, a browser stream, a chat platform, or the cloud).
+description: How to put a loopzero-sdk agent behind your own HTTP server, what the SDK ships for it and what it leaves to you, how a request flows, when to mount a LoopZero app's agents with createLoopZeroHandler, and when to use ACP, subscriptions, gateways, A2A or the cloud runtime instead.
 ---
 
 # Serving agents
 
-A `loopzero-sdk` agent runs in-process by default. To reach it from *outside* that process, you expose
-it through one of the SDK's serving surfaces. There is no single generic "server" object — you pick
-the surface that matches your client:
+A `loopzero-sdk` agent runs inside your Node process. To let a browser, an app or another service
+talk to it, you put it behind a server. `loopzero-sdk` does not include an HTTP server, and it has no
+Express, Fastify or Hono adapter. You write the route in the server you already use, and the route
+calls `agent.send()`. When your agents are files in a LoopZero app's `agents/` folder instead, the
+`loopzero` framework package can serve them from your server for you; see
+[Mount a LoopZero app's agents](#mount-a-loopzero-apps-agents).
 
-| Client | Surface | Section |
+What the SDK gives a server:
+
+| Piece | What it does | Page |
 | --- | --- | --- |
-| An editor (Zed, …) speaking ACP | `serveAcp` — stdio JSON-RPC, per-session agents | [ACP server](/loopzero/acp) |
-| A browser / app consuming a live stream | `Subscription.create` + `subscribe` over WS/SSE | [Subscriptions](/loopzero/subscriptions) |
-| A chat platform (Slack, Discord, WhatsApp, …) | A gateway that turns inbound messages into `agent.send()` | [Gateways](/loopzero/gateways) |
-| A hosted runtime with its own endpoint | LoopScale via `cloud: {…}` | [Cloud runtime](/loopzero/cloud) |
+| `agent.send()`, `run.wait()` | Run one message and get the reply, `usage` and `cost` | [Serve an agent over HTTP](/loopzero/server/serve-an-agent-over-http) |
+| `onDelta`, `send(message, { signal })` | Stream the reply as it is generated, and stop when the client leaves | [Stream the reply](/loopzero/server/stream-responses) |
+| `Agent.sessionPool`, `Agent.registry` | One agent per conversation, with a bound on memory and a drained shutdown | [Conversations and users](/loopzero/server/conversations-and-users) |
+| `send(message, { context })` | Pass the signed-in user to tools, out of the model's reach | [Conversations and users](/loopzero/server/conversations-and-users#tell-tools-who-is-asking) |
+| `loopzero-sdk/server/auth` | OAuth sign-in: `Auth.create`, the encrypted transaction cookie, redirect checks | [Sign users in with OAuth](/loopzero/server/auth) |
+| `loopzero-sdk/server/errors-envelope` | One JSON shape for any error, deprecated | [Error envelope](/loopzero/server/errors-envelope) |
 
-## How to choose
+What it leaves to you: routing, body parsing and size limits, CORS, rate limiting, TLS, and where
+sessions are stored.
 
-- **Building an IDE integration?** → [ACP](/loopzero/acp) — the protocol editors already speak.
-- **Streaming tokens/updates to a web UI?** → [Subscriptions](/loopzero/subscriptions) — typed
-  server→client frames with resume tokens.
-- **Answering messages on a chat platform?** → [Gateways](/loopzero/gateways) — a ready adapter per
-  platform, so you write the agent, not the webhook plumbing.
-- **Want someone else to host it?** → [Cloud runtime](/loopzero/cloud) (pre-release) — LoopScale runs
-  the agent. Accounts open in waves from January 5, 2027.
+## Your own route or something else
 
-ACP and gateways call `agent.send()` and read the discriminated `SDKMessage` stream for you. A
-subscription does not: its handler must call `agent.send()` and yield what you stream. The cloud
-runtime rejects inline tools, processors, and function `systemPrompt` or `skills` resolvers.
+A route you write is the general answer. Several other sections serve an agent for a specific kind of
+client, and save you the route:
+
+| Your client | Use | Why |
+| --- | --- | --- |
+| A browser or app calling your API | Your own HTTP route, this section | Full control of the request, auth and response |
+| A browser or app, and your agents are `agents/*.ts` files of a LoopZero app | [`createLoopZeroHandler`](#mount-a-loopzero-apps-agents) from `loopzero/server/handler` | Mounts every agent file in an existing server with the routes, CSRF check, access policies and streaming of `loopzero start` |
+| A browser that must reconnect and resume a stream | [Subscriptions](/loopzero/subscriptions) | Typed frames over SSE or WebSocket with resume tokens |
+| An editor such as Zed | [ACP](/loopzero/acp) | `serveAcp` from `loopzero-acp` speaks the editor's protocol over stdio |
+| A chat platform: Slack, Discord, Telegram, WhatsApp and more | [Gateways](/loopzero/gateways) | A ready adapter per platform turns messages into `agent.send()` |
+| Another agent | [Remote agents over A2A](/loopzero/a2a/remote-agents) | Serves the agent at the A2A `message/send` method |
+| An MCP client that needs your tools, not your agent | [Serve tools over MCP](/loopzero/mcp/serve-tools-over-mcp) | Exposes tools; the client brings its own model |
+| Nobody: you want it hosted | [Cloud runtime](/loopzero/cloud) | Pre-release. LoopScale runs the agent; tools defined in your code are refused |
+
+ACP and gateways call `agent.send()` and read the replies for you. A subscription handler, like your
+own route, calls `agent.send()` itself and decides what to send to the client.
+
+## How a request flows
+
+1. **At startup** you create the agent, or a pool that creates one per conversation, and the auth
+   orchestrator if you sign users in.
+2. **A request arrives.** You check who sent it (`auth.getSession(req)`), validate the body, and pick
+   the agent: the one agent, or `pool.lease(key)` with the user's id in the key.
+3. **You call `agent.send(message, options)`.** It returns a `Run` once the run has started. Options
+   carry the user's identity to tools (`context`), a streaming callback (`onDelta`) and what to do
+   when a turn is already running (`queueMode`).
+4. **You answer.** Either wait for `run.wait()` and send JSON, or forward `onDelta` pieces as they
+   come and finish with the result. By default a run that fails at the provider does not throw: it
+   ends with `status: "error"`, and you map that to a status code. An agent created with
+   `throwOnError: true` rejects from `wait()` instead, so catch it.
+5. **You clean up.** Release the lease. When the client hangs up early, abort the `signal` you passed
+   to `send()`, or call `run.cancel()`. On shutdown, `pool.disposeAll()` or `agent.dispose()`.
+
+The conversation lives in the agent. Every message sent to one agent becomes part of the history the
+model sees next, so the choice in step 2 decides who shares a history with whom.
+
+## Mount a LoopZero app's agents
+
+A LoopZero app keeps each agent in its own file under `agents/`, with an exported `policy` that says
+who may run it, and `loopzero start` serves them. To serve those agents from a server you already
+run, `createLoopZeroHandler` from `loopzero/server/handler` (in the `loopzero` package, 0.9.1) turns
+the folder into one function from a Web `Request` to a `Response`. Use it when the agents are such
+files. Use the route on the next pages when you create agents in code with `Agent.create`.
+
+```ts title="mount-agents.ts"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createLoopZeroHandler } from "loopzero/server/handler";
+
+// A project with one agent file, the shape `loopzero start` serves.
+const projectRoot = mkdtempSync(join(tmpdir(), "server-handler-"));
+mkdirSync(join(projectRoot, "agents"));
+writeFileSync(
+  join(projectRoot, "agents", "greeter.ts"),
+  [
+    'import { AgentBuilder } from "loopzero-agents";',
+    'export const policy = "public";',
+    'export default AgentBuilder.create().model("openai/gpt-4o-mini").system("Greet whoever writes.").build();',
+  ].join("\n"),
+);
+
+const handler = createLoopZeroHandler({ projectRoot, prefix: "/ai" });
+console.log("prefix:", handler.prefix);
+for (const path of [
+  "/ai/greeter",
+  "/.well-known/greeter/agent-card.json",
+  "/.well-known/nobody/agent-card.json",
+  "/.well-known/oauth-protected-resource/ai/nobody",
+  "/api/agents/greeter",
+  "/health",
+]) {
+  console.log("owns", path, handler.owns(path));
+}
+const get = await handler(new Request("https://app.example.com/ai/greeter"));
+console.log("GET /ai/greeter:", get.status, JSON.stringify(await get.json()));
+const other = await handler(new Request("https://app.example.com/health"));
+console.log("GET /health:", other.status, JSON.stringify(await other.json()));
+
+try {
+  createLoopZeroHandler({ projectRoot, prefix: "/ai/" });
+} catch (error) {
+  console.log((error as Error).name + ":", (error as Error).message);
+}
+writeFileSync(join(projectRoot, "agents", "open.ts"), "export default {};");
+try {
+  createLoopZeroHandler({ projectRoot });
+} catch (error) {
+  console.log((error as Error).name + ":", (error as Error).message.split("\n")[0]);
+}
+const empty = mkdtempSync(join(tmpdir(), "server-handler-empty-"));
+mkdirSync(join(empty, "agents"));
+try {
+  createLoopZeroHandler({ projectRoot: empty });
+} catch (error) {
+  console.log((error as Error).name + ":", (error as Error).message.replace(empty, "<projectRoot>"));
+}
+```
+
+It prints:
+
+```text
+prefix: /ai
+owns /ai/greeter true
+owns /.well-known/greeter/agent-card.json true
+owns /.well-known/nobody/agent-card.json false
+owns /.well-known/oauth-protected-resource/ai/nobody true
+owns /api/agents/greeter false
+owns /health false
+GET /ai/greeter: 405 {"error":{"code":"METHOD_NOT_ALLOWED","message":"Agent endpoints accept POST"}}
+GET /health: 404 {"error":{"code":"NOT_FOUND","message":"Not found"}}
+TypeError: createLoopZeroHandler: prefix must be a path such as "/ai", with no slash at the end (got "/ai/")
+MissingAgentPolicyError: Agent policy not declared: every agent says who may run it (ADR 0001).
+Error: createLoopZeroHandler: no agents in <projectRoot>/agents
+```
+
+The GET requests never load the agent module, so this block runs without a model or a key. A `POST`
+to `/ai/greeter` loads `agents/greeter.ts` and runs the agent; that path was not run for this page.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `projectRoot` | `string` | Required | The directory that holds `agents/` |
+| `prefix` | `string` | `"/api/agents"` | Agents are served at `<prefix>/<name>`. Must start with `/`, and every part between slashes must be one or more of `A-Z a-z 0-9 . _ ~ -`. So no `/` at the end, no `//` and no spaces. Anything else throws `TypeError` when you call `createLoopZeroHandler` |
+| `agentsDir` | `string` | `"agents"` | The agents folder, relative to `projectRoot` |
+| `csrf` | `"off" \| "warn" \| "strict"` | `"strict"` | `strict` answers 403 `CSRF_FAILED` unless the request has the header `X-LoopZero-Action: 1` (exactly `1`), and, when it has both an `Origin` and a `Host` header, the origin's host equals `Host`. The `useAgent` client sends the header. `warn` serves a failing request and logs nothing. `off` skips the check |
+| `subject` | `(request: Request) => RouteSubject \| null \| Promise<RouteSubject \| null>` | Everyone is anonymous | Who is asking, for each agent's `policy`. Its result is reused for the rest of the request, but it is stored only after the call resolves: two lookups that start before then, such as `Promise.all([subject(), subject()])` in an agent file, call it twice and can get different answers. A policy other than `"public"` asks for it, and so can an agent file whose definition depends on the caller, even with a `"public"` policy. `RouteSubject` is `{ id: string, [claim]: unknown }` |
+| `baseUrl` | `string` | The request's origin | The public origin used in the URLs of agent cards |
+
+The handler has three more members:
+
+| Member | What it does |
+| --- | --- |
+| `handler(request, { subject? })` | Answers a Web `Request`. A `subject` passed here wins over the option. It takes no argument: `() => RouteSubject \| null \| Promise<RouteSubject \| null>`, since you already hold the request |
+| `handler.owns(pathname)` | Whether the path is the handler's: anything under `<prefix>/`, anything under `/.well-known/oauth-protected-resource<prefix>/` whatever the agent name, and the agent-card paths of its own agents only. Ask it first and pass other paths to your routes; the handler answers 404 to paths it does not know |
+| `handler.serveNode(req, res, { subject?, url?, parsedBody? })` | The same for a Node `IncomingMessage` and `ServerResponse`. Pass `url` when the `Host` header does not tell the protocol, and `parsedBody` when a body parser already read the request. Headers already set on `res` are kept |
+
+What to know before you use it:
+
+- It reads the folder once, when you call it, and throws then, not at the first request. An agent
+  file with no exported `policy` throws `MissingAgentPolicyError`. A folder with no agents throws a
+  plain `Error`: `createLoopZeroHandler: no agents in <folder>`. A bad `prefix` throws `TypeError`.
+- It does not read `loopzero.config.ts`, `server/` or plugins. Rate limits, logging and who is
+  asking are your server's job.
+- A failure the routes do not answer themselves, such as an agent module that does not load, rejects
+  the returned promise. Catch it in your server.
+
+## Next
+
+- [Serve an agent over HTTP](/loopzero/server/serve-an-agent-over-http): a complete `POST /chat` endpoint and its client, end to end.
+- [Stream the reply](/loopzero/server/stream-responses): server-sent events from `onDelta`, and cancel on disconnect.
+- [Conversations and users](/loopzero/server/conversations-and-users): `Agent.sessionPool`, the send `context`, the live-agent registry.
+- [Sign users in with OAuth](/loopzero/server/auth): `Auth.create`, session managers, providers and errors.
+- [Error envelope](/loopzero/server/errors-envelope): `toEnvelope` and `fromEnvelope`, and what to use instead.
+- [Advanced](/loopzero/server/advanced): your own OAuth provider, the cookie helpers, secret rotation and all error codes.
 
 ## Reference
 
-- [`serveAcp`](/loopzero/acp) · [`Subscription`](/loopzero/reference/Subscription)
+- [`Agent`](/loopzero/reference/Agent) · [`SendOptions`](/loopzero/reference/SendOptions) · [`Auth`](/loopzero/reference/Auth) · [`toEnvelope`](/loopzero/reference/toEnvelope)

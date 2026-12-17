@@ -1,0 +1,269 @@
+---
+title: Serve an agent over HTTP
+description: Put a loopzero-sdk agent behind a POST endpoint with node:http, validate the request, return the reply as JSON, handle failed runs, and write the same handler with Web Request and Response.
+---
+
+# Serve an agent over HTTP
+
+The SDK has no HTTP server and no framework adapter. You write the route with the server you already
+use, and the route calls `agent.send()`. This page builds a `POST /chat` endpoint with `node:http`
+and a client that calls it, in one file you can run.
+
+## The example
+
+The blocks on this page call OpenAI. Set `OPENAI_API_KEY` to your OpenAI key before you run them.
+The SDK does not read that variable on its own: the code passes it as `apiKey`, and without a key
+`Agent.create` throws `AuthenticationError` with code `missing_api_key`.
+
+```ts title="server-http-chat.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { once } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+// Transcripts and the agent registry go to a fresh temporary folder.
+const dir = mkdtempSync(join(tmpdir(), "server-http-chat-"));
+
+// One agent for the whole process, created before the server accepts requests.
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You answer questions for a bicycle repair shop. Reply in one or two sentences.",
+  local: { cwd: dir, sessionDir: dir },
+});
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+const server = createServer(async (req, res) => {
+  res.setHeader("Content-Type", "application/json");
+  if (req.method !== "POST" || req.url !== "/chat") {
+    res.writeHead(404).end(JSON.stringify({ error: "not found" }));
+    return;
+  }
+  let message: unknown;
+  try {
+    message = ((await readJson(req)) as { message?: unknown }).message;
+  } catch {
+    res.writeHead(400).end(JSON.stringify({ error: "body is not JSON" }));
+    return;
+  }
+  if (typeof message !== "string" || message.trim() === "") {
+    res.writeHead(400).end(JSON.stringify({ error: "message must be a non-empty string" }));
+    return;
+  }
+
+  // send() starts the run; wait() resolves when it ends. A failed run resolves too, with status "error".
+  const run = await agent.send(message);
+  const result = await run.wait();
+  if (result.status !== "finished") {
+    res.writeHead(502).end(JSON.stringify({ status: result.status, error: result.error?.code ?? "run_failed" }));
+    return;
+  }
+  // result, usage and cost are optional in RunResult: send null rather than drop the key.
+  res.writeHead(200).end(JSON.stringify({ reply: result.result ?? "", runId: result.id, usage: result.usage ?? null }));
+});
+
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/chat`;
+console.log("server is listening");
+
+// A client, here in the same file so the example runs on its own.
+async function post(body: string): Promise<void> {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+  const data = (await response.json()) as Record<string, unknown>;
+  console.log(`HTTP ${response.status}`, response.ok ? "ok" : JSON.stringify(data));
+  if (response.ok) {
+    console.log("reply:", data.reply);
+    console.log("run id:", String(data.runId).replace(/[0-9a-f-]{36}$/, "<uuid>"));
+    console.log("usage keys:", data.usage === null ? "none" : Object.keys(data.usage as object).join(", "));
+  }
+}
+
+await post(JSON.stringify({ message: "Do you fix hydraulic disc brakes?" }));
+await post(JSON.stringify({ message: "" }));
+await post("not json");
+
+server.close();
+await agent.dispose();
+```
+
+## Output
+
+A run against a real model printed this. The reply is the model's own wording and changes from run
+to run; the status lines, the run id shape and the usage keys stay the same:
+
+```text
+server is listening
+HTTP 200 ok
+reply: Yes, we service hydraulic disc brakes, including bleeding, pad replacement, and troubleshooting leaks or poor braking.
+run id: run-<uuid>
+usage keys: inputTokens, outputTokens, totalTokens
+HTTP 400 {"error":"message must be a non-empty string"}
+HTTP 400 {"error":"body is not JSON"}
+```
+
+## What it does
+
+1. **It creates the agent once**, before `listen()`. A new agent starts a new conversation, so an
+   agent created per request would forget everything between requests. `local.cwd` and
+   `local.sessionDir` point at a temporary folder; without them the agent keeps its registry in
+   `.loopzero/` under the working directory and its transcript under `~/.loopzero`.
+2. **It validates the body** before any model call. A request that is not JSON or has no `message`
+   gets a 400 and costs nothing.
+3. **It sends and waits.** `agent.send(message)` returns a `Run` as soon as the run starts.
+   `run.wait()` resolves with the `RunResult` when the run ends: `id` and `status` always, and
+   `result` (the reply text), `usage` and `cost` when the run produced them. See
+   [Fields that can be missing](#fields-that-can-be-missing).
+4. **It maps the result to a status code.** `finished` is a 200. Anything else is a 502 with the
+   error code, and never the raw error message.
+
+## Things to know before you deploy this
+
+**One agent is one conversation.** The agent keeps every message it was sent, so in the example all
+callers share one history: the second caller's model sees the first caller's question. For a public
+endpoint, keep one agent per conversation. [Conversations and users](/loopzero/server/conversations-and-users)
+shows how with `Agent.sessionPool`.
+
+**Requests to the same agent queue.** When a request arrives while the agent is still running a turn,
+`send()` waits for that turn and then runs the new message as its own turn, with its own `Run`. This
+is the default `queueMode: "followup"`. The other two modes make requests share a `Run`:
+
+| `queueMode` | While a turn runs, the new message | What `send()` returns |
+| --- | --- | --- |
+| `"followup"` (default) | Waits and runs as its own turn | Its own `Run` |
+| `"steer"` | Is injected as text into the running turn | The running turn's `Run`, so both requests get the same reply. A message with images, or a turn that no longer takes input, falls back to a turn of its own |
+| `"collect"` | Joins a batch of other `"collect"` messages that runs as one turn after the current one | The batch's `Run`, shared by every request in the batch. Only `"collect"` messages join; a `"followup"` message still runs alone |
+
+A message that joins a running turn or a batch runs with the options of the send that started it.
+Its own `context`, `onDelta` and other options are not applied. When `context` carries the caller's
+identity, keep `"followup"`, or give each user their own agent as
+[Conversations and users](/loopzero/server/conversations-and-users) shows.
+
+**The body has no size limit.** `readJson` above reads everything the client sends. Cap the size
+before you parse it on a public endpoint.
+
+**A slow model holds the connection.** `wait()` resolves when the whole reply is ready. For replies
+longer than a sentence, [stream the reply](/loopzero/server/stream-responses) so the client sees text
+as it is generated.
+
+## When a run fails
+
+By default `send()` and `wait()` do not throw when the provider fails. The run ends with
+`status: "error"` and `result.error` set:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `result.error.message` | `string` | A readable message, such as `openai API error: auth_failed (HTTP 401): …` |
+| `result.error.code` | `string`, optional | The provider error code: `auth_failed`, `rate_limit`, `invalid_request`, `timeout`, `server_error`, `context_too_long`, `content_filtered`, `model_unavailable`, `network`, `quota_exceeded` or `unknown` |
+| `result.error.cause` | `LoopZeroAgentError`, optional | The typed error: `AuthenticationError` for a 401, `RateLimitError` for a 429, `ConfigurationError` for a 400 |
+
+The other statuses are `cancelled`, when your code called `run.cancel()` or aborted the send `signal`, and `deferred`, when a
+permission gate held back a tool call. A run that hits a 429 is retried by the SDK before it ends with
+`error`, so a rate-limited request can take several seconds to fail.
+
+`Agent.create({ throwOnError: true })` changes this. Then `wait()` rejects with the typed error (the
+same object as `result.error.cause`), for example `AuthenticationError` for a 401. A handler for such
+an agent must `await` `wait()` inside `try`/`catch` and answer the request from the `catch`, or the
+rejection is unhandled and the client never gets a response. Cancelled and finished runs still
+resolve with `throwOnError`.
+
+### Fields that can be missing
+
+`RunResult` always has `id` and `status`. The rest is optional in the published type:
+
+| Field | Missing when |
+| --- | --- |
+| `result` | The run ended in `error` or `cancelled` before any reply text, or a guardrail blocked the output |
+| `usage`, `cost` | No model call completed: the run failed at the provider (a 401 gives neither), was cancelled before the call, or the only call was cut off mid-stream. In that last case the run can carry partial text with no usage, because the counts arrive with the provider's final frame |
+| `error` | The run did not end in `error` |
+| `error.code`, `error.cause` | The failure has no provider code or typed error |
+
+Send `null` or a default for a missing field instead of assuming it is there, as the example does
+with `usage`.
+
+What does throw is the setup. `Agent.create` with no credential for the model throws
+`AuthenticationError` with code `missing_api_key`, and `send()` on a disposed agent throws
+`AgentDisposedError` with code `agent_disposed`.
+Wrap the handler in `try`/`catch` so one bad request cannot crash the process. The
+[error envelope page](/loopzero/server/errors-envelope) turns any of these into a JSON body.
+
+## The same route with Web `Request` and `Response`
+
+Frameworks that hand you a Web `Request` and expect a `Response` need the same three steps. This
+handler is called directly here, so you can run it without a server:
+
+```ts title="web-handler.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "server-web-handler-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Reply in one short sentence.",
+  local: { cwd: dir, sessionDir: dir },
+});
+
+async function handle(request: Request): Promise<Response> {
+  if (request.method !== "POST") return Response.json({ error: "method not allowed" }, { status: 405 });
+  const body = (await request.json().catch(() => null)) as { message?: unknown } | null;
+  if (typeof body?.message !== "string" || body.message.trim() === "") {
+    return Response.json({ error: "message must be a non-empty string" }, { status: 400 });
+  }
+  const result = await (await agent.send(body.message)).wait();
+  if (result.status !== "finished") {
+    return Response.json({ status: result.status, error: result.error?.code ?? "run_failed" }, { status: 502 });
+  }
+  return Response.json({ reply: result.result ?? "" });
+}
+
+const ok = await handle(
+  new Request("http://localhost/chat", { method: "POST", body: JSON.stringify({ message: "What is 2 + 2?" }) }),
+);
+console.log(ok.status, await ok.json());
+const bad = await handle(new Request("http://localhost/chat", { method: "POST", body: "{}" }));
+console.log(bad.status, await bad.json());
+await agent.dispose();
+```
+
+It prints a 200 with the model's one-sentence answer, then the 400:
+
+```text
+200 { reply: '2 + 2 = 4.' }
+400 { error: 'message must be a non-empty string' }
+```
+
+The local runtime uses Node APIs and the file system, so the handler needs a Node process even when
+your framework speaks Web `Request`.
+
+## Shut down cleanly
+
+`agent.dispose()` ends the agent's session and releases what it holds. Call it after
+`server.close()`, as the example does. In a long-running process, call both from a
+`process.on("SIGTERM", ...)` listener, so a deploy does not cut a run off halfway.
+
+When agents come from `Agent.getOrCreate` or `Agent.sessionPool`, use
+[`Agent.registry.evictAll()` or `pool.disposeAll()`](/loopzero/server/conversations-and-users#shut-down).
+
+## Next
+
+- [Stream the reply](/loopzero/server/stream-responses): send text as it is generated, and stop the run when the client leaves.
+- [Conversations and users](/loopzero/server/conversations-and-users): one agent per conversation, and the user's identity in tools.
+- [Sign users in with OAuth](/loopzero/server/auth): put the route behind a sign-in.
+- [Error envelope](/loopzero/server/errors-envelope): one JSON shape for every failure.
+
+## Reference
+
+- [`Agent`](/loopzero/reference/Agent) · [`SendOptions`](/loopzero/reference/SendOptions) · [`RunResult`](/loopzero/reference/RunResult)

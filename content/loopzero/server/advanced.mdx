@@ -1,0 +1,288 @@
+---
+title: Advanced
+description: Write your own OAuth provider with PKCE, use the transaction cookie helpers on their own, rotate secrets, every export of loopzero-sdk/server/auth and errors-envelope, and every error code of this section.
+---
+
+# Advanced serving
+
+## Write your own provider
+
+Any object with a `name` and two methods is a provider. This one talks to a generic OAuth 2 server
+with PKCE (S256). To run on its own, the program also starts a stand-in authorization server that
+refuses a token request whose `code_verifier` does not match the challenge:
+
+```ts title="own-provider.ts"
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Auth, AuthCallbackError, type AuthProvider, type SessionManager } from "loopzero-sdk/server/auth";
+
+const s256 = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
+
+// Stand-in authorization server: remembers the challenge, checks the verifier.
+const challenges = new Map<string, string>();
+const idp = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://idp");
+  if (url.pathname === "/token") {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const form = new URLSearchParams(body);
+    const ok = s256(form.get("code_verifier") ?? "") === challenges.get(form.get("code") ?? "");
+    res.writeHead(ok ? 200 : 400, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(ok ? { access_token: "token-1" } : { error: "invalid_grant" }));
+  } else if (url.pathname === "/userinfo") {
+    const ok = req.headers.authorization === "Bearer token-1";
+    res.writeHead(ok ? 200 : 401, { "Content-Type": "application/json" }).end(JSON.stringify({ sub: "u-9", name: "Grace" }));
+  } else {
+    res.writeHead(404).end();
+  }
+});
+idp.listen(0, "127.0.0.1");
+await once(idp, "listening");
+const idpUrl = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`;
+
+interface Profile {
+  sub: string;
+  name: string;
+}
+
+function callbackUrl(req: Request | IncomingMessage): URL {
+  return req instanceof Request ? new URL(req.url) : new URL(req.url ?? "/", "http://localhost");
+}
+
+const acme: AuthProvider<Profile, "acme"> = {
+  name: "acme",
+  createAuthorizationURL(tx) {
+    const url = new URL("/authorize", idpUrl);
+    url.searchParams.set("response_type", "code");
+    url.searchParams.set("client_id", "my-client");
+    url.searchParams.set("state", tx.state);
+    url.searchParams.set("code_challenge", s256(tx.pkceVerifier ?? ""));
+    url.searchParams.set("code_challenge_method", "S256");
+    return url;
+  },
+  async handleCallback(req, tx) {
+    const code = callbackUrl(req).searchParams.get("code");
+    if (!code) throw new AuthCallbackError("oauth_missing_code_or_state", "callback has no code");
+    const token = await fetch(`${idpUrl}/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: tx.pkceVerifier ?? "" }),
+    });
+    if (!token.ok) throw new AuthCallbackError("oauth_token_exchange_failed", `token endpoint answered ${token.status}`);
+    const { access_token } = (await token.json()) as { access_token: string };
+    const user = await fetch(`${idpUrl}/userinfo`, { headers: { authorization: `Bearer ${access_token}` } });
+    if (!user.ok) throw new AuthCallbackError("oauth_userinfo_failed", `userinfo answered ${user.status}`);
+    return { providerName: "acme", profile: (await user.json()) as Profile, rawTokens: { accessToken: access_token } };
+  },
+};
+
+const secret = randomBytes(32).toString("hex");
+const session: SessionManager<{ userId: string }> = {
+  getSession: async () => null,
+  createSession: async () => {},
+  destroySession: () => {},
+  rotateSession: async () => null,
+  createSessionWeb: async (headers, data) => headers.append("Set-Cookie", `sid=${data.userId}; HttpOnly; Secure; Path=/`),
+  getCookieSecret: () => secret,
+};
+const auth = Auth.create({
+  session,
+  providers: [acme],
+  onSignIn: async ({ profile }) => ({ userId: `acme:${(profile as Profile).sub}` }),
+});
+
+async function signInWith(code: string, foreignChallenge?: string): Promise<void> {
+  const start = await auth.startSignInWeb("acme", new Request("https://app.example.com/auth/acme"));
+  const authorize = new URL(start.headers.get("location")!);
+  // The authorization server stores the challenge it was sent, or, in the second case, another one.
+  challenges.set(code, foreignChallenge ?? authorize.searchParams.get("code_challenge")!);
+  const callback = new Request(`https://app.example.com/auth/acme/callback?code=${code}&state=${authorize.searchParams.get("state")}`, {
+    headers: { cookie: start.headers.getSetCookie()[0].split(";")[0] },
+  });
+  try {
+    const { session: signedIn } = await auth.finishSignInWeb("acme", callback, new Headers());
+    console.log("signed in:", signedIn.userId);
+  } catch (error) {
+    console.log("failed:", (error as AuthCallbackError).code, "-", (error as Error).message);
+  }
+}
+
+await signInWith("code-1");
+await signInWith("code-2", s256("the verifier of another sign-in"));
+idp.close();
+```
+
+It prints:
+
+```text
+signed in: acme:u-9
+failed: oauth_token_exchange_failed - token endpoint answered 400
+```
+
+The second sign-in fails because the challenge the server holds for the code belongs to another
+transaction, so this transaction's verifier does not match it. This is what PKCE prevents: a code intercepted from another sign-in is useless without its verifier.
+
+What to keep in mind when you write one:
+
+- `name` must match `^[a-z0-9-]{1,32}$`.
+- `tx.pkceVerifier` is set on every transaction. Send its S256 challenge if the provider supports PKCE,
+  and the verifier with the token request.
+- `handleCallback` receives a Node `IncomingMessage` from `finishSignIn` and a Web `Request` from
+  `finishSignInWeb`. Read the URL from either, as `callbackUrl` does.
+- Throw `AuthCallbackError` with the provider codes `oauth_token_exchange_failed`,
+  `oauth_userinfo_failed` or `oauth_missing_code_or_state`, so callers can catch one class for
+  every provider.
+- Set a timeout on your `fetch` calls. `finishSignIn` sets none, so a hung provider holds the request.
+
+## Use the transaction cookie on its own
+
+Three helpers expose the encrypted cookie that `Auth.create` uses, for a flow it does not cover:
+
+| Function | What it does |
+| --- | --- |
+| `writeTransactionCookie(headers, tx, secret)` | Encrypts `tx` and appends the `__Host-loopzero_oauth_tx` `Set-Cookie` line to `headers`, replacing an earlier line for the same cookie and keeping the others. Throws `AuthSecretTooShortError` for a secret under 32 bytes |
+| `readTransactionCookie(request, secret)` | Reads the cookie from a Web `Request`. Resolves to the transaction, or `null` when the cookie is absent, expired, tampered with or written with another secret |
+| `clearTransactionCookie(headers)` | Appends a deleting `Set-Cookie` line for the cookie |
+
+```ts title="tx-cookie.ts"
+import { randomBytes } from "node:crypto";
+import {
+  AuthSecretTooShortError,
+  clearTransactionCookie,
+  readTransactionCookie,
+  writeTransactionCookie,
+  type OAuthTransaction,
+} from "loopzero-sdk/server/auth";
+
+const secret = randomBytes(32).toString("hex");
+const now = Date.now();
+const tx: OAuthTransaction = { state: "abc", returnTo: "/next", createdAt: now, expiresAt: now + 60_000 };
+
+const headers = new Headers({ "Set-Cookie": "theme=dark; Path=/" });
+await writeTransactionCookie(headers, tx, secret);
+console.log("lines:", headers.getSetCookie().map((line) => line.split("=")[0]).join(", "));
+
+const cookie = headers.getSetCookie()[1].split(";")[0];
+const request = (value: string) => new Request("https://app.example.com/cb", { headers: { cookie: value } });
+
+console.log("read back:", (await readTransactionCookie(request(cookie), secret))?.returnTo);
+console.log("other secret:", await readTransactionCookie(request(cookie), randomBytes(32).toString("hex")));
+console.log("tampered:", await readTransactionCookie(request(`${cookie.slice(0, -2)}xx`), secret));
+
+const expired = new Headers();
+await writeTransactionCookie(expired, { ...tx, expiresAt: now - 1 }, secret);
+console.log("expired:", await readTransactionCookie(request(expired.getSetCookie()[0].split(";")[0]), secret));
+
+try {
+  await writeTransactionCookie(new Headers(), tx, "short");
+} catch (error) {
+  console.log(error instanceof AuthSecretTooShortError, (error as Error).message);
+}
+
+clearTransactionCookie(headers);
+console.log(headers.getSetCookie().at(-1));
+```
+
+It prints:
+
+```text
+lines: theme, __Host-loopzero_oauth_tx
+read back: /next
+other secret: null
+tampered: null
+expired: null
+true OAuth transaction secret must be at least 32 bytes (got 5). Generate a fresh value with: openssl rand -base64 33
+__Host-loopzero_oauth_tx=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT
+```
+
+The cookie always gets `Max-Age=600`, whatever `expiresAt` says; `readTransactionCookie` checks
+`expiresAt` itself.
+
+## Rotate secrets
+
+**Transaction secret.** `getCookieSecret()` may return an array. Its type documentation says the
+first entry encrypts and the others decrypt cookies written before a rotation. Today only the first
+entry is used: a sign-in started before the rotation fails at the callback with
+`oauth_transaction_expired`. The cookie lives 10 minutes, so rotate when few sign-ins are in flight,
+or accept that those users sign in again.
+
+**Session secret.** That is your session manager's business. `createSessionManager` from
+`loopzero/server/auth` accepts `secret: [newest, ...older]`, up to five, each at least 32 characters.
+It encrypts with the first and reads cookies written with any of them; see
+[`createSessionManager` options](/loopzero/server/auth#createsessionmanager-options).
+
+## Every export
+
+`loopzero-sdk/server/auth`:
+
+| Export | Kind | Page |
+| --- | --- | --- |
+| `Auth` | class with `Auth.create(options)` | [Sign users in with OAuth](/loopzero/server/auth) |
+| `validateReturnTo(returnTo, baseUrl)` | function | [Redirect safety](/loopzero/server/auth#redirect-safety) |
+| `writeTransactionCookie`, `readTransactionCookie`, `clearTransactionCookie` | functions | [above](#use-the-transaction-cookie-on-its-own) |
+| `AuthConfigError`, `AuthProviderNotFoundError`, `AuthCallbackError`, `AuthCancelledError`, `AuthSecretTooShortError` | error classes | [Errors](#errors) |
+| `AuthOrchestrator`, `AuthProvider`, `AuthResult`, `DefineAuthOptions`, `OAuthTransaction`, `SessionManager` | types | [Sign users in with OAuth](/loopzero/server/auth) |
+
+`loopzero-sdk/server/errors-envelope`, deprecated: `toEnvelope`, `fromEnvelope`, the types
+`LoopZeroErrorEnvelope` and `LoopZeroErrorCode`, and a re-export of `MemoryAdapterError`, which you
+should import from `loopzero-sdk` instead. See [Error envelope](/loopzero/server/errors-envelope).
+
+Both subpaths ship ESM and CommonJS builds.
+
+## Errors
+
+Every error this section's pages name, in two tables. The first holds the errors that extend
+`LoopZeroAgentError` from `loopzero-sdk/errors`. The second holds the ones that do not, so a `catch`
+that only tests `instanceof LoopZeroAgentError` misses them. Most of those are startup failures: catch
+them where you build the handler or the session manager, and let the process stop.
+
+| Class | `code` | Thrown by | Cause |
+| --- | --- | --- | --- |
+| `AuthConfigError` | `missing_session` | `Auth.create` | No `session` |
+| `AuthConfigError` | `invalid_provider_name` | `Auth.create` | A provider `name` outside `^[a-z0-9-]{1,32}$` |
+| `AuthConfigError` | `duplicate_provider_name` | `Auth.create` | Two providers with one name |
+| `AuthConfigError` | `missing_tx_secret` | `Auth.create` | No transaction secret while `NODE_ENV` is `production` |
+| `AuthConfigError` | `session_web_unsupported` | `finishSignInWeb` | The session manager has no `createSessionWeb` |
+| `AuthSecretTooShortError` | `auth_secret_too_short` | `startSignIn`, `startSignInWeb`, `writeTransactionCookie` | Transaction secret under 32 bytes |
+| `AuthProviderNotFoundError` | `auth_provider_not_found` | `startSignIn`, `startSignInWeb`, `finishSignIn`, `finishSignInWeb` | No provider with that name |
+| `AuthCallbackError` | `oauth_transaction_expired` | `finishSignIn`, `finishSignInWeb` | Transaction cookie missing, older than 10 minutes, or unreadable |
+| `AuthCallbackError` | `oauth_state_mismatch` | the same | `state` in the URL differs from the cookie |
+| `AuthCallbackError` | `oauth_provider_error` | the same | `?error=` other than `access_denied` |
+| `AuthCancelledError` | `user_declined_consent` | the same | `?error=access_denied` |
+| `AuthCallbackError` | `oauth_token_exchange_failed` | your provider's `handleCallback`, by convention | The token endpoint refused the code, as in [Write your own provider](#write-your-own-provider) |
+| `AuthCallbackError` | `oauth_userinfo_failed` | the same | The profile request failed |
+| `AuthCallbackError` | `oauth_missing_code_or_state` | the same | The callback URL has no `code` or `state` |
+| `AgentDisposedError` | `agent_disposed` | `agent.send` | The agent was disposed, for example evicted by the registry |
+| `AuthenticationError` | `missing_api_key` | `Agent.create` | No credential for the model |
+| `SessionPoolClosedError` | `session_pool_closed` | `pool.lease` | `disposeAll()` was called |
+| `GenerationFileError` | `generation_file_invalid` | `jsonGenerations(file)` | The file exists and is unreadable, not JSON, or not `{ version: 1, generations }` |
+
+Errors outside `LoopZeroAgentError`. They have no `code`; test `name` or the message.
+
+| Class | Thrown by | Cause and message |
+| --- | --- | --- |
+| `TypeError` | `pool.lease` | The pool has neither `open` nor `agent`. ``sessionPool needs `open` or `agent` `` |
+| `TypeError` | `createLoopZeroHandler` | A `prefix` that does not start with `/` or has a part outside `A-Z a-z 0-9 . _ ~ -`. `createLoopZeroHandler: prefix must be a path such as "/ai", with no slash at the end (got "<prefix>")` |
+| `Error` | `createLoopZeroHandler` | The agents folder has no agents. `createLoopZeroHandler: no agents in <folder>` |
+| `MissingAgentPolicyError` | `createLoopZeroHandler` | An agent file exports no `policy`. The message starts `Agent policy not declared: every agent says who may run it`. The class is not exported, so test `error.name === "MissingAgentPolicyError"` |
+| `Error` | `createSessionManager`, `createSessionManagerWeb` | A session secret under 32 characters, more than 5 secrets or an empty array. While `NODE_ENV` is `production`, also a secret with placeholder wording, fewer than 8 distinct characters, or one block repeated 3 times or more. Messages in [`createSessionManager` options](/loopzero/server/auth#createsessionmanager-options) |
+
+The three provider codes are a convention: `AuthCallbackError.code` is typed `string`, and a provider
+may throw others. The GitHub and Google providers throw their own `GitHubAuthError` and
+`GoogleAuthError` instead.
+
+A run that fails at the provider does not throw by default. It resolves with `status: "error"` and
+the typed error in `result.error.cause`. With `throwOnError: true` on the agent, `wait()` rejects
+with that error; see [When a run fails](/loopzero/server/serve-an-agent-over-http#when-a-run-fails).
+
+## Next
+
+- [Sign users in with OAuth](/loopzero/server/auth): the flow these pieces belong to.
+- [Conversations and users](/loopzero/server/conversations-and-users): pools, leases and the registry.
+- [Errors](/loopzero/errors): every SDK error class.
+
+## Reference
+
+- [`Auth`](/loopzero/reference/Auth) · [`AuthProvider`](/loopzero/reference/AuthProvider) · [`AuthSecretTooShortError`](/loopzero/reference/AuthSecretTooShortError) · [`AuthCallbackError`](/loopzero/reference/AuthCallbackError) · [`LiveAgentRegistry`](/loopzero/reference/LiveAgentRegistry)

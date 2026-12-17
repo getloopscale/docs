@@ -1,34 +1,122 @@
 ---
 title: Run work in the background
-description: Submit background work with Task.submit and watch it settle through the event stream — deterministic, no LLM.
+description: Submit a function with Task.submit, report progress with ctx.emit, follow it with Task.subscribe and read the result with Task.get. Calls no model.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Run work in the background
 
-`Task.submit(kind, work, options)` enqueues a function and returns a handle. When 8 tasks are already active (the default
-limit), it waits for one of them to finish before it returns. The task
-moves through `queued → running → finished` on its own; `Task.subscribe` streams every transition.
-The work here is a plain function, so the whole thing is deterministic — no LLM.
+This page submits an import job as a task, reports progress after each file, follows the task to its
+end and reads the result. The work is a plain function, so nothing here calls a model and the output
+is the same on every run.
 
-<RunInSandbox example="tasks-background" title="Run work in the background" description="Task.submit + subscribe observe a task to completion" />
+<RunInSandbox example="tasks-background" title="Run work in the background" description="Task.submit, ctx.emit and Task.subscribe" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/tasks-background.ts</include>
 
 ## Output
 
-Deterministic — the task's own state machine drives the events:
-
 <include cwd lang="text">components/example-outputs/tasks-background.txt</include>
 
 ## What it shows
 
-- **`Task.submit`** returns a `TaskHandle` in `state: "queued"`, and the work runs in the
-  background.
-- **`Task.subscribe(id)`** replays the buffered events (here `submitted`) then streams live ones
-  until a terminal event (`finished` / `errored` / `cancelled`). Today the stream closes by itself
-  only when the terminal event arrives while your loop is not waiting for the next event, so the
-  example breaks out of the loop on a terminal event.
-- **`Task.get(id)`** reads the settled handle — `state: "finished"` with the work's return value in
-  `result`.
+- `Task.submit(kind, work, options)` stores the task and returns a `TaskHandle` in state `"queued"`.
+  The work starts right after, in the background.
+- `work` receives a context with two members. `ctx.signal` is an `AbortSignal` that aborts when the
+  task is cancelled; the example checks it between files. `ctx.emit(payload)` sends a `progress`
+  event with any value you choose.
+- `Task.subscribe(id)` first replays the events the task already had, then delivers new ones. The
+  loop ends by itself after `finished`, `errored` or `cancelled`.
+- `Task.get(id)` returns the current handle: `state`, the value the work returned in `result`, the
+  `meta` you passed, and the timestamps (milliseconds since the epoch).
+
+## Submit options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | a random UUID | The task's ID. Lowercase letters, digits, `_` and `-`, starting with a letter or digit, and not starting with `wf-`, `b-` or `cron-`. Anything else throws `InvalidTaskIdError` |
+| `meta` | `Record<string, unknown>` | none | Stored on the handle and sent with the `submitted` event. Use it for who asked, what for, and links to your own records |
+| `signal` | `AbortSignal` | none | Cancels the task when it aborts. Already aborted at submit: the task is `cancelled` at once and `work` never runs. Aborted while `queued`: the task is cancelled only when a slot frees ([details](/loopzero/tasks/cancel-a-task#cancel-with-your-own-signal)) |
+| `onRunEvent` | `RunEventSink` | none | Receives the task's lifecycle as `task_*` run events ([details](/loopzero/tasks/watch-and-query#forward-task-events-as-run-events)) |
+
+`kind` is one of `"custom"`, `"run"`, `"batch"`, `"workflow"` and `"cron"`. The registry does not
+check that the kind matches the work; it is a label for `Task.list({ kind })`. Use `"custom"` for your
+own work so it does not mix with the tasks the SDK registers.
+
+Submitting an ID that the store already holds returns that task's current handle and does not call
+`work`, even when the earlier task has finished. Pick a new ID to run the work again, or let the old
+task age out of the store first.
+
+## When the work fails
+
+A throw ends the task in state `error`. `error.code` is the `code` property of the thrown error when
+it has one, and `work_threw` otherwise:
+
+```ts
+import { Task } from "loopzero-sdk";
+
+class QuotaError extends Error {
+  code = "quota_exceeded";
+}
+
+await Task.submit("custom", () => { throw new QuotaError("Monthly quota used up"); }, { id: "export-may" });
+await Task.submit("custom", () => { throw new Error("disk full"); }, { id: "export-june" });
+
+for (const id of ["export-may", "export-june"]) {
+  for await (const _event of Task.subscribe(id)) { /* wait for the end */ }
+  const task = await Task.get(id);
+  console.log(id, task?.state, JSON.stringify(task?.error));
+}
+```
+
+```text
+export-may error {"code":"quota_exceeded","message":"Monthly quota used up"}
+export-june error {"code":"work_threw","message":"disk full"}
+```
+
+The error does not reach the code that called `submit`: `submit` has already returned. Nothing is
+logged either. Read `error` from the handle or the `errored` event. A thrown value that is not an
+`Error` is turned into a string for `message`.
+
+`work` may also be synchronous. A plain return value finishes the task, and a synchronous throw ends
+it in `error` the same way.
+
+## Wait for a task to end
+
+There is no `Task.wait`. `Task.subscribe` ends after the terminal event, so a small helper gives you
+one:
+
+```ts
+import { Task, type TaskHandle } from "loopzero-sdk";
+
+async function waitForTask(id: string): Promise<TaskHandle | undefined> {
+  for await (const _event of Task.subscribe(id)) { /* the loop ends after the last event */ }
+  return Task.get(id);
+}
+
+await Task.submit("custom", async () => {
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  return { invoices: 12 };
+}, { id: "send-invoices" });
+
+const task = await waitForTask("send-invoices");
+console.log(task?.state, JSON.stringify(task?.result));
+```
+
+```text
+finished {"invoices":12}
+```
+
+`Task.subscribe` works for a task this process submitted. For a task that another process runs,
+poll `Task.get(id)` instead ([why](/loopzero/tasks/persist-tasks#what-survives-a-restart)).
+
+## Reference
+
+- [`Task`](/loopzero/reference/Task) · [`TaskSubmitOptions`](/loopzero/reference/TaskSubmitOptions) · [`TaskWorkContext`](/loopzero/reference/TaskWorkContext) · [`TaskWorkFn`](/loopzero/reference/TaskWorkFn) · [`TaskHandle`](/loopzero/reference/TaskHandle)
+
+## Next
+
+- [Watch and query tasks](/loopzero/tasks/watch-and-query): every event, every handle field and `Task.list` filters.
+- [Cancel a task](/loopzero/tasks/cancel-a-task): stop work that is queued or running.
+- [Track agent runs, batches and workflows](/loopzero/tasks/track-agent-runs): register the SDK's own work as tasks.

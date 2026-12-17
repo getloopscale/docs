@@ -1,54 +1,114 @@
 ---
 title: Overview
-description: Typed server→client streaming subscriptions over WebSocket or SSE, with opaque resume tokens so a reconnecting client picks up where it left off.
+description: What a subscription is, when to use one instead of a stream, a room or a task, how a frame travels from the handler to the client, and the limits to know before you build.
 ---
 
 # Subscriptions
 
-A **subscription** is a typed, long-lived server→client stream (`loopzero-sdk/subscription`). The
-server defines a handler that yields frames; the client subscribes and consumes them, reconnecting
-automatically and sending back the last resume token it saw so the handler can **resume** from there.
+A subscription is a named stream your server offers and a client reads. The client opens it with a
+typed input, such as `{ orderId: "A-17" }`, and gets the frames your handler yields, one by one, as
+an async iterator. The stream stays open until the handler returns, the client stops, or the
+connection fails.
+
+Two entry points ship in `loopzero-sdk`:
+
+- `loopzero-sdk/subscription`: `Subscription.create` to define one, `subscribe` to read one, and
+  `tracked` to mark frames a client can resume from.
+- `loopzero-sdk/subscription/server`: `mountSubscriptions` to serve them from a Node `http.Server`
+  over Server-Sent Events (SSE) and WebSocket, and `scanSubscriptions` to find them in files.
 
 ```ts
-// Server — define a typed subscription
-import { Subscription, tracked } from "loopzero-sdk/subscription";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
 
-const ticker = Subscription.create({
-  input: z.object({ symbol: z.string(), lastEventId: z.string().optional() }),
-  output: z.object({ price: z.number() }),
-  async *handler({ symbol, lastEventId }, ctx) {
-    for (let i = lastEventId ? Number(lastEventId) + 1 : 0; !ctx.signal.aborted; i++) {
-      yield tracked(String(i), { price: 100 + i }); // resume-token envelope
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+const progress = Subscription.create({
+  input: z.object({ job: z.string() }),
+  output: z.object({ job: z.string(), percent: z.number() }),
+  async *handler(input) {
+    for (const percent of [0, 50, 100]) yield { job: input.job, percent };
   },
 });
 
-// Client — subscribe and consume: subscribe(name, input, opts)
-import { subscribe } from "loopzero-sdk/subscription";
-for await (const frame of subscribe<{ symbol: string }, { price: number }>("ticker", { symbol: "AAPL" }, { baseUrl: "http://localhost:3000" })) {
-  /* frame: { price } */
+const mounted = await mountSubscriptions({ subscriptions: { progress } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for await (const frame of subscribe("progress", { job: "import-42" }, { baseUrl, transport: "sse" })) {
+  console.log(frame);
 }
+
+server.close();
+server.closeAllConnections();
 ```
 
-- **`Subscription.create({ input, output, handler })`** — server-side. `input`/`output` are Zod
-  schemas (the typed RPC contract); the handler is an `AsyncGenerator` that yields output frames.
-- **`tracked(id, payload)`** — wrap a frame with an opaque **resume token** so a reconnect can pick up
-  from that id. Plain yields have no token.
-- **`subscribe(name, input, { baseUrl, transport?, signal?, headers? })`** — client-side
-  `AsyncGenerator`. After a connection error it reconnects with backoff and, when `input` is an object,
-  adds the last resume token to it as `lastEventId`, which the input schema must accept. Today the
-  handler gets the token only there, not in `ctx.lastEventId`. `headers` is sent over SSE only.
-  Today a WebSocket connection that drops ends the stream without a reconnect.
-- **Transport**: `"ws"` (WebSocket), `"sse"` (Server-Sent Events), or `"auto"` (WebSocket when the
-  runtime has one, otherwise SSE; today it does not fall back to SSE when the WebSocket connection fails).
+It prints the three frames and exits:
+
+```text
+{ job: 'import-42', percent: 0 }
+{ job: 'import-42', percent: 50 }
+{ job: 'import-42', percent: 100 }
+```
+
+## When to use a subscription
+
+Use one when a client in another process, such as a browser, a mobile app or another service, must
+see updates as they happen: the progress of a job, new rows for a dashboard, the status of an order,
+a price. The client asks once and the server pushes.
+
+| You want | Use |
+| --- | --- |
+| A client in another process gets updates as they happen | A subscription |
+| Read an agent's output in the same process as the agent | [`run.stream()`](/loopzero/streaming) |
+| Presence, rooms and broadcast between many connected users | [`loopzero-plugin-realtime`](/loopzero/plugins/realtime), which serves its rooms as subscriptions |
+| Start work, let it run, and check on it later | [Tasks](/loopzero/tasks) |
+| One request and one answer | An ordinary HTTP route |
+
+## How it works
+
+1. You define the subscription with `Subscription.create`: a Zod schema for the input, a Zod schema
+   for the frames, and an async generator `handler`.
+2. `mountSubscriptions` registers it under a name and returns two handlers for a Node
+   `http.Server`: one for SSE requests and one for WebSocket upgrades.
+3. The client calls `subscribe(name, input, { baseUrl })`. Over SSE it sends
+   `GET <baseUrl>/api/subscriptions/<name>?input=<JSON>`. Over WebSocket it connects to
+   `<baseUrl>/api/ws` and sends `{ "kind": "subscribe", "name", "input" }`.
+4. The server validates the input with the schema. Input that fails is refused and the handler never
+   runs.
+5. The handler runs with the parsed input and a context, `ctx`. Every value it yields is sent as one
+   JSON frame. A value wrapped in `tracked(id, payload)` also carries `id`, the token a client
+   resumes from.
+6. When the handler returns, the server sends an end frame and the client's loop ends. When it throws,
+   the server sends an error frame and the client reconnects, sending the last `id` it received.
+7. When the client stops or disconnects, `ctx.signal` aborts, so the handler can stop its work.
+
+## Before you build
+
+- The `subscribe` client sends the resume token inside the input, as `input.lastEventId`, and only
+  when the input is a plain object. It does not arrive in `ctx.lastEventId`, so the input schema must
+  keep `lastEventId`: declare it in a `z.object`.
+  [Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect) shows the pattern.
+- Each subscriber runs its own handler. The SDK has no shared event bus: to send one event to many
+  subscribers, or across server processes, the handlers read it from your own store or queue.
+- The SDK stores nothing. Resuming works only if the handler can fetch the events after a given `id`.
+- The `output` schema documents the frames. Neither the server nor the client checks frames against it.
+- `loopzero-sdk/subscription/server` is marked experimental in its types.
+- Serving WebSocket needs the `ws` package, version 8.23 or later. SSE needs nothing more.
 
 ## Next
 
-- [Track resumable events](/loopzero/subscriptions/track-resumable-events) — a runnable `tracked` example.
-- [Advanced](/loopzero/subscriptions/advanced) — the server handler + ctx, the client, transports, and errors.
-
-## Reference
-
-- [`Subscription`](/loopzero/reference/Subscription) · [`subscribe`](/loopzero/reference/subscribe) · [`tracked`](/loopzero/reference/tracked) · [`SubscriptionCtx`](/loopzero/reference/SubscriptionCtx)
+- [Stream events to a client](/loopzero/subscriptions/stream-events-to-a-client): define, serve,
+  subscribe and stop, end to end.
+- [Define a subscription](/loopzero/subscriptions/define-a-subscription): the options, the handler,
+  `ctx` and what a frame can be.
+- [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions): mounting, routing, WebSocket,
+  file-based subscriptions and authentication.
+- [Subscribe from a client](/loopzero/subscriptions/subscribe-from-a-client): every option of
+  `subscribe`, transports, reconnects and errors.
+- [Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect): `tracked` ids and
+  how the token reaches the handler.
+- [Advanced](/loopzero/subscriptions/advanced): the wire protocol, other validators, many processes
+  and every error code.
