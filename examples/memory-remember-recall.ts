@@ -1,24 +1,25 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, listMemoryFacts } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local model with two scripted replies, so the example runs offline
-// and we can print exactly what the SDK sent it.
+// Scripted model: a local server with two fixed replies, so the run is offline and the example can print
+// exactly what the SDK sent the model. A real model gets the same system prompt and tools.
 const model = await startScriptedModelServer({
   steps: [{ text: "Noted." }, { text: "make ship" }],
 });
 
-const cwd = process.cwd(); // the store goes to ./.loopzero/memory
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store goes to <cwd>/.loopzero/memory
 const createAgent = () =>
   Agent.create({
     apiKey: "test",
     model: model.model,
-    local: { cwd },
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
     memory: { enabled: true },
   });
 
-// Agent 1: a message that starts with "Remember:" stores a fact before the model runs.
+// Agent 1: a message that starts with "Remember" and a colon stores a fact before the model runs.
 const first = await createAgent();
 await (await first.send("Remember (project): the deploy command is 'make ship'.")).wait();
 await first.dispose();
@@ -34,10 +35,11 @@ const result = await (await second.send("What is the deploy command?")).wait();
 await second.dispose();
 
 const request = model.requests[1];
-console.log("\nSystem prompt of the second agent:");
-console.log(String(request?.messages.find((m) => m.role === "system")?.content));
+console.log("\nSystem prompt of the second agent, memory part:");
+const system = String(request?.messages.find((m) => m.role === "system")?.content);
+console.log(system.slice(system.indexOf("The following is recalled memory"), system.indexOf("</memory>") + "</memory>".length));
 const tools = (request?.tools ?? []) as { function: { name: string } }[];
-console.log("\nTools:", tools.map((t) => t.function.name).join(", "));
+console.log("\nMemory tools:", tools.map((t) => t.function.name).filter((n) => n.startsWith("memory_")).join(", "));
 console.log("Answer:", result.result);
 
 model.assertConsumed();

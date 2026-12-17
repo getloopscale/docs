@@ -1,7 +1,10 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, listMemoryFacts } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local model with three scripted answers, so the run is offline:
+// Scripted model: three fixed answers, so the run is offline and the example can print what the reviewer was sent:
 // 1. the agent's reply, 2. the reviewer's save_memory call, 3. the reviewer's closing text.
 const model = await startScriptedModelServer({
   steps: [
@@ -11,7 +14,9 @@ const model = await startScriptedModelServer({
   ],
 });
 
-const cwd = process.cwd(); // the store goes to ./.loopzero/memory
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-review-")); // the store goes to <cwd>/.loopzero/memory
+// The reviewer's run ignores local.sessionDir, so move every transcript with LOOPZERO_HOME.
+process.env.LOOPZERO_HOME = join(cwd, ".home");
 const agent = await Agent.create({
   apiKey: "test",
   model: model.model,

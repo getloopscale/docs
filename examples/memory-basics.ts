@@ -1,28 +1,51 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent } from "loopzero-sdk";
+import { Agent, listMemoryFacts, setDiagnosticsSink } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the memory store lives under cwd
+const messages = [
+  "Remember: the deploy command is 'make ship'.",
+  "Remember (project): staging runs on st-1",
+  "remember (Feedback): answer in metric units",
+  "Remember this durable preference: tabs over spaces",
+  "Please remember: the office is in Porto",
+  "Remember that the staging host is st-1.",
+  "Remember (team): standups are at 9",
+];
 
-const createAgent = () =>
-  Agent.create({
-    apiKey: process.env.OPENROUTER_API_KEY,
-    model: { id: "openai/gpt-4o-mini" },
-    local: { cwd },
-    memory: { enabled: true },
-    systemPrompt: "You are concise. Recall from memory when asked.",
-  });
+// Scripted model: one fixed reply per message, so the example runs offline. Which messages store a fact
+// does not depend on the model: the SDK decides it from the message before the model runs.
+const model = await startScriptedModelServer({ steps: messages.map(() => ({ text: "OK." })) });
 
-// Agent 1: "Remember: <fact>" is the form that stores a fact.
-const first = await createAgent();
-const t1 = await (await first.send("Remember: my project's deploy command is 'make ship'.")).wait();
-console.log("Agent 1:", t1.status);
-await first.dispose();
+// Without a sink, the NOTHING WAS STORED warnings go to stderr. Collect them here to print below.
+const diagnostics: string[] = [];
+setDiagnosticsSink((line) => diagnostics.push(line.trim()));
 
-// Agent 2: a new agent with an empty conversation finds the fact in the store.
-const second = await createAgent();
-const t2 = await (await second.send("What is my project's deploy command? Answer with just the command.")).wait();
-console.log("Agent 2:", t2.status);
-console.log("Recalled:", t2.result);
-await second.dispose();
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store goes to <cwd>/.loopzero/memory
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+  memory: { enabled: true },
+});
+
+for (const message of messages) {
+  const before = (await listMemoryFacts(cwd)).length;
+  diagnostics.length = 0;
+  await (await agent.send(message)).wait();
+  const facts = await listMemoryFacts(cwd);
+  const stored = facts.length > before ? facts[facts.length - 1]! : undefined;
+  if (stored) {
+    const kind = /^\s*type: (\w+)$/m.exec(await readFile(join(stored.root, stored.id), "utf8"))?.[1] ?? "none";
+    console.log(`${JSON.stringify(message)}\n  stored ${JSON.stringify(stored.text)} in ${stored.id}, kind ${kind}`);
+  } else {
+    const warned = diagnostics.some((d) => d.includes("NOTHING WAS STORED"));
+    console.log(`${JSON.stringify(message)}\n  nothing stored${warned ? ", NOTHING WAS STORED diagnostic" : ""}`);
+  }
+}
+
+await agent.dispose();
+model.assertConsumed();
+await model.close();
+setDiagnosticsSink(undefined);

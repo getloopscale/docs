@@ -1,19 +1,17 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  Agent,
-  extractRawId,
-  type MemoryAdapter,
-  type MemoryFact,
-  mkMemoryId,
-  Plugin,
+  Agent, extractRawId, type MemoryAdapter, type MemoryFact, MemoryAdapterError, mkMemoryId, Plugin, Tool,
 } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
 
 // A memory adapter that keeps facts in a Map, one list per userId.
 // A real adapter would call a memory service here.
-function mapMemory(): Plugin {
+function mapAdapter(): MemoryAdapter {
   const facts = new Map<string, MemoryFact[]>();
   let next = 0;
-  const adapter: MemoryAdapter = {
+  return {
     id: "map",
     capabilities: { history: false, sessions: false, tenancy: false, reasoning: false, toolSchemas: false, prefetch: false },
     isAvailable: () => true,
@@ -24,9 +22,10 @@ function mapMemory(): Plugin {
       return id;
     },
     async recall(query, ctx, k = 10) {
-      const words = query.toLowerCase().split(/\W+/).filter(Boolean);
+      // A crude keyword match: a fact matches when it contains the first 4 letters of a query word.
+      const words = query.toLowerCase().split(/\W+/).filter((w) => w.length >= 3);
       return (facts.get(ctx.userId) ?? [])
-        .filter((f) => words.some((w) => f.content.toLowerCase().includes(w)))
+        .filter((f) => words.some((w) => f.content.toLowerCase().includes(w.slice(0, 4))))
         .slice(0, k);
     },
     async delete(id) {
@@ -34,36 +33,56 @@ function mapMemory(): Plugin {
       for (const [user, list] of facts) facts.set(user, list.filter((f) => f.id !== mkMemoryId("map", raw)));
     },
   };
-  return Plugin.create({ name: "map-memory", version: "1.0.0", kind: "memory", createProvider: () => adapter });
 }
 
-const model = await startScriptedModelServer({ steps: [{ text: "Noted." }] });
+// Register it with Agent.create({ plugins: [mapMemory()] }); agent.memory then routes to it.
+const mapMemory = () =>
+  Plugin.create({ name: "map-memory", version: "1.0.0", kind: "memory", createProvider: mapAdapter });
+
+// 1. The adapter called directly, with the same arguments agent.memory passes it.
+const adapter = mapAdapter();
+const ada = { userId: "ada" };
+
+const id = await adapter.write("Ada's team ships on Thursdays.", ada);
+console.log("write ->", id);
+console.log("recall ->", (await adapter.recall("when does the team ship", ada)).map((f) => f.content));
+
+await adapter.write("Bob's team ships on Mondays.", { userId: "bob" });
+console.log("bob ->", (await adapter.recall("team ship", { userId: "bob" })).map((f) => f.content));
+
+await adapter.delete(id);
+console.log("after delete ->", (await adapter.recall("team ship", ada)).map((f) => f.content));
+
+try {
+  await adapter.delete(mkMemoryId("mem0", "42"));
+} catch (error) {
+  const e = error as MemoryAdapterError;
+  console.log("foreign id ->", e.name, e.code);
+}
+
+// 2. The adapter registered in an agent. agent.memory routes to it, and a tool lets the model search it.
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-adapter-"));
+const recallTool = Tool.create({
+  name: "recall_memory",
+  description: "Search what is remembered about the current user. Pass one or two keywords.",
+  inputSchema: z.object({ query: z.string() }),
+  handler: async ({ query }) => {
+    const found = (await agent.memory?.recall(query, undefined, 5)) ?? [];
+    console.log("tool recall_memory ->", found.map((f) => f.content));
+    return found.map((f) => f.content).join("\n") || "nothing remembered";
+  },
+});
 const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  local: { cwd: process.cwd() },
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
   plugins: [mapMemory()],
   memoryContext: { userId: "ada" },
-  // Copy every fact the built-in store saves to the adapters too.
-  memory: { enabled: true, mirror: { write: true } },
+  tools: [recallTool],
+  systemPrompt: "Call recall_memory before you answer a question about the user. Answer in one line.",
 });
-
-// 1. The direct API talks to the adapters only.
-const id = await agent.memory!.write("Ada's team ships on Thursdays.");
-console.log("write ->", id);
-console.log("recall ->", (await agent.memory!.recall("when does the team ship")).map((f) => f.content));
-console.log("adapter ->", agent.memory!.adapter()?.id);
-
-// 2. A "Remember:" message saves to the built-in store, and the mirror copies it.
-await (await agent.send("Remember: Ada's staging host is st-1.")).wait();
-console.log("after Remember: ->", (await agent.memory!.recall("staging host")).map((f) => f.content));
-
-// 3. Delete routes by the id's prefix.
-await agent.memory!.delete(id);
-console.log("after delete ->", (await agent.memory!.recall("team ship")).map((f) => f.content));
-
-// 4. Another user sees nothing of Ada's.
-console.log("other user ->", await agent.memory!.recall("staging", { userId: "bob" }));
-
+console.log("agent.memory.write ->", await agent.memory?.write("Ada's team ships on Thursdays."));
+const run = await (await agent.send("On which day does my team ship?")).wait();
+console.log("Agent:", run.status);
+console.log("Reply:", run.result);
 await agent.dispose();
-await model.close();

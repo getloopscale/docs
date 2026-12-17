@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { addMemoryFact, Agent, listMemoryFacts, memoryPartitionId, removeMemoryFact } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-const cwd = process.cwd();
+// Per-user stores, written from your code and read by agents.
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-users-"));
 
 // Seed two users' memories without an agent. userId must match [a-z0-9][a-z0-9-_]*.
 await addMemoryFact(cwd, "Prefers metric units.", { userId: "ada" });
@@ -26,20 +27,18 @@ const [first] = await listMemoryFacts(cwd, { userId: "ada" });
 console.log(`\n${first!.id}:`);
 console.log((await readFile(join(first!.root, first!.id), "utf8")).replace(/modified: .*/, "modified: <timestamp>"));
 
-// An agent with userId reads only that partition.
-const model = await startScriptedModelServer({ steps: [{ text: "ok" }] });
-const agent = await Agent.create({
-  apiKey: "test",
-  model: model.model,
-  local: { cwd },
-  memory: { enabled: true, userId: "ada" },
-});
-await (await agent.send("Which units do I prefer?")).wait();
-const system = String(model.requests[0]?.messages.find((m) => m.role === "system")?.content);
-console.log("\nAda's agent recalled:");
-console.log(system.match(/<memory>[\s\S]*<\/memory>/)?.[0]);
-await agent.dispose();
-await model.close();
+// One agent per user on the same cwd. Each one sees only its user's folder.
+for (const userId of ["ada", "bob"]) {
+  const agent = await Agent.create({
+    apiKey: process.env.OPENROUTER_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    memory: { enabled: true, userId },
+  });
+  const run = await (await agent.send("Which units do I prefer? Answer in a few words.")).wait();
+  console.log(`\n${userId} asks: ${run.result}`);
+  await agent.dispose();
+}
 
 // Remove one fact by id.
 console.log("\nremoveMemoryFact:", await removeMemoryFact(cwd, first!.id, { userId: "ada" }));
