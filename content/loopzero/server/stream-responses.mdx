@@ -1,0 +1,195 @@
+---
+title: Stream the reply
+description: Send the model's text to the client as it is generated over server-sent events, which updates onDelta delivers, how run.stream() differs, and how to stop the run when the client disconnects.
+---
+
+# Stream the reply
+
+`run.wait()` returns the reply when it is complete. To show text as the model writes it, pass an
+`onDelta` callback to `send()` and forward each piece to the client. This page does it with
+server-sent events (SSE) over `node:http`, and cancels the run when the client hangs up.
+
+## Stream over server-sent events
+
+The block calls OpenAI: set `OPENAI_API_KEY` to your OpenAI key before you run it.
+
+```ts title="stream.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { once } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "server-stream-"));
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are a concise assistant.",
+  local: { cwd: dir, sessionDir: dir },
+});
+
+const server = createServer(async (req, res) => {
+  const message = new URL(req.url ?? "/", "http://localhost").searchParams.get("q") ?? "Say hello.";
+  // Listen for a hang-up before anything else: send() itself can wait behind another turn.
+  const hangUp = new AbortController();
+  res.on("close", () => {
+    if (!res.writableFinished) hangUp.abort();
+  });
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  res.flushHeaders(); // writeHead alone holds the headers until the first write
+  const write = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  // onDelta receives the model's text as it is generated. The signal cancels the run,
+  // including the model request in flight, when the client goes away.
+  const run = await agent.send(message, {
+    signal: hangUp.signal,
+    onDelta: ({ update }) => {
+      if (update.type === "text-delta") write("delta", { text: update.text });
+    },
+  });
+  const result = await run.wait();
+  console.log(`[server] run ${result.status}`);
+  if (!res.destroyed) {
+    // usage is missing when no model call completed: send null instead.
+    write("done", { status: result.status, usage: result.usage ?? null });
+    res.end();
+  }
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+// Client 1 reads the whole stream.
+const response = await fetch(`${base}/?q=${encodeURIComponent("Name three rivers in Europe, comma separated.")}`);
+let deltas = 0;
+let text = "";
+let buffer = "";
+const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+  buffer += chunk.value;
+  let end: number;
+  while ((end = buffer.indexOf("\n\n")) !== -1) {
+    const frame = buffer.slice(0, end);
+    buffer = buffer.slice(end + 2);
+    const event = /^event: (.*)$/m.exec(frame)?.[1];
+    const data = JSON.parse(/^data: (.*)$/m.exec(frame)?.[1] ?? "null");
+    if (event === "delta") { deltas += 1; text += data.text; }
+    if (event === "done") console.log(`[client] done: ${data.status}, ${deltas} deltas`);
+  }
+}
+console.log(`[client] text: ${text}`);
+
+// Client 2 hangs up after the first bytes.
+const controller = new AbortController();
+const second = await fetch(`${base}/?q=${encodeURIComponent("Write 300 words about lighthouses.")}`, { signal: controller.signal });
+await second.body!.getReader().read();
+controller.abort();
+await new Promise((resolve) => setTimeout(resolve, 1000));
+
+server.close();
+await agent.dispose();
+```
+
+It prints, with the model's own list of rivers:
+
+```text
+[server] run finished
+[client] done: finished, 6 deltas
+[client] text: Danube, Rhine, Seine
+[server] run cancelled
+```
+
+The number of deltas depends on how the provider splits the text. The second request shows the
+cancel path: the client reads the first bytes and aborts, the server sees `close` before the
+response finished, aborts the signal, and the run ends with `status: "cancelled"`.
+
+How it fits together:
+
+- `onDelta` is a `send()` option. The SDK calls it with `{ update }` for each piece of the run as it
+  happens. `update.type === "text-delta"` carries the next piece of reply text in `update.text`.
+- Register `res.on("close")` before you call `send()`. When another turn is running on the same
+  agent, `send()` waits for it, and a client can hang up during that wait. An aborted signal stops
+  the queued send before it calls the model.
+- `res.on("close")` fires when the response ends or when the connection drops. `res.writableFinished`
+  tells the two apart.
+- Call `res.flushHeaders()` after `writeHead`. Node sends the headers with the first body write, so
+  without it the client waits for the first delta before its `fetch` resolves.
+- `run.wait()` still resolves at the end. The `done` event here sends `status` and `usage`; add
+  `result` or `cost` if the client needs them. Each of them can be missing, as listed in
+  [Fields that can be missing](/loopzero/server/serve-an-agent-over-http#fields-that-can-be-missing).
+
+A browser `EventSource` can only send `GET` requests. For a `POST` with a JSON body, read the
+response with `fetch` and parse the frames yourself, as the client half of the example does.
+
+## What `onDelta` delivers
+
+`update` is an `InteractionUpdate`. Discriminate on `update.type`. A local agent sends five types:
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `text-delta` | `text: string` | The next piece of reply text |
+| `thinking-delta` | `text: string` | The next piece of reasoning text, on models that stream it |
+| `thinking-completed` | `thinkingDurationMs: number` | A reasoning block ended |
+| `tool-call-started` | `callId: string`, `toolCall: ToolCall`, `modelCallId: string` | The model called a tool and its arguments are complete. `toolCall.args` holds them |
+| `tool-call-completed` | `callId: string`, `toolCall: ToolCall`, `modelCallId: string` | The tool returned. `toolCall.result` holds the result |
+
+`ToolCall` is `{ callId: string; name: string; args?: unknown; result?: unknown }`.
+
+The published union declares ten more types. A local agent never sends them to `onDelta`, so do not
+wait for one to end a stream; `run.wait()` resolving is the end:
+
+| `type` | Fields |
+| --- | --- |
+| `partial-tool-call` | `callId: string`, `toolCall: ToolCall`, `modelCallId: string` |
+| `token-delta` | `tokens: number` |
+| `step-started` | `stepId: number` |
+| `step-completed` | `stepId: number`, `stepDurationMs: number` |
+| `turn-ended` | `usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }` |
+| `user-message-appended` | `userMessage: UserMessage` |
+| `summary-started`, `summary-completed` | none |
+| `summary` | `summary: string` |
+| `shell-output-delta` | `event: Record<string, unknown>` |
+
+Which of the five arrive depends on the provider and on what the run does. In a run against the
+ChatGPT provider that called one tool, `onDelta` received `tool-call-started`, `tool-call-completed`,
+then the `text-delta` pieces.
+
+## `onDelta` or `run.stream()`
+
+`run.stream()` is an async generator over the run's messages: `system`, `user`, `tool_call`,
+`assistant` and the others of `SDKMessage`. Each `assistant` message holds a whole reply, not a piece
+of one. Use it to forward tool calls and complete messages, for example to a log or a chat transcript
+UI that renders whole bubbles. Use `onDelta` for typing-style output. You can use both on the same
+run. The [streaming section](/loopzero/streaming) covers `SDKMessage` in full.
+
+## Stop the run
+
+| Call | What it stops |
+| --- | --- |
+| `send(message, { signal })` | The run, from the moment the signal aborts. It reaches the model request, so the provider connection closes. A send still waiting behind another turn ends `cancelled` without calling the model, and an already aborted signal never calls it |
+| `run.cancel()` | The run. It ends with `status: "cancelled"`; text not yet received is dropped. You need the `Run` first, so it cannot stop a send that is still queued |
+| `ctx.signal` in a tool handler | Nothing by itself: it tells a cooperative tool that the run was cancelled, so it can stop early |
+
+A cancelled run has no `usage` when it was stopped before a model call completed. Cancel when the
+client leaves, as the example does. Otherwise the model keeps generating, and you pay
+for, a reply nobody reads.
+
+## When the client must resume
+
+SSE over a plain route has no memory: a client that reconnects starts over. When clients need to
+reconnect and continue where they left off, use [Subscriptions](/loopzero/subscriptions), which add
+typed frames and resume tokens over SSE or WebSocket.
+
+## Next
+
+- [Conversations and users](/loopzero/server/conversations-and-users): one agent per conversation.
+- [Serve an agent over HTTP](/loopzero/server/serve-an-agent-over-http): the non-streaming endpoint and its error handling.
+- [Streaming](/loopzero/streaming): `run.stream()` and the `SDKMessage` union.
+- [Subscriptions](/loopzero/subscriptions): resumable streams.
+
+## Reference
+
+- [`SendOptions`](/loopzero/reference/SendOptions) · [`RunResult`](/loopzero/reference/RunResult) · [`Agent`](/loopzero/reference/Agent)

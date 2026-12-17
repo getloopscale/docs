@@ -1,0 +1,324 @@
+---
+title: Conversations and users
+description: Keep one agent per conversation with Agent.sessionPool, key it by user so threads stay private, pass the signed-in user to tools with the send context, bound memory with the live-agent registry, and shut down without cutting runs off.
+---
+
+# Conversations and users
+
+An agent holds one conversation. A server that talks to many people needs one agent per
+conversation, has to keep each user inside their own conversations, and has to tell tools who is
+asking. This page covers the three, and how to shut down without losing a run.
+
+## Choose how agents map to requests
+
+| Pattern | API | Use it when |
+| --- | --- | --- |
+| One agent for the process | `Agent.create` once | Every caller may see every message: an internal tool, a single-user app |
+| One agent per id, cached | `Agent.getOrCreate(id, options)` | You hold the agent briefly and the [live-agent registry](#bound-memory-with-the-live-agent-registry) may dispose it between requests |
+| One agent per id, held during a turn | `Agent.lease(id, options)` | The registry must not dispose the agent while a request uses it |
+| One agent per key, with reset and drained shutdown | `Agent.sessionPool(options)` | A chat server: this is the one to start with |
+
+`sessionPool` is built on `Agent.lease`, which is built on `Agent.getOrCreate`. All three look the id
+up in this process first, then in the agent registry on disk, so the conversation of an agent id
+survives a restart when `local.cwd` and `local.sessionDir` stay the same. A pool also needs its
+generations to survive the restart, or a "new chat" is undone: see
+[Reset and restarts](#reset-and-restarts). The [sessions section](/loopzero/sessions) covers where the
+transcript is stored.
+
+## One agent per conversation
+
+The server below keeps one agent per user and conversation, and gives a tool the id of the user who
+sent the request. It calls OpenAI: set `OPENAI_API_KEY` to your OpenAI key before you run it.
+
+```ts title="conversations.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { once } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { createServer, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const dir = mkdtempSync(join(tmpdir(), "server-conversations-"));
+
+// What the signed-in user may see. A real app reads this from its database.
+const accounts = new Map([["u_1", { name: "Ada", plan: "pro" }], ["u_2", { name: "Lin", plan: "free" }]]);
+
+const myAccount = Tool.create({
+  name: "my_account",
+  description: "Return the signed-in user's name and plan.",
+  inputSchema: z.object({}),
+  // ctx.context is the `context` the request handler passed to send().
+  handler: async (_input, ctx) => {
+    const { userId } = ctx?.context as { userId: string };
+    return JSON.stringify(accounts.get(userId) ?? null);
+  },
+});
+
+// One agent per conversation id, opened on first use and closed after 10 idle minutes.
+const pool = Agent.sessionPool({
+  open: () => ({
+    apiKey: process.env.OPENAI_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    systemPrompt: "You are the account assistant. Use my_account for questions about the user. Reply in one sentence.",
+    tools: [myAccount],
+    local: { cwd: dir, sessionDir: dir },
+  }),
+  idleMs: 10 * 60_000,
+  maxOpen: 500,
+});
+
+async function readJson(req: IncomingMessage): Promise<{ conversationId: string; message: string }> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+const server = createServer(async (req, res) => {
+  // Stand-in for real authentication: trust a header. Use your session in a real app.
+  const userId = String(req.headers["x-user-id"]);
+  const { conversationId, message } = await readJson(req);
+  // Key the pool by user and conversation, so one user cannot continue another user's thread.
+  // Encode both parts: with raw ids, ("a:b", "c") and ("a", "b:c") would share the key "a:b:c".
+  const lease = await pool.lease(`${encodeURIComponent(userId)}:${encodeURIComponent(conversationId)}`);
+  try {
+    const result = await (await lease.agent.send(message, { context: { userId } })).wait();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ agentId: lease.agentId, status: result.status, reply: result.result }));
+  } finally {
+    lease.release();
+  }
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+async function chat(userId: string, conversationId: string, message: string): Promise<void> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "x-user-id": userId },
+    body: JSON.stringify({ conversationId, message }),
+  });
+  const data = (await response.json()) as { agentId: string; status: string; reply: string };
+  console.log(`${data.agentId} (${data.status}): ${data.reply}`);
+}
+
+await chat("u_1", "c1", "Which plan am I on?");
+await chat("u_1", "c1", "Remember the code word: heron.");
+await chat("u_1", "c1", "What is the code word?");
+await chat("u_2", "c1", "What is the code word? If you do not know, say so.");
+console.log("open agents:", pool.heldIds().join(", "));
+
+server.close();
+const { stillRunning } = await pool.disposeAll();
+console.log("still running at shutdown:", stillRunning.length);
+```
+
+It prints lines of this shape. The wording is the model's:
+
+```text
+u_1:c1-g0 (finished): You’re on the Pro plan.
+u_1:c1-g0 (finished): I can keep “heron” in mind for this conversation.
+u_1:c1-g0 (finished): The code word is “heron.”
+u_2:c1-g0 (finished): I don’t know the code word.
+open agents: u_1:c1-g0, u_2:c1-g0
+still running at shutdown: 0
+```
+
+User `u_1` gets the code word back in the same conversation. User `u_2` sends the same conversation
+id `c1` and gets a different agent, `u_2:c1-g0`, which has never seen it.
+
+<Callout type="warn" title="Key the pool by user, not only by conversation id">
+  The pool trusts the key you give it. If the key is a conversation id the client sends, any client
+  that learns or guesses an id can read and continue that conversation. Put the signed-in user's id
+  in the key, or check that the user owns the conversation before you lease it. The pool uses the
+  key string as it is, so encode each part (as `encodeURIComponent` does above) or use a delimiter
+  that cannot appear in either id.
+</Callout>
+
+## Tell tools who is asking
+
+`send(message, { context })` hands any value to the tool handlers of that run as `ctx.context`. The
+SDK does not read it and does not put it in the prompt, so the model cannot see or change it.
+`ctx.threadId` carries the agent's id. In the example, `my_account` reads `userId` from the context
+instead of trusting a user id the model might pass as an argument.
+
+`context` is per send. Pass it on every request; the next send does not inherit it.
+
+`context` belongs to the run, not to the message. A message sent with `queueMode: "steer"` or
+`"collect"` can join a run another request started, and then that run's `context` is the one the
+tools see. Keep the default `"followup"` when `context` carries identity or permissions.
+
+## Requests for the same conversation
+
+Two requests that lease the same key get the same agent. The second `send()` waits for the first
+turn and runs after it (`queueMode: "followup"`, the default). Both requests get their own reply.
+With `"steer"` or `"collect"` the second request can get the first request's `Run` back, and both
+answer with the same reply; the
+[queue modes table](/loopzero/server/serve-an-agent-over-http#things-to-know-before-you-deploy-this)
+lists when.
+
+## `Agent.sessionPool` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `open` | `(key, context) => AgentOptions \| Promise<AgentOptions>` | | Builds the options for the agent of `key` when it opens. Required unless `agent` is given |
+| `agent` | `({ key, agentId, context }) => SDKAgent \| Promise<SDKAgent>` | | Builds the agent yourself instead of `Agent.lease`. Concurrent leases of one key share one call. The pool disposes what it returns |
+| `idleMs` | `number` | No idle sweep | Retires an agent no request holds after this many ms without use |
+| `maxOpen` | `number` | No bound | Retires the least recently used agent no request holds when more are open. When every agent is held, the pool keeps them all and prints one warning |
+| `generations` | `GenerationStore` | `memoryGenerations()` | Where the generation of each key is kept. The default forgets them when the process exits. `jsonGenerations(file)` keeps them in a JSON file. See [Reset and restarts](#reset-and-restarts) |
+| `agentId` | `(key, generation) => string` | `` `${key}-g${generation}` `` | The agent id for a key. Ids must be unique |
+
+The `context` argument of `open` and `agent` is the second argument of `pool.lease(key, context)`.
+It is a different thing from the `context` of `send()`.
+
+A pool with neither `open` nor `agent` is created without complaint. Its first `lease()` throws a
+`TypeError` with the message ``sessionPool needs `open` or `agent` ``.
+
+## Pool methods
+
+| Method | What it does |
+| --- | --- |
+| `lease(key, context?)` | Opens the agent of `key` if needed and holds it. Returns `{ agent, agentId, release() }`. Call `release()` in a `finally`; it is idempotent |
+| `reset(key)` | Moves `key` to its next generation, so the next lease gets a new agent id and an empty conversation. Turns in flight finish on the old agent, which is then disposed. When the store fails to write, `reset` rejects and nothing is retired |
+| `rebuild(key)` | Retires the agent of `key` but keeps its id: the next lease reopens it with fresh options and the same history |
+| `heldIds()` | Ids of the agents the pool still holds: open, idle, and retired but not yet disposed |
+| `disposeAll({ drainMs? })` | Refuses new leases, waits up to `drainMs` (default 30000) for held leases, then disposes every agent. Returns `{ stillRunning }`, the keys still leased at the deadline |
+
+A "new chat" button maps to `reset(key)`. A changed system prompt or tool list maps to
+`rebuild(key)`.
+
+## Reset and restarts
+
+The pool names an agent `<key>-g<generation>`. `reset(key)` raises the generation, and the old agent
+id is never leased again by this pool. The transcript of the old id stays on disk.
+
+The default store, `memoryGenerations()`, starts every key at generation 0 in each new process. After
+a restart, a key that was reset leases `<key>-g0` again, and because that agent's transcript is still
+under `local.sessionDir`, the user's old conversation comes back in place of the new chat. When a
+reset must hold across restarts, keep the generations in a file next to the transcripts:
+
+```ts title="generations.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, jsonGenerations, memoryGenerations, type GenerationStore } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "server-generations-"));
+const open = () => ({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd: dir, sessionDir: dir },
+});
+
+// Lease "u_1:c1", press "new chat", stop, start a new pool as a restarted process would.
+async function newChatThenRestart(label: string, store: () => GenerationStore): Promise<void> {
+  const before = Agent.sessionPool({ open, generations: store() });
+  const first = await before.lease("u_1:c1");
+  first.release();
+  await before.reset("u_1:c1");
+  const reset = await before.lease("u_1:c1");
+  reset.release();
+  await before.disposeAll();
+
+  const after = Agent.sessionPool({ open, generations: store() });
+  const restarted = await after.lease("u_1:c1");
+  restarted.release();
+  await after.disposeAll();
+  console.log(`${label}: ${first.agentId} -> reset -> ${reset.agentId} -> restart -> ${restarted.agentId}`);
+}
+
+await newChatThenRestart("memoryGenerations", () => memoryGenerations());
+const file = join(dir, "generations.json");
+await newChatThenRestart("jsonGenerations", () => jsonGenerations(file));
+```
+
+It prints:
+
+```text
+memoryGenerations: u_1:c1-g0 -> reset -> u_1:c1-g1 -> restart -> u_1:c1-g0
+jsonGenerations: u_1:c1-g0 -> reset -> u_1:c1-g1 -> restart -> u_1:c1-g1
+```
+
+With the default store the restarted pool opens `u_1:c1-g0` again, the conversation the user left.
+
+`jsonGenerations(file)` reads the file once, when it is called, and treats a missing file as empty. It
+writes `{ "version": 1, "generations": { "<key>": <n> } }` with mode `0600`, one write at a time,
+through a temporary file that replaces the old one. It throws `GenerationFileError` (code
+`generation_file_invalid`) at once when the file exists and is not that shape, and leaves the file
+as it was. The messages are
+`generation file <file> is not a session-pool generation file: <reason>`, where the reason is
+`unreadable`, `not JSON` or `expected { version: 1, generations }`. Every generation must be a
+non-negative integer. Move the file aside or fix it, then start again.
+
+Every server instance that serves the same keys must share one store. To keep generations in a
+database instead, pass any object with these two methods:
+
+```text
+interface GenerationStore {
+  current(key: string): number;      // synchronous: the generation now, 0 for a key never reset
+  next(key: string): Promise<number>; // persist current + 1 and return it
+}
+```
+
+`current` is called on every lease that opens an agent, so it must answer from memory; load the
+values at startup. `next` is called by `reset`. Write first and update the value `current` returns
+only after the write succeeded: when `next` rejects, `reset` rejects and the old agent stays.
+
+## Shut down
+
+Call `pool.disposeAll()` after `server.close()`, from a `SIGTERM` listener in production. Leases asked
+for after it started throw `SessionPoolClosedError` with code `session_pool_closed` and the message
+`session pool is closed: no new lease for <key>`. Return a 503 for those.
+
+When you use `Agent.getOrCreate` or `Agent.lease` without a pool, call `Agent.registry.evictAll()`
+instead. It removes every agent from the cache at once and stops the idle sweep. It disposes the
+agents no one holds and resolves. A leased agent is only marked: it is disposed when its last lease
+is released, which can be after `evictAll()` resolved. So release your leases, or wait for your
+handlers to finish, before the process exits. `pool.disposeAll()` is the call that waits.
+
+## Bound memory with the live-agent registry
+
+`Agent.getOrCreate`, `Agent.lease` and so `sessionPool` keep their agents in `Agent.registry`, a
+process-wide cache. Eviction calls `dispose()` on the agent, so a handle you kept from before the
+eviction is a disposed agent. The LRU limit and the idle sweep skip a leased agent. An explicit
+`evict(id)` or `evictAll()` removes it from the cache at once, so the next lookup of that id builds a
+new agent. Its `dispose()` and the `onEvict(id, "explicit")` call both wait until the last lease is
+released, so `onEvict` can run after `evict()` resolved and after the id left the cache.
+
+`Agent.registry.configure(options)` sets the limits for the whole process:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxAgents` | `number` | `100` | Agents kept alive. Over the limit, the least recently used one is evicted. `0` stops new agents from being cached. Agents cached before stay until something evicts them, and a lookup of their id returns them |
+| `idleTimeoutMs` | `number` | `1800000` (30 minutes) | Agents unused this long are evicted on the next sweep. `0` turns idle eviction off |
+| `sweepIntervalMs` | `number` | `60000` | How often the idle sweep runs |
+| `onEvict` | `(id, reason) => void` | | Called on each eviction with `"lru"`, `"idle"` or `"explicit"` |
+
+Two behaviours surprise people:
+
+- **The idle sweep only runs after `configure()` is called.** Without a call, agents are evicted by
+  the `maxAgents` limit alone and can stay past `idleTimeoutMs`. Call `Agent.registry.configure({})`
+  at startup to start the sweep with the defaults.
+- **`onEvict` is replaced on every `configure()` call.** `configure({ maxAgents: 200 })` without
+  `onEvict` removes a listener you set earlier. The numeric options left out keep their values.
+
+`Agent.getOrCreate` calls for one id that overlap share one build, with or without the cache, so
+two concurrent requests never get two agents for one id.
+
+Negative numbers are clamped, not rejected: to 0 for `maxAgents` and `idleTimeoutMs`, and to 1000 ms
+for `sweepIntervalMs`.
+
+## Next
+
+- [Sign users in with OAuth](/loopzero/server/auth): where the user id in the key comes from.
+- [Stream the reply](/loopzero/server/stream-responses): the streaming version of the handler.
+- [Sessions](/loopzero/sessions): where conversations are stored and how to resume one.
+- [Advanced](/loopzero/server/advanced): building blocks and every error code.
+
+## Reference
+
+- [`Agent`](/loopzero/reference/Agent) · [`SendOptions`](/loopzero/reference/SendOptions) · [`LiveAgentRegistry`](/loopzero/reference/LiveAgentRegistry) · [`AgentRegistryOptions`](/loopzero/reference/AgentRegistryOptions)

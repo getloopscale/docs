@@ -1,48 +1,263 @@
 ---
 title: Error envelope
-description: Serialize typed SDK errors into a consistent HTTP body with toEnvelope, and reconstruct them on the client with fromEnvelope.
+description: Turn any thrown value into one JSON error body with toEnvelope, map its code to an HTTP status, rebuild a typed error on the client with fromEnvelope, and what the deprecated subpath loses on the way.
 ---
 
-# Error envelope — `toEnvelope` / `fromEnvelope`
+# Error envelope
 
-When an agent server returns an error over HTTP, you want one consistent shape: a `code`, a human `message`, and enough structure for the client to branch on. `loopzero-sdk/server/errors-envelope` gives you that, and lets the client turn the wire shape back into a typed `LoopZeroAgentError`. This subpath is deprecated and will be removed in the next major version; LoopZero apps get the envelope from `loopzero/server`.
+An agent server fails in a handful of ways the client must tell apart: the provider key is wrong,
+the provider is rate limiting, the network failed, the run itself failed. `loopzero-sdk/server/errors-envelope`
+turns any thrown value into one plain object, the envelope, with a stable `code` your HTTP layer maps
+to a status. On the client, `fromEnvelope` turns the envelope back into an SDK error class, so
+`instanceof RateLimitError` works on both sides of the network.
 
-## Server: any error → a stable body
+<Callout type="warn" title="Deprecated subpath">
+  The four exports of `loopzero-sdk/server/errors-envelope` are marked `@deprecated` in the published
+  types and are due to be removed in the next major version. They still work in `loopzero-sdk` 0.10.1
+  and print no runtime warning. For new code, build the body from the error's own fields, as shown in
+  [Build the body yourself](#build-the-body-yourself).
+</Callout>
 
-```ts
-import type { NextFunction, Request, Response } from "express";
-import { toEnvelope } from "loopzero-sdk/server/errors-envelope";
+## From an error to a response
 
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  const envelope = toEnvelope(err);            // works on any value, not just SDK errors
-  res.status(statusFor(envelope.code)).json(envelope);
+```ts title="envelope.ts"
+import { AuthenticationError, ConfigurationError, RateLimitError } from "loopzero-sdk/errors";
+import { toEnvelope, type LoopZeroErrorCode } from "loopzero-sdk/server/errors-envelope";
+
+const STATUS: Record<LoopZeroErrorCode, number> = {
+  UNAUTHORIZED: 401,
+  RATE_LIMITED: 429,
+  PROVIDER_KEY_MISSING: 500,
+  BUDGET_EXCEEDED: 402,
+  CREDENTIAL_POOL_EXHAUSTED: 503,
+  SERVICE_UNAVAILABLE: 503,
+  GATEWAY_TIMEOUT: 504,
+  AGENT_RUN_ERROR: 502,
+  INTERNAL_SERVER_ERROR: 500,
+};
+
+const rateLimited = new RateLimitError("openai API error: rate_limit (HTTP 429)", {
+  metadata: { provider: "openai", endpoint: "/v1/chat/completions", code: "rate_limit", statusCode: 429, retryAfter: 7 },
 });
-```
 
-`toEnvelope(value)` normalizes anything you throw — a `RateLimitError`, a `ConfigurationError`, a plain `Error`, or a non-error value — into a `LoopZeroErrorEnvelope`: `{ code, message, … }`. The `code` is a stable `LoopZeroErrorCode` your HTTP layer can map to a status.
-
-## Client: body → typed error
-
-```ts
-import { fromEnvelope } from "loopzero-sdk/server/errors-envelope";
-import { RateLimitError } from "loopzero-sdk/errors";
-
-const res = await fetch("/api/run", { method: "POST", body });
-if (!res.ok) {
-  const err = fromEnvelope(await res.json());  // a real LoopZeroAgentError subclass
-  if (err instanceof RateLimitError) backOff();
-  throw err;
+for (const value of [rateLimited, new AuthenticationError("bad key"), new ConfigurationError("unknown model"), new Error("boom"), "a string", 42]) {
+  const envelope = toEnvelope(value);
+  console.log(STATUS[envelope.code], JSON.stringify(envelope));
 }
 ```
 
-`fromEnvelope(envelope)` reconstructs a typed `LoopZeroAgentError` from the wire shape, so `instanceof` checks for `AuthenticationError`, `RateLimitError`, `ConfigurationError`, `NetworkError` and `AgentRunError` work across the network boundary. Other codes come back as `UnknownAgentError`. Pair it with [`isTransientError`](/loopzero/reference/isTransientError) for retry decisions.
+It prints:
 
-## Why an envelope
+```text
+429 {"code":"RATE_LIMITED","message":"openai API error: rate_limit (HTTP 429)","meta":{"sdkErrorName":"RateLimitError","provider":"openai","endpoint":"/v1/chat/completions","statusCode":429},"ext":{"retryable":true,"retryAfterMs":7000}}
+401 {"code":"UNAUTHORIZED","message":"bad key","meta":{"sdkErrorName":"AuthenticationError"}}
+500 {"code":"PROVIDER_KEY_MISSING","message":"unknown model","meta":{"sdkErrorName":"ConfigurationError"}}
+500 {"code":"INTERNAL_SERVER_ERROR","message":"boom","meta":{"sdkErrorName":"Error"}}
+500 {"code":"INTERNAL_SERVER_ERROR","message":"a string"}
+500 {"code":"INTERNAL_SERVER_ERROR","message":"Unknown error"}
+```
 
-- **One shape everywhere**: the envelope has the same fields as the one `serverErrorToEnvelope` from `loopzero/server` returns, and any thrown value, including [OAuth errors](/loopzero/server/auth), serializes the same way.
-- **No stack trace**: the envelope carries a stable `code` and message, not a stack trace, but today it also copies the error's `cause` and provider `endpoint` as they are, so remove them before sending it to an untrusted client.
-- **Round-trips the type**: `fromEnvelope(toEnvelope(err))` restores the error class for the five classes above.
+The status numbers are your choice. The SDK ships no code-to-status table.
+
+`toEnvelope` accepts any value:
+
+- An `Error` gets the code its `name` maps to (table below), its `message`, its own `cause`, and a
+  `meta` object.
+- A string becomes `INTERNAL_SERVER_ERROR` with the string as message.
+- Any other value becomes `INTERNAL_SERVER_ERROR` with the message `Unknown error`.
+
+It reads `name`, `message` and `cause` from an `Error` directly, so it throws when one of those is a
+getter that throws. Call it inside your own `try`/`catch` and fall back to a fixed body there.
+
+## The envelope
+
+```text
+interface LoopZeroErrorEnvelope<TExt = unknown> {
+  readonly code: LoopZeroErrorCode;
+  readonly message: string;
+  readonly cause?: unknown;
+  readonly meta?: Record<string, unknown>;
+  readonly ext?: TExt;
+}
+```
+
+| Field | Type | Set when | What it holds |
+| --- | --- | --- | --- |
+| `code` | `LoopZeroErrorCode` | Always | One of the nine codes in the next table |
+| `message` | `string` | Always | The error's `message`, unchanged |
+| `cause` | `unknown` | The value is an `Error` | The error's `cause`, as is. `undefined` when it has none |
+| `meta.sdkErrorName` | `string` | The value is an `Error` | The error's `name`, for logs |
+| `meta.provider`, `meta.endpoint` | `string` | The error is a `LoopZeroAgentError` with `metadata` | The provider and the HTTP path that failed |
+| `meta.statusCode` | `number` | Same, and the provider answered with a status | The provider's HTTP status |
+| `ext` | `{ retryable: true, retryAfterMs: number }` | A `RateLimitError` with `metadata.retryAfter`, or a `CredentialPoolExhaustedError` with `nextRetryAt` | How long to wait, in milliseconds |
+
+### Which error gets which code
+
+`toEnvelope` matches on the error's `name` string, so a subclass with its own `name` falls through to
+`INTERNAL_SERVER_ERROR`.
+
+| Error `name` | `code` |
+| --- | --- |
+| `AuthenticationError` | `UNAUTHORIZED` |
+| `RateLimitError` | `RATE_LIMITED` |
+| `ConfigurationError`, `IntegrationNotConnectedError` | `PROVIDER_KEY_MISSING` |
+| `NetworkError` | `SERVICE_UNAVAILABLE` |
+| `AgentRunError` | `AGENT_RUN_ERROR` |
+| `BudgetExceededError` | `BUDGET_EXCEEDED` |
+| `CredentialPoolExhaustedError` | `CREDENTIAL_POOL_EXHAUSTED` |
+| `UnknownAgentError`, `MemoryAdapterError`, any other name, the [OAuth errors](/loopzero/server/auth#errors) | `INTERNAL_SERVER_ERROR` |
+
+`GATEWAY_TIMEOUT` is in the code union, but `toEnvelope` never produces it.
+
+<Callout type="warn" title="PROVIDER_KEY_MISSING covers every ConfigurationError">
+  The SDK uses `ConfigurationError` for many things besides a missing key: an HTTP 400
+  `invalid_request` from the provider, an unknown model, an invalid option. Today all of them come out
+  as `PROVIDER_KEY_MISSING`. Read `meta.statusCode` or log `message` before you tell a user their key
+  is missing.
+</Callout>
+
+### What not to send to an untrusted client
+
+The envelope carries no stack trace of the top error. It does carry `meta.provider`, `meta.endpoint`
+and the provider's `message`, which can name your provider and its error text.
+
+`cause` is the error's `cause`, unchanged, and `JSON.stringify` writes whatever own enumerable
+properties it has. A plain object cause is sent whole. An SDK error as cause keeps its `name`,
+`isRetryable` and `code`:
+
+```text
+JSON.stringify(toEnvelope(new Error("fail", { cause: new RateLimitError("sensitive", { code: "rate_limit" }) })))
+{"code":"INTERNAL_SERVER_ERROR","message":"fail","cause":{"name":"RateLimitError","isRetryable":true,"code":"rate_limit"},"meta":{"sdkErrorName":"Error"}}
+```
+
+A cause that refers to itself, or holds a `BigInt`, makes `JSON.stringify` throw `TypeError`. Pick
+the fields a browser may see, and leave `cause` out, before you respond. The
+[round trip below](#from-a-response-back-to-an-error) sends only `code`, `message` and `ext`.
+
+## A run that fails does not throw, by default
+
+`agent.send()` and `run.wait()` resolve when a run fails at the provider. The result has
+`status: "error"`, and `result.error` holds `{ message, code?, cause? }`, where `cause` is the typed
+SDK error. Pass that `cause` to `toEnvelope`, or build the body from it. `cause` can be missing, so
+fall back to `result.error.message`.
+
+An agent created with `throwOnError: true` rejects from `wait()` with that typed error instead. Catch
+it around `wait()` and pass it to the same code.
+
+A provider 401 comes back as an `AuthenticationError` cause, a 429 as a `RateLimitError` after the
+SDK's own retries, and a 400 as a `ConfigurationError`. The [HTTP page](/loopzero/server/serve-an-agent-over-http#when-a-run-fails)
+shows where this goes in a handler.
+
+## From a response back to an error
+
+`fromEnvelope` rebuilds an SDK error from the envelope. This program serves an error over HTTP and
+reads it back on the client:
+
+```ts title="round-trip.ts"
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { RateLimitError, isTransientError } from "loopzero-sdk/errors";
+import { fromEnvelope, toEnvelope, type LoopZeroErrorEnvelope } from "loopzero-sdk/server/errors-envelope";
+
+const server = createServer((_req, res) => {
+  const error = new RateLimitError("Too many requests", {
+    metadata: { provider: "openai", endpoint: "/v1/chat/completions", code: "rate_limit", statusCode: 429, retryAfter: 3 },
+  });
+  const envelope = toEnvelope(error);
+  res.writeHead(429, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ code: envelope.code, message: envelope.message, ext: envelope.ext }));
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+
+const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
+const body = (await response.json()) as LoopZeroErrorEnvelope<{ retryAfterMs: number }>;
+const error = fromEnvelope(body);
+console.log("status:", response.status);
+console.log("class:", error.name, error instanceof RateLimitError);
+console.log("transient:", isTransientError(error));
+console.log("retry after (from ext):", body.ext?.retryAfterMs, "ms");
+console.log("retry after (on the error):", error.metadata?.retryAfter);
+server.close();
+```
+
+It prints:
+
+```text
+status: 429
+class: RateLimitError true
+transient: true
+retry after (from ext): 3000 ms
+retry after (on the error): undefined
+```
+
+The rebuilt error keeps only `message`, and `cause` for two classes. The wait time, the provider and
+the status code stay in the envelope, so read them from the body, not from the error.
+
+| Envelope `code` | `fromEnvelope` returns | Keeps `cause` |
+| --- | --- | --- |
+| `UNAUTHORIZED` | `AuthenticationError` | No |
+| `RATE_LIMITED` | `RateLimitError` | Yes |
+| `PROVIDER_KEY_MISSING` | `ConfigurationError` | No |
+| `SERVICE_UNAVAILABLE`, `GATEWAY_TIMEOUT` | `NetworkError` | No |
+| `AGENT_RUN_ERROR` | `AgentRunError` with `code: "unknown"` | Yes |
+| `INTERNAL_SERVER_ERROR`, `BUDGET_EXCEEDED`, `CREDENTIAL_POOL_EXHAUSTED`, any other string | `UnknownAgentError` | No |
+
+`isTransientError(error)` from `loopzero-sdk/errors` answers "may I retry this" from the class and
+`isRetryable`, never from the message.
+
+## Build the body yourself
+
+The deprecation note on these exports says what to use instead: every SDK error is a
+`LoopZeroAgentError` with `name`, `code`, `isRetryable` and `metadata`. Choose the fields you want to
+expose:
+
+```ts title="own-body.ts"
+import { LoopZeroAgentError, RateLimitError } from "loopzero-sdk/errors";
+
+function errorBody(error: unknown): { status: number; body: Record<string, unknown> } {
+  if (!(error instanceof LoopZeroAgentError)) {
+    return { status: 500, body: { error: "internal_error" } };
+  }
+  const status =
+    error.name === "AuthenticationError" ? 502 : error.name === "RateLimitError" ? 429 : error.isRetryable ? 503 : 500;
+  return {
+    status,
+    body: {
+      error: error.name,
+      code: error.code,
+      retryable: error.isRetryable,
+      retryAfterSeconds: error.metadata?.retryAfter,
+    },
+  };
+}
+
+const error = new RateLimitError("Too many requests", {
+  code: "rate_limit",
+  metadata: { provider: "openai", endpoint: "/v1/chat/completions", code: "rate_limit", retryAfter: 3 },
+});
+console.log(JSON.stringify(errorBody(error)));
+console.log(JSON.stringify(errorBody(new Error("disk full"))));
+```
+
+It prints:
+
+```text
+{"status":429,"body":{"error":"RateLimitError","code":"rate_limit","retryable":true,"retryAfterSeconds":3}}
+{"status":500,"body":{"error":"internal_error"}}
+```
+
+Here a provider `AuthenticationError` becomes a 502: the server's key is wrong, which is not the
+caller's fault. A plain `Error` gets a generic body, so its message never reaches the client.
+
+## Next
+
+- [Serve an agent over HTTP](/loopzero/server/serve-an-agent-over-http): where the error handling goes.
+- [Sign users in with OAuth](/loopzero/server/auth#errors): the auth errors, which all map to `INTERNAL_SERVER_ERROR`.
+- [Errors](/loopzero/errors): every SDK error class.
+- [Advanced](/loopzero/server/advanced#errors): all error codes of this section in one table.
 
 ## Reference
 
-- [`toEnvelope`](/loopzero/reference/toEnvelope) · [`fromEnvelope`](/loopzero/reference/fromEnvelope) · [`LoopZeroErrorEnvelope`](/loopzero/reference/LoopZeroErrorEnvelope)
+- [`toEnvelope`](/loopzero/reference/toEnvelope) · [`fromEnvelope`](/loopzero/reference/fromEnvelope) · [`LoopZeroErrorEnvelope`](/loopzero/reference/LoopZeroErrorEnvelope) · [`LoopZeroErrorCode`](/loopzero/reference/LoopZeroErrorCode) · [`isTransientError`](/loopzero/reference/isTransientError)

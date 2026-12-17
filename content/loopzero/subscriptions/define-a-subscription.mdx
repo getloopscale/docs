@@ -1,0 +1,232 @@
+---
+title: Define a subscription
+description: The options of Subscription.create, how input is validated and parsed, the handler context, what a frame can be, and how a handler ends, fails and stops when its client leaves.
+---
+
+# Define a subscription
+
+`Subscription.create` from `loopzero-sdk/subscription` turns a schema pair and an async generator
+into a descriptor that `mountSubscriptions` can serve. The descriptor is a plain object; it does
+nothing until a server mounts it.
+
+```text
+Subscription.create<TInput, TOutput>(options: {
+  name?: string;
+  input: ZodLike<TInput>;
+  output: ZodLike<TOutput>;
+  handler: (input: TInput, ctx: SubscriptionCtx) => AsyncGenerator<TOutput | TrackedEnvelope<TOutput>, void, void>;
+}): SubscriptionDescriptor<TInput, TOutput>
+```
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `input` | Zod schema (any object with `safeParse` and `parse`) | required | Validates the client's input before the handler runs. The handler gets the parsed value |
+| `output` | Zod schema | required | Describes each frame, for your types and readers. Nothing checks frames against it |
+| `handler` | `async function*` | required | Produces the stream. Each `yield` sends one frame; `return` ends the stream |
+| `name` | `string` | none | Kept on the descriptor. The server ignores it: it serves the subscription under the key you mount it with, or under a name derived from the file |
+
+`Subscription.create` checks the shape and throws a `TypeError` when it is wrong:
+
+| Message | Cause |
+| --- | --- |
+| `defineSubscription: options object is required` | No options object |
+| `defineSubscription: opts.input must be a Zod schema (or ZodLike)` | `input` missing or without `safeParse` |
+| `defineSubscription: opts.output must be a Zod schema (or ZodLike)` | `output` missing or without `safeParse` |
+| `defineSubscription: opts.handler must be an async generator function` | `handler` is not a function |
+
+`defineSubscription(options)` is the same function under its older name.
+
+## Input
+
+The server runs `input.safeParse` on the input the client sent. When it fails the handler never
+runs: an SSE request gets HTTP 400 with `Invalid input for subscription: <name>`, and a WebSocket
+client gets an error frame with code `subscription_input_invalid`.
+
+When it passes, the handler receives the parsed value, not the raw one. Defaults and transforms of
+the schema apply, and `z.object` drops keys it does not declare:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const quotes = Subscription.create({
+  input: z.object({ symbol: z.string().toUpperCase(), limit: z.number().default(2) }),
+  output: z.object({ symbol: z.string(), price: z.number() }),
+  async *handler(input) {
+    console.log("handler input:", input);
+    for (let i = 0; i < input.limit; i++) yield { symbol: input.symbol, price: 100 + i };
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { quotes } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for await (const frame of subscribe("quotes", { symbol: "aapl", debug: true }, { baseUrl, transport: "sse" })) {
+  console.log("frame:", frame);
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+handler input: { symbol: 'AAPL', limit: 2 }
+frame: { symbol: 'AAPL', price: 100 }
+frame: { symbol: 'AAPL', price: 101 }
+```
+
+Dropping unknown keys matters for resuming: the `subscribe` client sends its resume token as
+`input.lastEventId`, so a `z.object` that does not declare `lastEventId` removes it, a
+`z.looseObject` keeps it, and a `z.strictObject` refuses the reconnect. See
+[Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect).
+
+Over SSE the input travels as JSON in the query string. An SSE request with no `input` parameter
+gives the schema `null`.
+
+## The handler context
+
+The second argument of the handler, `ctx`, describes the connection:
+
+| Field | Type | What it is |
+| --- | --- | --- |
+| `signal` | `AbortSignal` | Aborts when the client disconnects or stops, when a WebSocket client sends `unsubscribe`, and when you call `ctx.disconnect()` |
+| `lastEventId` | `string \| undefined` | The resume token from a `Last-Event-ID` request header (SSE) or a `lastEventId` field of the WebSocket subscribe message. The `subscribe` client sends a header only when you put `Last-Event-ID` in its `headers` option, and then the same value on every reconnect. Without that it is `undefined`, and the token is in `input.lastEventId` |
+| `connectionId` | `string` | A random UUID. Over SSE every request gets a new one. Over WebSocket it names the socket, which can carry several subscriptions |
+| `disconnect(code?, reason?)` | `function` | Aborts `ctx.signal`. Over WebSocket it also closes the socket with that close code and reason. Over SSE the response stays open, so stop yielding after you call it |
+| `tracked(id, payload)` | `function` | The same as the `tracked` export: marks a frame with a resume token |
+
+`ctx` carries no request headers, cookies or user. Check who the caller is before the request reaches
+the subscription, as [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions#authenticate-callers) shows.
+
+## Frames
+
+Every value the handler yields is sent as JSON, so it reaches the client as `JSON.parse(JSON.stringify(value))`:
+a `Date` arrives as a string, a `Map` as `{}`. Some values need care:
+
+| The handler yields | The client receives |
+| --- | --- |
+| A plain value, such as `{ price: 101 }` | The value. No resume token |
+| `tracked("7", payload)` or `ctx.tracked("7", payload)` | `payload`, and the client remembers `"7"` as its resume token |
+| A two-item array whose first item is a string, such as `["admin", "editor"]` | Only `"editor"`: any such array is read as a tracked frame. Wrap arrays in an object |
+| `undefined` | Nothing over SSE: the frame is dropped |
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription, subscribe, tracked } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const frames = Subscription.create({
+  input: z.object({}),
+  output: z.unknown(),
+  async *handler() {
+    yield { plain: true };
+    yield tracked("7", { tracked: true });
+    yield ["admin", "editor"];           // read as tracked("admin", "editor")
+    yield { roles: ["admin", "editor"] }; // wrapped: arrives whole
+    yield undefined;                      // dropped over SSE
+    yield { at: new Date(0) };            // a Date becomes a string
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { frames } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for await (const frame of subscribe("frames", {}, { baseUrl, transport: "sse" })) {
+  console.log(JSON.stringify(frame));
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+{"plain":true}
+{"tracked":true}
+"editor"
+{"roles":["admin","editor"]}
+{"at":"1970-01-01T00:00:00.000Z"}
+```
+
+`tracked(id, payload)` throws `TypeError: tracked(): id must be a non-empty string` for an empty or
+non-string `id`. Over SSE an `id` that contains a line break or a NUL character cannot be written:
+the stream ends with an error frame, and the client reconnects.
+
+## End, fail and stop
+
+| In the handler | The server sends | The client |
+| --- | --- | --- |
+| `return`, or the loop ends | An end frame | Its loop ends |
+| `throw` | An error frame with the message. Over WebSocket it also carries the `code` of a `SubscriptionError` you throw | Reconnects and runs the handler again, then throws once its retries are used up |
+| Its client leaves | Nothing | `ctx.signal` aborts. The handler keeps running until it checks the signal |
+
+Throwing is for failures a retry can fix, such as a lost database connection. For an end the client
+should not retry, `return`. A handler that has sent at least one frame before it throws is retried
+without limit: the client starts counting its attempts again after every frame it receives.
+
+A handler that waits must wait on something the signal can interrupt, or it keeps a timer or a query
+running for a client that is gone:
+
+```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const heartbeat = Subscription.create({
+  input: z.object({}),
+  output: z.object({ beat: z.number() }),
+  async *handler(_input, ctx) {
+    try {
+      for (let beat = 1; ; beat++) {
+        yield { beat };
+        await sleep(100, undefined, { signal: ctx.signal }); // rejects when the client leaves
+      }
+    } catch (error) {
+      if (!ctx.signal.aborted) throw error;
+      console.log("handler: client left, cleaning up");
+    }
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { heartbeat } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for await (const frame of subscribe("heartbeat", {}, { baseUrl, transport: "sse" })) {
+  console.log("client:", frame);
+  if (frame && (frame as { beat: number }).beat === 3) break; // leaving the loop closes the connection
+}
+
+await sleep(200);
+server.close();
+server.closeAllConnections();
+```
+
+```text
+client: { beat: 1 }
+client: { beat: 2 }
+client: { beat: 3 }
+handler: client left, cleaning up
+```
+
+## Next
+
+- [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions): mount descriptors or files,
+  route requests and authenticate callers.
+- [Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect): `tracked` ids end
+  to end.
+- [Advanced](/loopzero/subscriptions/advanced): validators other than Zod and the wire format.

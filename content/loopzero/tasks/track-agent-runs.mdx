@@ -1,0 +1,271 @@
+---
+title: Track agent runs, batches and workflows
+description: The task option of agent.send, Agent.batch and workflow.run, the tasks cron fires create, and what each one stores as ID, meta and result.
+---
+
+# Track agent runs, batches and workflows
+
+The SDK registers its own work in the task registry when you ask it to, so an agent run, a batch or a
+workflow shows up next to your own tasks in `Task.list`, `Task.subscribe` and the
+`loopzero-sdk tasks` command. Each one takes the same option:
+
+```text
+task?: true | { id?: string; meta?: Record<string, unknown> }
+```
+
+`true` registers the work with a generated ID. An object sets your own ID, your own `meta`, or both.
+Without the option nothing is registered. An ID you set is a label for the task, not an idempotency
+key: a second call with the same ID can run the work again ([Reusing a task ID](#reusing-a-task-id)).
+
+## An agent run
+
+```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Task } from "loopzero-sdk";
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+});
+
+const run = await agent.send("Name the largest planet of the solar system in one word.", {
+  task: { id: "planet-question", meta: { user: "u-42" } },
+});
+
+for await (const event of Task.subscribe("planet-question")) console.log("event:", event.type);
+
+const task = await Task.get("planet-question");
+const outcome = task?.result as { status: string; result?: string } | undefined;
+console.log("kind:", task?.kind, "state:", task?.state);
+console.log("meta keys:", Object.keys(task?.meta ?? {}).join(", "));
+console.log("meta.runId is run.id:", task?.meta?.runId === run.id);
+console.log("run status:", outcome?.status, "reply:", outcome?.result);
+
+await agent.dispose();
+```
+
+A real run prints the events `submitted`, `started`, `progress` and `finished`, then
+`kind: run state: finished`, `meta keys: agentId, runId, promptPreview, user`,
+`meta.runId is run.id: true`, and `run status: finished` with the model's one-word reply.
+
+What the run task holds:
+
+| Field | Value |
+| --- | --- |
+| `kind` | `"run"` |
+| `id` | Your `task.id`, or a random UUID with `task: true` |
+| `meta` | `agentId`, `runId` (the `run.id`), `promptPreview` (the first 120 characters of the message), then your `meta`, which can override them |
+| `progress` event | One, when the run has ended: `{ status, runId }` |
+| `result` | `{ status, result }`: the run's status and its reply |
+
+The task ends `finished` whenever the run ends, including a run that ended with status `error` or
+`cancelled`: read `result.status`, not only the task state.
+
+The run starts when `send()` is called, whether or not the task has a slot. `Task.cancel(id)` on a
+`running` run task cancels the run, and the run's `wait()` then resolves with `status: "cancelled"`.
+On a `queued` run task, which happens when every `maxConcurrent` slot is taken, the cancel only marks
+the task `cancelled`: the run keeps going and its `wait()` resolves with `status: "finished"`. To stop
+the run itself in every state, call `run.cancel()`.
+
+`send()` returns while the task is being registered, so with `task: true` the ID is not handed back
+to you. Find the task by the run's ID:
+
+```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Task } from "loopzero-sdk";
+
+const agent = await Agent.create({ apiKey: process.env.OPENROUTER_API_KEY, model: "openai/gpt-4o-mini" });
+const run = await agent.send("Say ok.", { task: true });
+await run.wait();
+
+const runTasks = await Task.list({ kind: "run" });
+const mine = runTasks.find((task) => task.meta?.runId === run.id);
+console.log("found:", mine !== undefined);
+
+if (mine !== undefined) {
+  for await (const _event of Task.subscribe(mine.id)) { /* wait for the task to end */ }
+  console.log("state after its last event:", (await Task.get(mine.id))?.state);
+}
+
+await agent.dispose();
+```
+
+```text
+found: true
+state after its last event: finished
+```
+
+The task ends a moment after the run: `run.wait()` can resolve while the task is still `running`.
+Wait for the task's own last event before you read its `result`.
+
+<Callout type="warn" title="Check your own ID before you send">
+  An ID that breaks the [ID rules](/loopzero/tasks/advanced#task-ids) is not reported by `send()`.
+  `send()` returns and the run completes, but the registration fails in the background with an
+  unhandled `InvalidTaskIdError`, which stops a Node process that has no `unhandledRejection`
+  handler. Check the ID with `isValidTaskId(id, false)` first.
+</Callout>
+
+A [cloud agent](/loopzero/cloud) does not register tasks: `send` with `task` throws
+`UnsupportedTaskOperationError` (code `task_op_unsupported`) before the run starts. This is read from
+the code and was not run against the cloud service.
+
+## A batch
+
+`Agent.batch(prompts, { task })` registers the whole batch as one task, not one task per prompt:
+
+```ts
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { Agent, Task } from "loopzero-sdk";
+
+const results = await Agent.batch(["Say one.", "Say two.", "Say three."], {
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: "openai/gpt-4o-mini",
+  concurrency: 2,
+  task: { id: "count-batch", meta: { source: "docs" } },
+});
+console.log("prompts ok:", results.filter((item) => item.ok).length);
+
+const task = await Task.get("count-batch");
+console.log("kind:", task?.kind, "state:", task?.state);
+console.log("meta:", JSON.stringify(task?.meta));
+console.log("result:", JSON.stringify(task?.result));
+```
+
+```text
+prompts ok: 3
+kind: batch state: finished
+meta: {"total":3,"source":"docs"}
+result: {"total":3,"succeeded":3,"failed":0}
+```
+
+| Field | Value |
+| --- | --- |
+| `kind` | `"batch"` |
+| `id` | Your `task.id`, or `b-<uuid>`. Your ID may start with a reserved prefix here |
+| `meta` | `total` (the number of prompts), then your `meta` |
+| `progress` event | One, when every prompt is done: `{ total, succeeded, failed }` |
+| `result` | `{ total, succeeded, failed }`. The results themselves are what `Agent.batch` returns |
+
+A prompt that fails does not fail the task; it counts in `failed`. When the task ends another way,
+`Agent.batch` rejects with a `LoopZeroAgentError`: code `batch_task_failed` (`Batch task <id> failed:
+<message>`) when the batch itself threw, `batch_task_cancelled` when the task was cancelled. The
+cancelled message is `Batch task <id> was cancelled`. It ends with `: <reason>` only when a `queued`
+batch is cancelled with a reason; a `running` batch cancelled with `Task.cancel(id, "stop")` still
+rejects with plain `Batch task <id> was cancelled`. Do not match on the reason.
+
+What `Task.cancel` does to a batch depends on the task's state:
+
+- `queued` (every slot taken): no prompt runs, and the task becomes `cancelled` at once. The
+  `Agent.batch` promise does not reject yet: it stays pending until a slot frees, then rejects with
+  `batch_task_cancelled`, for example `Batch task count-batch was cancelled: stop`. If the slot never
+  frees, the promise never settles.
+- `running`: the batch does not stop today. Every prompt still runs, then `Agent.batch` rejects with
+  `batch_task_cancelled` and the results are lost. To stop pending prompts, abort the batch's own
+  `signal` option instead.
+
+## A workflow
+
+`workflow.run(input, { task })` registers the run after it has ended, as a record of the outcome:
+
+```ts
+import { Task } from "loopzero-sdk";
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const double = Workflow.create({ name: "double" })
+  .then(fn("times-two", (n: number) => n * 2))
+  .commit();
+
+const run = await double.run(21, { task: true });
+console.log("workflow:", run.status, run.output);
+
+const taskId = `wf-${run.id}`;
+for await (const _event of Task.subscribe(taskId)) { /* wait for the task to end */ }
+
+const task = await Task.get(taskId);
+console.log("task:", task?.kind, task?.state);
+console.log("meta:", JSON.stringify({ ...task?.meta, runId: "<runId>" }));
+console.log("result:", JSON.stringify({ ...(task?.result as object), runId: "<runId>" }));
+```
+
+```text
+workflow: completed 42
+task: workflow finished
+meta: {"workflowName":"double","runId":"<runId>","status":"completed"}
+result: {"status":"completed","runId":"<runId>","output":42}
+```
+
+The task is created after the run, so it is never `queued` or `running` while the workflow works,
+and `Task.cancel` cannot stop a workflow; use the workflow's `signal` for that. It is still `queued`
+or `running` for a moment after `run()` returns, which is why the example waits for its last event
+before reading `result`. A `Task.cancel` in that moment can return `cancelled: true`, and then the
+task ends either `cancelled` with no `result`, although the workflow completed, or `finished` with
+its `result`, when the cancel came too late; read the state after the last event to know which. `workflow.stream()` registers no task even with `task` in its options, and
+`Workflow.resume()` registers none either. The task ends `finished` for a failed workflow too; read `result.status`.
+
+## Cron fires
+
+After `Cron.start()`, every scheduled fire of a job is registered as a task. You pass no option. The
+task's ID is `cron-<jobId>-<fire time in ms>`, its `meta` is `{ jobId, jobName, schedule, firedAt }`
+and its `result` is `{ status, runId }` of the agent run or workflow run the job started. A job
+started by hand with `Cron.run(jobId)` registers no task.
+
+```ts
+import { Cron, Task } from "loopzero-sdk";
+import { Workflow, fn } from "loopzero-sdk/workflow";
+
+const tick = Workflow.create({ name: "tick" }).then(fn("now", () => new Date().toISOString())).commit();
+const job = await Cron.create({ name: "every-minute", cron: "* * * * *", timezone: "UTC", workflow: tick, inputData: {} });
+await Cron.start();
+
+console.log("waiting for the next minute...");
+let fired;
+while (fired === undefined) {
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  [fired] = await Task.list({ kind: "cron", state: "finished" });
+}
+console.log("id starts with cron-<jobId>-:", fired.id.startsWith(`cron-${job.id}-`));
+console.log("meta.jobName:", fired.meta?.jobName, "schedule:", fired.meta?.schedule);
+console.log("result.status:", (fired.result as { status: string }).status);
+
+await Cron.stop();
+await Cron.delete(job.id);
+```
+
+Within a minute it prints `id starts with cron-<jobId>-: true`, `meta.jobName: every-minute
+schedule: * * * * *` and `result.status: completed`.
+
+The job runs inside the cron task's work, so the task is `running` while the job's agent run or
+workflow runs. What `Task.cancel` does to a cron task:
+
+- `queued`: the job does not run for that fire.
+- `running` with an agent target: cancels the agent run only if the cancel comes after `send()` has
+  returned the run. A cancel while the job is still creating or resuming the agent, or inside
+  `send()`, is missed: the agent run goes on to its end, and the task ends `cancelled`.
+- `running` with a workflow target: the workflow keeps running to its end, and the task ends
+  `cancelled` with no `result`. The cron job passes no signal to `workflow.run()` and its options
+  have none, so a workflow fired by cron cannot be stopped from outside.
+
+## Reusing a task ID
+
+The SDK starts its work before it registers the task, except for a batch. When the ID is already in
+the store, the registry returns the stored task and ignores the new work, but by then the work may
+have run:
+
+| Option | What a second call with the same `task.id` does |
+| --- | --- |
+| `agent.send` | The new run runs. The task stays the old one, so its `meta.runId` and `result` belong to the first run |
+| `workflow.run` | The workflow runs again and `run()` returns the new output. The stored `result` keeps the first one |
+| `Agent.batch` | No prompt runs. A task that ended `finished` in this process makes `Agent.batch` return `[]`; one that ended `cancelled` or `error` makes it reject as above; one that only another process knows makes it throw `TaskNotFoundError` |
+
+So a `task.id` does not make these calls idempotent. Check `Task.get(id)` yourself before calling
+when a repeat must not run, or let the SDK pick the ID.
+
+## Reference
+
+- [`TaskHandle`](/loopzero/reference/TaskHandle) · [`TaskKind`](/loopzero/reference/TaskKind) · [`isValidTaskId`](/loopzero/reference/isValidTaskId) · [`UnsupportedTaskOperationError`](/loopzero/reference/UnsupportedTaskOperationError)
+
+## Next
+
+- [Watch and query tasks](/loopzero/tasks/watch-and-query): follow any of these tasks and filter them by kind.
+- [Cancel a task](/loopzero/tasks/cancel-a-task): what a cancel does to each kind.
+- [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): see these tasks from the `loopzero-sdk tasks` command.

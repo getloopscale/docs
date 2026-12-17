@@ -1,87 +1,245 @@
 ---
 title: Advanced
-description: The server handler and its ctx, the typed input/output contract, the client subscribe generator, transports, resume-on-reconnect, and typed errors.
+description: Every export of the two entry points, validators other than Zod, the SSE and WebSocket wire protocol for clients you write yourself, many server processes, and every error code.
 ---
 
 # Advanced subscriptions
 
-Verified against `loopzero-sdk/subscription`.
+## Building blocks
 
-## Server — `Subscription.create`
+| Export | From | What it is |
+| --- | --- | --- |
+| `Subscription.create(options)` | `loopzero-sdk/subscription` | Builds a descriptor ([Define a subscription](/loopzero/subscriptions/define-a-subscription)) |
+| `defineSubscription(options)` | `loopzero-sdk/subscription` | The same function under its older name |
+| `subscribe(name, input, options)` | `loopzero-sdk/subscription` | The client ([Subscribe from a client](/loopzero/subscriptions/subscribe-from-a-client)) |
+| `tracked(id, payload)` | `loopzero-sdk/subscription` | Marks a frame with a resume id ([Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect)) |
+| `isTrackedEnvelope(value)` | `loopzero-sdk/subscription` | `true` for any two-item array whose first item is a string |
+| `SubscriptionError`, `SubscriptionInputError`, `SubscriptionDisconnectError` | `loopzero-sdk/subscription` | The error classes ([Errors](#errors)) |
+| `mountSubscriptions(options)` | `loopzero-sdk/subscription/server` | Serves descriptors from a Node `http.Server` ([Serve subscriptions](/loopzero/subscriptions/serve-subscriptions)) |
+| `scanSubscriptions(options)` | `loopzero-sdk/subscription/server` | Writes the manifest of `app/subscriptions/` |
+
+The types `SubscriptionCtx`, `SubscriptionDescriptor`, `SubscriptionTransport`, `TrackedEnvelope`,
+`SubscribeOptions` and `DefineSubscriptionOptions` come from `loopzero-sdk/subscription`;
+`MountOptions`, `MountedSubscriptions`, `ScanOptions`, `SubscriptionManifest` and
+`SubscriptionManifestEntry` from `loopzero-sdk/subscription/server`.
+
+## Validators other than Zod
+
+`input` and `output` accept any object with `safeParse` and `parse` methods, the shape the types call
+`ZodLike`:
+
+```text
+interface ZodLike<T> {
+  safeParse(value: unknown): { success: true; data: T } | { success: false; error: unknown };
+  parse(value: unknown): T;
+}
+```
+
+The server calls only `safeParse` on `input`, and never calls `output`. An adapter for another
+validation library, or a hand-written check, works:
 
 ```ts
-const sub = Subscription.create({
-  name: "ticker",                 // optional; the server ignores it and uses the file name or the key you mount it under
-  input: z.object({ symbol: z.string() }),   // Zod — the typed RPC contract (validated before the handler)
-  output: z.object({ price: z.number() }),    // Zod — describes each frame (informational)
-  async *handler(input, ctx) {
-    // yield a plain frame, or tracked(id, frame) to advertise a resume token
-    yield { price: 100 };
-    yield tracked("1", { price: 101 });
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Subscription, SubscriptionError, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+type RoomInput = { room: string };
+type Validator<T> = {
+  safeParse(value: unknown): { success: true; data: T } | { success: false; error: unknown };
+  parse(value: unknown): T;
+};
+
+const roomInput: Validator<RoomInput> = {
+  safeParse(value) {
+    const room = (value as { room?: unknown } | null)?.room;
+    return typeof room === "string" && /^[a-z-]+$/.test(room)
+      ? { success: true, data: { room } }
+      : { success: false, error: new Error("room must be lowercase letters and hyphens") };
   },
+  parse(value) {
+    const result = this.safeParse(value);
+    if (!result.success) throw result.error;
+    return result.data;
+  },
+};
+
+const anything: Validator<string> = { safeParse: (value) => ({ success: true, data: String(value) }), parse: String };
+
+const room = Subscription.create({
+  input: roomInput,
+  output: anything,
+  async *handler(input) {
+    yield `joined ${input.room}`;
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { room } });
+const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+for (const input of [{ room: "general" }, { room: "Not Valid" }]) {
+  try {
+    for await (const frame of subscribe("room", input, { baseUrl, transport: "sse" })) console.log(frame);
+  } catch (error) {
+    if (error instanceof SubscriptionError) console.log("refused:", error.message);
+  }
+}
+
+server.close();
+server.closeAllConnections();
+```
+
+```text
+joined general
+refused: SSE subscribe failed: HTTP 400 Bad Request
+```
+
+`loopzero-sdk/subscription` does not export the `ZodLike` type, so declare the shape yourself, as
+`Validator` does here.
+
+## The wire protocol
+
+A client in another language, or one you write yourself, speaks this protocol.
+
+### SSE
+
+`GET /api/subscriptions/<name>?input=<URL-encoded JSON>`, with an optional `Last-Event-ID` header.
+The response is a stream of events:
+
+| Event | `data` | When |
+| --- | --- | --- |
+| `connected` | empty | First, once the input is accepted |
+| `message` | The frame as JSON. Has an `id:` line when the frame was tracked | Once per yield |
+| `end` | empty | The handler returned. The server then closes the response |
+| `error` | `{"message":"…"}` | The handler threw. The server then closes the response |
+
+### WebSocket
+
+Connect to any path the server's `upgrade` listener passes to `handleWsUpgrade`; the `subscribe`
+client uses `/api/ws`. Messages are JSON text.
+
+| Direction | Message | Meaning |
+| --- | --- | --- |
+| client to server | `{ "kind": "subscribe", "name": "…", "input": …, "lastEventId"?: "…" }` | Start a subscription. `lastEventId` becomes `ctx.lastEventId` |
+| client to server | `{ "kind": "unsubscribe", "name": "…" }` | Abort that subscription's `ctx.signal` |
+| server to client | `{ "type": "data", "data": … }` | A plain frame |
+| server to client | `{ "type": "tracked", "id": "…", "data": … }` | A tracked frame |
+| server to client | `{ "type": "end" }` | The handler returned. The socket stays open |
+| server to client | `{ "type": "error", "error": { "message": "…", "code"?: "…" } }` | The input was refused, the name is unknown or the handler threw. `code` is set when the error is a `SubscriptionError`, or another `LoopZeroAgentError`, with a code |
+
+Frames carry no subscription name, so a client that runs several subscriptions on one socket cannot
+tell their frames apart. Open one socket per subscription, as the `subscribe` client does.
+
+The server keeps one entry per name on a socket. A second `subscribe` message with a name that is
+still running replaces the first entry without aborting it, so `unsubscribe` and the socket's close
+no longer reach the first run. When either run ends, the server removes the name. If the first run
+ends first, the second is untracked too, and `unsubscribe` and the socket's close leave it running.
+Never send two `subscribe` messages with the same name on one socket.
+
+```ts
+// Needs: the ws package, 8.23 or later (npm install ws)
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
+import { Subscription } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+
+const feed = Subscription.create({
+  input: z.object({ topic: z.string() }),
+  output: z.object({ n: z.number() }),
+  async *handler(_input, ctx) {
+    const start = Number(ctx.lastEventId ?? 0) + 1;
+    for (let n = start; n < start + 2; n++) yield ctx.tracked(String(n), { n });
+  },
+});
+
+const mounted = await mountSubscriptions({ subscriptions: { feed } });
+const server = createServer();
+server.on("upgrade", (req, socket, head) => void mounted.handleWsUpgrade(req, socket, head));
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+// A hand-written client: subscribe with a resume id and print the raw frames.
+const ws = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/ws`);
+ws.addEventListener("open", () => {
+  ws.send(JSON.stringify({ kind: "subscribe", name: "feed", input: { topic: "orders" }, lastEventId: "7" }));
+});
+ws.addEventListener("message", (event) => {
+  console.log(event.data);
+  if (JSON.parse(String(event.data)).type === "end") {
+    ws.close();
+    server.close();
+  }
 });
 ```
 
-Input is validated with `input.safeParse` **before** the handler runs — a failure throws
-`SubscriptionInputError`, never reaching your code.
-
-## The handler context — `SubscriptionCtx`
-
-```ts
-interface SubscriptionCtx {
-  lastEventId?: string;   // the resume token from a Last-Event-ID header or a WS lastEventId field
-  signal: AbortSignal;    // fires on client disconnect, unsubscribe or ctx.disconnect(), not on server shutdown
-  connectionId: string;   // stable per transport connection (one connection may host many subscriptions)
-  disconnect(code?: number, reason?: string): void;   // aborts ctx.signal; closes the socket only on WS
-  tracked<TPayload>(id: string, payload: TPayload): readonly [id: string, payload: TPayload];
-}
+```text
+{"type":"tracked","id":"8","data":{"n":8}}
+{"type":"tracked","id":"9","data":{"n":9}}
+{"type":"end"}
 ```
 
-Honor `ctx.signal.aborted` in long loops, and stop yielding after `ctx.disconnect()`: on SSE the frames you yield
-after it are still sent.
+## Many server processes
 
-## Client — `subscribe`
+A subscription lives in the process that serves its connection. Every subscriber gets its own run of
+the handler, and nothing is shared between runs or processes. To run several processes behind a
+load balancer:
 
-```ts
-import { subscribe } from "loopzero-sdk/subscription";
+- Have handlers read from a source every process sees: a database table they poll, or a message
+  bus they subscribe to inside the handler. Pass `ctx.signal` to it so the subscription ends with the
+  connection.
+- Make ids meaningful to that source, so a client that reconnects to another process resumes there.
+- A WebSocket subscription stays on the process that accepted the socket. An SSE reconnect is a new
+  request and can land on any process.
 
-// subscribe(name, input, opts) — name + typed input first, then the transport options.
-for await (const frame of subscribe(
-  "ticker",                 // the subscription name (the file name, e.g. app/subscriptions/ticker.ts, or the mount key)
-  { symbol: "AAPL" },        // TInput — validated against the server's input schema
-  {
-    baseUrl: "https://api.example.com",   // required
-    transport: "auto",                     // "ws" | "sse" | "auto" (WS preferred, SSE fallback)
-    signal,                                 // cancel the subscription; on WS an abort while connecting is missed today
-    headers: { Authorization: `Bearer ${token}` },
-  },
-)) {
-  // frame is unknown unless you call subscribe<TInput, TOutput>(...)
-}
-```
+## Errors
 
-The client **reconnects with exponential backoff** when the stream fails and forwards the last tracked `id`.
-Today it sends that `id` as a `lastEventId` field inside the input, not where the server reads it, so `ctx.lastEventId`
-stays undefined and the handler starts over, repeating frames,
-and a WebSocket that closes, even abruptly, ends the stream without a reconnect or an error.
+Every error the SDK creates for subscriptions is a `SubscriptionError`, a subclass of
+`LoopZeroAgentError` from `loopzero-sdk/errors`. Branch on `code`. The SDK sets a `code` on every
+error it throws, but the field is optional in the types: `new SubscriptionError("x").code` is
+`undefined`, so code of yours that creates one without a `code` gives callers none.
 
-## Transports
+| Field | Type | Set on | What it is |
+| --- | --- | --- | --- |
+| `name` | `string` | all | `"SubscriptionError"`, `"SubscriptionInputError"` or `"SubscriptionDisconnectError"` |
+| `message` | `string` | all | The text in the table below |
+| `code` | `string \| undefined` | all | The code in the table below. Fixed to `subscription_input_invalid` for `SubscriptionInputError` and `subscription_disconnected` for `SubscriptionDisconnectError` |
+| `isRetryable` | `boolean` | all | Always `false`. The `subscribe` client decides about reconnecting on its own |
+| `cause` | `unknown` | when given | The error underneath, such as `TypeError: fetch failed` for a network failure |
+| `issues` | `unknown` | `SubscriptionInputError` | What the validator's `safeParse` returned as `error`, a `ZodError` with Zod |
+| `closeCode` | `number \| undefined` | `SubscriptionDisconnectError` | A WebSocket close code. The `subscribe` client never sets it |
+| `closeReason` | `string \| undefined` | `SubscriptionDisconnectError` | A WebSocket close reason. The `subscribe` client never sets it |
 
-| Transport | Behavior |
-| --- | --- |
-| `"ws"` | WebSocket: bidirectional. Today the client does not send `headers` on this transport. |
-| `"sse"` | Server-Sent Events: one-way, proxy-friendly. |
-| `"auto"` (default) | Prefer WS; fall back to SSE when the runtime has no `WebSocket`. |
+| Code | Message | Class | Thrown by | Cause |
+| --- | --- | --- | --- | --- |
+| `subscription_input_invalid` | `Invalid input for subscription: <name>` | `SubscriptionInputError` (server), `SubscriptionError` (WebSocket client) | The server; the WebSocket client after its reconnects, with the message prefixed by `WS server emitted error: ` | Input failed the schema |
+| `subscription_not_found` | `Unknown subscription: <name>` | `SubscriptionError` | The server; the WebSocket client after its reconnects, prefixed the same way | No subscription with that name |
+| `subscription_duplicate` | `Subscription already registered: <name>` | `SubscriptionError` | `mountSubscriptions` | Two subscriptions with one name |
+| `subscription_app_dir_missing` | ``mountSubscriptions needs `appDir` to resolve the manifest's paths`` | `SubscriptionError` | `mountSubscriptions` | `manifest` without `appDir` |
+| `subscription_descriptor_invalid` | `Subscription file <path> does not export "<exportName>" as a SubscriptionDescriptor` | `SubscriptionError` | `mountSubscriptions` | A manifest entry's export is missing or is not a descriptor |
+| `ws_peer_missing` | `` `ws` peer dependency not installed. Run `pnpm add ws @types/ws` to enable the Node WebSocket adapter, or supply a consumer-supplied adapter via createWebSocketServer({ adapter: customAdapter }). `` | `SubscriptionError` | `handleWsUpgrade` | The `ws` package cannot be imported. `cause` holds the import error |
+| `subscribe_name_invalid` | `LoopZero.subscribe: name must be a non-empty string` | `SubscriptionError` | `subscribe` | Empty or non-string `name` |
+| `subscribe_baseUrl_missing` | `LoopZero.subscribe: opts.baseUrl is required` | `SubscriptionError` | `subscribe` | No string `baseUrl` |
+| `ws_headers_unsupported` | `LoopZero.subscribe(transport='ws'): opts.headers (<names>) cannot be sent over WebSocket, which takes no request headers. Use transport 'sse' or 'auto', or carry the credential in the subscription input.` | `SubscriptionError` | `subscribe` | `transport: "ws"` with `headers` |
+| `ws_global_missing` | `LoopZero.subscribe(transport='ws'): no global WebSocket available. Use Node >=22 or install 'ws' as a runtime dep + assign to globalThis.WebSocket, or pass opts.WebSocket.` | `SubscriptionError` | `subscribe` | WebSocket chosen and no `WebSocket` constructor |
+| `sse_http_error` | `SSE subscribe failed: HTTP <status> <statusText>` | `SubscriptionError` | `subscribe` | The SSE request got an error status. Final at once except for 408, 425, 429 and 5xx, which are retried first. The server's 400 body, such as `Unknown subscription: <name>`, is not in the message |
+| `sse_http_error` | `SSE subscribe failed: HTTP <status> with no body` | `SubscriptionError` | `subscribe`, after its reconnects | A 2xx response with no body, such as 204. Always retried |
+| `sse_server_error` | `SSE server emitted error: {"message":"…"}` | `SubscriptionError` | `subscribe`, after its reconnects | The handler threw, over SSE |
+| `ws_server_error` | `WS server emitted error: <message>` | `SubscriptionError` | `subscribe`, after its reconnects | The handler threw an error that is not a `LoopZeroAgentError` with a code, over WebSocket |
+| any code of your own | `WS server emitted error: <message>` | `SubscriptionError` | `subscribe`, after its reconnects | The handler threw a `SubscriptionError` (or another `LoopZeroAgentError`) with that `code`, over WebSocket |
+| `subscription_disconnected` | `subscription "<name>" disconnected; reconnect exhausted` | `SubscriptionDisconnectError` | `subscribe`, after its reconnects | The last attempt failed with any error that is not a `SubscriptionError`. `cause` is that error, unchanged: for example what `fetch` threw, an error while reading the SSE response body, or an error thrown by the `WebSocket` constructor. When a WebSocket fires an `error` event, the client makes its own `Error("WS connect failed")` (before open) or `Error("WebSocket error")` (after open), so the details of that event are lost |
 
-`loopzero-sdk/subscription/server` serves subscriptions from a Node `http.Server`: `mountSubscriptions` returns
-the SSE `request` handler and the WebSocket `upgrade` handler, which needs the `ws` package.
-
-## Typed errors
-
-- **`SubscriptionInputError`**: input failed the Zod schema (thrown on the server before the handler; the client receives a `SubscriptionError` after its reconnect attempts).
-- **`SubscriptionDisconnectError`** — the connection dropped and could not be resumed.
-- **`SubscriptionError`** — the base class for the above (catch once, branch on `instanceof`).
+`…` stands for text that varies with the call. Two failures are not `SubscriptionError`:
+`Subscription.create` and `tracked` throw `TypeError` for wrong arguments, and an abort while the
+client waits to reconnect throws `Error("aborted")`.
 
 ## Reference
 
-- [`Subscription`](/loopzero/reference/Subscription) · [`subscribe`](/loopzero/reference/subscribe) · [`SubscriptionCtx`](/loopzero/reference/SubscriptionCtx) · [`SubscriptionTransport`](/loopzero/reference/SubscriptionTransport) · [`TrackedEnvelope`](/loopzero/reference/TrackedEnvelope) · [`SubscriptionError`](/loopzero/reference/SubscriptionError)
+- [`Subscription`](/loopzero/reference/Subscription) · [`DefineSubscriptionOptions`](/loopzero/reference/DefineSubscriptionOptions) · [`SubscriptionDescriptor`](/loopzero/reference/SubscriptionDescriptor) · [`SubscriptionCtx`](/loopzero/reference/SubscriptionCtx) · [`subscribe`](/loopzero/reference/subscribe) · [`SubscribeOptions`](/loopzero/reference/SubscribeOptions) · [`SubscriptionTransport`](/loopzero/reference/SubscriptionTransport) · [`tracked`](/loopzero/reference/tracked) · [`isTrackedEnvelope`](/loopzero/reference/isTrackedEnvelope) · [`TrackedEnvelope`](/loopzero/reference/TrackedEnvelope) · [`SubscriptionError`](/loopzero/reference/SubscriptionError) · [`SubscriptionInputError`](/loopzero/reference/SubscriptionInputError) · [`SubscriptionDisconnectError`](/loopzero/reference/SubscriptionDisconnectError)
+
+## Next
+
+- [Overview](/loopzero/subscriptions): when to use a subscription.
+- [Serve subscriptions](/loopzero/subscriptions/serve-subscriptions#limits): the server's limits.
+- [Errors](/loopzero/errors): the SDK's error classes.
