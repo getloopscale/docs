@@ -1,51 +1,127 @@
 ---
 title: Overview
-description: Swap an agent's voice and tools at runtime with a personality preset, persisted across restarts if you like.
+description: What a personality preset is, how it changes the system prompt and the tools of a local agent, when to use one instead of a system prompt, a skill or a subagent, and what happens step by step when you switch.
 ---
 
 # Personalities
 
-A **personality preset** bundles a system prompt, an optional tool whitelist (it covers every tool: custom, shell, MCP and memory), a model, and tags.
-Activate one for the next `send` without rebuilding the agent.
+A personality is a Markdown file that holds a named system prompt. It can also hold a tool list.
+`agent.usePersonality(name)` switches a running agent to it. From the next `send()`, the file's
+body is added to the agent's system prompt, and the model sees only the tools the file lists.
+You don't need to rebuild the agent, and by default the conversation history stays.
 
-```ts
-const preset = await agent.usePersonality?.("researcher", { save: true });
-```
-
-- **`agent.usePersonality(name, opts?)`** — activate a preset for the next `send`; returns the
-  resolved `PersonalityPreset` (or `null` when cleared). Reserved names `"none"` / `"default"` /
-  `"neutral"` clear it.
-- **`{ save: true }`**: persist across process restarts (`personality.json` in `$LOOPZERO_HOME`, default `<cwd>/.loopzero`).
-- **`{ reset: true }`**: also clear the conversation history on the switch (default: preserved).
-- Presets are discovered from **project** and **user** sources. Local runtime only.
-
-## Where they live
-
-Personality files are Markdown with frontmatter at `.loopzero/personalities/*.md` — `name` (lowercase
-slug), `description?`, `tools?`, `model?`, `tags?` in the frontmatter, the system prompt in the body.
-The `model` field is read but not applied today: the agent keeps its own model.
-
-```md
+```md title=".loopzero/personalities/reviewer.md"
 ---
 name: reviewer
 description: A terse, exacting code reviewer.
-tags: [engineering, review]
+tools: [read_file, grep]
 ---
 You are a senior code reviewer. Be terse. Flag correctness and security issues first.
 ```
 
-Switching composes the prompt as
-**`[base system prompt] + separator + [personality body]`** — the preset augments your base prompt.
+The program below writes that kind of file into a temporary project, asks the same question
+before and after the switch, and prints both answers. The blocks on these pages use
+`openai/gpt-4o-mini` through OpenRouter, as in the [quickstart](/loopzero/quickstart): set
+`OPENROUTER_API_KEY` before you run them.
 
-<Callout type="info">
-Personalities are a **local-runtime** feature — cloud agents throw `UnsupportedRunOperationError`.
+```ts title="personality.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "personalities-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "pirate.md"),
+  "---\nname: pirate\ndescription: Answers like a pirate.\n---\nAnswer in the voice of a pirate, in one sentence.\n",
+);
+
+const agent = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd, sessionDir: join(cwd, "sessions") }, // keep transcripts in the temporary folder
+});
+
+const before = await (await agent.send("What is a hash map? One sentence.")).wait();
+console.log("before:", before.result);
+
+const preset = await agent.usePersonality?.("pirate");
+console.log("active:", preset?.name, "from", preset?.source);
+
+const after = await (await agent.send("What is a hash map? One sentence.")).wait();
+console.log("after: ", after.result);
+
+await agent.dispose?.();
+```
+
+It prints a plain one-sentence answer, then `active: pirate from project`, then the same
+answer in a pirate voice. The wording changes from run to run.
+
+## When to use a personality
+
+A personality fits when one agent must change how it behaves partway through its life, and you
+want the people who run it to be able to change those behaviours by editing files. Examples are
+a support bot that moves into an escalation mode, or a coding agent with a review mode that may
+only read files.
+
+| You want | Use | Why |
+| --- | --- | --- |
+| One fixed prompt for the agent's whole life | [`systemPrompt`](/loopzero/prompts) on `Agent.create` | No files, nothing to switch |
+| A prompt built from the run's context (user, memory, skills) | A `systemPrompt` function ([dynamic instructions](/loopzero/prompts/dynamic-instructions)) | It runs before every `send()` and sees the context |
+| A different prompt for one message only | `send(text, { systemPrompt })` | It replaces the base prompt for that send. An active personality is still added after it |
+| Named modes you switch at runtime, kept in files, with a tool list each | **A personality** | One call switches the prompt and narrows the tools, and the switch can be saved across restarts |
+| Procedures the model loads only when it needs them | [Skills](/loopzero/skills) | Only a one-line catalog entry is in the prompt; the body costs tokens when read |
+| Work that needs its own context window, tools or model | [Subagents](/loopzero/subagents) | A separate agent run; a personality never changes the model |
+
+A personality can be used together with all of these. Its body is added right after your system prompt,
+which comes after the skills catalog; a few per-run additions, such as the current time, can still come after it.
+
+## How it works
+
+1. **The first call reads the files.** The first `usePersonality()` on an agent reads every
+   `*.md` file in `<cwd>/.loopzero/personalities/` and in `~/.loopzero/personalities/`. When both
+   folders have the same `name`, the project's file wins. The agent keeps what it read until
+   it is disposed. See [Where personalities load from](/loopzero/personalities/load-personalities).
+2. **The name is looked up.** The name must match the `name` in a file's frontmatter. The file name does not matter. An unknown
+   name throws `ConfigurationError` with code `personality_not_found`, and the message lists the
+   names that exist. `"none"`, `"default"` and `"neutral"` clear the active personality instead.
+3. **The switch is recorded.** If the name is already active, nothing happens. Otherwise
+   the agent records the new name for its `agentId`, optionally clears the history
+   (`reset: true`) and saves the choice to disk (`save: true`). It then adds a user message
+   `[persona switched to <name>]` (or `[persona cleared]`) to the conversation.
+4. **Every later `send()` uses it.** The file's body is added right after your system prompt,
+   which comes after the skills catalog. Some SDK additions, such as the note `toolResultGuard: { delimit: true }` adds,
+   come after it. If
+   the file has a `tools` list, every tool not named in it is removed from the run. Tool search,
+   when on, runs after that filter and can replace the allowed tools with `tool_search`. See
+   [What a personality changes](/loopzero/personalities/prompt-and-tools).
+
+`usePersonality` waits for a run that is in progress to finish before it switches, so a run
+never changes personality halfway through. Await the call before you `send()`: a `send()` started
+while the first switch of an agent is still reading the files runs under the previous personality.
+
+<Callout type="info" title="Local agents only">
+  A cloud agent rejects `usePersonality` with `UnsupportedRunOperationError`, and
+  `agent.supports("usePersonality")` returns `false` for it. The method is optional on the
+  `SDKAgent` type, so call it as `agent.usePersonality?.(name)` or check `supports` first.
 </Callout>
 
 ## Next
 
-- [Switch personality](/loopzero/personalities/switch-personality) — a runnable `usePersonality` example.
-- [Advanced](/loopzero/personalities/advanced): the resolved preset fields, save/reset, tool overrides, and prompt composition.
+- [Switch personality](/loopzero/personalities/switch-personality): a complete program that
+  switches between two presets and clears them, plus an offline example.
+- [Write a personality](/loopzero/personalities/write-a-personality): the file format, every
+  frontmatter field and the errors a file can cause.
+- [Where personalities load from](/loopzero/personalities/load-personalities): the two folders,
+  which file wins and when edits are picked up.
+- [What a personality changes](/loopzero/personalities/prompt-and-tools): the exact prompt,
+  messages and tools the model receives.
+- [Save and restore](/loopzero/personalities/save-and-restore): `save`, `reset` and what a
+  restarted process sees.
+- [Advanced](/loopzero/personalities/advanced): warnings, forks, concurrency and the error table.
 
 ## Reference
 
-- [`PersonalityPreset`](/loopzero/reference/PersonalityPreset) · [`Agent`](/loopzero/reference/Agent)
+- [`PersonalityPreset`](/loopzero/reference/PersonalityPreset) · [`SDKAgent`](/loopzero/reference/SDKAgent) · [`ConfigurationError`](/loopzero/reference/ConfigurationError) · [`UnsupportedRunOperationError`](/loopzero/reference/UnsupportedRunOperationError)

@@ -1,0 +1,153 @@
+---
+title: Save and restore
+description: Keep an agent's personality across process restarts with save, clear the conversation on a switch with reset, where personality.json lives, and the cases that surprise people.
+---
+
+# Save and restore
+
+By default a switch lasts as long as the agent object. `{ save: true }` also writes the choice to
+disk, so the next agent started with the same `agentId` begins with that personality.
+`{ reset: true }` clears the conversation as it switches.
+
+## Save across restarts
+
+The program plays three processes in a row. It creates an agent with a fixed `agentId` and
+switches with `save: true`. It then resumes the agent twice and clears the personality with and
+without `save`.
+
+```ts title="save.ts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const cwd = await mkdtemp(join(tmpdir(), "save-"));
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "pirate.md"),
+  "---\nname: pirate\n---\nAnswer in the voice of a pirate, in one sentence.\n",
+);
+
+// Keep personality.json and the transcripts in the temporary folder, even if your shell
+// sets LOOPZERO_HOME (see "Where the file lives" below).
+process.env.LOOPZERO_HOME = join(cwd, "state");
+const savedFile = join(cwd, "state", "personality.json");
+
+const options = {
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  local: { cwd },
+};
+
+// First "process": switch and save, then stop.
+const first = await Agent.create({ agentId: "helpdesk", ...options });
+await first.usePersonality?.("pirate", { save: true });
+await first.dispose?.();
+console.log("personality.json:", JSON.stringify(JSON.parse(await readFile(savedFile, "utf8"))));
+
+// Second "process": the same agentId starts as a pirate.
+const second = await Agent.resume("helpdesk", options);
+console.log("after resume:", (await (await second.send("What day comes after Monday?")).wait()).result);
+
+// Clearing without save changes this agent only. The file still says pirate.
+await second.usePersonality?.("none");
+await second.dispose?.();
+const third = await Agent.resume("helpdesk", options);
+console.log("cleared without save, resumed:", (await (await third.send("What day comes after Tuesday?")).wait()).result);
+
+// Clearing with save removes the entry.
+await third.usePersonality?.("none", { save: true });
+await third.dispose?.();
+console.log("personality.json:", JSON.stringify(JSON.parse(await readFile(savedFile, "utf8"))));
+```
+
+It prints the file with `{"version":1,"agents":{"helpdesk":"pirate"}}`, two answers in a pirate
+voice, then the file with `{"version":1,"agents":{}}`. The second answer is still a pirate's,
+because clearing without `save` did not change the file. The wording of the answers changes from run to
+run.
+
+## The rules
+
+- **The file changes only on a call with `save: true`.** A switch or a clear without `save`
+  affects only the agent object in memory. The next process restores whatever the file still
+  holds.
+- **`save` on the active name does nothing.** Asking for the name that is already active is a
+  no-op, `save` included. To save the current choice, pass `save: true` on the call that switches
+  to it.
+- **The choice belongs to an `agentId`.** Without an `agentId`, `Agent.create` picks a new one, and
+  there is nothing to restore. Use a fixed `agentId`, and `Agent.resume(agentId, options)` with the
+  same `local.cwd` to get the saved choice back. Other agents in the same folder
+  are not affected.
+- **The restore reads the name, not the file.** On start the agent reads only the saved name. The
+  personality files are read at the first `send()`. If the name no longer exists then, the agent
+  runs with its base prompt and all its tools, and no error or warning tells you.
+- **There is no getter.** The SDK has no call that returns the active personality. Keep the value
+  `usePersonality` returned, or read `personality.json`.
+
+## Where the file lives
+
+| Setting | File |
+| --- | --- |
+| default | `<cwd>/.loopzero/personality.json`, where `cwd` is `local.cwd` |
+| `LOOPZERO_HOME` set | `$LOOPZERO_HOME/personality.json` |
+
+`LOOPZERO_HOME` moves only this file. The personality files themselves stay in
+`<cwd>/.loopzero/personalities/`.
+
+The file holds one entry per agent:
+
+```json title=".loopzero/personality.json"
+{ "version": 1, "agents": { "helpdesk": "pirate", "night-shift": "escalation" } }
+```
+
+A clear with `save: true` deletes the agent's entry; it never writes `null`.
+
+- A file that is not valid JSON, or has another `version`, is read as empty. The SDK sends a
+  warning to the [diagnostics sink](/loopzero/personalities/advanced#warnings), and the next save
+  replaces the file.
+- If the file exists but cannot be read (for example, `personality.json` is a folder), the agent
+  starts with no personality and all its tools. It does not throw; the SDK sends
+  `personality hydrate failed for <agentId>: <reason>` to the diagnostics sink.
+- If the file cannot be written, `usePersonality` does not throw. The switch applies in memory and
+  the SDK sends a warning.
+- Writes go to a temporary file that is then renamed, so a reader never sees half a file. Two
+  processes that save at the same moment are serialized only when the optional package
+  `proper-lockfile` is installed (`npm install proper-lockfile`). Without it, one of the two writes
+  can be lost.
+
+## Clear the history with `reset`
+
+```text
+agent.usePersonality?.("escalation", { reset: true })
+```
+
+`reset: true` starts a new conversation before switching. It clears the messages in memory and
+appends a reset boundary to the agent's transcript. The new conversation starts with the
+`[persona switched to escalation]` message, and a resumed agent loads only what comes after the
+boundary. If the boundary cannot be written, the call throws and the personality stays as it was.
+
+`reset` does not erase anything on disk. The earlier messages stay in the transcript file, before the boundary. The file is
+`<sessionDir>/projects/<encoded-cwd>/<uuid>.jsonl`, where `sessionDir` defaults to
+`$LOOPZERO_HOME` or `~/.loopzero`. The file name is the `agentId` in lower case when it is already a UUID, and
+otherwise a UUID derived from it, so `helpdesk` is stored as
+`554ec7de-4241-8abc-82ff-ed39e6d0e0e9.jsonl`. (A transcript written by an older SDK version
+under `<agentId>.jsonl` keeps that name.) To remove sensitive history, delete that file yourself or use a
+[session store](/loopzero/sessions) you control.
+
+Without `reset`, the history is kept, and the model sees answers it wrote under the earlier
+personality. Use `reset` when the earlier answers would mislead the new role. A switch from a
+casual tone to a formal one usually does not need it. A switch to a reviewer that must judge the
+earlier answers without having written them does.
+
+`reset` and `save` can be combined. Like `save`, `reset` does nothing when the name is already
+active.
+
+## Next
+
+- [What a personality changes](/loopzero/personalities/prompt-and-tools): the switch message and
+  what a resumed agent sees.
+- [Where personalities load from](/loopzero/personalities/load-personalities): when the files are
+  read.
+- [Sessions](/loopzero/sessions): how an agent's history is stored and resumed.
+- [Advanced](/loopzero/personalities/advanced): warnings and the error table.
