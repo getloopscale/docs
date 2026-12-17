@@ -1,7 +1,6 @@
-import { Agent, Skill } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Skill, SkillReadTool, SkillSearchTool } from "loopzero-sdk";
 
-// Twenty-five skills: more than the default threshold of 20, so search turns on by itself.
+// Twenty-five skills: more than the default threshold of 20, so an agent given them with `skills.search` set turns search on.
 const skills = Array.from({ length: 24 }, (_, i) =>
   Skill.create({
     name: `runbook-${i + 1}`,
@@ -18,34 +17,15 @@ skills.push(
   }),
 );
 
-// A local model that searches, reads the skill it found, then answers.
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "skill_search", input: { query: "pdf report" } }] },
-    { toolCalls: [{ name: "skill_read", input: { name: "pdf-report" } }] },
-    { text: "Here is your report." },
-  ],
-});
-const agent = await Agent.create({
-  apiKey: "offline-scripted-model",
-  model: model.model,
-  skills: { inline: skills, search: { alwaysListed: ["runbook-1"] } },
-});
+// The two tools the agent adds when search turns on. Calling them directly, as the model would,
+// shows what the model gets back without a model call.
+const search = SkillSearchTool.create(skills);
+const read = SkillReadTool.create(skills);
+console.log("tools:", [search.name, read.name].join(", "));
 
-const run = await agent.send("Make a PDF of this week's numbers.");
-console.log("status:", (await run.wait()).status);
-
-const [first, , last] = model.requests;
-const systemPrompt = String(first?.messages.find((m) => m.role === "system")?.content);
-const tools = (first?.tools ?? []) as { function?: { name: string } }[];
-console.log("\nThe model saw:");
-console.log(systemPrompt.match(/<skills>[\s\S]*?<\/skills>/)?.[0]);
-console.log("tools:", tools.map((t) => t.function?.name).filter((n) => n?.startsWith("skill")).join(", "));
-
-for (const message of last?.messages ?? []) {
-  if (message.role === "tool") console.log("\ntool result:\n" + String(message.content));
+for (const [tool, input] of [
+  [search, { query: "pdf report" }],
+  [read, { name: "pdf-report" }],
+] as const) {
+  console.log(`\n${tool.name}(${JSON.stringify(input)}):\n${await tool.handler(input)}`);
 }
-
-model.assertConsumed();
-await agent.dispose?.();
-await model.close();

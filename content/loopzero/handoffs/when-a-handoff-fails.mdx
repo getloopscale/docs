@@ -41,13 +41,87 @@ Errors in the setup are different: they make `Agent.create` reject, and you catc
 
 ## What the model gets
 
-The example makes three transfers fail and prints the tool result the sender's model received:
+The example makes four transfers fail and prints, from the sender's stream, the message the sender's
+model received. `support` is told to answer by itself when a transfer fails. Its wording varies, so the
+program prints only whether `billing` answered:
 
-<include cwd lang="ts" meta='title="failures.ts"'>examples/handoffs-failures.ts</include>
+```ts title="failures.ts"
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME.
+import { Agent } from "loopzero-sdk";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX, type HandoffOptions } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-<include cwd lang="text">components/example-outputs/handoffs-failures.txt</include>
+// The ChatGPT login in LOOPZERO_AUTH_HOME signs the model calls, so no apiKey is passed.
+const model = { id: "openai-chatgpt/gpt-6-luna" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+// A model server nobody listens on, so billing's own run fails.
+const offline = { id: "lmstudio/offline", url: "http://127.0.0.1:9" };
 
-The SDK puts a failed tool's message after `[stderr]` and a line break. Two of your callbacks
+// Support calls transfer_to_billing, the transfer fails, and support's own model answers instead.
+async function attempt(label: string, options: HandoffOptions, how: "ok" | "disposed" | "offline" = "ok") {
+  const billing = await Agent.create({
+    model: how === "offline" ? offline : model,
+    local,
+    name: "billing",
+    systemPrompt: "You are billing. Start every reply with 'Billing:'.",
+  });
+  const support = await Agent.create({
+    model,
+    local,
+    name: "support",
+    systemPrompt:
+      `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing. ` +
+      "If the transfer fails, do not try again: tell the customer billing is unavailable, in one sentence.",
+    plugins: [
+      Handoff.asPlugin({ parentAgentId: "support", targets: [Handoff.create(billing, options)] }),
+    ],
+  });
+  if (how === "disposed") await billing.dispose();
+
+  console.log(`[${label}]`);
+  const run = await support.send("Refund order 42, please.");
+  for await (const event of run.stream()) {
+    if (event.type !== "tool_call" || event.status !== "error") continue;
+    // A failed transfer: the message the sender's model got is in result.stderr.
+    const stderr = (event.result as { stderr?: string } | undefined)?.stderr ?? "";
+    console.log(`  ${event.name} failed:`, stderr.replaceAll(billing.agentId, "<billing id>"));
+  }
+  const result = await run.wait();
+  console.log("  status:", result.status, "| answered by billing:", result.result?.startsWith("Billing:") ? "yes" : "no");
+
+  await support.dispose();
+  await billing.dispose();
+}
+
+await attempt("isEnabled returns false", { isEnabled: () => false });
+await attempt("onHandoff throws", {
+  onHandoff: () => {
+    throw new Error("Refunds are frozen during the audit.");
+  },
+});
+await attempt("billing was disposed", {}, "disposed");
+await attempt("billing's model is offline", {}, "offline");
+```
+
+```text
+[isEnabled returns false]
+  transfer_to_billing failed: Handoff to <billing id> is disabled (isEnabled returned false)
+  status: finished | answered by billing: no
+[onHandoff throws]
+  transfer_to_billing failed: Refunds are frozen during the audit.
+  status: finished | answered by billing: no
+[billing was disposed]
+  transfer_to_billing failed: Handoff target agent "<billing id>" is disposed. Don't dispose receivers while their parent is still active.
+  status: finished | answered by billing: no
+[billing's model is offline]
+  transfer_to_billing failed: (Handoff target <billing id> returned status=error: lmstudio transport failure on /v1/chat/completions: fetch failed)
+  status: finished | answered by billing: no
+```
+
+In the tool result the model gets, the SDK puts a failed tool's message after `[stderr]` and a line
+break; the stream event's `result.stderr` holds the message alone. Two of your callbacks
 can throw into the tool result: an `isEnabled` function and `onHandoff`. When either throws the SDK's
 `ToolError` (from `loopzero-sdk`), the model gets the `ToolError`'s content as it is, with no
 `[stderr]` line; `throw new ToolError("frozen")` from `isEnabled` reached the model as `frozen`. Any
@@ -67,9 +141,11 @@ These are all the cases:
 | `onHandoff` threw | Your error's message, or a `ToolError`'s content without `[stderr]`. An empty message gives an empty result with no `[stderr]` | Yours |
 | The chain passed `maxHandoffDepth` | `Handoff loop exceeded max depth <limit>. Chain: <ids>. Use Agent.create({ maxHandoffDepth: N }) to raise the cap.` | `HandoffLoopError` |
 | The same pair twice in one chain | `Handoff loop: <sender> -> <receiver> already invoked in this send() call. Likely a ping-pong loop; revisit your handoff conditions.` | `HandoffPairLoopError` |
+| The receiver is waiting earlier in the chain | `Handoff loop: <sender> -> <receiver> goes back to an agent still waiting in this chain (<chain>), which runs one send at a time. Answer here or transfer to an agent outside the chain.` | `HandoffPairLoopError` |
 | The receiver's run did not finish with a reply | `(Handoff target <id> returned status=<status>: <error message>)`, without the `: <error message>` part when the run has no error | `Error` |
 
-`<id>` is the receiver's `agentId`. The tool result carries only the message, so the error classes are
+`<id>` is the receiver's `agentId`. In the example, `billing`'s model server was offline, and the text
+after `status=error:` came from its provider; it differs with your model and the failure. The tool result carries only the message, so the error classes are
 what [`handoffTo`](/loopzero/handoffs/hand-off-from-code) throws, not something you can catch around
 `send()`.
 
@@ -87,22 +163,26 @@ and the message in `result.stderr`. A successful one ends with `status: "complet
 reply in `result.stdout`. `result` is typed `unknown`, so cast it:
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({
-  steps: [
-    { toolCalls: [{ name: "transfer_to_billing", input: {} }] },
-    { text: "I'll handle this myself." },
-  ],
-});
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
 
-const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const billing = await Agent.create({ apiKey, local, model, name: "billing", systemPrompt: "You are billing." });
 const support = await Agent.create({
-  apiKey: "test",
-  model: model.model,
+  apiKey,
+  model,
+  local,
   name: "support",
+  systemPrompt:
+    `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing. ` +
+    "If the transfer fails, do not try again: answer yourself in one sentence.",
   plugins: [
     Handoff.asPlugin({
       parentAgentId: "support",
@@ -122,14 +202,13 @@ console.log("reply:", (await run.wait()).result);
 
 await support.dispose();
 await billing.dispose();
-await model.close();
 ```
 
-It prints the failure, then the sender's own reply (the ID is generated):
+It prints the failure with `billing`'s generated ID, then `support`'s own reply, whose wording varies:
 
 ```text
-transfer_to_billing failed: Handoff to agent-dee64d86-… is disabled (isEnabled returned false)
-reply: I'll handle this myself.
+transfer_to_billing failed: Handoff to agent-… is disabled (isEnabled returned false)
+reply: <support's answer>
 ```
 
 With a custom `toolName`, match on your own names in place of the `transfer_to_` prefix.
@@ -145,12 +224,16 @@ sender:
 | `HandoffNameCollisionError` | `Two handoffs share the same tool name "<name>". Set { toolName } on at least one of them to disambiguate.` | Two targets resolve to the same tool name |
 
 ```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
 import { Agent } from "loopzero-sdk";
 import { Handoff, HandoffNameCollisionError } from "loopzero-sdk-handoff";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const model = await startScriptedModelServer({ steps: [] });
-const base = { apiKey: "test", model: model.model };
+// No message is sent, so no model is called. Agent.create still needs the key.
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+const base = { apiKey: process.env.OPENROUTER_API_KEY, model: { id: "openai/gpt-4o-mini" }, local };
 const euWest = await Agent.create({ ...base, name: "billing EU" });
 const euCentral = await Agent.create({ ...base, name: "billing (EU)" });
 
@@ -161,16 +244,14 @@ try {
     plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [euWest, euCentral] })],
   });
 } catch (error) {
-  if (error instanceof HandoffNameCollisionError) {
-    console.log(error.name, error.conflictingName);
-    // HandoffNameCollisionError transfer_to_billing_EU
-  }
+  if (error instanceof HandoffNameCollisionError) console.log(error.name, error.conflictingName);
 }
 
 await euWest.dispose();
 await euCentral.dispose();
-await model.close();
 ```
+
+It prints `HandoffNameCollisionError transfer_to_billing_EU`.
 
 With the [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) in place
 of the plugin, the same two errors reject `Agent.create`, but `instanceof` is `false` for them; check

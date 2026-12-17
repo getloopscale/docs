@@ -12,21 +12,46 @@ uses the settings it returns for that run only, so a cached agent picks up a cha
 role, on its next run. `ctx.agentId` is the ID the agent was created with, so here each user has their own agent:
 
 ```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, type SkillsResolver } from "loopzero-sdk";
+
+// A project with two skills.
+const cwd = mkdtempSync(join(tmpdir(), "skills-per-run-"));
+for (const [name, description] of [
+  ["pdf-report", "Turn a table of results into a PDF report."],
+  ["release", "Cut a release of this project, from the changelog to the tag."],
+]) {
+  mkdirSync(join(cwd, ".loopzero", "skills", name), { recursive: true });
+  writeFileSync(join(cwd, ".loopzero", "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\nBody.\n`);
+}
 
 const roles = new Map([["alice", "admin"]]);
 
 const skillsFor: SkillsResolver = async (ctx) => {
   const role = roles.get(ctx.agentId) ?? "member";
+  console.log(`resolver: ${ctx.agentId} is ${role}`);
   return role === "admin" ? {} : { enabled: ["pdf-report"] };
 };
 
-const agent = await Agent.create({
-  agentId: "alice",
-  model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: process.cwd(), settingSources: ["project"] },
-  skills: skillsFor,
-});
+for (const agentId of ["alice", "bob"]) {
+  const agent = await Agent.create({
+    agentId,
+    model: { id: "openai/gpt-4o-mini" },
+    apiKey: process.env.OPENAI_API_KEY,
+    local: { cwd, settingSources: ["project"] },
+    skills: skillsFor,
+  });
+  const run = await agent.send("List the names of the skills in your <skills> block, comma-separated, and nothing else.");
+  console.log(`${agentId} sees:`, (await run.wait()).result);
+  await agent.dispose?.();
+}
+// resolver: alice is admin
+// alice sees: a reply naming pdf-report and release
+// resolver: bob is member
+// bob sees: a reply naming pdf-report only
 ```
 
 The context has `agentId`, `cwd`, `model`, `userMessage` (the text of this `send()`) and `memory`
@@ -45,22 +70,48 @@ before the skills are assembled.
 your own way:
 
 ```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+// A project with one skill.
+const cwd = mkdtempSync(join(tmpdir(), "skills-catalog-"));
+mkdirSync(join(cwd, ".loopzero", "skills", "release"), { recursive: true });
+writeFileSync(
+  join(cwd, ".loopzero", "skills", "release", "SKILL.md"),
+  "---\nname: release\ndescription: Cut a release of this project, from the changelog to the tag.\n---\nBody.\n",
+);
+
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: process.cwd(), settingSources: ["project"] },
+  apiKey: process.env.OPENAI_API_KEY,
+  local: { cwd, settingSources: ["project"] },
   skills: { autoInject: false },
-  systemPrompt: (ctx) =>
-    [
+  systemPrompt: (ctx) => {
+    const prompt = [
       "You are the release bot.",
       "Skills you may use:",
       ...ctx.skills.map((skill) => `* ${skill.name}: ${skill.description}`),
-    ].join("\n"),
+    ].join("\n");
+    console.log(prompt);
+    return prompt;
+  },
 });
+
+const run = await agent.send("Which skills may you use? Answer with their names only.");
+console.log("\nreply:", (await run.wait()).result);
+// Prints the three lines of the prompt, ending with
+// * release: Cut a release of this project, from the changelog to the tag.
+// then a reply that names release.
+
+await agent.dispose?.();
 ```
 
 `ctx.skills` already leaves out skills with `disable-model-invocation: true` or missing
-`requires-bins`. It is built from the settings given to `Agent.create`, so with a `skills` function it
-does not follow what the function returns for the run. Text you build this way is not escaped for you: if skill descriptions come from
+`requires-bins`. With a `skills` function it follows what the function returns for the run: in the
+resolver example above, it would hold `pdf-report` and `release` for Alice and only `pdf-report` for Bob. Text you build this way is not escaped for you: if skill descriptions come from
 people you do not trust, escape them, or render them with `buildSkillsBlock`.
 
 ## Give the model `skill_read` yourself
@@ -69,15 +120,31 @@ Without [`skills.search`](/loopzero/skills/skill-search), the model sees the cat
 to load a body. `SkillReadTool.create` builds that tool:
 
 ```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { Agent, Skill, SkillReadTool } from "loopzero-sdk";
 
-const release = Skill.create({ name: "release", description: "…", instructions: "…" });
+const release = Skill.create({
+  name: "release",
+  description: "Cut a release of this project, from the changelog to the tag.",
+  instructions: "1. Run `pnpm test`. Stop if it fails.\n2. Move the Unreleased entries in CHANGELOG.md under the new version.",
+});
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
+  apiKey: process.env.OPENAI_API_KEY,
   skills: { inline: [release] },
   tools: [SkillReadTool.create([release])],
 });
+
+const run = await agent.send("Read the release skill and tell me its first step.");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.status !== "running") console.log(`${event.name}(${JSON.stringify(event.args)})`);
+}
+console.log("reply:", (await run.wait()).result);
+// skill_read({"name":"release"})
+// reply: the first step of the skill, to run `pnpm test` and stop if it fails, in the model's words
+
+await agent.dispose?.();
 ```
 
 It takes inline skills, skills from `discoverSkills`, or a mix. For a skill from disk it reads the
@@ -89,9 +156,26 @@ The tool reads only the skills you pass it, which is how you decide what the mod
 up skills added after the agent started, pass a function; it is called on every tool call:
 
 ```ts
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SkillReadTool } from "loopzero-sdk";
 import { discoverSkills } from "loopzero-sdk/skills";
 
-const readTool = SkillReadTool.create(() => discoverSkills("/srv/agent/skills"));
+const dir = mkdtempSync(join(tmpdir(), "agent-skills-"));
+const readTool = SkillReadTool.create(() => discoverSkills(dir));
+
+// The folder is empty when the tool is built.
+console.log(await readTool.handler({ name: "deploy" }));
+// Skill "deploy" not found. Available skills: (none).
+
+// A skill added later is found on the next call.
+mkdirSync(join(dir, "deploy"));
+writeFileSync(join(dir, "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy to production.\n---\nRun `npm run ship`.\n");
+console.log(await readTool.handler({ name: "deploy" }));
+// # Skill: deploy
+//
+// Run `npm run ship`.
 ```
 
 `SkillSearchTool.create(skills, { maxResults })` builds `skill_search` the same way, with the same
@@ -117,13 +201,36 @@ build a skill picker in your UI, or give skills to a model outside LoopZero.
 For example, a skill catalog for a model you call without LoopZero:
 
 ```ts
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildSkillsBlock, discoverSkills, loadSkillInstructions } from "loopzero-sdk/skills";
 
-const skills = (await discoverSkills(".loopzero/skills")).sort((a, b) => a.name.localeCompare(b.name));
-const system = `You are a helpful assistant.\n\n${buildSkillsBlock(skills) ?? ""}`;
+// A skills folder with two skills.
+const dir = mkdtempSync(join(tmpdir(), "skills-"));
+for (const [name, description, body] of [
+  ["release", "Cut a release of this project, from the changelog to the tag.", "1. Run `pnpm test`. Stop if it fails."],
+  ["pdf-report", "Turn a table of results into a PDF report.", "Use the template."],
+]) {
+  mkdirSync(join(dir, name));
+  writeFileSync(join(dir, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n${body}\n`);
+}
 
-// later, when the model asks for one:
+const skills = (await discoverSkills(dir)).sort((a, b) => a.name.localeCompare(b.name));
+const system = `You are a helpful assistant.\n\n${buildSkillsBlock(skills) ?? ""}`;
+console.log(system);
+
+// When the model asks for one:
 const body = await loadSkillInstructions(skills.find((s) => s.name === "release")!);
+console.log("\nrelease:", body);
+// You are a helpful assistant.
+//
+// <skills>
+//   - pdf-report: Turn a table of results into a PDF report.
+//   - release: Cut a release of this project, from the changelog to the tag.
+// </skills>
+//
+// release: 1. Run `pnpm test`. Stop if it fails.
 ```
 
 `discoverSkills` reads one folder. It does not apply the order between folders, `enabled`,
@@ -132,7 +239,7 @@ the agent's view.
 
 ## `agent.skills`
 
-```ts
+```text
 interface SDKAgentSkills {
   list(): Promise<ReadonlyArray<{ name: string; description: string; source?: string }>>;
   get(name: string): Promise<{ name: string; description: string; instructions: string; references?: Record<string, string> } | undefined>;
