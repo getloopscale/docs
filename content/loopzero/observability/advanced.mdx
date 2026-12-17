@@ -15,48 +15,67 @@ each keep their own record, so a process that loads both can run an adapter twic
 it runs again on the next attempt. Name a vendor in `disable` to skip it:
 
 ```ts
-import { Agent } from "loopzero-sdk";
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { Agent, setDiagnosticsSink } from "loopzero-sdk";
+
+// Adapter outcomes go to the diagnostics sink; print the telemetry ones.
+setDiagnosticsSink((line) => {
+  if (line.includes("telemetry:")) console.log(line.trimEnd());
+});
 
 const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
   telemetry: { enabled: true, disable: ["posthog", "datadog"] },
 });
+const result = await (await agent.send("Say hello in one word.")).wait();
+await agent.dispose();
+console.log("status:", result.status);
 ```
+
+With none of the vendor packages installed, it prints only `status: finished`. With
+`@langfuse/otel` installed, Langfuse is wired only when a tracer provider is registered and both
+`LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set; this block registers none, so the sink gets
+`[loopzero-sdk] telemetry: Langfuse detected but nothing was wired.`
 
 | `disable` name | Package looked for | What the adapter does |
 | --- | --- | --- |
-| `langfuse` | `@langfuse/node` | Adds a `LangfuseSpanProcessor` to the registered tracer provider. No package of that name is on npm today, so this adapter never runs |
+| `langfuse` | `@langfuse/otel` | Adds a `LangfuseSpanProcessor` to the registered tracer provider, only when both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set and not blank. Without them it reports `detected but nothing was wired` (since 0.10.1). It looks for a Langfuse processor already on the provider only through `getActiveSpanProcessor()`, which the OpenTelemetry 2.x `BasicTracerProvider` lacks. So with both keys set, a provider you built with your own `LangfuseSpanProcessor` gets a second one. On a 2.x provider that second processor is forwarded only the spans agent telemetry starts (see below), so those spans reach Langfuse twice and your other spans once; pass `disable: ["langfuse"]` in that case |
 | `sentry` | `@sentry/node` | Adds a Sentry event processor that copies the trace and span id of the active span into Sentry events. The SDK never makes its own spans active, so only spans your code made active are copied |
 | `posthog` | `posthog-node` | With `POSTHOG_API_KEY` or `POSTHOG_PROJECT_API_KEY` set (host: `POSTHOG_HOST`, default `https://us.i.posthog.com`), adds a span processor that sends each ended `agent.*`, `llm.*` and `tool.*` span as the PostHog event `loopzero.<span name>` with its scalar attributes. The distinct id is read from an `agent.id` attribute the spans do not have, so it is `anonymous` |
 | `datadog` | `dd-trace` | Calls `init({ logInjection: true })` on `dd-trace` |
 | `langsmith` | `langsmith` | Loads the module. LangSmith instruments itself from its environment variables |
-| `arize phoenix` | `arize-phoenix-otel` | Adds a `PhoenixSpanProcessor` to the registered tracer provider |
+| `arize phoenix` | `@arizeai/phoenix-otel` | Adds the processor from its `getDefaultSpanProcessor({})` to the registered tracer provider |
 | `braintrust` | `braintrust` | Loads the module. Braintrust instruments itself from its environment variables |
 
-The Langfuse, PostHog and Arize Phoenix adapters need a provider that accepts span processors after
-it was built, through `addSpanProcessor`. The provider `registerTelemetry` builds, from
-`@opentelemetry/sdk-trace-base` 2.x, takes them only in its constructor. With it, the adapter reports
-`detected but nothing was wired`: that is what happened with `posthog-node` installed and
-`POSTHOG_API_KEY` set. That outcome is final for the loaded SDK module, so a provider registered after the
-first `Agent.create` is never seen by the adapter.
+The Langfuse, PostHog and Arize Phoenix adapters attach a span processor to the provider registered
+with `@opentelemetry/api`, so register yours before the first `Agent.create`. A provider with
+`addSpanProcessor` gets the processor that way. A provider without it, such as the
+`@opentelemetry/sdk-trace-base` 2.x provider that `registerTelemetry` builds, is used when it has
+`forceFlush()` and `shutdown()`: the SDK then hands each span it starts to the processor itself, and
+wraps the provider's `forceFlush()` and `shutdown()` so they reach the processor too. Only spans an
+agent's telemetry starts reach it this way. Workflow, task and eval spans, and spans other code starts
+on that provider, do not. With no provider
+registered, these three adapters report `detected but nothing was wired`, and that outcome is final
+for the loaded SDK module: a provider registered after the first `Agent.create` is never seen by
+them.
 
 Each adapter reports its outcome to the [diagnostics sink](/loopzero/observability/diagnostics). A
 success or a `nothing was wired` is reported once per loaded SDK module: once for the ESM build and
-once more if the CommonJS build is loaded too. A failure is reported on every
-attempt: with PostHog installed and a provider whose `addSpanProcessor` threw, one `Agent.create`
-and one `send()` produced the same `failed to register` line three times.
+once more if the CommonJS build is loaded too. A failure is not recorded, so it is reported again on
+every attempt.
 
 | Line | Meaning |
 | --- | --- |
 | `[loopzero-sdk] telemetry: PostHog auto-instrumented.` | The adapter installed its processor or hook |
 | `[loopzero-sdk] telemetry: LangSmith loaded; the vendor instruments itself from its env var.` | The module was loaded, nothing else |
-| `[loopzero-sdk] telemetry: PostHog detected but nothing was wired.` | The package is there, but a key or a usable provider is missing |
+| `[loopzero-sdk] telemetry: Langfuse detected but nothing was wired.` | The package is there, but a key or a usable provider is missing |
 | `[loopzero-sdk] telemetry: Sentry detected but failed to register: <message>` | The adapter threw. The agent is created anyway |
 
-Only the PostHog line was produced in a run. The other adapters were read in the code and not run
-against their vendors. To send spans to a vendor reliably, use the vendor's OTLP endpoint with
-`registerTelemetry`, or register the vendor's own tracer provider before `Agent.create`, and set
-`autoDetect: false`.
+None of the vendor packages was installed where these pages were checked, so the adapters were read
+in the code and not run against their vendors. To send spans to a vendor without auto-detection, use
+the vendor's OTLP endpoint with `registerTelemetry`, or register the vendor's own tracer provider
+before `Agent.create`, and set `autoDetect: false`.
 
 ## Use your own tracer provider
 
@@ -78,6 +97,7 @@ same rule.
 publish into an `EventBus` and let each consumer subscribe:
 
 ```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { Agent, EventBus, type RunEvent } from "loopzero-sdk";
 
 const bus = new EventBus<{ run: RunEvent }>();
@@ -87,7 +107,7 @@ bus.subscribe("run", (event) => {
   if (event.type === "permission_denied") console.log("audit:", event.toolName, event.source);
 });
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" } });
 const run = await agent.send("Clean up the temp folder.", {
   onRunEvent: (event) => bus.publish("run", event),
 });
@@ -112,7 +132,21 @@ import { emitRunEvent, type RunEvent, type RunEventSink } from "loopzero-sdk";
 function replay(events: readonly RunEvent[], sink?: RunEventSink): void {
   for (const event of events) emitRunEvent(sink, event);
 }
+
+const stored: RunEvent[] = [
+  { type: "tool_progress", toolName: "get_time", toolCallId: "call-1" },
+  { type: "permission_denied", toolName: "delete_file", toolCallId: "call-2", source: "plugin", message: "denied by rule" },
+];
+
+replay(stored, (event) => console.log("replayed:", event.type));
+replay(stored, () => {
+  throw new Error("a broken sink"); // swallowed: replay returns normally
+});
+replay(stored); // no sink: nothing happens
+console.log("done");
 ```
+
+It prints `replayed: tool_progress`, `replayed: permission_denied` and `done`.
 
 ## Errors
 
@@ -129,7 +163,7 @@ failing the run. What can throw:
   connection drops mid-reply, the partial text is parsed as the verdict, so a cut-off `DONE: yes`
   counts as complete. `completionCheck.parseFailed` on the `wait()` result is `true` when the judge
   gave no usable verdict. `JudgeCredentialError` (code `judge_credential`) is exported but not raised
-  for these in 0.9.1.
+  for these today.
 - `Task.submit` rejects with `InvalidTaskIdError` for a bad id, and with your tracer's own error when
   its `startSpan` throws for `task.submit`.
 
@@ -148,16 +182,34 @@ failing the run. What can throw:
 import { ConfigurationError } from "loopzero-sdk/errors";
 import { registerTelemetry } from "loopzero-sdk/telemetry-node";
 
-try {
-  await registerTelemetry({ endpoint: process.env.OTEL_ENDPOINT ?? "http://localhost:4318", serviceName: "checkout-bot" });
-} catch (error) {
-  if (error instanceof ConfigurationError && error.code === "telemetry_peer_missing") {
-    console.warn("Tracing is off:", error.message);
-  } else {
+async function tryRegister(endpoint: string) {
+  try {
+    return await registerTelemetry({ endpoint, serviceName: "checkout-bot" });
+  } catch (error) {
+    if (error instanceof ConfigurationError) {
+      console.log(`${error.code}: ${error.message}`);
+      return undefined;
+    }
     throw error;
   }
 }
+
+await tryRegister("ftp://localhost:4318");                  // not http(s)
+const telemetry = await tryRegister("http://localhost:4318"); // registers the providers
+await tryRegister("http://localhost:4318");                  // a second call in the same process
+await telemetry?.shutdown();
 ```
+
+With the OpenTelemetry peers installed, it printed:
+
+```text
+telemetry_endpoint_invalid: registerTelemetry: `endpoint` must be an http(s) URL
+telemetry_provider_registered: registerTelemetry: a tracer or meter provider is already registered in this process
+```
+
+On the third call `@opentelemetry/api` also writes its own
+`Error: @opentelemetry/api: Attempted duplicate registration of API: trace` with a stack trace to
+stderr. That is a log line, not a thrown error.
 
 ## Next
 

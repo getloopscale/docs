@@ -13,7 +13,7 @@ description: Every RunEvent type with its fields, the code path that emits it an
 | --- | --- | --- |
 | `permission_denied` | A tool call was refused before it ran | `send()` |
 | `tool_progress` | A tool call passed the permission checks and is being dispatched | `send()` |
-| `rate_limit` | A key pool got HTTP 429 and backs off before retrying | `send()` |
+| `rate_limit` | A model request got HTTP 429 and backs off before retrying | `send()` |
 | `tripwire` | An input or output processor called `abort()` | `send()` |
 | `completion_check` | The judge of `completionCheck` returned a verdict | `send()` |
 | `compaction_fallback` | The model's context window is unknown, so compaction uses a floor | `send()`, after the reply |
@@ -68,12 +68,46 @@ model sent `42` for a `z.string()` field, the SDK emitted `tool_progress`, calle
 
 | Field | Type | What it holds |
 | --- | --- | --- |
-| `attempt` | `number` | Always `1` today |
-| `retryAfterMs` | `number`, optional | The backoff the SDK is about to sleep, with jitter. Not the provider's `Retry-After` |
+| `attempt` | `number` | Which retry this is: `1` before the second try, `2` before the third. From a key pool's own retry it is always `1` |
+| `retryAfterMs` | `number`, optional | The milliseconds the SDK is about to sleep. A positive `Retry-After` on the 429 is rounded up to whole seconds and used with no jitter, capped at 32000: `2` gives `2000` and `0.2` gives `1000`. A `Retry-After` of `0`, or none, gives a random delay, from 0 up to 500 ms before the second try and up to 1000 ms before the third. A key pool's own retry never reads `Retry-After` and sleeps 0 to 500 ms |
 
-It comes from the multi-key credential pool, used when `providers.apiKeys` lists two or more keys
-for the provider. With a single `apiKey`, a 429 is retried without this event. This path was read in
-the code; the example environment has no provider that answers 429 through a key pool.
+With a single `apiKey`, a model request is tried at most three times, and each retry after a 429
+emits one `rate_limit` first, so one request gives at most two. A run against a local server that
+answered 429 twice and then replied emitted `{ attempt: 1, retryAfterMs: 210 }` and
+`{ attempt: 2, retryAfterMs: 763 }`, then finished. Other transient errors are retried the same way
+without an event.
+
+A key pool (`providers.apiKeys` with two or more keys for the provider) makes more attempts, and
+the events do not count them. On a 429 the pool emits `{ attempt: 1 }`, sleeps, and picks a key
+again with its strategy (`providers.credentialPoolStrategy`): the default `fill_first` picks the
+first key in order that is free, `round_robin` the next one. A second 429 in a row marks the key
+that answered it as used up and picks again without any event, and a `401` does the same. A
+used-up key comes back after the response's `Retry-After` when it had a positive one, for a `401`
+too; otherwise after 1 hour (5 minutes for a `401`). So a retry can go back to a key that recovered
+during the backoff, even with `fill_first`: with 429s carrying `Retry-After: 1` and the third one
+slow to arrive, `fill_first` sent A, A, B, A. Two `401`s carrying `Retry-After: 1` sent A, B, A.
+When no key is free, the pool waits up to 30 seconds for one to come back and only then ends the
+run with `credential_pool_exhausted`, which is not retried. With two keys and four 429s carrying
+`Retry-After: 1`, `fill_first` sent A, A, B, B, A and emitted two `rate_limit` events;
+`round_robin` with two 429s sent A, B, A. A `402` from an OpenAI-compatible provider does not
+rotate: the run ends at once after one request with key A. Its error code comes from the body
+first: the SDK reads `error.code` when it is a string, otherwise `error.type` when that is a
+string (so a numeric `error.code` such as `402` is skipped), lowercases it and matches it by
+substring. The rules are tried in this order and the first match wins:
+
+| Body value contains | Error code |
+| --- | --- |
+| `context_length`, `context_window`, `too_many_tokens` or `max_tokens` | `context_too_long` |
+| `content_filter`, `content_policy` or `safety` | `content_filtered` |
+| `model_not_found`, `model_unavailable` or `invalid_model` | `model_unavailable` |
+| `insufficient_quota` or `quota_exceeded` | `quota_exceeded` |
+
+Only a body that matches none of these falls back to the status, which maps `402` to
+`quota_exceeded`. So `{"error":{"type":"context_length_exceeded"}}` on a `402` ends with
+`context_too_long`, and `{"error":{"code":"invalid_model"}}` on a `402` ends with
+`model_unavailable`, and so does `{"error":{"code":402,"type":"invalid_model"}}`. Check the
+HTTP status in the error message, not the code, to catch every `402`. The events do not say which
+key was used.
 
 ### `tripwire`
 
@@ -109,7 +143,7 @@ Without a key the event still fires, with `complete: false` and a reason that st
 
 In every case `wait()` resolves and the event fires. A failed judge request reaches you as the text
 it got so far, so a bad judge key or model looks like a malformed verdict, and a truncated reply that
-already starts with `DONE:` counts as complete. `JudgeCredentialError` is exported, but in 0.9.1 a
+already starts with `DONE:` counts as complete. `JudgeCredentialError` is exported, but today a
 401, 403 or 404 from the judge does not raise it.
 
 The event has only `complete` and `reason`. To tell a real "not complete" from a judge that gave no
@@ -119,17 +153,37 @@ missing key, a failed call and an unparsable reply, and `false` for a parsed `DO
 `CONTINUE: judge response malformed: ""` gives the same reason with `parseFailed: false`.
 
 ```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { Agent } from "loopzero-sdk";
 
-const agent = await Agent.create({ apiKey: process.env.LOOPZERO_API_KEY! });
-const run = await agent.send("Write the summary.", {
+const agent = await Agent.create({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" } });
+const run = await agent.send("Write a three-bullet summary of why tests matter.", {
   completionCheck: { criteria: "The summary has three bullet points." },
+  onRunEvent: (event) => {
+    if (event.type === "completion_check") console.log("event:", event.complete, "|", event.reason);
+  },
 });
 const result = await run.wait();
+await agent.dispose();
+
+console.log("status:", result.status);
 if (result.completionCheck?.parseFailed) {
   console.log("judge gave no verdict:", result.completionCheck.reason);
+} else {
+  console.log("judge verdict:", result.completionCheck?.complete ? "complete" : "not complete");
 }
 ```
+
+Without `OPENROUTER_API_KEY` in the environment and no `completionCheck.apiKey`, it printed:
+
+```text
+event: false | judge unavailable: OPENROUTER_API_KEY missing and no override passed via options.apiKey
+status: finished
+judge gave no verdict: judge unavailable: OPENROUTER_API_KEY missing and no override passed via options.apiKey
+```
+
+With a key that reaches the judge model, the last line is `judge verdict: complete` or
+`judge verdict: not complete`, depending on the reply.
 
 ## Compaction
 
@@ -219,15 +273,26 @@ import { Task, type RunEvent } from "loopzero-sdk";
 
 const events: RunEvent[] = [];
 const handle = await Task.submit("custom", async () => 21 * 2, {
-  id: "answer",
+  id: `answer-${Date.now()}`,
   onRunEvent: (event) => events.push(event),
 });
-// here: handle.state === "queued", events.length === 0
+console.log("after submit:", handle.state, events.length);
 
 for await (const event of Task.subscribe(handle.id)) {
   if (event.type === "finished" || event.type === "errored" || event.type === "cancelled") break;
 }
-// now: task_started { taskId: "answer", description: "custom" }, task_completed { status: "completed" }
+for (const event of events) {
+  if (event.type === "task_started") console.log("task_started, description:", event.description);
+  if (event.type === "task_completed") console.log("task_completed, status:", event.status);
+}
+```
+
+It printed:
+
+```text
+after submit: queued 0
+task_started, description: custom
+task_completed, status: completed
 ```
 
 The queued state has no event. A run started with `send(message, { task })` is registered as a task
@@ -265,7 +330,13 @@ function label(event: RunEvent): string {
       return event.type;
   }
 }
+
+console.log(label({ type: "tool_progress", toolName: "get_time", toolCallId: "call-1" }));
+console.log(label({ type: "permission_denied", toolName: "rm", toolCallId: "call-2", source: "floor", message: "protected path" }));
+console.log(label({ type: "compaction_fallback", model: "my/model", window: 121600 }));
 ```
+
+It prints `running get_time`, `refused rm (floor)` and `compaction_fallback`.
 
 Ten of the event interfaces are exported by name, such as `RunToolProgressEvent`. Three are not:
 `mcp_server_ready`, `mcp_server_failed` and `compaction_fallback`. Get their type from the union:
@@ -274,6 +345,9 @@ Ten of the event interfaces are exported by name, such as `RunToolProgressEvent`
 import type { RunEvent } from "loopzero-sdk";
 
 type McpServerFailed = Extract<RunEvent, { type: "mcp_server_failed" }>;
+
+const failed: McpServerFailed = { type: "mcp_server_failed", serverName: "docs", message: "connection refused" };
+console.log(`${failed.serverName}: ${failed.message}`);
 ```
 
 ## Next

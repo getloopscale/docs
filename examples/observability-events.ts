@@ -1,5 +1,5 @@
+// Needs: an OpenAI API key in OPENAI_API_KEY
 import { Agent, Tool, type RunEvent, type SDKMessage } from "loopzero-sdk";
-import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
 const getTime = Tool.create({
@@ -15,29 +15,24 @@ const deleteFile = Tool.create({
   handler: async () => "deleted",
 });
 
-// A local model that calls both tools in one turn, then answers. No real model is called.
-const model = await startScriptedModelServer({
-  steps: [
-    {
-      toolCalls: [
-        { name: "get_time", input: { city: "Paris" } },
-        { name: "delete_file", input: { path: "notes.txt" } },
-      ],
-    },
-    { text: "It is noon in Paris. I was not allowed to delete the file." },
-  ],
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Always call every tool the user asks for, in the same turn, before you answer.",
+  tools: [getTime, deleteFile],
 });
-
-const agent = await Agent.create({ apiKey: "test", model: model.model, tools: [getTime, deleteFile] });
 
 const events: RunEvent[] = [];
-const run = await agent.send("What time is it in Paris? Then delete notes.txt.", {
-  activeTools: ["get_time"], // delete_file is registered but not allowed in this run
-  onRunEvent: (event) => {
-    events.push(event);
-    if (event.type === "tool_progress") throw new Error("a broken sink"); // swallowed by the SDK
+const run = await agent.send(
+  "Call get_time with city Paris and delete_file with path notes.txt, both now, then tell me what happened.",
+  {
+    activeTools: ["get_time"], // delete_file is registered, so the model sees it, but this send refuses it
+    onRunEvent: (event) => {
+      events.push(event);
+      if (event.type === "tool_progress") throw new Error("a broken sink"); // swallowed by the SDK
+    },
   },
-});
+);
 
 const messages: SDKMessage[] = [];
 for await (const message of run.stream()) messages.push(message);
@@ -48,27 +43,18 @@ const result = await run.wait();
 await agent.dispose();
 
 console.log("status:", result.status);
-console.log("events:");
-for (const event of events) {
-  switch (event.type) {
-    case "tool_progress":
-      console.log(`  tool_progress      ${event.toolName}`);
-      break;
-    case "permission_denied":
-      console.log(`  permission_denied  ${event.toolName} (source: ${event.source}): ${event.message}`);
-      break;
-    case "compaction_fallback":
-      console.log(`  compaction_fallback ${event.model}, budgeting against ${event.window} tokens`);
-      break;
-    default:
-      console.log(`  ${event.type}`);
-  }
+
+const denied = events.filter((e) => e.type === "permission_denied");
+for (const event of new Map(denied.map((e) => [e.toolName, e])).values()) {
+  console.log(`permission_denied: ${event.toolName} (source: ${event.source}): ${event.message}`);
 }
+const progress = events.filter((e) => e.type === "tool_progress");
+console.log("tool_progress for:", [...new Set(progress.map((e) => e.toolName))].join(", "));
 
 // toolCallId is the call_id of the matching tool_call message in run.stream().
-const progress = events.find((e) => e.type === "tool_progress");
-const callIds = messages.flatMap((m) => (m.type === "tool_call" ? [m.call_id] : []));
-console.log("tool_progress.toolCallId is a tool_call call_id:", progress !== undefined && callIds.includes(progress.toolCallId));
+const callIds = new Set(messages.flatMap((m) => (m.type === "tool_call" ? [m.call_id] : [])));
+console.log("every toolCallId is a tool_call call_id:", [...denied, ...progress].every((e) => callIds.has(e.toolCallId)));
 
-model.assertConsumed();
-await model.close();
+// The refused call is in the transcript too: its last tool_call message has status error.
+const refused = messages.findLast((m) => m.type === "tool_call" && m.name === "delete_file");
+console.log("delete_file tool_call status:", refused?.type === "tool_call" ? refused.status : "none");
