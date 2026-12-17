@@ -1,0 +1,136 @@
+---
+title: Hand off from code
+description: Send a message to another agent with handoffTo when your code picks the receiver, what it throws, how it differs from the transfer tool, and how it joins a running chain.
+---
+
+# Hand off from code
+
+`handoffTo` runs one handoff right away, with no model choosing it and no tool call. Use it when your
+code already knows the receiver: a rule on the message, a classifier you run yourself, a button in your
+UI, or a test.
+
+```text
+handoffTo(
+  sender: SDKAgent,
+  target: SDKAgent,
+  message: string,
+  options?: HandoffOptions,
+): Promise<string>
+```
+
+It resolves with the receiver's reply text. The sender is used for its `agentId` only: its model is not
+called and its history does not change.
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { handoffTo } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [{ text: "Order 42 was refunded on March 3." }, { text: "Yes, to the card ending 1111." }],
+});
+
+const base = { apiKey: "test", model: model.model };
+const billing = await Agent.create({ ...base, name: "billing", systemPrompt: "You handle billing." });
+const support = await Agent.create({ ...base, name: "support" });
+
+// Your code picks the receiver. Here, a keyword rule.
+const route = (text: string) => (/refund|charge|invoice/i.test(text) ? billing : undefined);
+
+for (const message of ["Was order 42 refunded?", "Was the refund to my card?"]) {
+  const target = route(message);
+  if (target === undefined) continue;
+  console.log(await handoffTo(support, target, message));
+}
+// Order 42 was refunded on March 3.
+// Yes, to the card ending 1111.
+
+console.log("billing's model got:", model.requests[1]?.messages.map((m) => m.role).join(", "));
+// billing's model got: system, user, assistant, user
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+The receiver keeps its own history, so its second call saw the first exchange.
+
+## How it differs from the transfer tool
+
+| | `handoffTo` | Transfer tool from `Handoff.asPlugin` |
+| --- | --- | --- |
+| Who picks the receiver | Your code | The sender's model |
+| What the receiver gets | `message`, exactly as given | The last user message of the sender, after `inputFilter` |
+| `inputFilter` | Called and awaited with `{ messages: [] }`, and its result is ignored. Its side effects, its time and its stderr warning when it throws still happen | Applied |
+| `inputType` | Parsed against `{}`, so a schema with a required field always fails | Parsed against the model's arguments |
+| Depth limit | 5, or the smaller limit of a chain it runs in | `maxHandoffDepth` of the plugin |
+| `senderAgentId` in `ctx` | `sender.agentId` | The plugin's `parentAgentId` |
+| A refused transfer | Throws | A failed tool result for the sender's model |
+| A receiver run that fails | Resolves with `(Handoff target <id> returned status=<status>…)` | A failed tool result for the sender's model |
+
+`onHandoff`, `tools` and `isEnabled` work as on the [transfer tool](/loopzero/handoffs/configure-a-handoff).
+
+## What it throws
+
+| Cause | Thrown |
+| --- | --- |
+| The receiver was disposed | `HandoffReceiverDisposedError`, with `receiverAgentId` |
+| `isEnabled` is false | `Error`: `Handoff to <id> is disabled (isEnabled returned false)` |
+| `inputType` rejects `{}` | `Error`: `Handoff input validation failed: <first Zod issue>` |
+| `onHandoff` throws | Your error |
+| Called inside a chain that is already at its limit, or repeats a pair | `HandoffLoopError` or `HandoffPairLoopError` |
+| `target` is missing or not an agent | `ConfigurationError` with `handoff_target_required` or `handoff_target_invalid` |
+
+A receiver whose run fails does not throw. Check the reply for the sentinel when the difference
+matters:
+
+```ts
+import { Agent } from "loopzero-sdk";
+import { HandoffReceiverDisposedError, handoffTo } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [{ error: { status: 400 } }] });
+const base = { apiKey: "test", model: model.model };
+const billing = await Agent.create({ ...base, name: "billing" });
+const support = await Agent.create({ ...base, name: "support" });
+
+// The receiver's model call fails: handoffTo resolves with a sentinel string.
+const reply = await handoffTo(support, billing, "Refund order 42.");
+if (reply.startsWith("(Handoff target ")) console.log("billing failed:", reply.replace(/agent-[0-9a-f-]+/, "<id>"));
+
+// A disposed receiver: handoffTo throws.
+await billing.dispose();
+try {
+  await handoffTo(support, billing, "Refund order 42.");
+} catch (error) {
+  if (error instanceof HandoffReceiverDisposedError) console.log("disposed:", error.name);
+}
+
+await support.dispose();
+await model.close();
+```
+
+```text
+billing failed: (Handoff target <id> returned status=error: lmstudio API error: invalid_request (HTTP 400): scripted error 400)
+disposed: HandoffReceiverDisposedError
+```
+
+The text after `status=error:` comes from the receiver's provider, so it differs with your model.
+
+## Inside a chain
+
+A `handoffTo` call made while a receiver of another handoff runs, for example from one of its tools,
+continues that chain. The depth limit is the smaller of 5 and the chain's limit, and the pair check
+sees the earlier hops. Separate top-level calls never share a chain. A chain started by an agent wired
+with the [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate) is not
+seen: there `handoffTo` starts a new chain.
+
+A `handoffTo` back to an agent that is waiting earlier in the same chain does not return today; see
+[Chains and loops](/loopzero/handoffs/chains-and-loops#a-transfer-back-to-a-running-agent-never-returns).
+
+## Next
+
+- [Configure a handoff](/loopzero/handoffs/configure-a-handoff): the options `handoffTo` takes.
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): the same failures through the
+  transfer tool.
+- [Advanced](/loopzero/handoffs/advanced): the error classes and their fields.

@@ -1,57 +1,118 @@
 ---
 title: Overview
-description: Transfer control from one agent to another. The receiver takes over the conversation and its reply is the final answer.
+description: What a handoff is, how a transfer runs step by step, what the receiving agent sees, and when to use a handoff instead of a subagent, a squad or agent-to-agent messages.
 ---
 
 # Handoffs
 
-A **handoff** transfers control: agent A decides agent B should take over, and B continues the
-conversation from there. Contrast with a [subagent](/loopzero/subagents), which delegates a sub-task
-and gets the answer *back*. A handoff does not return: B answers the user's last message, and its
-reply ends A's run as the final answer.
+A handoff passes the conversation from one agent to another. The front-line agent decides that a
+specialist should answer, the specialist answers the user's question, and that answer is the
+front-line agent's final reply. The first agent's model is not called again for that message.
 
-Handoffs ship in the companion package **`loopzero-sdk-handoff`** (`npm i loopzero-sdk-handoff`). The
-preferred wiring is a plugin:
+Handoffs ship in their own package, `loopzero-sdk-handoff`, next to `loopzero-sdk` and `zod`:
 
-```ts
-import { Agent } from "loopzero-sdk";
-import { Handoff } from "loopzero-sdk-handoff";
-
-const billing = await Agent.create({ apiKey, model, name: "billing", systemPrompt: "You handle billing." });
-
-const support = await Agent.create({
-  apiKey, model, name: "support",
-  systemPrompt: "You are front-line support. Transfer billing questions.",
-  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing] })],
-});
+```bash
+npm i loopzero-sdk loopzero-sdk-handoff zod
 ```
 
-- **`Handoff.asPlugin({ targets, parentAgentId?, maxHandoffDepth? })`** — wraps each target in a
-  synthetic `transfer_to_<name>` tool the model can call to hand off, where `<name>` comes from the
-  target's `name`. The preferred wiring.
-- **`Handoff.create(target, options?)`** — build a `HandoffDescriptor` (custom `toolName`,
-  `inputType`, `onHandoff` hook, tool scoping) to pass in `targets`.
-- **`maxHandoffDepth`** caps the hops in a chain of transfers (default 5). Going past it gives a
-  `HandoffLoopError`, which reaches the model as a failed tool result instead of being thrown.
+The package has `loopzero-sdk` (`>=0.1.0 <1.0.0`) and `zod` (`^4`) as peer dependencies, and
+`@opentelemetry/api` as an optional one. This section was checked against `loopzero-sdk-handoff@0.3.0`
+and `loopzero-sdk@0.9.1`.
 
-<Callout type="info">
-The legacy `Agent.create({ handoffs: [target] })` option still works while `loopzero-sdk-handoff` is
-installed, but `plugins: [Handoff.asPlugin(...)]` is the preferred pattern.
-</Callout>
+The program below runs as is. It uses the SDK's scripted model server in place of a real model, so the
+transfer happens on every run:
 
-## Subagent vs Handoff vs Squad
+```ts title="handoff.ts"
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-| You want | Reach for |
-| --- | --- |
-| B does a sub-task and returns the answer to A | [Subagent](/loopzero/subagents) |
-| B **takes over** the conversation from A | **Handoff** (this page) |
-| A fixed pipeline A → B → C in order | [Squad](/loopzero/squad) |
+// Plays both models: support asks for the transfer, billing answers.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "transfer_to_billing", input: { reason: "refund" } }] },
+    { text: "Your duplicate charge on order 42 is refunded." },
+  ],
+});
+
+const billing = await Agent.create({ apiKey: "test", model: model.model, name: "billing" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  name: "support",
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing] })],
+});
+
+const result = await (await support.send("I was charged twice for order 42.")).wait();
+console.log(result.status, "-", result.result);
+// finished - Your duplicate charge on order 42 is refunded.
+
+await support.dispose();
+await billing.dispose();
+await model.close();
+```
+
+`Handoff.asPlugin` gave `support` one tool, `transfer_to_billing`, named after the target's `name`.
+When the model called it, `billing` ran and its reply became `support`'s result.
+
+## How a transfer runs
+
+1. **At `Agent.create`.** The plugin registers one tool per target before `Agent.create` returns.
+   The tool takes `{ reason?: string }` unless you set `inputType`. A bad target list, such as two
+   targets with the same tool name, makes `Agent.create` reject.
+2. **The model calls `transfer_to_<name>`.** The tool checks that the receiver is not disposed, runs
+   `isEnabled`, checks the input against `inputType` when you set one, then calls `onHandoff`.
+3. **The history is filtered.** `inputFilter`, if you set one, gets the sender's messages and returns
+   the ones to keep.
+4. **The chain is checked.** A transfer that would pass `maxHandoffDepth`, or repeat the same sender
+   and receiver pair inside one chain, is refused.
+5. **The receiver runs.** It gets one message: the text of the last user message left after the filter,
+   sent with `receiver.send()`. With `tools` set, it may call only those tools.
+6. **The run ends.** When the receiver finishes with a reply, that reply is the sender's
+   `result.result` and the sender's run is `finished`. When any step above fails, the sender's model
+   gets the error as a failed tool result and carries on, so it can answer itself or try another
+   target. After three steps in a row with a failed tool call, the SDK ends the sender's run with
+   status `error`. Two cases end it `finished` instead: the third step also holds a transfer that
+   succeeds, or the doom-loop guard stops the run with `stoppedByDoomLoop: true`. It does that after
+   5 identical calls in a row, or after 6 calls in a row to the same tool with different arguments
+   and the same result ([details](/loopzero/handoffs/when-a-handoff-fails)).
+
+## What the receiver sees
+
+- **One message, not the transcript.** The receiver's model gets its own system prompt and the last
+  user message of the sender. Earlier turns of the sender's conversation do not reach it. Put what the
+  specialist always needs in its `systemPrompt`.
+- **Its own history.** A receiver is an ordinary agent. Each transfer adds a turn to its own
+  conversation, so the second transfer to `billing` also shows `billing`'s model the first one.
+- **Nothing about the sender.** The receiver is not told that the message came through a handoff, and
+  the handoff does not set `RunResult.origin`.
+
+The sender keeps the exchange in its history: the tool call, the receiver's reply as the tool result,
+and the same reply as its own assistant message. The next `send()` goes to the sender again, not to the
+receiver.
+
+## Handoff, subagent, squad or messages
+
+| You want | Use | What comes back |
+| --- | --- | --- |
+| A specialist to answer the user in place of this agent | **Handoff** | The specialist's reply is the final answer. The first agent does not edit it |
+| A specialist to do part of the work and report back | [Subagent](/loopzero/subagents) | The child's answer returns to the parent, which writes the final reply |
+| A fixed order of agents, each working on the previous output | [Squad](/loopzero/squad) | The last agent's output |
+| Agents that address each other with messages they process on their own schedule | [A2A messaging](/loopzero/a2a) | Whatever the receiving handler does with the message |
+
+Pick a handoff when the right answer belongs to a different agent with its own prompt, tools or model,
+and the front-line agent has nothing to add. If the first agent needs to combine answers or check
+them, use a subagent.
 
 ## Next
 
-- [Transfer control](/loopzero/handoffs/transfer-control) — wire a handoff plugin and trigger a transfer.
-- [Advanced](/loopzero/handoffs/advanced) — `Handoff.create` options, the `onHandoff` hook, depth, and errors.
-
-## Read more
-
-- [`loopzero-sdk-handoff` on npm](https://www.npmjs.com/package/loopzero-sdk-handoff)
+- [Transfer control](/loopzero/handoffs/transfer-control): the common setup end to end, with a
+  recorded run.
+- [Configure a handoff](/loopzero/handoffs/configure-a-handoff): every option of `Handoff.create`.
+- [Chains and loops](/loopzero/handoffs/chains-and-loops): handoffs that hand off again, and the
+  limits that stop them.
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): what the sender's model sees for
+  each failure.
+- [Hand off from code](/loopzero/handoffs/hand-off-from-code): `handoffTo`, with no model deciding.
+- [Advanced](/loopzero/handoffs/advanced): the `handoffs` option of `Agent.create`, telemetry, the
+  descriptor shape and every error.
