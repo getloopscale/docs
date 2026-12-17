@@ -1,75 +1,100 @@
 ---
 title: Overview
-description: An agent's instructions — the system prompt — as a string, a per-send resolver, or a per-call override.
+description: What an agent's system prompt is, which blocks the SDK adds around your text, when to use a string, a resolver or a per-send override, and when the information belongs somewhere else.
 ---
 
 # Prompts and instructions
 
-An agent's **instructions** are its system prompt: who it is, what it should do, how it
-should answer. In LoopZero the system prompt can be a fixed string, a function computed
-per send, or overridden for a single call.
-
-## Three ways to set instructions
-
-### Static
-
-The common case — a plain string set once.
+An agent's instructions are its system prompt: who it is, what it does, what it must never do, how
+it answers. You set them with `systemPrompt` on `Agent.create`. The model receives them as a system
+message before the conversation, on every model call of every run.
 
 ```ts
-await Agent.create({ apiKey, model, systemPrompt: "You are a concise assistant." });
-```
+// Needs: a model key in LOOPZERO_API_KEY (see the quickstart)
+import { Agent } from "loopzero-sdk";
 
-### Dynamic (a resolver)
-
-A function evaluated **on every send without a per-send override**, so the prompt can react to the message, the
-model, or recalled memory.
-
-```ts
-await Agent.create({
-  apiKey,
-  model,
-  systemPrompt: (ctx) => `Answer in one sentence. The user asked: "${ctx.userMessage}".`,
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are a release assistant. Answer in one short sentence.",
 });
+
+const run = await agent.send("What should I check before tagging a release?");
+console.log((await run.wait()).result);
+await agent.dispose();
 ```
 
-The resolver receives a `SystemPromptContext`:
+This prints one sentence of advice. The wording changes from run to run.
 
-| Field | What it carries |
-| --- | --- |
-| `userMessage` | the message being sent |
-| `model` | the resolved model selection |
-| `memory` | recalled durable facts (when memory is on) |
-| `skills` | the skills available to the agent |
-| `cwd` · `agentId` | run location and identity |
+## Three ways to set them
 
-Errors thrown in the resolver propagate to the caller of `agent.send()`; there is no
-built-in timeout, so wrap slow lookups yourself.
+| Form | Where | When it is evaluated | Use it for |
+| --- | --- | --- | --- |
+| A string | `AgentOptions.systemPrompt` | Once, when you create the agent | Role, rules and tone that are the same for every message |
+| A resolver function | `AgentOptions.systemPrompt` | Before every `send()` that has no override | Text that depends on the user, the tenant, the message, recalled memory or the skills of this send |
+| A per-send string | `SendOptions.systemPrompt` on `agent.send()` | For that one send | A one-off task, an A/B test, an empty prompt for a raw call |
 
-### Per-send override
+A per-send string wins over the agent's own prompt, and an empty string `""` counts: it removes the
+agent's prompt for that send instead of falling back to it. See
+[Give an agent instructions](/loopzero/prompts/give-an-agent-instructions),
+[Dynamic instructions](/loopzero/prompts/dynamic-instructions) and
+[Override for one call](/loopzero/prompts/override-for-one-call).
 
-Override the instructions for **one** send with a string — it wins over the resolver.
+## Instructions or something else?
 
-```ts
-await agent.send(message, { systemPrompt: "Reply as a pirate." });
-```
+The system prompt is the right place for what applies to most messages. Other information has a
+better home, because it changes, is large, or is needed only sometimes.
 
-## Project instructions
+| You want the model to know | Use | What the model gets |
+| --- | --- | --- |
+| Its role, rules and tone | `systemPrompt` string | Your text, as written |
+| Rules that depend on who is asking | `systemPrompt` resolver | Your text, computed for this send |
+| Data for this one request, such as a customer record | The message you `send()` | A user message, saved in the conversation |
+| Conventions kept in the repository | `LOOPZERO.md` with `settingSources: ["project"]` and `context: {}` ([Project instructions](/loopzero/prompts/project-instructions)) | A `<context>` block |
+| Procedures it needs only sometimes | [Skills](/loopzero/skills) | A `<skills>` catalog; the body only when it asks |
+| Facts learned in earlier conversations | [Memory](/loopzero/memory) | A `<memory>` block |
+| The current date and time | `currentTime` on `send()` | A `<current-time>` block, rendered on every model call |
+| A voice your users can switch at runtime | [Personalities](/loopzero/personalities) | The preset's text after your prompt |
 
-`loopzero-sdk/project` reads and writes on-disk instructions that layer into the prompt
-when the agent is created with `context: { manager: "file" }`:
-`readProjectInstructions(cwd)` walks up the directory tree collecting instruction files
-(never throws); `writeProjectInstructions(cwd, content)` writes them atomically.
+## What happens on each send
 
-## Personalities
+For a local agent, every `agent.send()` builds the system prompt in this order:
 
-`agent.usePersonality?.(name)` applies a named personality preset on top of the base
-instructions. The method is optional on the agent type; cloud agents throw.
+1. **Memory.** With memory on, the SDK reads the facts recalled for this message.
+2. **Skills for this send.** If `skills` is a function, the SDK calls it now.
+3. **Your prompt.** A `SendOptions.systemPrompt` string wins, even when empty. Otherwise the agent's
+   string is used, or its resolver is called with a [`SystemPromptContext`](/loopzero/prompts/dynamic-instructions#the-context)
+   and awaited. A resolver that returns something other than a string gives no prompt.
+4. **Personality.** If a personality preset is active, its text goes after your prompt, separated by
+   a blank line.
+5. **Assembly.** The SDK puts its blocks in front of your prompt, in a fixed order: the reasoning
+   preamble (`reasoning: true`), `<context>`, `<skills>`, then the memory guidance and `<memory>`.
+   Your prompt comes last. Parts that are empty are left out, and the rest are joined with a blank
+   line.
+6. **Each model call.** The run sends the same assembled prompt on every model call, including the
+   calls after tool results. Per call, the SDK appends the `toolResultGuard` notice when `delimit` is
+   on and the `<current-time>` block when `currentTime` is set. When a memory provider returns a
+   recall summary, its `<active-memory>` block goes in front of everything, except on
+   Anthropic-family models, where it follows the cached prompt
+   ([details](/loopzero/prompts/advanced#every-block-in-the-system-prompt)).
+
+The SDK escapes `<`, `>` and `&` in the text of its own blocks, so a skill description or a memory
+fact cannot close a block. Your own prompt is sent as written. If you build it from text you do not
+control, escape that text yourself.
+
+[See and test the final prompt](/loopzero/prompts/test-the-final-prompt) prints every block for a
+real agent configuration.
 
 ## Next
 
-- [Dynamic instructions](/loopzero/prompts/dynamic-instructions) — a runnable example: a
-  resolver + a per-send override.
-
-## Reference
-
-- [`SystemPromptContext`](/loopzero/reference/SystemPromptContext) · [`AgentOptions`](/loopzero/reference/AgentOptions) · [`SendOptions`](/loopzero/reference/SendOptions)
+- [Give an agent instructions](/loopzero/prompts/give-an-agent-instructions): a fixed prompt, end to
+  end, and how to write one.
+- [Dynamic instructions](/loopzero/prompts/dynamic-instructions): the resolver and every field of
+  its context.
+- [Override for one call](/loopzero/prompts/override-for-one-call): per-send prompts, batches,
+  forks and one-shot calls.
+- [Project instructions](/loopzero/prompts/project-instructions): `LOOPZERO.md` files and
+  `loopzero-sdk/project`.
+- [See and test the final prompt](/loopzero/prompts/test-the-final-prompt): read the exact system
+  message and assert on it in a test.
+- [Advanced](/loopzero/prompts/advanced): every block the SDK adds, prompt caching, cloud agents
+  and errors.

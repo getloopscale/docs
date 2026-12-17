@@ -1,0 +1,137 @@
+---
+title: See and test the final prompt
+description: Print the exact system message an agent sends, block by block, and assert on it in a test, with a scripted local model and no API key.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# See and test the final prompt
+
+Your `systemPrompt` is one part of the system message. Skills, memory, project files, reasoning and
+the current time each add a block around it. To see what the model actually receives, point the
+agent at the scripted model server from `loopzero-sdk/testing`. It answers from a script you give it,
+records every request, and needs no key. Because it answers the same way every time, the output
+below is exact.
+
+## The whole system message
+
+<RunInSandbox example="prompts-assembled" title="See the final prompt" description="Every block the SDK adds around a resolver's prompt, from a scripted model's request log" />
+
+<include cwd lang="ts" meta='title="prompts-assembled.ts"'>examples/prompts-assembled.ts</include>
+
+<include cwd lang="text">components/example-outputs/prompts-assembled.txt</include>
+
+## What it shows
+
+- **The order.** `<context>` (the `LOOPZERO.md`), then `<skills>`, then the memory guidance and
+  `<memory>`, then your prompt, then `<current-time>`. Parts are joined by a blank line. The
+  reasoning preamble, when `reasoning: true` is on, would come first of all.
+- **One system message, then the conversation.** The request holds a `system` message followed by
+  the `user` message. The scripted server speaks the OpenAI wire format, where the whole prompt is
+  one string. For Anthropic-family models the SDK sends the same text as separate system blocks
+  ([details](/loopzero/prompts/advanced#prompt-caching)).
+- **The resolver saw the skills.** `ctx.skills.length` is 1, the inline `release` skill.
+- **Memory was written and read in the same send.** A message that starts with `Remember:` stores a
+  fact before the prompt is built, so the first request already has it in `<memory>`.
+- **An override replaces only your prompt.** Send 2 ends with `Reply in French.`, and the blocks are
+  still there.
+- **An empty override removes your prompt.** Send 3 ends with the `<memory>` block: the agent's
+  prompt is gone and nothing replaced it.
+
+## Assert on the prompt in a test
+
+The same server works in a test. Here the resolver from
+[One prompt per user](/loopzero/prompts/dynamic-instructions#one-prompt-per-user) is checked with
+`node:assert`, so the program exits with an error if a change breaks it:
+
+```ts
+// Scripted model: a test of the prompt must not depend on a real model's reply, and must run with no key.
+import assert from "node:assert/strict";
+import { Agent, type SystemPromptResolver } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const accounts = new Map([["user-ana", { name: "Ana", plan: "Free", language: "Spanish" }]]);
+const supportPrompt: SystemPromptResolver = (ctx) => {
+  const account = accounts.get(ctx.agentId);
+  if (account === undefined) return "You are a support assistant. Answer in one sentence.";
+  return `You are a support assistant talking to ${account.name}. Always answer in ${account.language}.`;
+};
+
+const model = await startScriptedModelServer({ steps: [{ text: "ok" }, { text: "ok" }, { text: "ok" }] });
+const systemOf = (i: number) => model.requests[i]?.messages.find((m) => m.role === "system")?.content;
+
+const ana = await Agent.create({ agentId: "user-ana", apiKey: "test", model: model.model, systemPrompt: supportPrompt });
+await (await ana.send("Hola")).wait();
+assert.equal(systemOf(0), "You are a support assistant talking to Ana. Always answer in Spanish.");
+
+await (await ana.send("Hola", { systemPrompt: "" })).wait();
+assert.equal(systemOf(1), undefined, "an empty override with no blocks sends no system message");
+await ana.dispose();
+
+const guest = await Agent.create({ agentId: "guest", apiKey: "test", model: model.model, systemPrompt: supportPrompt });
+await (await guest.send("Hi")).wait();
+assert.equal(systemOf(2), "You are a support assistant. Answer in one sentence.");
+await guest.dispose();
+
+model.assertConsumed();
+await model.close();
+console.log("3 prompt checks passed");
+```
+
+This prints `3 prompt checks passed`. Note the second check: with no skills, memory or context
+configured, an empty override leaves the request with no system message at all.
+
+## The scripted server
+
+`startScriptedModelServer({ steps, wire? })` starts a model server on `127.0.0.1` and returns:
+
+| Member | Type | What it is |
+| --- | --- | --- |
+| `model` | `ModelSelection` | Pass it as the agent's `model` |
+| `url` | `string` | The server's address, `http://127.0.0.1:<port>` |
+| `requests` | `readonly FakeModelRequest[]` | Every request received, in order (fields below) |
+| `assertConsumed()` | `() => void` | Throws the first `UnexpectedModelCallError` the server recorded, else `UnconsumedModelStepsError` when steps are left |
+| `close()` | `() => Promise<void>` | Stops the server |
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `steps` | `readonly ScriptedStep[]` | required | One answer per model call, in order |
+| `wire` | `"openai" \| "ollama"` | `"openai"` | The protocol: `POST /v1/chat/completions` as SSE, or `POST /api/chat` as NDJSON |
+
+Each step answers one model call. Give one step per model call you expect, and one more for each
+tool round.
+
+| Step | Fields | What the model returns |
+| --- | --- | --- |
+| Text | `{ text: string }` | A text reply |
+| Tool calls | `{ toolCalls: { name: string; input: Record<string, unknown>; id?: string }[]; text?: string }` | The tool calls, with optional text in the same turn. `id` sets the tool call ID; the `"ollama"` wire ignores it and numbers calls itself |
+| Error | `{ error: { status: number; body?: unknown; retryAfterSeconds?: number } }` | An HTTP error with that status. `body` is the JSON body (default `{ error: { message: "scripted error <status>" } }`). `retryAfterSeconds` sets the `retry-after` header, to test the SDK's retry wait |
+
+A model call after the last step does not throw in your code. The server answers it with HTTP 500
+and the body `{"error":{"message":"no scripted model step left"}}`, which the run sees as a provider
+error, and records `UnexpectedModelCallError` (`unexpected_model_call`, message
+`Unexpected model call <n>: the script has only <m> steps.`, with `step` when m is 1). Only `assertConsumed()` throws it, so
+call `assertConsumed()` at the end of every test instead of catching the error around a send. Left
+over steps throw `UnconsumedModelStepsError` (`unconsumed_model_steps`, message
+`<n> scripted model steps remain unconsumed.`, with `step` when n is 1). Both errors are exported from `loopzero-sdk/testing`.
+
+Each entry of `requests` is a `FakeModelRequest`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `messages` | `ReadonlyArray<{ role: string; content: unknown }>` | The request's messages; the system prompt is the `system` one |
+| `tools` | `unknown` | The tool definitions, when the agent sent tools |
+| `model` | `string \| undefined` | The model name in the request |
+| `stream` | `boolean \| undefined` | Whether the request asked for streaming |
+| `body` | `Readonly<Record<string, unknown>> \| undefined` | The whole parsed request body, every field the SDK sent. Always set by the server; `{}` when the body was not a JSON object |
+| `error` | `string \| undefined` | Set when the body was not a JSON object, answered with HTTP 400. Invalid JSON gives `invalid JSON: <parser message>`; valid JSON that is not an object, such as `null` or an array, gives `request body is not a JSON object` |
+
+Read `body` to check a field the shortcuts do not cover. The server checks no key. The examples on
+this page pass `apiKey: "test"`.
+
+## Next
+
+- [Advanced](/loopzero/prompts/advanced): each block, its exact text, and the option that turns it
+  off.
+- [Dynamic instructions](/loopzero/prompts/dynamic-instructions): the resolver tested above.
+- [Evals](/loopzero/evals): measure how a prompt change affects real answers.
