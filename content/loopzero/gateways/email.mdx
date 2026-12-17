@@ -1,108 +1,485 @@
 ---
 icon: email
 title: "loopzero-gateway-email"
-description: Email channel adapter for LoopZero gateways — inbound IMAP IDLE + outbound SMTP as a two-way bot channel, distinct from the transactional plugin-email. Reconstructs RFC 5322 threads and hardens against mail loops.
+description: Run an agent on a mailbox. Inbound mail arrives over IMAP, replies go out over SMTP in the same thread, and loops with your own address and with automated senders are filtered out.
 ---
 
-`loopzero-gateway-email` is the email platform adapter for `loopzero-gateway`. It turns a
-plain mailbox into a two-way bot channel: inbound mail arrives over IMAP IDLE (with a
-polling fallback), replies go out over SMTP, and threading headers are preserved so answers
-land in the same conversation thread. You construct an `EmailAdapter`, hand it to a
-`GatewayRunner`, and your handler stays platform-agnostic — `ctx.reply` routes back to the
-sender.
+# Email
 
-This is **not** the transactional [`loopzero-plugin-email`](/loopzero/plugins/email) (Resend
-one-shot sends like magic links). This gateway is a conversational **inbound + outbound**
-channel — the agent reads a mailbox and answers from it. It speaks the community-standard
-2026 Node stack: [nodemailer](https://nodemailer.com/) (SMTP), [imapflow](https://imapflow.com/)
-(IMAP IDLE), and [mailparser](https://www.npmjs.com/package/mailparser) (RFC 5322 parsing).
+`loopzero-gateway-email` turns a mailbox into a gateway channel. The adapter logs in to the mailbox
+over IMAP, hands each new message to your handler as a `MessageEvent`, and sends the reply over SMTP
+with the headers that keep it in the sender's thread. There is no webhook: the adapter holds its own
+IMAP connection, so its channel descriptor has transport `socket`.
+
+This package is for conversations. To send one-off mail such as sign-in links, use
+`loopzero-plugin-email` instead.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-email nodemailer imapflow mailparser loopzero-gateway loopzero-sdk
+npm install loopzero-gateway-email loopzero-gateway loopzero-gateway-agent loopzero-sdk imapflow@^1 mailparser nodemailer
 ```
 
-`nodemailer`, `imapflow`, and `mailparser` are peer dependencies — install the versions your
-bot needs. `loopzero-gateway` is a peer too, and `loopzero-sdk` is a peer of `loopzero-gateway`,
-so there is exactly one copy of each in your app. Today this command installs `imapflow` 2, which
-works, but pnpm reports it as an unmet peer because the package declares `imapflow@^1.0.0`.
+`imapflow`, `mailparser` and `nodemailer` are peer dependencies, and the package imports all three
+when it loads. Without them `import "loopzero-gateway-email"` fails with `ERR_MODULE_NOT_FOUND`, even
+if you only want a helper such as `isAllowedSender`.
 
-## Usage
+The declared ranges are `imapflow ^1.0.0`, `mailparser ^3.0.0` and `nodemailer ^10.0.6`. Pin
+`imapflow@^1`: the latest `imapflow` is 2.x, which is outside the range. npm picks 1.x for you
+(1.7.8 at the time of writing), but `pnpm add imapflow` installs 2.x and prints a peer warning. The
+package was built and tested against 1.x.
 
-Construct the adapter with SMTP + IMAP config, hand it to a `GatewayRunner`, and reply from
-the handler:
+## Set up the mailbox
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner } from 'loopzero-gateway'
-import { EmailAdapter } from 'loopzero-gateway-email'
+The package documents no provider setup and has not been run against a live provider for this page.
+What the code needs:
+
+- **A mailbox with IMAP turned on.** The adapter logs in with `address` as the user name and
+  `password` as the password, on both IMAP and SMTP. Most providers want an app password when
+  two-factor sign-in is on, not the account password.
+- **IMAP over TLS.** The IMAP connection always uses implicit TLS (`secure: true`), on port `993`
+  unless you set `imapPort`. A server that only offers plain IMAP or STARTTLS on port 143 will not
+  work.
+- **SMTP on 587 or 465.** On port `465` the connection uses implicit TLS. On any other port,
+  including the default `587`, it starts in plain text and nodemailer upgrades with STARTTLS when the
+  server offers it.
+- **A mailbox of its own.** The adapter flags every message it reads as `\Seen`, including the ones
+  it filters out, and only reads messages that are not yet `\Seen`. A person reading the same inbox in
+  a mail client will hide mail from the bot, and the bot will mark their mail read.
+
+`connect()` checks SMTP first (`transporter.verify()`), then opens IMAP and the `INBOX` folder. If
+either fails it logs `[email] connect failed: <reason>` and returns `false`. It does not throw.
+`GatewayRunner.start()` then rejects with `adapter "email" connect returned false`, unless you run it
+with `connectFailure: "isolate"`.
+
+## Run an agent on the mailbox
+
+```ts title="server/email-bot.ts"
+// Runs until you stop it.
+// Needs: a mailbox with IMAP and SMTP access (EMAIL_* variables, including EMAIL_ALLOWED_SENDERS), imapflow, mailparser and nodemailer installed, and an OpenAI key for the agent
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { EmailAdapter } from "loopzero-gateway-email";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
 const adapter = new EmailAdapter({
-  address: process.env.EMAIL_ADDRESS!,     // mailbox the bot listens on + outbound From:
-  password: process.env.EMAIL_PASSWORD!,   // Gmail: an App Password, NOT the account password
-  imapHost: 'imap.gmail.com',              // inbound (default port 993 / SSL)
-  smtpHost: 'smtp.gmail.com',              // outbound (default port 587 / STARTTLS)
-  fromName: 'Acme Assistant',              // optional display name on outbound From:
-  allowedSenders: ['founder@acme.test'],   // optional allowlist (case-insensitive)
-})
+  address: process.env.EMAIL_ADDRESS ?? "",
+  password: process.env.EMAIL_PASSWORD ?? "",
+  imapHost: process.env.EMAIL_IMAP_HOST ?? "",
+  smtpHost: process.env.EMAIL_SMTP_HOST ?? "",
+  fromName: "Acme Assistant",
+  allowedSenders: (process.env.EMAIL_ALLOWED_SENDERS ?? "").split(",").map((address) => address.trim()),
+});
+
+const router = new SessionRouter();
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+await runner.start();
+console.log("Waiting for mail. Press Ctrl+C to stop.");
+
+process.on("SIGINT", () => {
+  void runner.stop().then(() => process.exit(0));
+});
+```
+
+Send a mail from an address in `EMAIL_ALLOWED_SENDERS` (comma separated) to the bot's address. The agent's answer comes back as
+`Re: <your subject>` in the same thread. Mail that was already in the inbox when the bot started is
+not answered; see [The cursor](#the-cursor).
+
+`createAgentHandler` sends email replies as plain text: it renders the agent's Markdown for the
+`email` channel, which strips `**`, backticks and the like. The default `SessionRouter` gives each
+sender one session (`email-dm-<address>`), so every thread from the same person shares one agent and
+its history.
+
+## Options
+
+`new EmailAdapter(options)` takes an `EmailAdapterOptions`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `address` | `string` | required | The mailbox the bot reads. Also the IMAP and SMTP user name and the `From` address of replies. |
+| `password` | `string` | required | Password or app password for both IMAP and SMTP. |
+| `imapHost` | `string` | required | IMAP server, such as `imap.example.com`. |
+| `imapPort` | `number` | `993` | IMAP port. Always implicit TLS. |
+| `smtpHost` | `string` | required | SMTP server, such as `smtp.example.com`. |
+| `smtpPort` | `number` | `587` | SMTP port. Implicit TLS on `465`, STARTTLS when offered on any other port. |
+| `fromName` | `string` | none | Display name on outbound `From`. Without it the `From` header is the bare address. |
+| `allowedSenders` | `readonly string[]` | none (open) | Only these senders reach the handler. Case-insensitive, and `"Alice" <alice@example.com>` matches `alice@example.com`. An empty array lets nobody through. |
+| `allowAutomated` | `boolean` | `false` | When `true`, mail from automated senders is not dropped. See [Filters](#filters). |
+| `pollIntervalMs` | `number` | `15000` | How often to check the inbox when the server does not support IMAP IDLE. Unused when it does. |
+| `maxBodyChars` | `number` | `50000` | Longest body handed on as `event.text`. A longer body is cut and a `[truncated ...]` line pointing at `event.email.raw` is added. |
+| `cursorStore` | `EmailCursorStore` | none (memory) | Saves and loads the read position, so a restart picks up mail that arrived while the bot was down. See [The cursor](#the-cursor). |
+
+The constructor throws a `TypeError` when `address`, `password`, `imapHost` or `smtpHost` is missing
+or empty, for example `EmailAdapter: address is required and must be a non-empty string`. It checks
+nothing else and opens no connection.
+
+## Configure from environment variables
+
+`emailChannel` describes the same options as data, for `configFromEnv` and `createChannels` from
+`loopzero-gateway`. See [Channels](/loopzero/gateways/channels) for how those work.
+
+| Config key | Env variable | Required | Secret |
+| --- | --- | --- | --- |
+| `address` | `EMAIL_ADDRESS` | yes | no |
+| `password` | `EMAIL_PASSWORD` | yes | yes |
+| `imapHost` | `EMAIL_IMAP_HOST` | yes | no |
+| `imapPort` | `EMAIL_IMAP_PORT` | no | no |
+| `smtpHost` | `EMAIL_SMTP_HOST` | yes | no |
+| `smtpPort` | `EMAIL_SMTP_PORT` | no | no |
+| `fromName` | `EMAIL_FROM_NAME` | no | no |
+| `allowedSenders` | `EMAIL_ALLOWED_SENDERS` | no | no |
+| `allowAutomated` | `EMAIL_ALLOW_AUTOMATED` | no | no |
+| `pollIntervalMs` | `EMAIL_POLL_INTERVAL_MS` | no | no |
+| `maxBodyChars` | `EMAIL_MAX_BODY_CHARS` | no | no |
+| `cursorStore` | none, pass it in code | no | no |
+
+```ts title="server/email-from-env.ts"
+// Needs: EMAIL_ADDRESS, EMAIL_PASSWORD, EMAIL_IMAP_HOST and EMAIL_SMTP_HOST set, imapflow, mailparser and nodemailer installed
+import { configFromEnv, createChannels } from "loopzero-gateway";
+import { emailChannel } from "loopzero-gateway-email";
+
+const { config, missing } = configFromEnv(emailChannel, process.env);
+if (missing.length > 0) {
+  console.error(`Set ${missing.join(", ")}`);
+  process.exit(1);
+}
+
+const { adapters, rejected } = createChannels([{ descriptor: emailChannel, config }]);
+for (const rejection of rejected) {
+  console.error(rejection.platform, rejection.error.code, rejection.error.message);
+}
+console.log(`built ${adapters.length} adapter(s)`);
+```
+
+Values from the environment are strings. `allowedSenders` takes a comma-separated list
+(`alice@example.com, bob@example.com`), the booleans take `true` or `false`, and the numbers take
+digits only. A value of the wrong shape makes `emailChannel.create` throw a
+`GatewayConfigurationError` with code `invalid_config` that names the key, such as
+`gateway-email: config.imapPort must be a number or a digit string`.
+
+`emailChannel.senderIdentity` is `{ unauthenticated: "an email From header is written by the sender and can be forged" }`.
+The `From` address is what the sender typed. `allowedSenders` compares that header, so it keeps out
+honest strangers and loops, not someone forging a known address. Do not let it guard anything a
+forged mail must not reach.
+
+## Inbound
+
+### IDLE or polling
+
+After it opens `INBOX`, the adapter checks whether the server advertises `IDLE`. If it does, the
+adapter waits for the server to announce new mail and reads the inbox each time it does. If not, it
+reads the inbox every `pollIntervalMs` milliseconds.
+
+Each read fetches the messages that are not `\Seen` and whose UID is at or past the cursor, hands
+them on one at a time in UID order, and then flags all of them `\Seen` in one IMAP command. If the
+flag command fails, the adapter logs it and the messages come back on the next read; UIDs already
+handled in this process are skipped through an in-memory `SeenUidSet`.
+
+When the IMAP connection drops after it was open, the adapter logs
+`[email] IMAP connection lost (...); reconnecting` and opens a new one with growing delays, from 1
+second doubling up to 60 seconds, until it succeeds or you call `disconnect()`. The reconnect resumes
+from the cursor, so mail that arrived in between is handled. The adapter stays connected from the
+runner's point of view the whole time, and replies can still go out over SMTP.
+
+### The cursor
+
+The cursor is `{ uidValidity, uid }`: the next UID to handle in this mailbox. On the first connect
+there is none, so the adapter sets it to the mailbox's next UID. Mail already in the inbox is never
+handed to your handler. The same reset happens when the server's `UIDVALIDITY` changes.
+
+Without a `cursorStore` the cursor lives in memory. A restart takes a new baseline, and mail that
+arrived while the process was down is skipped. A `cursorStore` keeps it across restarts:
+
+```text
+interface EmailCursor {
+  readonly uidValidity: number;
+  readonly uid: number;
+}
+
+interface EmailCursorStore {
+  load(): EmailCursor | undefined | Promise<EmailCursor | undefined>;
+  save(cursor: EmailCursor): void | Promise<void>;
+}
+```
+
+```ts title="server/email-cursor.ts"
+// Runs until you stop it.
+// Needs: a mailbox with IMAP and SMTP access (EMAIL_* variables), imapflow, mailparser and nodemailer installed
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GatewayRunner } from "loopzero-gateway";
+import { EmailAdapter, type EmailCursor, type EmailCursorStore } from "loopzero-gateway-email";
+
+// A temporary file for the example. A real bot keeps the cursor in a path that survives restarts.
+const file = join(mkdtempSync(join(tmpdir(), "email-cursor-")), "cursor.json");
+
+const cursorStore: EmailCursorStore = {
+  load: () => (existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as EmailCursor) : undefined),
+  save: (cursor) => writeFileSync(file, JSON.stringify(cursor)),
+};
+
+const adapter = new EmailAdapter({
+  address: process.env.EMAIL_ADDRESS ?? "",
+  password: process.env.EMAIL_PASSWORD ?? "",
+  imapHost: process.env.EMAIL_IMAP_HOST ?? "",
+  smtpHost: process.env.EMAIL_SMTP_HOST ?? "",
+  cursorStore,
+});
 
 const runner = new GatewayRunner({
   adapters: [adapter],
   handler: async (event, ctx) => {
-    const agent = await Agent.create({
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-      systemPrompt: 'You are a concise email assistant. Plain text only.',
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-    await agent.dispose()
+    await ctx.reply(`Got your mail "${event.text.slice(0, 40)}".`);
   },
-})
+});
 
-await runner.start()
+await runner.start();
+console.log("cursor:", readFileSync(file, "utf8"));
 ```
 
-`ctx.reply` routes through the same `EmailAdapter`, which looks up the inbound thread and
-prepends `Re:` plus the `In-Reply-To` / `References` headers — so the reply threads into the
-original conversation instead of starting a new one.
+The adapter calls `save` when it sets a baseline and after each read that found mail. A `save` that
+throws after a read is logged and the adapter carries on with the cursor in memory.
 
-### Options
+### Filters
 
-`EmailAdapterOptions` requires `address`, `password`, `imapHost`, and `smtpHost` (validated
-non-empty at construction — a missing one throws a `TypeError` immediately). The rest are
-optional: `imapPort` (default `993`), `smtpPort` (default `587`), `fromName`, `allowedSenders`,
-`allowAutomated` (default `false`), `pollIntervalMs` (default `15000`, used only when IMAP
-IDLE is unavailable), and `maxBodyChars` (default `50000`, ~12k tokens — bodies above this are
-truncated).
+Every message goes through three checks before it reaches the handler, in this order. A dropped
+message is logged with `console.warn` and still flagged `\Seen`.
 
-## What you get
+1. **Your own address.** Mail whose `From` is the bot's `address` (compared in lower case) is
+   dropped, so the bot never answers itself. This check is always on.
+2. **Automated senders.** Unless `allowAutomated` is `true`, the message is dropped when
+   `isAutomatedSender` returns `true`:
+   - the address starts with `noreply@`, `no-reply@`, `no_reply@`, `donotreply@`, `do-not-reply@`,
+     `mailer-daemon@`, `postmaster@`, `bounce@` or `notifications@` (any case), or
+   - `Auto-Submitted` contains `auto-generated` or `auto-replied`, or
+   - `Precedence` contains `bulk` or `list`, or
+   - `X-Auto-Response-Suppress` contains the word `All` or `AutoReply`. Other values, such as `OOF`
+     or `DR`, do not drop the message.
+3. **The allowlist.** With `allowedSenders` set, only addresses on it get through. Unset means
+   everyone; `[]` means nobody.
 
-- **`EmailAdapter`** — the nodemailer + imapflow + mailparser wrapper implementing
-  `BasePlatformAdapter` (`connect` / `disconnect` / `sendMessage` / `onInbound`). `connect()`
-  never throws on bad credentials — it logs and returns `false`.
-- **IMAP IDLE inbound** — RFC 2177 push via imapflow when the server supports it, with a 15s
-  polling fallback otherwise. Each new UNSEEN message is fetched, deduplicated by UID, and
-  dispatched once.
-- **SMTP outbound with RFC 5322 threading** — replies reconstruct the thread from
-  `Message-ID` / `References`, so answers land in the same inbox thread as the
-  incoming mail. Today an incoming `In-Reply-To` is not carried into the reply's `References`.
-- **Loopback guard (EC-1, critical)** — messages from the bot's own address are dropped
-  before anything else, so the agent can never answer itself into an infinite mail loop.
-- **Automated-sender filter** — `noreply@` / `postmaster@` / `mailer-daemon@` / `bounce@`
-  addresses and `Auto-Submitted: auto-generated|auto-replied`, `Precedence: bulk|list`, and `X-Auto-Response-Suppress`
-  headers are dropped unless you set `allowAutomated: true`. `X-Auto-Response-Suppress`
-  only drops a message when its value contains `All` or `AutoReply`; values such as `OOF` get through.
-- **`allowedSenders` allowlist** — case-insensitive, display-name aware (`"Alice" <a@x>`
-  matches `a@x`). Omit it for an open mailbox; an empty array closes the mailbox entirely.
+### What the handler receives
 
-<Callout type="info">
-  This adapter is `0.x` (pre-release; ADR D338 allows breaking changes within `0.x`).
-  It authenticates with a plain user + password, so with Gmail you need an **App Password**
-  (2FA account, not the login password); Yahoo and Fastmail work the
-  same way with their app-password + IMAP/SMTP host settings. The own-address **loopback
-  guard** is always on and non-negotiable — it is what keeps the bot from replying to itself
-  in a loop.
-</Callout>
+`normalizeEmail` parses the raw message with mailparser and builds an `EmailMessageEvent`. For a
+mail from `"Alice Doe" <Alice@Example.com>` to the bot, Carol and Dave, with
+`Subject: Invoice question`, `Message-ID: <m2@example.com>` and `In-Reply-To: <m1@example.com>`:
+
+| Field | Value | Notes |
+| --- | --- | --- |
+| `event.id` | `"m2@example.com"` | The `Message-ID` without `<>`, or `"unknown"` when the mail has none. |
+| `event.sender` | `{ id: "alice@example.com", displayName: "Alice Doe" }` | Address in lower case. `displayName` only when the `From` has a name. |
+| `event.channel` | `{ id: "alice@example.com", type: "dm", topicId: "m2@example.com" }` | Always `dm`. `topicId` is what threads the reply. |
+| `event.text` | the body | The text part, or text extracted from an HTML-only mail. Cut at `maxBodyChars`. |
+| `event.receivedAt` | ms since epoch | From the `Date` header, or the time of parsing when it has none. |
+| `event.email.messageId` | `"m2@example.com"` | |
+| `event.email.inReplyTo` | `"m1@example.com"` | Only when the header is present. |
+| `event.email.references` | `string[]` | Only when the `References` header is present. Oldest first, no `<>`. |
+| `event.email.subject` | `"Invoice question"` | `"(no subject)"` when missing. |
+| `event.email.fromAddress` | `"alice@example.com"` | Same as `sender.id`. |
+| `event.email.fromName` | `"Alice Doe"` | Only when present. |
+| `event.email.recipients` | `["carol@example.com", "dave@example.com"]` | `To` and `Cc` in lower case, without the bot's address. |
+| `event.email.attachmentCount` | `0` | How many attachments the mail had. |
+| `event.email.raw` | `unknown` | mailparser's `ParsedMail`: headers, `html`, and `attachments` with their bytes. |
+
+The adapter does not hand attachments or images to the agent. `attachmentCount` tells you they
+exist, and `event.email.raw` has them if you read them yourself: cast it to `ParsedMail` from
+`mailparser` and read `attachments[i].filename`, `.contentType` and `.content` (a `Buffer`). A mail
+with only an attachment arrives with the text part as `event.text`, which may be empty.
+
+## Outbound
+
+### Threading
+
+A reply that carries `channel.topicId`, as `ctx.reply` does, is threaded from what the adapter
+recorded about that inbound message:
+
+- `Subject` is `Re: ` plus the original subject. The check for an existing prefix is
+  case-sensitive: `Re: Hello` stays as it is, but `RE: Hello` becomes `Re: RE: Hello`.
+- `In-Reply-To` is the inbound `Message-ID`.
+- `References` is the inbound `References` chain plus the inbound `Message-ID`, without duplicates.
+  When the inbound mail had no `References` but one `In-Reply-To` id, that id starts the chain. When
+  it had `References`, its `In-Reply-To` is not added separately.
+
+So the reply to the example above goes out with `In-Reply-To: <m2@example.com>` and
+`References: <m1@example.com> <m2@example.com>`.
+
+This record lives in memory, in a `ThreadStore` capped at 1000 messages (oldest dropped first), and
+is cleared on `disconnect()`. After a restart, or for a message that was pushed out, the reply goes
+out with `Subject: Message from agent` and no threading headers: it arrives as a new conversation.
+
+### Formats
+
+The text always goes out as the plain-text part. With `format: "markdown"` or `format: "html"` the
+adapter adds an HTML part as well:
+
+- `"html"`: your text is the HTML part as written.
+- `"markdown"`: the text is escaped and wrapped in `<pre>`. Markdown is not rendered.
+
+If the server rejects the message with an HTML part, the adapter writes
+`[gateway-email] the server rejected the html part; retrying with text only` to stderr and sends it
+again without one.
+
+### What email cannot do
+
+`adapter.capabilities` is `{ edit: false, attachments: [], typing: false, reactions: false, threads: false }`,
+with no `maxMessageChars`.
+
+- **No length limit, no splitting.** The whole reply is one mail.
+- **No attachments.** `sendMessage` with a non-empty `attachments` refuses with
+  `attachments_unsupported` (`email adapter cannot send attachments`) and sends nothing, text
+  included.
+- **No edits.** `editMessage` returns `edit_unsupported`. A streamed reply (`ctx.stream()`) is sent
+  once, when it finishes.
+- **No buttons, cards, typing or reactions.** Buttons and cards are refused by the runner with
+  `buttons_unsupported` and `cards_unsupported`.
+
+### Send without an inbound mail
+
+`sendMessage` sends to `channel.id`, which is the recipient's address. Without a `topicId` it starts
+a new thread with the subject `Message from agent`, which you cannot change.
+
+```ts title="scripts/send-mail.ts"
+// Needs: a mailbox with IMAP and SMTP access (EMAIL_* variables), imapflow, mailparser and nodemailer installed
+import { EmailAdapter } from "loopzero-gateway-email";
+
+const adapter = new EmailAdapter({
+  address: process.env.EMAIL_ADDRESS ?? "",
+  password: process.env.EMAIL_PASSWORD ?? "",
+  imapHost: process.env.EMAIL_IMAP_HOST ?? "",
+  smtpHost: process.env.EMAIL_SMTP_HOST ?? "",
+  fromName: "Acme Assistant",
+});
+
+if (!(await adapter.connect())) {
+  console.error("could not connect");
+  process.exit(1);
+}
+
+const result = await adapter.sendMessage({
+  channel: { id: "alice@example.com", type: "dm" },
+  text: "Your report is ready.",
+});
+console.log(result.ok ? `sent ${result.messageId}` : `${result.error?.code}: ${result.error?.message}`);
+
+await adapter.disconnect();
+```
+
+`connect()` opens IMAP too, so this needs the inbox login as well as SMTP. For scheduled and
+broadcast sends through the runner, see [Proactive messages](/loopzero/gateways/proactive).
+
+### Send errors
+
+`sendMessage` never throws for a mail failure. It returns `{ ok: false, error: { code, message } }`:
+
+| Code | When |
+| --- | --- |
+| `empty_text` | The text is `""`. |
+| `not_connected` | `connect()` has not succeeded, or `disconnect()` was called. |
+| `attachments_unsupported` | `attachments` is not empty. |
+| `auth_failed` | nodemailer code `EAUTH`, SMTP reply 530 or 535, or a message that mentions `auth`. |
+| `rate_limit` | SMTP reply 421, 451, 452 or another 4xx. |
+| `invalid_request` | SMTP reply 550, 551 or 553, or `EENVELOPE` with 550 in the message. |
+| `server_error` | `ECONNECTION`, `ESOCKET`, `ETLS`, another 5xx, or a network error such as `ECONNREFUSED`. |
+| `timeout` | nodemailer code `ETIMEDOUT`. |
+| `unknown` | Anything else. |
+
+## Helpers
+
+The package exports the pieces the adapter is built from:
+
+```text
+function isAllowedSender(fromAddress: string, allowedSenders?: readonly string[]): boolean
+function isAutomatedSender(fromAddress: string, headers: Map<string, string>): boolean
+function extractAddr(s: string): string
+function normalizeEmail(rawBuffer: Buffer | string, opts: { botAddress: string; maxBodyChars?: number }): Promise<EmailMessageEvent>
+function mapEmailError(err: unknown): { code: "auth_failed" | "rate_limit" | "invalid_request" | "server_error" | "not_connected" | "empty_text" | "timeout" | "unknown"; message: string }
+
+class ThreadStore {
+  static readonly MAX_SIZE = 1000
+  recordFromInbound(event: EmailMessageEvent): void
+  lookup(topicId: string): { subject: string; references: readonly string[]; lastMessageId: string } | undefined
+  get size(): number
+  clear(): void
+}
+
+class SeenUidSet {
+  static readonly MAX_SIZE = 5000
+  static readonly TRIM_TO = 4000
+  has(uid: number): boolean
+  add(uid: number): void
+  get size(): number
+  clear(): void
+}
+```
+
+`isAutomatedSender` matches the address prefix at the start of the string, so pass a bare address
+(the adapter passes `fromAddress`). Header names are compared in any case. `SeenUidSet` drops its
+oldest 1000 entries when it holds 5000 and another is added.
+
+```ts title="scripts/email-helpers.ts"
+// Needs: imapflow, mailparser and nodemailer installed
+import { extractAddr, isAllowedSender, isAutomatedSender, mapEmailError, normalizeEmail, ThreadStore } from "loopzero-gateway-email";
+
+console.log(extractAddr('"Alice" <Alice@Example.com>'));
+console.log(isAllowedSender('"Alice" <alice@example.com>', ["ALICE@example.com"]), isAllowedSender("bob@example.com", []));
+console.log(isAutomatedSender("notifications@github.com", new Map()), isAutomatedSender("alice@example.com", new Map([["X-Auto-Response-Suppress", "OOF"]])));
+console.log(mapEmailError({ code: "EAUTH", message: "Invalid login" }));
+
+const raw = [
+  'From: "Alice Doe" <Alice@Example.com>',
+  "To: bot@example.com, Carol <carol@example.com>",
+  "Subject: Invoice question",
+  "Message-ID: <m2@example.com>",
+  "In-Reply-To: <m1@example.com>",
+  "",
+  "Can you resend the invoice?",
+].join("\r\n");
+
+const event = await normalizeEmail(raw, { botAddress: "bot@example.com" });
+console.log(event.sender, event.channel, event.email.recipients);
+
+const threads = new ThreadStore();
+threads.recordFromInbound(event);
+console.log(threads.lookup("m2@example.com"));
+```
+
+With the three peers installed (imapflow 1.7.8, mailparser 3.15.5, nodemailer 10.6.7), it prints
+`alice@example.com`, then `true false` for the allowlist (an empty list lets nobody in), then
+`true false` for the automated check (`notifications@` is filtered, `OOF` is not), then
+`{ code: 'auth_failed', message: 'Invalid login' }`. The event has sender
+`{ id: 'alice@example.com', displayName: 'Alice Doe' }`, channel
+`{ id: 'alice@example.com', type: 'dm', topicId: 'm2@example.com' }` and recipients
+`[ 'carol@example.com' ]`, since the bot's own address is left out. The thread store returns
+`{ subject: 'Invoice question', references: [ 'm1@example.com' ], lastMessageId: 'm2@example.com' }`:
+with no `References` header, the `In-Reply-To` id starts the chain.
+
+`EmailAdapter` also has `deliver(event)`, which hands an event you built yourself to the subscribed
+handler and returns `"ok"`, `"no_handler"` or `"handler_threw"`. A handler that throws is logged and
+does not stop the adapter.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): what `createAgentHandler` does with each event.
+- [Sessions](/loopzero/gateways/sessions): change how mail maps to agents, for example one agent per thread.
+- [Channels](/loopzero/gateways/channels): build adapters from descriptors and environment variables.
+- [Proactive messages](/loopzero/gateways/proactive): send without an inbound message.

@@ -1,0 +1,194 @@
+---
+title: Sessions
+description: How a message is mapped to an agent, with SessionRouter and the default key format, scopedStrategy for DMs shared across platforms, rule-based agent bindings, and what Agent.getOrCreate keeps between restarts.
+---
+
+# Sessions
+
+A session decides who shares an agent, and so who shares its history. The gateway does not store
+conversations: `SessionRouter` turns each event into a stable agent id, and `Agent.getOrCreate`
+from `loopzero-sdk` resumes the agent with that id or creates it.
+
+```text
+new SessionRouter(strategy?: (event: MessageEvent) => string)
+router.resolveAgentId(event: MessageEvent): string
+```
+
+Without a strategy, `SessionRouter` uses `defaultStrategy`.
+
+## The default keys
+
+| Channel type | Key | Who shares an agent |
+| --- | --- | --- |
+| `dm` | `<platform>-dm-<sender>` | One person, in their direct messages on one platform |
+| `group` | `<platform>-grp-<channel>-<sender>` | One person in one group. Each member of a group has their own agent |
+| `thread` with `topicId` | `<platform>-tpc-<channel>-<topic>` | Everyone in one thread |
+| `thread` without `topicId` | the group key | As for a group |
+
+Ids are escaped so the key stays splittable on `-` and two different ids never give one key: `_`
+becomes `__` and `-` becomes `_d`.
+
+```ts title="keys.ts"
+import { SessionRouter, scopedStrategy, type MessageEvent } from "loopzero-gateway";
+
+const event = (channel: MessageEvent["channel"], sender = "U-1"): MessageEvent => ({
+  id: "1", platform: "slack", sender: { id: sender }, channel, text: "", receivedAt: 0,
+  slack: { teamId: "T1", channelId: channel.id, userId: sender, ts: "1", raw: null },
+});
+
+const dm = event({ id: "D1", type: "dm" });
+const group = event({ id: "C1", type: "group" });
+const thread = event({ id: "C1", type: "thread", topicId: "1718.2" });
+
+const byDefault = new SessionRouter();
+console.log("default dm:     ", byDefault.resolveAgentId(dm));
+console.log("default group:  ", byDefault.resolveAgentId(group));
+console.log("default thread: ", byDefault.resolveAgentId(thread));
+
+const scoped = new SessionRouter(scopedStrategy({ dmScope: "per-channel-peer" }));
+console.log("scoped group:   ", scoped.resolveAgentId(group));
+
+const shared = new SessionRouter(
+  scopedStrategy({ dmScope: "per-peer", peerLinks: new Map([["slack:U-1", "ada"]]) }),
+);
+console.log("linked dm:      ", shared.resolveAgentId(dm));
+```
+
+```text
+default dm:      slack-dm-U_d1
+default group:   slack-grp-C1-U_d1
+default thread:  slack-tpc-C1-1718.2
+scoped group:    slack-grp-C1
+linked dm:       _p-dm-ada
+```
+
+The default gives each member of a group a separate agent. For one agent per group, use
+`scopedStrategy`, whose default `groupScope` is `"channel"`.
+
+## `scopedStrategy`
+
+`scopedStrategy(options)` builds a strategy from a few choices. Each segment is escaped the way
+`SessionRouter`'s default is: `_` becomes `__` and `-` becomes `_d`, so the `-` between segments
+stays unambiguous. Nothing else is changed: spaces, slashes and colons stay as they are, so the
+sender `A-B_2 /` on Slack gives `slack-dm-A_dB__2 /`. Encode a key yourself before you use it in a
+URL or a file name. The DM scope is always the second segment, so no DM key can equal a group or
+thread key.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `dmScope` | `"main"` \| `"per-peer"` \| `"per-channel-peer"` \| `"per-account-channel-peer"` | required | How direct messages are keyed (table below) |
+| `peerLinks` | `ReadonlyMap<string, string>` | none | `<platform>:<senderId>` to a person's name. Used by `per-peer`. An empty name throws |
+| `accountLabel` | `string` | none | The bot account's label. Required for `per-account-channel-peer` |
+| `groupScope` | `"channel"` \| `"channel-sender"` | `"channel"` | One agent per group, or one per member of each group |
+| `keys` | `{ main?: string; peer?: (name) => string }` | none | Replace the `main` and linked-peer keys, to keep keys your stored sessions already use. You then own their uniqueness |
+
+| `dmScope` | DM key | Use it when |
+| --- | --- | --- |
+| `main` | `_m-dm` | One person owns the bot: every DM on every platform is one conversation |
+| `per-peer` | `_p-dm-<name>` for a linked sender, else as `per-channel-peer` | The same person writes from several platforms and should keep one conversation |
+| `per-channel-peer` | `<platform>-dm-<sender>` | Each person on each platform has their own conversation |
+| `per-account-channel-peer` | `<platform>-dm-<account>-<sender>` | You run several bot accounts on one platform |
+
+Groups are `<platform>-grp-<channel>` (plus `-<sender>` with `groupScope: "channel-sender"`), and
+threads `<platform>-tpc-<channel>-<topic>`.
+
+Two settings throw `GatewayConfigurationError` with code `invalid_session_scope` when you build
+the strategy: `per-account-channel-peer` without a non-empty `accountLabel`
+(`gateway: invalid_session_scope: per-account-channel-peer requires a non-empty accountLabel`), and
+a `peerLinks` entry whose name is empty (`gateway: invalid_session_scope: empty peer name for
+slack:U1`). A `keys.peer` function that throws, throws for
+that event.
+
+## More than one agent
+
+`createAgentBindings` chooses which agent answers a message by rule: a sales agent for one Slack
+channel, a support agent everywhere else.
+
+```ts title="bindings.ts"
+import {
+  SessionRouter,
+  bindingStrategy,
+  createAgentBindings,
+  defaultStrategy,
+  type MessageEvent,
+} from "loopzero-gateway";
+
+const bindings = createAgentBindings({
+  agents: ["support", "sales", "ops"],
+  defaultAgent: "support",
+  rules: [
+    { agent: "sales", platform: "slack" },
+    { agent: "ops", platform: "slack", peer: "C-OPS" },
+  ],
+});
+
+const event = (platform: "slack" | "telegram", channel: string): MessageEvent =>
+  ({
+    id: "1", platform, sender: { id: "u1" }, channel: { id: channel, type: "group" },
+    text: "", receivedAt: 0,
+  }) as MessageEvent;
+
+for (const [platform, channel] of [["slack", "C-OPS"], ["slack", "C-GENERAL"], ["telegram", "-100"]] as const) {
+  console.log(`${platform} ${channel}: ${bindings.agentFor(event(platform, channel))}`);
+}
+
+// Prefix session keys with the agent, so two agents never share a session.
+const router = new SessionRouter(bindingStrategy(bindings, defaultStrategy));
+console.log("key:", router.resolveAgentId(event("slack", "C-OPS")));
+```
+
+```text
+slack C-OPS: ops
+slack C-GENERAL: sales
+telegram -100: support
+key: ops-slack-grp-C_dOPS-u1
+```
+
+The most specific matching rule wins: a `peer` match counts 4, `account` 2 and `platform` 1, and a
+tie goes to the earlier rule. No match gives `defaultAgent`. `peer` is matched against the sender id
+in a DM and the channel id otherwise. `account` is matched against `accountOf(event)`, an option you
+pass when one process runs several bot accounts.
+
+In your handler, use `bindings.agentFor(event)` to pick the agent's configuration and the router's
+key as its id. `createAgentBindings` throws `GatewayConfigurationError` with code `unknown_agent` when
+a rule or `defaultAgent` names an agent missing from `agents`, and `empty_binding_rule` for a rule
+with no `platform`, `account` or `peer`.
+
+## Your own strategy
+
+A strategy is any function from event to string. Keep it pure and deterministic: the same
+conversation must give the same id on every message and after a restart.
+
+```ts title="by-channel.ts"
+import { SessionRouter, type MessageEvent } from "loopzero-gateway";
+
+// Everyone in a channel shares one agent, on every channel type.
+const router = new SessionRouter((event) => `${event.platform}:${event.channel.id}`);
+
+const event: MessageEvent = {
+  id: "1", platform: "discord", sender: { id: "42" }, channel: { id: "1234", type: "group" },
+  text: "", receivedAt: 0, discord: { guildId: "9", channelId: "1234", messageId: "1", raw: null },
+};
+console.log(router.resolveAgentId(event));
+```
+
+```text
+discord:1234
+```
+
+## What `getOrCreate` keeps
+
+`Agent.getOrCreate(id, options)` saves each agent in `.loopzero/agents/registry.json` of the working
+folder, and its history beside it. A bot restarted in the same folder resumes every conversation.
+Run the bot from a fixed folder, or set the agent's `local.cwd`, so a restart finds them.
+
+When you change a bot's model, agents saved before the change keep calling the model they were
+created with after a restart (checked with `loopzero-sdk` 0.10.1). Use new agent ids, for example a
+version prefix in your strategy, when the model must change for existing conversations.
+
+## Next
+
+- [The agent handler](/loopzero/gateways/agent-handler#choose-the-agent): where the session id is
+  used.
+- [Hooks](/loopzero/gateways/hooks): decide who may start a session at all.
+- [Platforms](/loopzero/gateways/platforms): what each adapter puts in `channel.id` and `sender.id`.

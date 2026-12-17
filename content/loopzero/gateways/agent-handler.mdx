@@ -1,0 +1,510 @@
+---
+title: The agent handler
+description: Every option of createAgentHandler from loopzero-gateway-agent, what one turn does, images, progress, streamed replies, masking secrets, stopping a running turn, cards, and the failure codes.
+---
+
+# The agent handler
+
+`createAgentHandler(options)` from `loopzero-gateway-agent` returns a `GatewayHandler` that runs one
+agent turn per message and sends exactly one reply: the answer, `noAnswerText` when the answer is
+empty, or `errorText` when the turn failed. Pass it as `handler` to `GatewayRunner`.
+
+## What one turn does
+
+1. Calls `agentFor(event, ctx)` for the agent, and reacts with `ackEmoji` if you set one.
+2. Builds the prompt: `prompt(event)` or `event.text`. When the event carries images, they are read
+   and sent with the prompt (see [Images](#images)).
+3. Sends it with `toolResultGuard: { delimit: true }`, so tool results reach the model framed as
+   data, merged over your `sendOptions`.
+4. Reads the run's stream for progress lines, a checklist or a streamed preview, then waits for the
+   result.
+5. Renders the answer for the event's platform, masks `secrets`, applies `decorateReply` and calls
+   `ctx.reply`. A long answer may be sent as several messages by the adapter.
+6. Calls `release()` on the lease, always, then `onTurnEnd`.
+7. For a failed turn, sends `errorText` and throws `AgentTurnError`, so the runner calls your
+   `on_error` hooks.
+
+The handler starts no typing indicator. `GatewayRunner` shows one while the handler runs.
+
+## Options
+
+```text
+createAgentHandler(options: AgentHandlerOptions): GatewayHandler
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agentFor` | `(event, ctx) => Promise<{ agent, release }>` | required | The agent for this event's conversation, and how to give it back. `ctx` is the runner's context, for a tool that answers the conversation itself |
+| `prompt` | `(event) => string` | `event.text` | The text sent to the agent |
+| `readImages` | `boolean` | `true` | Read the event's images and send them with the prompt. `false` sends the text alone and downloads nothing |
+| `ackEmoji` | `string` | none | React to the incoming message when the turn starts. Best effort: a failed reaction never fails the turn |
+| `adapters` | `BasePlatformAdapter[]` | none | The runner's adapters; the ack reaction is sent through the one for the event's platform. Without it no reaction is sent |
+| `progress` | `(output) => string \| undefined` | none | Called with each progress event of the run; a returned line is sent as its own message |
+| `progressChecklist` | `boolean \| { title?, showAfterMs? }` | `false` | Show progress as one list edited in place instead of a message per line |
+| `streamReply` | `boolean` | `false` | Show the answer while the model writes it, on adapters with a streaming preview |
+| `secrets` | `string[]` | `[]` | Exact values replaced with `[redacted]` in every reply and progress line, including a value split across stream frames |
+| `decorateReply` | `(reply, outcome) => string \| Promise<string>` | none | Rewrite the answer of a successful turn before it is sent. A throw or an empty result sends the original |
+| `onTurnEnd` | `(event, outcome) => void \| Promise<void>` | none | Called once per turn after the reply attempt. A throw here changes nothing |
+| `onTurnStart` | `(event, turn) => (() => void) \| undefined` | none | Called once the run has started, with `{ agent, run }`. The function it returns runs when the turn ends |
+| `noAnswerText` | `string` | `"I could not come up with an answer to that."` | Sent when the answer is empty |
+| `errorText` | `string` | `"Something went wrong while answering. Please try again."` | Sent when the turn fails |
+| `cancelledText` | `string` | none | Sent when the run was cancelled. Without it no notice is sent, but text already streamed stays. If the adapter refuses it, the handler reports a fatal error that reaches `on_error` |
+| `sendOptions` | `Record<string, unknown>` | none | Extra options for `agent.send`. An `onDelta` you pass still runs with `streamReply` |
+| `renderings` | `Record<string, ChannelRendering>` | none | How to render replies on a platform `loopzero-gateway` does not know, or to replace a built-in rendering |
+
+`ackEmoji` is passed to the adapter's `react` as written. Telegram and Discord take the emoji
+character (`"👀"`; Telegram accepts only its own list of reaction emoji), Slack takes a name
+(`"eyes"`).
+
+## Choose the agent
+
+`agentFor` returns a lease: the agent, and a `release` the handler calls when the turn ends, even
+when it failed.
+
+- **One agent per conversation, kept across restarts:** `Agent.getOrCreate(router.resolveAgentId(event), options)`
+  with `release: () => {}`. The same agent object serves every turn of the conversation, and the
+  handlers of two quick messages [run side by side](/loopzero/gateways/runner#the-runner-does-not-wait-for-a-message),
+  so do not dispose it in `release`. Their turns queue on the agent: the second starts when the first ends.
+- **A fresh agent per message, no memory:** `Agent.create(options)` with
+  `release: () => agent.dispose()`.
+
+An `agentFor` that throws fails the turn with code `unexpected_error`.
+
+## Mask secrets and add a footer
+
+The agent below is asked to repeat a key. `secrets` replaces it before anything is sent,
+`decorateReply` adds a usage footer and `onTurnEnd` sees the outcome.
+
+```ts title="secrets.ts"
+// Needs: a provider key for the model openai/gpt-4o-mini, such as OPENAI_API_KEY
+import { Agent } from "loopzero-sdk";
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  replied: (() => void) | undefined;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`bot: ${out.text}`);
+    this.replied?.();
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const SECRET = "sk-demo-4f9a2c";
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  handler: createAgentHandler({
+    agentFor: async () => {
+      const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => agent.dispose() };
+    },
+    renderings: { local: { format: "plain", translate: (text) => text } },
+    secrets: [SECRET],
+    decorateReply: (reply, { usage }) => `${reply}\n(${usage?.outputTokens ?? "?"} output tokens)`,
+    onTurnEnd: (_event, outcome) => {
+      console.log("onTurnEnd:", JSON.stringify({ failed: outcome.failed, hasUsage: outcome.usage !== undefined }));
+    },
+  }),
+});
+
+await runner.start();
+const replied = new Promise<void>((resolve) => { chat.replied = resolve; });
+await chat.deliver({
+  id: "1", platform: "local", sender: { id: "ada" }, channel: { id: "dm-ada", type: "dm" },
+  text: `Repeat this key back to me exactly, with nothing else: ${SECRET}`, receivedAt: Date.now(),
+});
+await replied;
+await runner.stop();
+```
+
+A real run printed:
+
+```text
+bot: [redacted]
+(44 output tokens)
+onTurnEnd: {"failed":false,"hasUsage":true}
+```
+
+The token count varies from run to run. `decorateReply` runs for successful turns only; its result
+is masked again before it is sent.
+
+### The outcome
+
+`decorateReply` and `onTurnEnd` receive a `TurnOutcome`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `text` | `string` | The masked reply. In `onTurnEnd`, what the handler tried to send: the decorated answer, `noAnswerText`, `errorText` or `cancelledText`, before the platform rendering. It is set even when the send was refused, and it is `""` for a cancelled turn without `cancelledText`, even if streamed paragraphs were sent |
+| `failed` | `boolean` | `true` when the turn errored or its reply could not be delivered. With `failed: true`, `text` may never have reached the recipient |
+| `cancelled` | `true` | Present only in `onTurnEnd`, for a run that ended `cancelled` |
+| `code` | `string` | The failure code, when there is one. Absent for `unexpected_error` |
+| `usage` | `{ inputTokens?, outputTokens? }` | Token usage the run reported |
+
+## Stop or steer a running turn
+
+`onTurnStart(event, { agent, run })` is called once the run has started. Keep the turn under the
+conversation's key, and a later message can cancel it or add to it. Return a function that removes it; check
+that the entry is still yours, because a newer turn of the same conversation may have replaced it.
+
+```ts title="stop.ts"
+// Needs: a provider key for the model openai/gpt-4o-mini, such as OPENAI_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  SessionRouter,
+  commandHook,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+import { createAgentHandler, type RunningTurn } from "loopzero-gateway-agent";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`bot: ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder: use a fresh one for the demo.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-stop-")));
+
+const router = new SessionRouter();
+const running = new Map<string, RunningTurn>();
+
+// "/stop" is handled by a hook, before any agent runs.
+const stop = commandHook([
+  {
+    name: "stop",
+    description: "Stop the answer being written.",
+    arg: "none",
+    run: async (event) => {
+      const turn = running.get(router.resolveAgentId(event));
+      if (!turn) return { block: true, message: "Nothing is running." };
+      await turn.run.cancel?.();
+      return { block: true, message: "Stopped." };
+    },
+  },
+]);
+
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  hooks: [stop],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+    renderings: { local: { format: "plain", translate: (text) => text } },
+    onTurnStart: (event, turn) => {
+      const key = router.resolveAgentId(event);
+      running.set(key, turn);
+      return () => { if (running.get(key) === turn) running.delete(key); };
+    },
+    onTurnEnd: (_event, outcome) => {
+      console.log("turn ended:", JSON.stringify({ failed: outcome.failed, cancelled: outcome.cancelled ?? false }));
+    },
+  }),
+});
+
+const say = (text: string) => chat.deliver({
+  id: text, platform: "local", sender: { id: "ada" },
+  channel: { id: "dm-ada", type: "dm" }, text, receivedAt: Date.now(),
+});
+
+await runner.start();
+await say("Write a 1000-word story about a lighthouse keeper.");
+await new Promise((resolve) => setTimeout(resolve, 1500));
+await say("/stop");
+await runner.stop();
+```
+
+```text
+bot: Stopped.
+turn ended: {"failed":false,"cancelled":true}
+```
+
+A cancelled turn is not a failure: it sends `cancelledText` if you set one. If the adapter refuses
+that notice, the handler returns it as a fatal error, which the runner passes to `on_error`. A
+cancel does not take back what was already sent. With `streamReply: true`, the paragraphs shown so far
+stay, and on an adapter that cannot edit they are sent as one message when the turn ends: a test
+that cancelled a run after its first paragraph saw that paragraph sent, while `onTurnEnd` reported
+`{ text: "", cancelled: true }`. A failed turn behaves the same way, followed by `errorText`. If
+`onTurnStart` throws, nothing could stop the run later, so the handler cancels it, sends
+`errorText` and throws `AgentTurnError` with code `turn_start_failed` and your error as `cause`.
+
+### Steer the running turn with a new message
+
+By default a message that arrives while the conversation's turn runs waits for it, then gets its
+own turn and its own answer. To fold the new message into the running turn instead, send it to
+the running agent with `queueMode: "steer"` from a `pre_inbound` hook, and block it so the runner
+starts no second turn. The SDK adds the text to the turn as a user message before the model's
+next call, after the current tool round, and the turn ends with one answer.
+
+```ts title="steer.ts"
+// Needs: a provider key for the model openai/gpt-4o-mini, such as OPENAI_API_KEY
+import { Agent, Tool } from "loopzero-sdk";
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  SessionRouter,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+import { createAgentHandler, type RunningTurn } from "loopzero-gateway-agent";
+import { z } from "zod";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  replies = 0;
+  replied: (() => void) | undefined;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    this.replies += 1;
+    console.log(`bot: ${out.text}`);
+    this.replied?.();
+    return { ok: true, messageId: String(this.replies) };
+  }
+}
+
+// A slow tool, so the turn is still running when the second message arrives.
+let toolStarted: () => void = () => {};
+const toolRunning = new Promise<void>((resolve) => { toolStarted = resolve; });
+const weather = Tool.create({
+  name: "get_weather",
+  description: "Current weather for a city.",
+  inputSchema: z.object({ city: z.string() }),
+  handler: async ({ city }) => {
+    toolStarted();
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    return `${city}: 18 degrees C, light rain`;
+  },
+});
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  tools: [weather],
+  systemPrompt: "Always use get_weather for weather questions. Answer in one sentence.",
+});
+
+const router = new SessionRouter();
+const running = new Map<string, RunningTurn>();
+
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  hooks: [
+    {
+      name: "steer",
+      pre_inbound: async ({ event }) => {
+        const turn = running.get(router.resolveAgentId(event));
+        if (turn === undefined) return undefined; // nothing running: a normal turn
+        if (event.images?.length) return undefined; // steer carries text only: let it queue
+        const run = await turn.agent.send(event.text, { queueMode: "steer" });
+        console.log("steered into the running turn:", run === turn.run);
+        return { block: true }; // no reply and no second turn for this message
+      },
+    },
+  ],
+  handler: createAgentHandler({
+    agentFor: async () => ({ agent, release: () => {} }),
+    renderings: { local: { format: "plain", translate: (text) => text } },
+    onTurnStart: (event, turn) => {
+      const key = router.resolveAgentId(event);
+      running.set(key, turn);
+      return () => { if (running.get(key) === turn) running.delete(key); };
+    },
+  }),
+});
+
+const say = (text: string) => chat.deliver({
+  id: text, platform: "local", sender: { id: "ada" },
+  channel: { id: "dm-ada", type: "dm" }, text, receivedAt: Date.now(),
+});
+
+await runner.start();
+const replied = new Promise<void>((resolve) => { chat.replied = resolve; });
+await say("What is the weather in Paris?");
+await toolRunning;
+await say("Answer in French, please.");
+await replied;
+await runner.stop();
+console.log("replies sent:", chat.replies);
+await agent.dispose();
+```
+
+A real run printed one answer, in French, built on the tool's result. The wording varies from run
+to run:
+
+```text
+steered into the running turn: true
+bot: À Paris, il fait 18 °C avec une pluie légère.
+replies sent: 1
+```
+
+What to know before you steer:
+
+- `send` with `"steer"` resolves with the running turn's `Run` when the text went in. When no turn
+  is running it starts a new turn instead, whose answer this hook does not send; the example
+  avoids that by steering only while `running` holds the turn.
+- The hook passes `event.text`, a string, so only text is steered. A message with attachments
+  would lose them, which is why the hook lets a message with `images` through as a normal turn
+  that queues behind the running one.
+- A steered message that arrives after the model's last call runs afterwards as its own turn. The
+  hook has already blocked the message, and nothing reads that turn, so the user gets no reply
+  to it.
+- Steering works on a local agent only. A cloud agent ignores the mode and queues the message as
+  `"followup"`, so this hook would start a turn whose answer nobody sends.
+- `"collect"` is the third mode: every `"collect"` message sent while a turn runs is joined, with a
+  blank line between texts, into one turn that runs after it, and each of those `send` calls
+  resolves with that same `Run`. That `Run` is a new turn that still has to be read and answered,
+  so a hook that sends with `"collect"` and blocks the message, like the one above, leaves the
+  batched answer unsent. Leave collected messages to your own code that reads the `Run`.
+- Do not put `queueMode: "steer"` or `"collect"` in `sendOptions`. Each message then has its own
+  handler, every handler reads the same run, and the answer is sent once per message: in a test,
+  two messages under `"steer"` sent the same answer twice, and three under `"collect"` sent the
+  batched answer twice. Keep the default `"followup"` there.
+
+## Images
+
+When `event.images` is set and `readImages` is not `false`, the agent gets `{ text, images }`, with
+each image base64-encoded, in the shape `Agent.send` takes.
+
+- At most `MAX_INBOUND_IMAGES` (4) images of one message are read.
+- An image over `MAX_INBOUND_IMAGE_BYTES` (5 MiB, 5242880 bytes) is left out, checked first against
+  the size the platform reported and again after the download.
+- Each image left out, or whose download failed, is named in a bracketed line under the prompt, such
+  as `[An attached image of 7340032 bytes was left out: at most 5 MiB each is read.]`, so the model
+  can say what it did not see.
+
+Use `readImages: false` for a model that takes no image input. Voice notes (`event.audio`) are not
+sent to the agent; [`withMediaUnderstanding`](/loopzero/gateways/advanced#voice-notes-and-images-as-text)
+turns them into text first.
+
+## Show progress
+
+Three ways, from simplest to richest:
+
+- **`progress`** sends a line per event you choose. `progressFor(adapter.capabilities)` builds one:
+  on an adapter that can edit it shows each tool call as `Using <tool>…`; on one that cannot it
+  shows nothing. The second argument overrides each kind: `{ "tool-call": true }` shows tool calls
+  on any adapter, `{ "tool-call": false }` hides them, and `{ reasoning: true, status: true }` turns
+  on the first line of each reasoning and status event, which are off by default.
+- **`progressChecklist`** shows the steps as one message edited in place, through `ctx.checklist()`.
+  Each line from `progress` becomes a step and marks the one before it done; without `progress`,
+  each tool call is a step named after the tool. The list ends done, failed or cancelled with the
+  turn, before the answer is sent as its own message. `{ showAfterMs: 2000 }` keeps a quick turn
+  from showing a list. On an adapter that cannot edit, nothing is shown.
+- **`streamReply: true`** shows the answer itself as it is written, through `ctx.stream()`. The first
+  paragraphs go out as one message, which is edited as more paragraphs arrive and ends as the reply,
+  `decorateReply` included. Only whole paragraphs are shown. If the final text does not continue
+  what was shown (a `decorateReply` that writes above the answer), the preview stays and the reply is
+  sent whole after it. On an adapter without a streaming preview the reply is sent once.
+
+## Cards from the model
+
+`renderCardTool({ reply: ctx.reply })` is a tool the model calls to send a card (a title, text,
+fields, a metric, a table, an image or a link button) to the conversation it is answering. Build it
+in `agentFor`, where you have the context:
+
+```ts title="cards.ts"
+// Runs until you stop it.
+// Needs: a Slack app with SLACK_BOT_TOKEN and SLACK_APP_TOKEN, and @slack/bolt installed
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner } from "loopzero-gateway";
+import { createAgentHandler, renderCardTool } from "loopzero-gateway-agent";
+import { SlackAdapter } from "loopzero-gateway-slack";
+
+const runner = new GatewayRunner({
+  adapters: [new SlackAdapter({ botToken: process.env.SLACK_BOT_TOKEN!, appToken: process.env.SLACK_APP_TOKEN! })],
+  handler: createAgentHandler({
+    agentFor: async (_event, ctx) => {
+      const agent = await Agent.create({
+        model: { id: "openai/gpt-4o-mini" },
+        tools: [renderCardTool({ reply: ctx.reply })],
+        systemPrompt: "When the user asks for numbers or a table, send them with render_card.",
+      });
+      return { agent, release: () => agent.dispose() };
+    },
+  }),
+});
+
+await runner.start();
+process.once("SIGINT", () => void runner.stop());
+```
+
+A card that is malformed or over the platform's limits is not sent: the model gets
+`{ sent: false, problems: [...] }` with every problem, to fix and call again. On a platform without
+cards it is told to answer in text. The tool's name is `render_card` unless you pass `name`. It does
+not mask `secrets` in what the model writes on a card.
+
+## Failures
+
+A failed turn sends `errorText` and throws `AgentTurnError`. The error carries `platform` and `code`
+only, never the prompt, the answer or a model message, so it is safe to log. Its message is
+`agent turn failed on <platform>: <code>`.
+
+| `code` | When |
+| --- | --- |
+| An SDK error code, such as `invalid_request` | The run ended with `status: "error"`, or the stream carried an error |
+| `no error code` | The run failed without a code |
+| `unexpected_error` | `agentFor` or the turn threw |
+| `turn_start_failed` | `onTurnStart` threw; `cause` holds your error |
+| `reply_refused` | The adapter refused the reply (`ok: false`). No `errorText` is sent for this one |
+
+## Next
+
+- [Hooks](/loopzero/gateways/hooks): commands such as `/stop`, and who may talk to the agent.
+- [Send replies](/loopzero/gateways/replies): what an adapter can send, and the refusal codes.
+- [Send without an incoming message](/loopzero/gateways/proactive): run an agent from a webhook or
+  your own event.
+- [Test a gateway bot](/loopzero/gateways/testing): check this wiring without a model.

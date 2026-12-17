@@ -1,110 +1,681 @@
 ---
 icon: teams
 title: "loopzero-gateway-teams"
-description: Microsoft Teams adapter for LoopZero gateways — wraps the modern @microsoft/teams.apps v2 SDK in the BasePlatformAdapter contract, mounting a POST /api/messages webhook on your own Express server with SDK-handled JWT validation, mention stripping, and 8000-char message splitting.
+description: Microsoft Teams adapter for LoopZero gateways. Receive activities through the Teams SDK route, createWebhookHandler or your own route, check their tokens, and reply with text, Adaptive Cards, edits and typing.
 ---
 
-`loopzero-gateway-teams` is the Microsoft Teams platform adapter for `loopzero-gateway`. It
-wraps the modern [`@microsoft/teams.apps`](https://www.npmjs.com/package/@microsoft/teams.apps)
-v2 SDK (ADR D315) in the `BasePlatformAdapter` contract: the SDK validates inbound JWTs,
-strips `@bot` mentions, and routes proactive sends, while the adapter normalizes each Teams
-`MessageActivity` into a portable `MessageEvent` and auto-splits outbound replies into chunks of at
-most 8000 characters. You construct a `TeamsAdapter`, hand it the SDK's `ExpressAdapter` so it
-can register `POST /api/messages` on your own server, and your handler stays platform-agnostic.
+# Microsoft Teams
+
+`loopzero-gateway-teams` connects a gateway to a Microsoft Teams bot. `TeamsAdapter` wraps the
+`App` of `@microsoft/teams.apps` v2: it turns each inbound message activity into a `MessageEvent`
+with `platform: "teams"`, and sends replies, Adaptive Cards, edits and typing indicators through the
+SDK.
+
+Teams pushes activities to an HTTPS endpoint you host. The adapter does not open that endpoint on
+its own port. You pick one of three ways to route the request to it:
+
+| Route | Who checks the token | Use it when |
+| --- | --- | --- |
+| The SDK's `POST /api/messages`, registered on your Express app | The Teams SDK | You already run Express and want the least code |
+| `createWebhookHandler` from `loopzero-gateway` with `teamsChannel` | `teamsActivityVerifier`, inside the descriptor | You build channels with `createChannels` and serve them from one Fetch handler |
+| Your own route calling `teamsActivityVerifier` and `adapter.deliver()` | `teamsActivityVerifier` | You need full control of the response, or inbound audio outside the SDK route |
+
+The setup and the live behaviour described here come from the package code and README. They have
+not been tested against a live Teams tenant for this page.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-teams@^0.3.1 @microsoft/teams.apps loopzero-gateway@^0.7.0 loopzero-sdk express
-pnpm add -D @types/express
+npm install loopzero-gateway-teams loopzero-gateway @microsoft/teams.apps
 ```
 
-`@microsoft/teams.apps` is a peer dependency. It pulls in about 50 MB and is imported lazily, so
-you only pay for it when this adapter is used. `loopzero-gateway` is a peer
-too, and `loopzero-sdk` is a peer of `loopzero-gateway`, so there is exactly one copy of each in your app.
+For the examples on this page, also install `loopzero-gateway-agent`, `loopzero-sdk` and `express`.
 
-## Usage
+- `loopzero-gateway` (0.7.0 or later) and `@microsoft/teams.apps` (`^2.0.0`) are peer dependencies.
+  Neither is optional.
+- The package loads `@microsoft/teams.apps` with a dynamic `import()`, so importing
+  `loopzero-gateway-teams` costs nothing until `connect()` runs or `teamsActivityVerifier` checks its
+  first request.
+- `express` is only needed for the SDK route. The SDK's `ExpressAdapter` adds `express.json()` to the
+  route it registers, so you add no body parser.
 
-Build an Express app, wrap it in the SDK's `ExpressAdapter`, and pass that to the adapter as
-`httpServerAdapter` — the SDK registers `POST /api/messages` during `connect()`. Then hand the
-adapter to a `GatewayRunner` and reply from a platform-agnostic handler:
+## Set up the bot in Azure
 
-```ts title="server/bot.ts"
-import express from 'express'
-import { ExpressAdapter } from '@microsoft/teams.apps'
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { TeamsAdapter } from 'loopzero-gateway-teams'
+You need three values and a public HTTPS URL.
 
-const expressApp = express()
-expressApp.use(express.json())
-const httpServerAdapter = new ExpressAdapter(expressApp)
+1. Register an application in Microsoft Entra ID (Azure AD). Its **Application (client) ID** is
+   `clientId` and its **Directory (tenant) ID** is `tenantId`.
+2. Under **Certificates & secrets**, create a client secret. Its value is `clientSecret`.
+3. Create an **Azure Bot** resource that uses this app registration and add the **Microsoft Teams**
+   channel to it.
+4. Set the bot's **Messaging endpoint** to your public URL: `https://<host>/api/messages` for the SDK
+   route, `https://<host>/webhooks/teams` for `createWebhookHandler`. For local work, put a tunnel
+   such as ngrok in front of your port.
+5. Install the bot in Teams through a Teams app package that names the same app id.
 
-const router = new SessionRouter()
+`connect()` proves the three values before it reports a connection: it asks
+`https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token` for a client-credentials token
+with scope `https://api.botframework.com/.default` (15 second timeout). When Entra refuses, it
+writes `[teams] connect failed: Microsoft rejected the credential (<status>): <Entra's error>` to
+stderr and resolves `false`. It never throws.
+
+## Use the SDK route
+
+Hand the adapter an `ExpressAdapter` built from your Express app. During `connect()`, the SDK
+registers `POST /api/messages` on that app and checks the token of every request before the adapter
+sees it. You start listening yourself, after `runner.start()`.
+
+```ts title="bot.ts"
+// Runs until you stop it.
+// Needs: TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET and TEAMS_TENANT_ID of an Azure Bot, and a public HTTPS URL that forwards to port 3978
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ExpressAdapter } from "@microsoft/teams.apps";
+import express from "express";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { TeamsAdapter } from "loopzero-gateway-teams";
+import { Agent } from "loopzero-sdk";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const app = express();
+const router = new SessionRouter();
 
 const adapter = new TeamsAdapter({
   clientId: process.env.TEAMS_CLIENT_ID!,
   clientSecret: process.env.TEAMS_CLIENT_SECRET!,
   tenantId: process.env.TEAMS_TENANT_ID!,
-  httpServerAdapter,
-})
+  botDisplayName: "Helper",
+  httpServerAdapter: new ExpressAdapter(app),
+});
 
 const runner = new GatewayRunner({
   adapters: [adapter],
-  handler: async (event, ctx) => {
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-    await agent.dispose()
-  },
-})
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
-// The SDK registered POST /api/messages during connect(); now bind the port.
-expressApp.listen(Number(process.env.PORT ?? 3978))
+await runner.start(); // connect() registers POST /api/messages on `app`
+app.listen(3978, () => console.log("Teams bot on http://localhost:3978/api/messages"));
 ```
 
-`TeamsAdapterOptions` is `{ clientId, clientSecret, tenantId, botDisplayName?, requireMention?, httpServerAdapter?, fileAccessToken? }`.
-The three Azure AD ids are required and validated as non-empty strings at construction (fail
-fast). When set, `botDisplayName` is a fallback for mention stripping: an `<at>` mention with that name is removed from inbound text, and other uses of the name stay. By default (`requireMention: true`) a
-groupChat or channel message reaches your handler only when it mentions the bot. Reply routing uses
-`event.channel.id` as the conversation id — the SDK manages the underlying conversation
-reference, so there is no ref store to maintain.
+`runner.start()` rejects when `connect()` resolves `false` (the default `connectFailure: "rollback"`).
+On this route the SDK answers the HTTP request; the adapter only receives the activities that passed
+its check.
 
-### Platform escape hatch
+The SDK skips its token check when you construct its `App` with
+`dangerouslyAllowUnauthenticatedRequests`, or when the environment variable
+`DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS` is set and the option is not. The adapter never sets
+the option, so keep that variable out of production.
 
-For Teams-only features such as custom Adaptive Cards, reach the underlying SDK `App`
-via `adapter.getApp()`, or get the SDK's HTTP server with `adapter.getExpressAdapter()`.
-Inbound handlers you register on that `App`, such as message extensions, run alongside the adapter's own activity handler.
+## Use `createWebhookHandler`
 
-## What you get
+`teamsChannel` describes the channel as data. `createChannels` builds the adapter from it and
+`createWebhookHandler` gives you one Fetch handler, `(request: Request) => Promise<Response>`, that
+serves `/webhooks/teams` (the default router takes the last path segment after `/webhooks/`).
 
-- **`TeamsAdapter`** — the `@microsoft/teams.apps` v2 wrapper implementing `BasePlatformAdapter`
-  (`connect` / `disconnect` / `sendMessage` / `onInbound`); `connect()` never throws on bad
-  credentials (returns `false`), and `disconnect()` swallows errors so shutdown is clean.
-- **SDK-handled security** — JWT validation on inbound activities (D319) and built-in mention
-  stripping (`activity.mentions.stripText`) are configured for you; there is no HMAC/rawBody
-  middleware to wire (standard `express.json()` is enough).
-- **Own-server webhook** — pass `new ExpressAdapter(yourApp)` as `httpServerAdapter` and the SDK
-  registers `POST /api/messages` on your existing Express server during `connect()` (D316/D326).
-- **Portable normalization** — each `MessageActivity` becomes a `TeamsMessageEvent` mapping
-  `personal` → `dm`, `groupChat`/`channel` → `group`, with `teams` fields (`activityId`,
-  `conversationId`, `conversationType`, `tenantId`, `channelId`, `teamId`, `raw`) for
-  platform-specific work.
-- **`splitForTeams(text)`**: splits into chunks of at most 8000 chars, preferring `\n\n`, then `\n`, then ` ` boundaries,
-  with a UTF-16 surrogate-pair guard; applied automatically by `sendMessage`.
-- **`stripTeamsMentions(text, botDisplayName?)`** — the standalone `<at>…</at>` cleanup helper,
-  exported as a fallback for callers that consume raw text directly.
+```ts title="webhook.ts"
+// Runs until you stop it.
+// Needs: TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET and TEAMS_TENANT_ID of an Azure Bot, and a public HTTPS URL that forwards to port 3978
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { configFromEnv, createChannels, createWebhookHandler, GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { teamsChannel } from "loopzero-gateway-teams";
+import { Agent } from "loopzero-sdk";
 
-<Callout type="info">
-  This adapter is `0.3.x` (pre-release, ADR D324: breaking changes allowed within 0.x) and
-  sends **text and cards** (an `OutboundMessage.card` is drawn as an Adaptive Card; attachments
-  are refused) with no delivery/read receipts. It requires real Azure setup before it can receive anything:
-  an **Azure AD app registration** (client id, client secret, tenant id), an **Azure Bot
-  Service** registration, and a **publicly reachable webhook** (ngrok for local dev) set as the
-  Bot's Messaging Endpoint.
-</Callout>
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const { config, missing } = configFromEnv(teamsChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, channels, rejected } = createChannels([{ descriptor: teamsChannel, config }]);
+if (rejected.length > 0) throw rejected[0]!.error;
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters,
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
+
+const onWebhook = createWebhookHandler({
+  channels,
+  isStarted: (platform) => runner.connected().some((adapter) => adapter.platform === platform),
+});
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+  const request = new Request(`http://${req.headers.host}${req.url}`, {
+    method: req.method,
+    headers,
+    body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks),
+  });
+  const response = await onWebhook(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
+}).listen(3978, () => console.log("POST http://localhost:3978/webhooks/teams"));
+```
+
+The adapter still has to connect: `runner.start()` calls `connect()`, which proves the credentials
+and builds the SDK `App` that sends replies. Without `httpServerAdapter`, the SDK registers its route
+on an internal Express app that never listens, so `/webhooks/teams` is the only way in.
+
+### What the route answers
+
+| Status | When |
+| --- | --- |
+| 404 | The path names no webhook channel |
+| 503 | `isStarted("teams")` is false |
+| 405, `Allow: POST` | Any method but `POST` |
+| 413 | The body is over `maxBodyBytes` (default 1 MiB) |
+| 401 | No `Authorization: Bearer` token, a token that fails any check, a verifier that throws, or an adapter `teamsChannel.create` did not build |
+| 400 | `malformed_body`: the body is not a JSON object with a non-empty `serviceUrl` (only after a token is present) |
+| 503 | `key_set_unavailable` or `validator_unavailable`, so the Bot Framework retries |
+| 500 | `body_already_read`, or `handler_threw` from `deliver()` |
+| 200 | A verified activity whose `type` is not `"message"`, or a message `deliver()` answered `"ok"` |
+| 503 | `deliver()` answered `"no_handler"`: nothing is subscribed |
+
+Each refusal except `malformed_body` writes one line, `teams verifier refused (<reason>)`, to
+stderr with `console.warn`. No token, claim or body text is logged or answered.
+
+`deliver()` answers `"ok"` for a group message the mention gate drops, and, under `GatewayRunner`,
+as soon as the runner has taken the event: the runner's inbound wrapper dispatches in the
+background, so a 200 does not mean that a hook let the message through, that the handler started,
+or that the reply was sent.
+
+`teamsChannel.webhook.verify()` always returns `false` and `webhook.ingest()` always resolves
+`"malformed"`: the token check is asynchronous and lives in `webhook.handle()`. Call the handler,
+never those two.
+
+You can watch the route refuse requests with no credentials at all. The adapter is built and never
+connected, and `isStarted` is forced to `true`:
+
+```ts title="route-statuses.ts"
+import { createChannels, createWebhookHandler } from "loopzero-gateway";
+import { teamsChannel } from "loopzero-gateway-teams";
+
+const { channels } = createChannels([
+  { descriptor: teamsChannel, config: { clientId: "00000000-0000-0000-0000-000000000001", clientSecret: "unused", tenantId: "unused" } },
+]);
+const onWebhook = createWebhookHandler({ channels, isStarted: () => true });
+
+const activity = JSON.stringify({ type: "message", text: "hi", channelId: "msteams", serviceUrl: "https://smba.trafficmanager.net/emea/" });
+const tries: Array<[string, string, Record<string, string>]> = [
+  ["POST", "https://bot.example/webhooks/teams", {}],
+  ["POST", "https://bot.example/webhooks/teams", { authorization: "Bearer not-a-jwt" }],
+  ["GET", "https://bot.example/webhooks/teams", {}],
+  ["POST", "https://bot.example/webhooks/discord", {}],
+];
+for (const [method, url, headers] of tries) {
+  const response = await onWebhook(new Request(url, { method, headers, body: method === "POST" ? activity : undefined }));
+  console.log(method, new URL(url).pathname, headers.authorization ?? "no token", "->", response.status);
+}
+```
+
+```text
+teams verifier refused (missing_authorization)
+POST /webhooks/teams no token -> 401
+teams verifier refused (invalid_token)
+POST /webhooks/teams Bearer not-a-jwt -> 401
+GET /webhooks/teams no token -> 405
+POST /webhooks/discord no token -> 404
+```
+
+## Use your own route
+
+`teamsActivityVerifier` is the check `teamsChannel` runs, exported for a route you write yourself.
+Build it once per bot and pass it the Fetch `Request`.
+
+```ts title="own-route.ts"
+// Runs until you stop it.
+// Needs: TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET and TEAMS_TENANT_ID of an Azure Bot, and a public HTTPS URL that forwards to port 3978
+import { createServer } from "node:http";
+import { normalizeTeamsActivity, TeamsAdapter, teamsActivityVerifier } from "loopzero-gateway-teams";
+
+const adapter = new TeamsAdapter({
+  clientId: process.env.TEAMS_CLIENT_ID!,
+  clientSecret: process.env.TEAMS_CLIENT_SECRET!,
+  tenantId: process.env.TEAMS_TENANT_ID!,
+});
+adapter.onInbound(async (event) => {
+  await adapter.sendMessage({ channel: event.channel, text: `You said: ${event.text}` });
+});
+if (!(await adapter.connect())) throw new Error("Microsoft refused the credentials");
+
+const verify = teamsActivityVerifier({ clientId: process.env.TEAMS_CLIENT_ID! });
+
+function statusFor(reason: string): number {
+  if (reason === "key_set_unavailable" || reason === "validator_unavailable") return 503;
+  if (reason === "body_already_read") return 500;
+  return reason === "malformed_body" ? 400 : 401;
+}
+
+async function onTeams(request: Request): Promise<Response> {
+  const result = await verify(request);
+  if (!result.ok) {
+    console.warn(`teams refused (${result.reason})`);
+    return new Response(null, { status: statusFor(result.reason) });
+  }
+  if (result.activity.type !== "message") return new Response(null, { status: 200 });
+  const event = normalizeTeamsActivity(result.activity, undefined, {
+    fetch: (url, init) => fetch(url, init),
+    activityTenantId: process.env.TEAMS_TENANT_ID!,
+  });
+  const outcome = await adapter.deliver(event);
+  return new Response(null, { status: outcome === "ok" ? 200 : outcome === "no_handler" ? 503 : 500 });
+}
+
+createServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+  const response = await onTeams(
+    new Request(`https://${req.headers.host}${req.url}`, { method: "POST", headers, body: Buffer.concat(chunks) }),
+  );
+  res.writeHead(response.status).end();
+}).listen(3978);
+```
+
+Here `adapter.deliver()` runs the handler directly, so `outcome` is known only after the handler
+finished. The third argument of `normalizeTeamsActivity` is what fills `event.audio`; the other two
+routes are covered in [Inbound audio](#inbound-audio).
+
+### How the verifier decides
+
+The verifier never throws for a request. It answers `{ ok: true, activity, token: { appId, serviceUrl } }`
+or `{ ok: false, reason, message }`, and the message never holds the token. It checks, in this order:
+
+1. An `Authorization: Bearer <token>` header (`missing_authorization`).
+2. The body: read at most 1 MiB, and it must be a JSON object with a non-empty `serviceUrl`
+   (`malformed_body`). A body that something already read or locked is `body_already_read`; pass
+   `request.clone()` if your route needs the body too.
+3. The token header and signature, before the SDK is asked: a token with no `kid`, not RS256, signed
+   by a key the published key set does not list, a key not endorsed for the activity's channel, a bad
+   signature, or an audience or `exp`/`nbf` (more than 300 seconds off) the SDK would refuse, is
+   `invalid_token`. A forged token therefore never makes the bot fetch a key set.
+4. The SDK's own validator (`InboundActivityTokenValidator` on 2.1 and later, `ServiceTokenValidator`
+   on 2.0), loaded from `@microsoft/teams.apps/dist/middleware/index.js` on the first request.
+5. The claims of the accepted token: `aud` must be the client id or one of its `api://` forms
+   (`audience_mismatch`), `serviceurl` must equal the activity's `serviceUrl` (`serviceurl_mismatch`),
+   the tenant must match (`tenant_mismatch`, `tenant_unverified`), and the activity's `channelId`
+   must be `msteams` (`channel_mismatch`).
+
+| Reason | Meaning | Answer with |
+| --- | --- | --- |
+| `missing_authorization` | No bearer token | 401 |
+| `malformed_body` | Over 1 MiB, unreadable, not JSON, or no `serviceUrl` | 400 |
+| `body_already_read` | Your route read the body first. A retry fails the same way | 500 |
+| `invalid_token` | Forged, unsigned, expired or for another audience | 401 |
+| `audience_mismatch` | The token is for another app | 401 |
+| `serviceurl_mismatch` | The token was issued for another service URL. Also every Entra-issued (agentic identity) token, which carries no `serviceurl` claim | 401 |
+| `channel_mismatch` | A genuine token, but the activity comes from Web Chat, Direct Line or the Bot Framework Emulator (also the portal's "Test in Web Chat"). Test in Teams | 401 |
+| `tenant_mismatch` | The token's `tid` is another tenant | 401 |
+| `tenant_unverified` | `tenantId` is set and the token has no `tid`, or no `tenantId` is set and the token was issued by an Entra tenant | 401 |
+| `key_set_unavailable` | Microsoft's key set could not be read and the copy held does not list the key. Retryable | 503 |
+| `validator_unavailable` | The SDK validator could not load or failed with something other than a token refusal. The message names the error class. A failed load is kept until you build a new verifier | 503 |
+
+Options are `{ clientId, tenantId?, cloud? }`:
+
+- `clientId` (required): the audience every token must carry.
+- `tenantId`: restrict tokens to that tenant. Microsoft documents no `tid` claim on Bot Framework
+  connector tokens, so with `tenantId` set every such activity may be refused as `tenant_unverified`.
+  `teamsChannel` builds its verifier from the client id alone for this reason.
+- `cloud`: `{ loginEndpoint, tokenIssuer, openIdMetadataUrl }` for a sovereign cloud. The SDK's
+  `CloudEnvironment` values fit it. Defaults to the public cloud.
+
+Building the verifier throws a `TypeError` for an empty `clientId`, an empty `tenantId`, a `tenantId`
+of `common`, `organizations` or `consumers` or one that is not a tenant GUID, a `cloud` missing an
+endpoint or with a non-`https:` endpoint (`http:` only on localhost), a `loginEndpoint` ending in a
+slash, or an `openIdMetadataUrl` that does not end in `/openidconfiguration`.
+
+Key sets: the verifier reads the Bot Framework key set (and, with `tenantId`, that tenant's) when it
+holds no copy or the copy lacks the token's `kid`, and refreshes an hour-old copy in the background.
+No read starts within 10 seconds of the previous one, whatever is sent, so a key Microsoft has just
+published can be refused for up to 10 seconds. These limits are per verifier, not per client: put
+your own rate limit in front of the route. The SDK also reads the key once more for a token whose
+signature verified; that read has no timeout of the verifier's, so bound the call with your route's
+own timeout.
+
+```ts title="verifier.ts"
+import { teamsActivityVerifier } from "loopzero-gateway-teams";
+
+const verify = teamsActivityVerifier({ clientId: "00000000-0000-0000-0000-000000000001" });
+const body = JSON.stringify({ type: "message", channelId: "msteams", serviceUrl: "https://smba.trafficmanager.net/emea/" });
+
+console.log(await verify(new Request("https://bot.example/api/messages", { method: "POST", body })));
+console.log(await verify(new Request("https://bot.example/api/messages", { method: "POST", body: "{}", headers: { authorization: "Bearer x.y.z" } })));
+
+try {
+  teamsActivityVerifier({ clientId: "00000000-0000-0000-0000-000000000001", tenantId: "common" });
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+```text
+{
+  ok: false,
+  reason: 'missing_authorization',
+  message: 'no Authorization header: the request carries no Bot Framework token'
+}
+{
+  ok: false,
+  reason: 'malformed_body',
+  message: 'the request body is over 1 MiB or is not a readable JSON activity with a non-empty string serviceUrl'
+}
+TypeError: teamsActivityVerifier: tenantId "common" names no tenant; pass the tenant's id, or omit tenantId
+```
+
+## `TeamsAdapter` options
+
+`new TeamsAdapter(options)` throws `TypeError: TeamsAdapter: <key> is required and must be a non-empty string`
+when `clientId`, `clientSecret` or `tenantId` is missing or empty. It makes no network call.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `clientId` | `string` | required | The app registration's application (client) id |
+| `clientSecret` | `string` | required | The app registration's client secret |
+| `tenantId` | `string` | required | The Entra tenant id. Used for the credential check in `connect()` and passed to the SDK `App` |
+| `botDisplayName` | `string` | none | An `<at>` tag whose name equals it is removed from inbound text |
+| `requireMention` | `boolean` | `true` | Deliver a group chat or channel message only when it mentions the bot |
+| `httpServerAdapter` | `unknown` | none | An SDK HTTP adapter, usually `new ExpressAdapter(app)`. The SDK registers `POST /api/messages` on it during `connect()` |
+| `fileAccessToken` | `TeamsFileAccessToken` | none | Gives the token inbound audio files are downloaded with ([Inbound audio](#inbound-audio)) |
+
+### `teamsChannel` fields
+
+| Key | Env | Required | Secret |
+| --- | --- | --- | --- |
+| `clientId` | `TEAMS_CLIENT_ID` | yes | no |
+| `clientSecret` | `TEAMS_CLIENT_SECRET` | yes | yes |
+| `tenantId` | `TEAMS_TENANT_ID` | yes | no |
+| `botDisplayName` | `TEAMS_BOT_DISPLAY_NAME` | no | no |
+| `requireMention` | `TEAMS_REQUIRE_MENTION` | no | no |
+
+`platform` is `"teams"`, `transport` is `"webhook"`, the route takes `POST` only, and
+`senderIdentity` is `"authenticated"`. `create` accepts `requireMention` as a boolean or the string
+`"true"` or `"false"`. A value of the wrong type is a `GatewayConfigurationError` coded
+`invalid_config` that names the key; `createChannels` reports a missing required key as
+`missing_required_config`. The descriptor sets neither `httpServerAdapter` nor `fileAccessToken`.
+
+## Inbound
+
+The adapter handles activities whose `type` is `"message"` and ignores the rest. Each becomes a
+`TeamsMessageEvent`:
+
+- `id`: the activity id. `text`: the activity text with the bot's `<at>` mention removed and
+  whitespace collapsed.
+- `sender`: `{ id: from.id, displayName: from.name }`, falling back to `from.aadObjectId`, then `"anonymous"`.
+- `channel.id`: the conversation id, which is also what replies are sent to. `personal` maps to
+  `type: "dm"`; `groupChat` and `channel` map to `type: "group"`, and a channel post adds `topicId`
+  (the Teams channel id). An unknown conversation type maps to `"dm"` with one warning on stderr.
+- `receivedAt`: the activity `timestamp`, or now.
+- `addressed`: in a group, `true` or `false` by the mention rule below. Left unset in a DM.
+
+`event.teams` holds:
+
+| Field | Type | Content |
+| --- | --- | --- |
+| `activityId` | `string` | The activity id, `"unknown"` when missing |
+| `conversationId` | `string` | The conversation id, `"unknown"` when missing |
+| `conversationType` | `"personal" \| "groupChat" \| "channel" \| string` | Defaults to `"personal"` |
+| `tenantId` | `string \| undefined` | `conversation.tenantId` |
+| `channelId` | `string \| undefined` | The Teams channel id, for a channel post |
+| `teamId` | `string \| undefined` | The team id, for a channel post |
+| `raw` | `unknown` | The activity as received |
+
+There is no dedupe. The package keeps no record of activity ids, so an activity the Bot Framework
+delivers twice reaches the handler twice.
+
+### Mentions in group chats and channels
+
+With `requireMention: true` (the default), a group chat or channel message reaches the handler only
+when one of the activity's `entities` is a `mention` whose `mentioned.id` equals the activity's
+`recipient.id`, which is the bot. A personal chat always passes. An activity with no `recipient.id`
+is dropped in a group, and the first such drop writes
+`[teams] dropping group messages: requireMention is on and the activity names no recipient id` to
+stderr. The SDK route, `deliver()` and `createWebhookHandler` apply the same rule, and `deliver()`
+answers `"ok"` for a message it drops. Pass `requireMention: false` to deliver every message, then
+use `event.addressed` or `groupActivationHook` to decide per chat.
+
+Text cleanup is separate from the gate. On the SDK route the SDK strips mentions itself
+(`activity.mentions.stripText`); the adapter also removes an `<at>` tag whose name equals
+`botDisplayName`. Other people's mentions keep their names. The descriptor route and your own route
+rely on `botDisplayName` only.
+
+`adapter.deliver()` works on an adapter that never connected, which lets you see the gate offline:
+
+```ts title="mention-gate.ts"
+import { normalizeTeamsActivity, TeamsAdapter } from "loopzero-gateway-teams";
+
+const adapter = new TeamsAdapter({ clientId: "app-id", clientSecret: "unused", tenantId: "unused", botDisplayName: "Helper" });
+adapter.onInbound(async (event) => {
+  console.log(`handler: "${event.text}" addressed=${event.addressed}`);
+});
+
+const groupMessage = (text: string, mentionsBot: boolean) => ({
+  type: "message",
+  id: "1700000000000",
+  text,
+  from: { id: "29:ann", name: "Ann" },
+  recipient: { id: "28:helper-bot" },
+  conversation: { id: "19:planning@thread.v2", conversationType: "groupChat", tenantId: "contoso" },
+  entities: mentionsBot ? [{ type: "mention", mentioned: { id: "28:helper-bot" }, text: "<at>Helper</at>" }] : [],
+});
+
+console.log(await adapter.deliver(normalizeTeamsActivity(groupMessage("<at>Helper</at> ask <at>Bo</at> about lunch", true), "Helper")));
+console.log(await adapter.deliver(normalizeTeamsActivity(groupMessage("lunch at noon?", false), "Helper")));
+```
+
+```text
+handler: "ask Bo about lunch" addressed=true
+ok
+ok
+```
+
+The second message never reached the handler, and `deliver()` still answered `"ok"`.
+
+### Inbound audio
+
+A file a user sends the bot in a personal chat arrives as a
+`application/vnd.microsoft.teams.file.download.info` attachment. When its `fileType` is `aac`,
+`flac`, `m4a`, `mp3`, `oga`, `ogg`, `opus`, `wav`, `weba` or `wma`, the first such file becomes
+`event.audio`, read on demand with `await event.audio.read()`. `durationSeconds` is 0 and `size` is
+absent, because Teams reports neither. Other attachments, including images, are not surfaced.
+
+The download goes to the attachment's `downloadUrl`, only when it is HTTPS on a `sharepoint.com`
+host (`untrusted_host` otherwise). Microsoft wants an app-only token for `https://<host>/.default`
+acquired with a certificate, federated credential or managed identity, never a client secret, so the
+adapter cannot mint it. Supply it:
+
+```text
+type TeamsFileAccessToken = (request: {
+  readonly host: string;
+  readonly tenantId: string | undefined;
+  readonly signal: AbortSignal;
+}) => Promise<string>;
+```
+
+Without `fileAccessToken`, or when it rejects, a URL with a `tempauth` query parameter is read with
+no token (Microsoft serves these until March 1, 2027) and any other URL fails with
+`file_token_unavailable`. A read stops at 20 MiB and 30 seconds. A failure rejects with
+`InboundAudioReadError` from `loopzero-gateway`, whose `reason` is one of `untrusted_host`,
+`file_token_unavailable`, `too_large`, `timeout`, `download_failed` or `download_status_<code>`; it
+never names the token or the URL.
+
+`event.audio` is filled on the SDK route, and on your own route when you pass the third argument of
+`normalizeTeamsActivity`. The `teamsChannel` route calls `normalizeTeamsActivity` without it, so
+events from `createWebhookHandler` never carry `audio`.
+
+## Outbound
+
+`adapter.capabilities` is:
+
+```text
+{ edit: true, attachments: [], typing: true, reactions: false, threads: false, cards: { problems }, maxMessageChars: 8000 }
+```
+
+### Text
+
+`sendMessage` splits text with `splitForTeams` into parts of at most 8000 UTF-16 units, at a blank
+line, then a line break, then a space, without splitting a surrogate pair or a table row. Each part
+is its own activity, sent in order; the first failure stops the rest. The result carries the last
+part's activity id as `messageId`.
+
+`format: "markdown"` sends `textFormat: "markdown"` and `format: "html"` sends `textFormat: "xml"`.
+When Teams answers 400 to the formatted activity, the adapter writes one stderr line and sends the
+part again as plain text. Any other failure is returned as is.
+
+Replies go to `event.channel.id`, the conversation id. The SDK keeps the conversation references, so
+`adapter.sendMessage({ channel: { id, type: "dm" }, text })` also works later, for a conversation the
+bot is part of, while the adapter is connected.
+
+### Cards
+
+An `OutboundMessage.card` becomes an Adaptive Card (schema 1.5) in an activity of its own, sent after
+the text; the text may be empty. Text, fields, metrics and table cells are `TextRun`s, which Teams
+shows as written with no markdown. `fields` and `table` sections become Adaptive Card tables,
+`image` becomes an `Image`, and `link` sections become `Action.OpenUrl` actions under the card. The
+activity's `summary` is the card title, or the first 200 characters of its plain text.
+
+`capabilities.cards.problems(card)` lists what Teams cannot show: a table with more than 20 columns,
+more than 6 links, or a card over 80 KB as JSON counted in UTF-16. `GatewayRunner` and
+`DeliveryRouter` refuse such a card with `invalid_card` before sending.
+
+```ts title="send-card.ts"
+// Needs: TEAMS_CLIENT_ID, TEAMS_CLIENT_SECRET, TEAMS_TENANT_ID, and TEAMS_CONVERSATION_ID of a conversation the bot is installed in
+import { TeamsAdapter } from "loopzero-gateway-teams";
+
+const adapter = new TeamsAdapter({
+  clientId: process.env.TEAMS_CLIENT_ID!,
+  clientSecret: process.env.TEAMS_CLIENT_SECRET!,
+  tenantId: process.env.TEAMS_TENANT_ID!,
+});
+if (!(await adapter.connect())) throw new Error("Microsoft refused the credentials");
+
+const channel = { id: process.env.TEAMS_CONVERSATION_ID!, type: "group" as const };
+const sent = await adapter.sendMessage({
+  channel,
+  text: "Nightly build finished.",
+  card: {
+    title: "Build 1432",
+    sections: [
+      { kind: "fields", fields: [{ label: "Branch", value: "main" }, { label: "Duration", value: "6 min" }] },
+      { kind: "link", label: "Open the log", url: "https://ci.example.com/builds/1432" },
+    ],
+  },
+});
+console.log(sent);
+
+await adapter.startTyping(channel.id);
+const status = await adapter.sendMessage({ channel, text: "Deploying..." });
+if (status.ok && status.messageId) {
+  console.log(await adapter.editMessage(status.messageId, { channel, text: "Deployed." }));
+}
+await adapter.disconnect();
+```
+
+### Edits and typing
+
+`editMessage(messageId, out)` replaces the text of an activity the bot sent, keeping its id, through
+the conversations REST client (`updateActivity` when the installed SDK has it). It checks
+`empty_text`, then `not_connected`, then refuses an empty id with `invalid_message_id`. Text that
+needs more than one activity is `edit_too_long`, a card is `cards_unsupported`, and a refused markup
+is not retried as plain text.
+
+`startTyping(channelId)` sends a typing activity. Teams shows it for a few seconds and the runner
+renews it while a turn runs. A failure is ignored.
+
+### What is refused
+
+Every refusal is a `SendResult` with `ok: false`; `sendMessage` never throws.
+
+| Code | When |
+| --- | --- |
+| `attachments_unsupported` | `attachments` is non-empty. Checked first, nothing is sent |
+| `empty_text` | Empty text and no card, or text that splits into nothing |
+| `not_connected` | Before `connect()` succeeded, or after `disconnect()` |
+| `auth_failed` | The platform answered 401 or 403 |
+| `rate_limit` | 429 |
+| `timeout` | 408 |
+| `invalid_request` | 400 or 404. A send that got 400 was already retried once as plain text |
+| `server_error` | 5xx, or a network error such as `ECONNREFUSED` |
+| `unknown` | Anything else |
+
+Buttons are not supported: `GatewayRunner` refuses them with `buttons_unsupported` before
+`sendMessage`. There are no reactions, threads, streaming previews or delivery receipts.
+
+## Lifecycle and the SDK
+
+- `connect()` imports the SDK, builds its `App` with your three ids, `httpServerAdapter` and
+  `activity.mentions.stripText: true`, calls `initialize()`, then asks Entra for a token. It resolves
+  `true` or `false`, never throws, and a second call while connected returns `true`.
+- `disconnect()` stops the `App`, drops the handler and swallows any error.
+- `onInbound(handler)` replaces the previous handler and returns an unsubscribe function. A handler
+  that throws on the SDK route is logged as `[teams] handler threw: <message>` and the adapter keeps
+  delivering.
+- `getApp()` returns the SDK `App` (`undefined` before `connect()`), for message extensions and
+  other SDK features. Routes you register on it run besides the adapter's own, which passes every
+  activity on, so an invoke such as a message extension query gets your answer.
+- `getExpressAdapter()` returns the SDK's HTTP server object.
+
+## Other exports
+
+```text
+splitForTeams(text: string): string[]
+stripTeamsMentions(text: string, botDisplayName?: string): string
+normalizeTeamsActivity(activity: unknown, botDisplayName?: string, fileSource?: {
+  fetch: (url: string, init: RequestInit) => Promise<Response>;
+  fileAccessToken?: TeamsFileAccessToken;
+  activityTenantId?: string;
+}): TeamsMessageEvent
+teamsActivityVerifier(options: TeamsActivityVerifierOptions): (request: Request) => Promise<TeamsActivityVerifyResult>
+mapTeamsError(err: unknown): { code: "auth_failed" | "rate_limit" | "invalid_request" | "server_error" | "not_connected" | "empty_text" | "timeout" | "unknown"; message: string }
+```
+
+Types: `TeamsAdapterOptions`, `TeamsActivityVerifierOptions`, `TeamsActivityVerifyResult`,
+`TeamsCloudEndpoints`, `TeamsFileAccessToken`, `TeamsMessageEvent`.
+
+`normalizeTeamsActivity` never throws: a partial activity gets `"unknown"` ids. `stripTeamsMentions`
+removes only the `<at>` tag whose name equals `botDisplayName`, keeps the name inside other tags,
+and collapses whitespace.
+
+```ts title="helpers.ts"
+import { splitForTeams, stripTeamsMentions } from "loopzero-gateway-teams";
+
+console.log(stripTeamsMentions('<at type="user">Helper</at> what is <at>Ann</at> working on?', "Helper"));
+console.log(splitForTeams(`${"a".repeat(7990)} ${"b".repeat(20)}`).map((part) => part.length));
+```
+
+```text
+what is Ann working on?
+[ 7990, 20 ]
+```
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): the handler that answers each event.
+- [Channels](/loopzero/gateways/channels): `createChannels`, `configFromEnv` and `createWebhookHandler` for every platform.
+- [Replies](/loopzero/gateways/replies): text, formats, cards and edits across adapters.
+- [Hooks](/loopzero/gateways/hooks): `groupActivationHook` and other per-message rules.

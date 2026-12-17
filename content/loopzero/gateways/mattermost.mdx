@@ -1,93 +1,528 @@
 ---
 icon: mattermost
 title: "loopzero-gateway-mattermost"
-description: Mattermost adapter for LoopZero gateways — wraps @mattermost/client in the BasePlatformAdapter contract, with a WebSocket gateway for real-time inbound, REST for outbound, channel-type mapping, thread replies, and mention gating for non-DM channels.
+description: Connect an agent to Mattermost. The adapter reads posts from the server's websocket, answers over the REST API v4, gates channel posts on a mention, and sends text, edits and files.
 ---
 
-`loopzero-gateway-mattermost` is the Mattermost platform adapter for `loopzero-gateway`. It
-wraps [`@mattermost/client`](https://www.npmjs.com/package/@mattermost/client) in the
-`BasePlatformAdapter` contract: `connect()` opens a WebSocket and streams real-time
-`posted` events, inbound posts are normalized into a portable `MessageEvent`, and outbound
-replies go back out over the Client4 REST API. You construct a `MattermostAdapter`, hand it
-to a `GatewayRunner`, and your handler stays platform-agnostic — `ctx.reply` routes back to
-the same channel. Works with self-hosted Mattermost (Docker / Kubernetes / bare metal) at
-any `baseUrl` and with Mattermost Cloud.
+# Mattermost
+
+`loopzero-gateway-mattermost` connects a `GatewayRunner` to a Mattermost server, self-hosted or
+Mattermost Cloud. It logs in with a bot's access token, listens to the server's websocket for new
+posts, and answers through the REST API v4. There is no webhook to host: your process opens the
+connection.
+
+This page covers version 0.3.1 with `loopzero-gateway` 0.7.0. The setup steps below follow the
+package README. They were not tried against a live server for this page.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-mattermost@^0.3.1 @mattermost/client loopzero-gateway loopzero-sdk
+pnpm add loopzero-gateway-mattermost @mattermost/client loopzero-gateway loopzero-gateway-agent loopzero-sdk
 ```
 
-`@mattermost/client` (`^9` or `^11`) and `ws` (`^8`) are peer dependencies; install the versions
-your bot needs. `loopzero-gateway` is a peer too, so there is exactly
-one copy in your app.
+- `@mattermost/client` (`^9` or `^11`) is the Mattermost SDK. It is an optional peer: the package
+  imports it only inside `connect()`, so the helpers on this page work without it. Without it,
+  `connect()` writes `peer-dep "@mattermost/client" not installed` to stderr and returns `false`.
+- `ws` (`^8`) is also listed as an optional peer, but this package never imports it. The client's
+  websocket uses the `WebSocket` global of Node 22, the oldest Node the package supports (22.19).
+- `loopzero-gateway` is a peer (`>=0.2.0 <1.0.0`), so your app holds one copy of the runner.
 
-## Usage
+## Set up the bot
 
-Construct the adapter with your server URL and a bot Personal Access Token, hand it to a
-`GatewayRunner`, and reply:
+1. As a system admin, turn on **System Console > Integrations > Bot Accounts > Enable Bot Account
+   Creation**. Personal access tokens must be enabled too.
+2. Create the bot under **Integrations > Bot Accounts > Add Bot Account**.
+3. Copy the access token it shows. Mattermost shows it once.
+4. Add the bot to the teams and channels it should listen in.
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner } from 'loopzero-gateway'
-import { MattermostAdapter } from 'loopzero-gateway-mattermost'
+Then set two variables:
+
+```bash
+MATTERMOST_BASE_URL=https://chat.example.org
+MATTERMOST_ACCESS_TOKEN=<the bot token>
+```
+
+Write `baseUrl` without a trailing slash. Only personal access tokens or bot tokens work: there is no
+OAuth login.
+
+## Connect an agent
+
+```ts title="bot.ts"
+// Runs until you stop it.
+// Needs: a Mattermost server, MATTERMOST_BASE_URL and MATTERMOST_ACCESS_TOKEN, @mattermost/client installed, and model credentials
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { MattermostAdapter } from "loopzero-gateway-mattermost";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
 const adapter = new MattermostAdapter({
-  baseUrl: 'https://mattermost.acme.com',
-  accessToken: process.env.MM_BOT_TOKEN!,
-  // Optional: in non-DM channels, answer only posts that pass mention gating (default: true).
-  // requireMention: true,
-})
+  baseUrl: process.env.MATTERMOST_BASE_URL ?? "",
+  accessToken: process.env.MATTERMOST_ACCESS_TOKEN ?? "",
+});
+
+const router = new SessionRouter();
+
+const runner = new GatewayRunner({
+  adapters: [adapter],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+console.log(await runner.start()); // { connected: ["mattermost"], failed: [] }
+```
+
+`runner.start()` calls `adapter.connect()`, which:
+
+1. loads `@mattermost/client`,
+2. calls `GET /api/v4/users/me` with the token to learn the bot's user id and username,
+3. opens `wss://<host>/api/v4/websocket` (`ws://` for an `http://` base URL) and sends the token as
+   an `authentication_challenge`.
+
+`connect()` never throws. A missing SDK, a bad URL or a rejected token is written to stderr as
+`[gateway-mattermost] connect failed: <reason>` and `connect()` returns `false`. The runner then
+rejects `start()` with `adapter "mattermost" connect returned false`, or, with
+`connectFailure: "isolate"`, reports it in `failed`.
+
+The `@mattermost/client` websocket logs to the console itself, for example
+`websocket connecting to wss://...` on connect and `websocket closed manually` on `runner.stop()`.
+
+## Options
+
+`new MattermostAdapter(options)` takes three options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | required | Server URL, such as `https://chat.example.org`. The websocket URL is derived from it. |
+| `accessToken` | `string` | required | The bot's personal access token. Sent as the REST bearer token and in the websocket challenge. |
+| `requireMention` | `boolean` | `true` | In a channel or a channel thread, pass a post to the handler only when it mentions the bot. Direct messages always pass. |
+
+An empty `baseUrl` or `accessToken` throws a `ConfigurationError` from the constructor, before any
+network call:
+
+| `code` | When |
+| --- | --- |
+| `base_url_required` | `baseUrl` is `""` |
+| `access_token_required` | `accessToken` is `""` |
+
+## Configure from the environment
+
+`mattermostChannel` describes the channel as data for `configFromEnv` and `createChannels` from
+`loopzero-gateway`. Its `transport` is `"socket"` and its `senderIdentity` is `"authenticated"`:
+the server sets the author of each post, so `event.sender.id` can back an allowlist.
+
+| Config key | Env variable | Required | Secret |
+| --- | --- | --- | --- |
+| `baseUrl` | `MATTERMOST_BASE_URL` | yes | no |
+| `accessToken` | `MATTERMOST_ACCESS_TOKEN` | yes | yes |
+| `requireMention` | `MATTERMOST_REQUIRE_MENTION` | no | no |
+
+`requireMention` takes `true`, `false`, or the strings `"true"` and `"false"`. Anything else is
+refused as `invalid_config`. `create` makes no network call, so this runs anywhere:
+
+```ts title="channels.ts"
+import { configFromEnv, createChannels } from "loopzero-gateway";
+import { mattermostChannel } from "loopzero-gateway-mattermost";
+
+const env = { MATTERMOST_BASE_URL: "https://chat.example.org", MATTERMOST_REQUIRE_MENTION: "yes" };
+
+const { config, missing } = configFromEnv(mattermostChannel, env);
+console.log("missing:", missing);
+
+const first = createChannels([{ descriptor: mattermostChannel, config }]);
+console.log(first.rejected.map((r) => `${r.error.code}: ${r.error.message}`));
+
+const second = createChannels([
+  { descriptor: mattermostChannel, config: { ...config, accessToken: "token" } },
+]);
+console.log(second.rejected.map((r) => `${r.error.code}: ${r.error.message}`));
+
+const third = createChannels([
+  {
+    descriptor: mattermostChannel,
+    config: { baseUrl: "https://chat.example.org", accessToken: "token", requireMention: "false" },
+  },
+]);
+console.log(third.adapters[0]?.capabilities);
+```
+
+```text
+missing: [ 'MATTERMOST_ACCESS_TOKEN' ]
+[
+  'missing_required_config: channel mattermost: missing required config accessToken (env MATTERMOST_ACCESS_TOKEN)'
+]
+[
+  'invalid_config: gateway-mattermost: config.requireMention must be a boolean or the string "true" or "false"'
+]
+{
+  edit: true,
+  attachments: [ 'image', 'audio', 'file' ],
+  typing: false,
+  reactions: false,
+  threads: false,
+  files: { maxBytes: 104857600 }
+}
+```
+
+## Inbound
+
+The adapter listens for the websocket's `posted` events and ignores every other event. For each
+post it runs these steps in order:
+
+1. **Parse.** `data.post` must be JSON with string `id`, `user_id`, `channel_id` and `message`, or
+   the event is dropped. The user ids the server lists in `data.mentions` are added to
+   `metadata.mentions`.
+2. **Look up the channel.** `GET /api/v4/channels/<id>`, cached on the connection for up to 200
+   channels. If the lookup fails, the post is treated as an open channel (`O`) with an empty
+   `teamId`.
+3. **Drop the bot's own posts.** Only posts whose `user_id` is the bot's own are dropped. Posts by
+   other bots and integrations reach the handler.
+4. **Direct messages pass.** A post in a `D` channel passes, including a reply in a thread of a
+   direct message.
+5. **Mention gate.** With `requireMention: true`, a post anywhere else passes only if the bot's user
+   id is in `metadata.mentions`, or the text contains `@<botUsername>` at a word boundary (see
+   [`hasMentionWithBoundary`](#helpers)).
+
+The gate applies to every channel post, thread replies included. A reply in a thread the bot
+answered is dropped unless it mentions the bot again.
+
+Group messages (`G`) count as channels, not direct messages: they need a mention too.
+
+### What the handler receives
+
+| Mattermost | `event.channel.type` | `event.channel.topicId` |
+| --- | --- | --- |
+| `D` (direct message) | `"dm"` | none |
+| `G` (group message), `O` (public), `P` (private) | `"group"` | none |
+| A post with `root_id` set, in any channel | `"thread"` | the root post id |
+
+`event.text` is the post's `message` as written, mention included. `event.sender.id` is the user id,
+and `event.sender.username` is the server's `sender_name` without the `@`. `event.receivedAt` is the
+post's `create_at`.
+
+On a group or thread event the adapter sets `event.addressed` to whether the post mentions the bot.
+It does so with `requireMention: false` too, so you can turn the gate off in the adapter and decide
+per channel with `groupActivationHook` from `loopzero-gateway` (see [Hooks](/loopzero/gateways/hooks)).
+
+`event.mattermost` carries the platform fields:
+
+```text
+event.mattermost: {
+  postId: string
+  channelId: string
+  teamId: string           // "" when the channel could not be read
+  rootId?: string          // set on a thread reply
+  channelType: "D" | "G" | "O" | "P" | string
+  raw: unknown             // the parsed post: id, user_id, channel_id, root_id, message, create_at, metadata
+}
+```
+
+### Files in a post
+
+The files of a post arrive on the event as lazy handles. Nothing is downloaded until you call
+`read()`, which fetches `GET /api/v4/files/<id>` with the bot token. Each handle has `mediaType`,
+and `size` and `filename` when the server sent them.
+
+| Field | What lands there | Read limit |
+| --- | --- | --- |
+| `event.audio` | The first `audio/*` file | 20 MiB, 30 s; rejects with `InboundAudioReadError` |
+| `event.images` | Every `image/*` file | 20 MiB, 30 s |
+| `event.files` | Every other file, and any audio file after the first | 100 MiB, 30 s |
+
+A file the server reports as larger than 100 MiB is refused without a request. An image is
+downloaded in full before its size is checked. Failed image and file reads reject with an `Error`
+named `ImageReadError` or `FileReadError`; those classes are not exported, so test `error.name`.
+
+```ts title="files.ts"
+// Runs until you stop it.
+// Needs: a Mattermost server, MATTERMOST_BASE_URL and MATTERMOST_ACCESS_TOKEN, and @mattermost/client installed
+import { GatewayRunner } from "loopzero-gateway";
+import { MattermostAdapter } from "loopzero-gateway-mattermost";
+
+const adapter = new MattermostAdapter({
+  baseUrl: process.env.MATTERMOST_BASE_URL ?? "",
+  accessToken: process.env.MATTERMOST_ACCESS_TOKEN ?? "",
+});
 
 const runner = new GatewayRunner({
   adapters: [adapter],
   handler: async (event, ctx) => {
-    if (event.platform !== 'mattermost') return
-    await ctx.reply(`Echo: ${event.text}`)
+    if (event.platform !== "mattermost") return;
+    const lines = [`post ${event.mattermost.postId} in a ${event.mattermost.channelType} channel`];
+    for (const image of event.images ?? []) {
+      const bytes = await image.read();
+      lines.push(`image ${image.filename ?? "unnamed"}: ${bytes.length} bytes`);
+    }
+    for (const file of event.files ?? []) {
+      lines.push(`file ${file.filename ?? "unnamed"} (${file.mediaType}), not downloaded`);
+    }
+    await ctx.reply(lines.join("\n"));
   },
-})
+});
 
-await runner.start()
+await runner.start();
 ```
 
-To create the token: sign in as a Mattermost admin, enable **System Console → Integrations
-→ Bot Accounts**, add a bot account, copy the generated access token (shown once), and add
-the bot to the channels where it should listen.
+### When the websocket drops
 
-### Platform escape hatch
+`@mattermost/client` reconnects the websocket on its own, with backoff. The adapter does not fetch
+the posts sent while it was disconnected, so those never reach the handler.
 
-For features the adapter doesn't expose (custom REST calls), reach the underlying
-Client4 client and WebSocket handle via `adapter.getClient()` after
-`runner.start()`. Its type lists only the methods the adapter uses, so other Client4 methods
-need a type assertion in TypeScript.
+On Node 22 a sequence gap in the event stream crashes the process with
+`ReferenceError: CloseEvent is not defined`, thrown from `@mattermost/client` 11.9.0
+(`lib/websocket.js`). `CloseEvent` is not a global in Node 22. A server that sends events in order
+does not trigger it.
 
-## What you get
+## Outbound
 
-- **`MattermostAdapter`** — the `@mattermost/client` wrapper implementing
-  `BasePlatformAdapter` (`connect` / `disconnect` / `sendMessage` / `onInbound`): a
-  WebSocket gateway for real-time `posted` events and Client4 REST for outbound.
-  `connect()` never throws on a bad URL or token — it returns `false`.
-- **Self-hosted and Cloud** — point `baseUrl` at any Mattermost server; the WebSocket URL
-  is derived from it automatically.
-- **Channel-type mapping** — Mattermost `D` (Direct) → `dm`; `G` (Group DM), `O`
-  (Open/Public), and `P` (Private) → `group`. The raw Mattermost type is preserved on the
-  event so platform-specific logic can still see it.
-- **Bidirectional thread replies** — a post with `root_id` set arrives as
-  `channel.type: "thread"` with `topicId` = the root post id; sending with
-  `type: "thread"` + `topicId: <root>` posts back as a thread reply via `root_id`.
-- **Mention gating** — with `requireMention: true` (the default for non-DM channels), the
-  adapter answers a post when the mention list Mattermost sends with the event names the bot, or
-  when the text has `@${botUsername}` not followed by a letter, digit, or `_` (directly or after
-  `.` or `-`), so a bot named `loopscale` isn't triggered by `@loopscale_dept` or `@loopscale-dept`,
-  and `Thanks @loopscale.` does trigger it. DM posts are always processed; a reply in a DM thread
-  arrives as a `thread` and needs no mention.
+`ctx.reply(text)` posts to the channel the event came from with `POST /api/v4/posts`. For a
+`thread` event the post carries `root_id`, so the answer stays in the thread. For a top-level
+channel post the answer is a new top-level post, not a thread reply.
 
-<Callout type="info">
-  This adapter is `0.x` (pre-1.0). Auth is **Personal Access Token only**; OAuth is
-  not supported. `requireMention` defaults to `true`, so in group, public, and
-  private channels the bot answers only posts that pass mention gating; set `requireMention: false`
-  to answer every message in every channel it belongs to (loud, use cautiously). Slash-command
-  webhooks and ephemeral messages are not supported; use
-  the `adapter.getClient()` escape hatch for raw REST (with a type assertion for methods the adapter doesn't use).
-</Callout>
+What the adapter declares (`adapter.capabilities`):
+
+| Capability | Value |
+| --- | --- |
+| `edit` | `true` |
+| `attachments` | `image`, `audio`, `file` |
+| `files.maxBytes` | `104857600` (100 MiB) |
+| `typing`, `reactions`, `threads` | `false` |
+| buttons, cards | not declared: the runner refuses them as `buttons_unsupported` and `cards_unsupported` |
+
+### Long text and formats
+
+A post holds at most 16383 characters. Longer text is split with
+[`splitForMattermost`](#helpers) into posts of up to 16000 characters, cut at a blank line, a
+newline or a space, in that order, and sent one after another. `SendResult.messageId` is the id of
+the last post.
+
+- `format: "markdown"` (the default) and `format: "html"` are sent as written. Mattermost renders
+  Markdown; HTML is not converted.
+- `format: "plain"` escapes `\`, `*`, `_`, `` ` `` and `~` with a backslash, so `*bold*` shows as
+  typed. Escaping can double the length, so an escaped part that would pass the cap is split again
+  at half the size.
+
+### Edits
+
+`adapter.editMessage(postId, out)` replaces a post's text with `PUT /api/v4/posts/<id>/patch`. It
+refuses, with no request:
+
+| `code` | When |
+| --- | --- |
+| `attachments_unsupported` | `out` carries attachments |
+| `empty_text` | `out.text` is `""` |
+| `not_connected` | `connect()` has not succeeded |
+| `invalid_message_id` | `postId` is `""` |
+| `edit_too_long` | the text needs more than one post |
+
+### Files
+
+`sendMessage` uploads each attachment with `POST /api/v4/files`, then names the file ids on the post
+that carries the text. When the text takes several posts, the files go on the last one. A post
+names at most ten files; more continue on extra posts with no text. All attachments are checked
+before the first request, and all uploads finish before the first post, so a refused or failed
+upload leaves nothing in the channel.
+
+An `image` or `audio` attachment without a `filename` is uploaded as `image-1.png`,
+`audio-2.ogg` and so on, from its position and media type. A `file` attachment keeps its own
+`filename` and `mediaType`.
+
+```ts title="send.ts"
+// Needs: a Mattermost server, MATTERMOST_BASE_URL and MATTERMOST_ACCESS_TOKEN, @mattermost/client installed, and a channel id in MATTERMOST_CHANNEL_ID
+import { MattermostAdapter } from "loopzero-gateway-mattermost";
+
+const adapter = new MattermostAdapter({
+  baseUrl: process.env.MATTERMOST_BASE_URL ?? "",
+  accessToken: process.env.MATTERMOST_ACCESS_TOKEN ?? "",
+});
+const channelId = process.env.MATTERMOST_CHANNEL_ID ?? "";
+
+if (!(await adapter.connect())) throw new Error("could not connect to Mattermost");
+
+const sent = await adapter.sendMessage({
+  channel: { id: channelId, type: "group" },
+  text: "Nightly report attached.",
+  attachments: [
+    {
+      kind: "file",
+      filename: "report.csv",
+      mediaType: "text/csv",
+      data: new TextEncoder().encode("day,builds\nmonday,12\n"),
+    },
+  ],
+});
+console.log(sent);
+
+if (sent.ok && sent.messageId !== undefined) {
+  const reply = await adapter.sendMessage({
+    channel: { id: channelId, type: "thread", topicId: sent.messageId },
+    text: "Builds are *up* this week.",
+    format: "plain",
+  });
+  console.log(reply);
+  if (reply.ok && reply.messageId !== undefined) {
+    console.log(await adapter.editMessage(reply.messageId, {
+      channel: { id: channelId, type: "thread", topicId: sent.messageId },
+      text: "Builds are up 20% this week.",
+    }));
+  }
+}
+
+await adapter.disconnect();
+```
+
+### Send errors
+
+Failures come back as `{ ok: false, error: { code, message } }`. `sendMessage` never throws.
+
+| `code` | Cause |
+| --- | --- |
+| `empty_text` | Text is `""` and there are no attachments |
+| `not_connected` | `connect()` has not succeeded |
+| `invalid_attachment` | An attachment is not an object or has no bytes, an `image` or `audio` attachment is over 100 MiB, a `file` has no `filename` or `mediaType`, or a file source fails to read |
+| `attachments_unsupported` | An attachment kind other than `image`, `audio` or `file` |
+| `attachment_too_large` | A `file` over 100 MiB, or HTTP 413 from a server with a lower `MaxFileSize` |
+| `rate_limit` | HTTP 429 |
+| `permission_denied` | HTTP 401 or 403 |
+| `invalid_request` | HTTP 400 |
+| `send_failed` | Anything else, such as a network error |
+
+## Helpers
+
+The package exports the pieces the adapter is built from. All of these run without
+`@mattermost/client`.
+
+```text
+hasMentionWithBoundary(text: string, botUsername: string): boolean
+splitForMattermost(text: string): string[]
+wsUrlFromBase(baseUrl: string): string
+parsePostFromWS(msg: { event: string; data: Record<string, unknown> }): MattermostPost | undefined
+shouldRespond(opts: {
+  post: MattermostPost
+  channelType: "dm" | "group" | "thread"
+  botUserId: string
+  botUsername: string
+  requireMention: boolean
+}): boolean
+mapChannelType(rawType: string, hasRootId: boolean): "dm" | "group" | "thread"
+normalizeMattermostType(channel: MattermostChannel | undefined): "D" | "G" | "O" | "P" | string   // "O" when undefined
+postToMessageEvent(post: MattermostPost, channel: MattermostChannel | undefined, senderUsername: string | undefined): MattermostMessageEvent
+connectMattermost(opts: { baseUrl: string; accessToken: string }): Promise<MattermostClientHandle>
+getChannelCached(handle: MattermostClientHandle, channelId: string): Promise<MattermostChannel | undefined>
+```
+
+`hasMentionWithBoundary` matches `@<botUsername>` when it is not glued to a word before it and is
+not followed by more of a username. A trailing `.` or `-` counts as punctuation, so `@helper.`
+matches and `@helper-ops` does not.
+
+```ts title="helpers.ts"
+import {
+  hasMentionWithBoundary,
+  parsePostFromWS,
+  shouldRespond,
+  splitForMattermost,
+  wsUrlFromBase,
+} from "loopzero-gateway-mattermost";
+
+for (const text of ["hi @helper", "thanks @helper.", "ping @helper-ops", "ping @helper_dept", "mail helper@x.org"]) {
+  console.log(JSON.stringify(text), hasMentionWithBoundary(text, "helper"));
+}
+
+const parts = splitForMattermost("word ".repeat(7000));
+console.log(parts.length, parts.map((part) => part.length));
+
+console.log(wsUrlFromBase("https://chat.example.org"), wsUrlFromBase("http://localhost:8065"));
+
+const post = parsePostFromWS({
+  event: "posted",
+  data: {
+    post: JSON.stringify({ id: "p1", user_id: "u1", channel_id: "c1", message: "status?" }),
+    mentions: JSON.stringify(["bot1"]),
+  },
+});
+console.log(post);
+if (post !== undefined) {
+  const gate = { post, channelType: "group", botUserId: "bot1", botUsername: "helper" } as const;
+  console.log(shouldRespond({ ...gate, requireMention: true }));
+  console.log(shouldRespond({ ...gate, post: { ...post, metadata: {} }, requireMention: true }));
+}
+```
+
+```text
+"hi @helper" true
+"thanks @helper." true
+"ping @helper-ops" false
+"ping @helper_dept" false
+"mail helper@x.org" false
+3 [ 15999, 15999, 3000 ]
+wss://chat.example.org/api/v4/websocket ws://localhost:8065/api/v4/websocket
+{
+  id: 'p1',
+  user_id: 'u1',
+  channel_id: 'c1',
+  root_id: '',
+  message: 'status?',
+  create_at: 0,
+  metadata: { mentions: [ 'bot1' ] }
+}
+true
+false
+```
+
+### The client handle
+
+`adapter.getClient()` returns the live handle after `connect()`, or `undefined` before:
+
+```text
+MattermostClientHandle {
+  client: Client4Like        // the @mattermost/client Client4; typed with only the methods the adapter calls
+  ws: WebSocketClientLike
+  botUserId: string
+  botUsername: string
+  channelCache: Map<string, MattermostChannel>
+}
+```
+
+`Client4Like` types `getMe`, `getChannel`, `createPost` and `patchPost`. The object is the real
+`Client4`, so other REST calls work after a type assertion.
+
+`adapter.deliver(event)` hands an event you built yourself to the handler, through the same mention
+gate when the adapter is connected and the event carries `mattermost.raw`. It resolves `"ok"`,
+`"no_handler"` or `"handler_threw"`.
+
+## Errors
+
+| Class | `code` | Thrown by |
+| --- | --- | --- |
+| `ConfigurationError` (extends `GatewayConfigurationError`) | `base_url_required`, `access_token_required` | the constructor |
+| `ConfigurationError` | `invalid_config` | `mattermostChannel.create` |
+| `SDKNotInstalledError` (extends `ConfigurationError`) | `sdk_not_installed` | `connectMattermost` when `@mattermost/client` is missing. The adapter catches it and `connect()` returns `false` |
+
+Every one has `name`, `code`, `message` and `detail`. `SDKNotInstalledError` has the package name
+in `detail`.
+
+## Not in this package
+
+- Typing indicators, reactions, buttons and cards.
+- Slash commands, outgoing webhooks and interactive message actions.
+- Ephemeral posts.
+- OAuth login.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): the runner and agent handler used above.
+- [Hooks](/loopzero/gateways/hooks): `groupActivationHook` and access policies on `event.addressed`.
+- [Replies](/loopzero/gateways/replies): formats, attachments and streaming through `ctx`.
+- [Platforms](/loopzero/gateways/platforms): how Mattermost compares with the other adapters.

@@ -1,0 +1,262 @@
+---
+title: Write an adapter
+description: Connect a platform the packages do not cover. Add it to the MessageEvent union, extend BasePlatformAdapter, declare what it can send, map platform errors, and describe it as a channel.
+---
+
+# Write an adapter
+
+An adapter connects one platform to the gateway. If yours is not among the
+[30 platforms](/loopzero/gateways/platforms), or you want to put the gateway in front of your own
+web chat, write one: a class that extends `BasePlatformAdapter`, and a type that adds the platform to
+`MessageEvent`. Everything else (the runner, hooks, sessions, `createAgentHandler`, streaming)
+works with it unchanged.
+
+## A complete adapter
+
+The adapter below talks to a chat server kept in memory, so it runs as is. It can edit messages and
+declares a streaming preview, so `ctx.stream()` shows the reply growing in one message.
+
+```ts title="local-chat-adapter.ts"
+import {
+  BasePlatformAdapter,
+  GatewayConfigurationError,
+  GatewayRunner,
+  channelConfigReaders,
+  createChannels,
+  sendErrorFromHttp,
+  type BaseMessageEvent,
+  type ChannelDescriptor,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+  type StreamingPreviewCapability,
+} from "loopzero-gateway";
+
+// 1. Add the platform to the MessageEvent union.
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// The "platform": a chat server kept in memory. A real adapter calls the platform's API here.
+const server = {
+  messages: new Map<string, string>(),
+  next: 0,
+  async post(text: string): Promise<{ status: number; id?: string }> {
+    if (text.length > 200) return { status: 413 };
+    const id = `msg-${++this.next}`;
+    this.messages.set(id, text);
+    return { status: 200, id };
+  },
+  async edit(id: string, text: string): Promise<{ status: number }> {
+    if (!this.messages.has(id)) return { status: 404 };
+    this.messages.set(id, text);
+    console.log(`  [server] ${id} now: ${JSON.stringify(text)}`);
+    return { status: 200 };
+  },
+};
+
+class LocalChatAdapter extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  override readonly supportsEdit = true;
+  override readonly streamingPreview: StreamingPreviewCapability = {
+    minUpdateIntervalMs: 50,
+    maxCharsPerMessage: () => 200,
+  };
+  private connected = false;
+
+  constructor(private readonly token: string) {
+    super();
+    if (token === "") throw new GatewayConfigurationError("gateway-local", { code: "token_required" });
+  }
+
+  // 2. Lifecycle: connect() never throws for a platform failure; it resolves false.
+  async connect() { this.connected = true; return true; }
+  async disconnect() { this.connected = false; }
+
+  // 3. Inbound: keep one handler, and contain its errors (subscribe and deliverInbound do).
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+
+  // 4. Outbound: local checks first, then the platform; never throw for a platform error.
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    const refused = this.refuseAttachments(out) ??
+      this.refuseUnsendable(out, { className: "LocalChatAdapter", connected: this.connected });
+    if (refused) return refused;
+    const answer = await server.post(this.outboundText(out));
+    if (answer.status !== 200) return sendErrorFromHttp(answer.status, `post failed (${answer.status})`);
+    console.log(`  [server] ${answer.id}: ${JSON.stringify(out.text)}`);
+    return { ok: true, messageId: answer.id };
+  }
+
+  override async editMessage(messageId: string, out: OutboundMessage): Promise<SendResult> {
+    const refused = this.refuseUnsendable(out, { className: "LocalChatAdapter", connected: this.connected });
+    if (refused) return refused;
+    const answer = await server.edit(messageId, this.outboundText(out));
+    return answer.status === 200
+      ? { ok: true, messageId }
+      : sendErrorFromHttp(answer.status, `edit failed (${answer.status})`);
+  }
+}
+
+// 5. A descriptor, so createChannels and configFromEnv can build it from settings.
+const read = channelConfigReaders("gateway-local");
+const localChannel: ChannelDescriptor<LocalChatAdapter> = {
+  platform: "local",
+  transport: "socket",
+  senderIdentity: "authenticated",
+  config: [{ key: "token", required: true, secret: true, description: "The bot token.", env: "LOCAL_TOKEN" }],
+  create: (config) => new LocalChatAdapter(read.requiredString(config, "token")),
+};
+
+const { adapters, rejected } = createChannels([{ descriptor: localChannel, config: { token: "t-1" } }]);
+console.log("built:", adapters.map((a) => a.platform), "rejected:", rejected.length);
+const chat = adapters[0]!;
+console.log("capabilities:", JSON.stringify(chat.capabilities));
+
+const runner = new GatewayRunner({
+  adapters,
+  handler: async (_event, ctx) => {
+    const reply = ctx.stream({ minInitialChars: 10 });
+    for (const word of "Streaming replies are edited in place as text arrives.".split(" ")) {
+      reply.append(`${word} `);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    console.log("finish:", JSON.stringify(await reply.finish()));
+  },
+});
+
+await runner.start();
+await chat.deliver({
+  id: "1", platform: "local", sender: { id: "ada" }, channel: { id: "dm-ada", type: "dm" },
+  text: "hi", receivedAt: Date.now(),
+});
+await runner.stop();
+console.log("before connect:", JSON.stringify(await new LocalChatAdapter("t").sendMessage({ channel: { id: "c", type: "dm" }, text: "x" })));
+```
+
+```text
+built: [ 'local' ] rejected: 0
+capabilities: {"edit":true,"attachments":[],"typing":false,"reactions":false,"threads":false,"streamingPreview":{"minUpdateIntervalMs":50}}
+  [server] msg-1: "Streaming replies "
+  [server] msg-1 now: "Streaming replies are "
+  [server] msg-1 now: "Streaming replies are edited in "
+  [server] msg-1 now: "Streaming replies are edited in place as "
+  [server] msg-1 now: "Streaming replies are edited in place as text "
+  [server] msg-1 now: "Streaming replies are edited in place as text arrives. "
+finish: {"ok":true,"messageId":"msg-1"}
+before connect: {"ok":false,"error":{"code":"not_connected","message":"LocalChatAdapter.connect() has not succeeded"}}
+```
+
+The number of edits depends on timing: the stream sends at most one request per
+`minUpdateIntervalMs` and coalesces the text that arrives meanwhile.
+
+## 1. Add the platform to `MessageEvent`
+
+`MessageEvent` is built from the `PlatformEventRegistry` interface, so a package outside the core adds
+a platform by declaration merging:
+
+```text
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local"; readonly local?: { ... } };
+  }
+}
+```
+
+- The key and the event's `platform` must be the same string literal. An entry that is not a
+  `BaseMessageEvent`, is typed `any`, or has a non-literal key is left out of the union, so one bad
+  augmentation cannot widen every event to `any`.
+- `PlatformName` then includes `"local"`, `switch (event.platform)` narrows to your event, and the
+  runner, hooks and routers accept it.
+- Put the platform's raw payload in a field named after the platform, as the built-in events do
+  (`event.telegram`, `event.slack`), so handlers have an escape hatch.
+- A `switch` over `event.platform` that leaves platforms out still compiles. Add a `never` check in
+  `default` if you need it to be exhaustive.
+
+`createAgentHandler` renders replies with a table of the built-in platforms. For yours, pass
+`renderings: { local: { format: "plain", translate: (text) => text } }`, or the turn fails with
+`RangeError`. `createTrigger`, `createEventRun` and `gatewayDeliverPort` take no `renderings`, so
+they cannot deliver to a platform added this way.
+
+## 2. The contract
+
+| Member | Must | Notes |
+| --- | --- | --- |
+| `platform` | Be the registry key | `DeliveryRouter` and `createChannels` route by it. The runner answers each event through the adapter that received it, and sends only when `event.platform` equals the adapter's `platform` (else `no_adapter`) |
+| `connect()` | Resolve `true` on success, `false` on a platform failure | Idempotent. Throw only for a programmer error. Under `connectFailure: "isolate"` with `reconnect`, a thrown network error is retried and a credential error (401, 403) is not. A `false` is not retried unless `reconnect.retryFalse` is `true` |
+| `disconnect()` | Close the connection | Idempotent, safe when never connected |
+| `onInbound(handler)` | Keep one handler and return an unsubscribe function | A second call replaces the first. `this.subscribe(handler)` does this |
+| `deliver(event)` | Run the handler for an event received elsewhere (a webhook) | Resolve `"ok"`, `"no_handler"` or `"handler_threw"`. `this.deliverInbound(event)` does this |
+| `sendMessage(out)` | Resolve a `SendResult` | Never throw for a platform error. Empty text with no attachment is `empty_text` |
+
+A handler is user code and may throw. The adapter must contain the throw, report it as the
+handler's failure, and keep delivering. `subscribe` and `deliverInbound` (through `runHandler`) do
+that for you; a self-delivering adapter (a socket or a polling loop) calls
+`this.deliverInbound(event)` for each message it receives.
+
+Protected helpers for `sendMessage`:
+
+| Helper | What it does |
+| --- | --- |
+| `refuseUnsendable(out, { className, connected, channel? })` | `empty_text`, then `not_connected`, then `invalid_channel` when `channel.valid(id)` is false |
+| `refuseAttachments(out)` | `attachments_unsupported` when the adapter does not declare `supportsAttachments` |
+| `refuseCard(out)` / `refuseCardEdit(out)` | The refusal for `out.card`, for an adapter that declares `cardSupport` |
+| `outboundText(out)` | The text, rewritten to the platform's dialect when `out.format` is `markdown` |
+| `dispatchOnce(seen, event, label)` | For webhooks: `"duplicate"` when the `SeenIds` set already holds the id, else runs the handler |
+
+Map an HTTP failure with `sendErrorFromHttp(status, message, { retryAfter?, platformCode? })`: 429 is
+`rate_limit` (with `retryAfterMs` from a `Retry-After` in seconds or a date), 401 `auth_failed`, 403
+`permission_denied`, 408 `timeout`, 5xx `server_error`, anything else `platform_error`. The runner
+does not retry a send: `ctx.reply` calls `sendMessage` once and returns its result unchanged.
+`Outbox` retries `rate_limit`, `timeout`, `server_error`, `network_error` and `not_connected`, and
+treats every other code as final, so return these standard codes rather than a platform code of
+your own for failures a retry can fix. `StreamingReply` and `ProgressChecklist` honour
+`retryAfterMs` of a `rate_limit`.
+
+## 3. Declare what it can send
+
+`capabilities` is derived from members you override. Set them as fields; they must not change after
+construction.
+
+| Member | Default | Set it when |
+| --- | --- | --- |
+| `supportsEdit` | `false` | You override `editMessage`. Edits must refuse `edit_too_long` instead of splitting |
+| `streamingPreview` | `undefined` | You can edit: `{ minUpdateIntervalMs, maxCharsPerMessage(format) }` from the platform's limits |
+| `supportsAttachments` | `false` | `sendMessage` sends `out.attachments` |
+| `attachmentKinds` | `["image"]` when attachments are supported | You send other kinds (`"audio"`, `"video"`; `"file"` follows `fileUpload`) |
+| `fileUpload` | `undefined` | You send files: `{ maxBytes, mediaTypes? }` |
+| `buttonSupport` | `undefined` | You render buttons: `{ actionKinds, maxRows?, maxButtonsPerRow?, maxCallbackDataBytes? }` |
+| `cardSupport` | `undefined` | You render cards: `{ problems(card) }` |
+| `editMessage`, `react`, `startTyping`, `stopTyping` | refuse or do nothing | The platform has them. Overriding `startTyping` sets `capabilities.typing`, `react` sets `reactions` |
+
+Override the `capabilities` getter only for what cannot be derived, such as `maxMessageChars` or
+`threads`: `return { ...super.capabilities, maxMessageChars: 4096 }`.
+
+## 4. Describe it as a channel
+
+A `ChannelDescriptor` lets `createChannels` and `configFromEnv` build the adapter from settings, as in
+step 5 of the example. `channelConfigReaders(prefix)` gives `requiredString`, `readString`,
+`readNumber`, `readBoolean`, `readList` and others, which throw `GatewayConfigurationError` with code
+`invalid_config` and the message `<prefix>: config.<key> must be <expected>`. `create` must not touch
+the network. Declare `senderIdentity` honestly: leave it out, or give `{ unauthenticated: why }`,
+when the platform does not prove who sent a message.
+
+For a webhook platform, set `transport: "webhook"` and a `webhook` with `verify(adapter, request)`
+and `ingest(adapter, payload)`, which resolves `"delivered"`, `"malformed"` or `"no_handler"`.
+`createWebhookHandler` then routes `/webhooks/local` to it. `verifyHmac` checks most HMAC signature
+schemes in constant time; see [Advanced](/loopzero/gateways/advanced#verify-signatures).
+
+## Test it
+
+Test the adapter with the gateway, not alone: deliver events through a `GatewayRunner` and assert on
+what `sendMessage` received. [Test a gateway bot](/loopzero/gateways/testing) shows the pattern with
+a scripted model.
+
+## Next
+
+- [Test a gateway bot](/loopzero/gateways/testing): run your adapter against a scripted model.
+- [Send replies](/loopzero/gateways/replies): the refusal codes your adapter should return.
+- [Configure channels](/loopzero/gateways/channels): what a descriptor gives an app.
+- [Advanced](/loopzero/gateways/advanced): splitting, signatures and reconnect backoff.
