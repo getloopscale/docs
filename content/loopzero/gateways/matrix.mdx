@@ -1,114 +1,645 @@
 ---
 icon: matrix
 title: "loopzero-gateway-matrix"
-description: Matrix adapter for LoopZero gateways — wraps matrix-js-sdk in the BasePlatformAdapter contract, with transparent federation, member-count DM detection, cached alias resolution, and an initial-sync history filter.
+description: Run a LoopZero agent as a Matrix bot. Install, get an access token, wire the adapter to an agent, and learn how sync, mention gating, encryption, files, edits and reactions behave.
 ---
 
-`loopzero-gateway-matrix` is the Matrix platform adapter for `loopzero-gateway`. It wraps
-[matrix-js-sdk](https://github.com/matrix-org/matrix-js-sdk) in the `BasePlatformAdapter`
-contract: `connect()` starts the sync long-poll in the background, inbound timeline events
-are normalized into a portable `MessageEvent`, and outbound replies route back to the same
-room. You construct a `MatrixAdapter`, hand it to a `GatewayRunner`, and your handler stays
-platform-agnostic — `ctx.reply` routes back to the originating room.
+# Matrix
 
-Matrix is decentralized: a bot at `@loopscale-bot:matrix.org` works against matrix.org,
-self-hosted Synapse/Dendrite, and any other homeserver, and can be added to rooms by users
-on any homeserver via federation — the adapter never touches that seam, the protocol
-handles it.
+`loopzero-gateway-matrix` connects a Matrix account to a `GatewayRunner`. The adapter logs in with
+an access token, runs matrix-js-sdk's sync loop, turns room messages into `MessageEvent`s and sends
+your replies back to the room. You host no webhook: the bot pulls from the homeserver.
+
+Version 0.4.0 of the package is covered here. It works against any homeserver (matrix.org, Synapse,
+Dendrite), and users on other homeservers reach the bot through federation with no extra setup.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-matrix matrix-js-sdk@42 loopzero-gateway loopzero-sdk
+pnpm add loopzero-gateway-matrix matrix-js-sdk loopzero-gateway loopzero-gateway-agent loopzero-presenter loopzero-sdk
 ```
 
-`matrix-js-sdk` is a peer dependency: install a version in its range, `^32.0.0 || ^42.0.0`. It is
-lazy-loaded via a dynamic import inside `connect()`, so it is not loaded
-until the adapter actually connects. `loopzero-gateway` is a peer too,
-so there is exactly one copy in your app.
+- `matrix-js-sdk` is an optional peer in the range `^32.0.0 || ^42.0.0`. The package imports it
+  only inside `connect()`, so `import "loopzero-gateway-matrix"` works without it. Without it,
+  `connect()` prints `[gateway-matrix] connect failed: gateway-matrix: peer-dep "matrix-js-sdk" not installed. Run: pnpm add matrix-js-sdk`
+  and returns `false`, and `runner.start()` throws `adapter "matrix" connect returned false`.
+- `indexeddbshim` is a second optional peer (`^19.0.0`), needed only for
+  [encrypted rooms](#encrypted-rooms). Add it with `pnpm add indexeddbshim`.
+- The package declares Node `>=22.19.0`.
 
-## Usage
+## Set up the bot account
 
-Construct the adapter with the homeserver URL, an access token, and the bot's user id, then
-hand it to a `GatewayRunner`:
+These steps come from the package README. They have not been run against a live homeserver for
+this page.
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { MatrixAdapter } from 'loopzero-gateway-matrix'
+1. Create a Matrix account for the bot on your homeserver.
+2. Sign in as the bot in Element web, open **Settings > Help & About > Advanced** and copy the
+   **Access Token**. It grants full access to the account, so keep it secret. For encrypted rooms
+   the token must belong to a device, which a normal login gives you.
+3. Note the bot's full user id, such as `@bot:example.org`, and the homeserver URL, such as
+   `https://matrix.example.org` (no trailing slash).
+4. Invite the bot to a room. The bot joins only if you pass [`acceptInvite`](#invites); otherwise
+   join the room as the bot from Element once.
 
-const router = new SessionRouter()
+## A complete bot
 
-const adapter = new MatrixAdapter({
-  homeserverUrl: 'https://matrix.org', // no trailing slash
-  accessToken: process.env.MATRIX_ACCESS_TOKEN!,
-  userId: '@loopscale-bot:matrix.org',
-})
+```ts title="bot.ts"
+// Runs until you stop it.
+// Needs: matrix-js-sdk installed, a Matrix access token and a model provider key
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { MatrixAdapter } from "loopzero-gateway-matrix";
+import { Agent } from "loopzero-sdk";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
+
+const matrix = new MatrixAdapter({
+  homeserverUrl: process.env.MATRIX_HOMESERVER_URL ?? "https://matrix.org",
+  accessToken: process.env.MATRIX_ACCESS_TOKEN ?? "",
+  userId: process.env.MATRIX_USER_ID ?? "@bot:matrix.org",
+});
 
 const runner = new GatewayRunner({
-  adapters: [adapter],
-  handler: async (event, ctx) => {
-    if (event.platform !== 'matrix') return
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
-    await agent.dispose()
-  },
-})
+  adapters: [matrix],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
+await runner.start();
+console.log("Matrix bot is syncing. Mention it in a room or send it a direct message.");
 ```
 
-`MatrixAdapterOptions` is `{ homeserverUrl, accessToken, userId, freshnessWindowMs?, requireMention?, acceptInvite?, encryption?, maxFileBytes? }`. Outside a two-member room, a message reaches your handler only when it mentions the bot, unless you pass `requireMention: false`. The
-constructor validates all three required fields eagerly: an empty `homeserverUrl` or
-`accessToken`, or a `userId` that doesn't start with `@`, throws a `ConfigurationError`
-before any network call. Generate the access token via Element web:
-**Settings → Help & About → Advanced → Access Token** — it grants full account access, so
-keep it secret.
+`runner.start()` resolves once `whoami` has accepted the token and the sync loop has started. A
+token the server rejects (HTTP 401 or 403, or `M_UNKNOWN_TOKEN`) makes `connect()` return `false`,
+so `start()` throws. Other errors from `connect()`, such as a homeserver that does not answer, are
+rethrown.
 
-### Platform escape hatch
+`createAgentHandler` sends Matrix replies as plain text: the core rendering for `matrix` is
+`{ format: "plain" }` and strips markdown markers from the model's answer.
 
-For Matrix-only features (redactions, replaying history), reach the
-underlying matrix-js-sdk `MatrixClient` via `adapter.getClient()`, which is `undefined` before
-`connect()` and is typed with only the methods the adapter uses: cast it to `MatrixClient | undefined`
-and check it is defined before you call `redactEvent(...)` or `scrollback(...)`. Inbound events preserve the raw Matrix event under
-`event.matrix.raw`, typed `unknown`, so cast it to `MatrixEvent` to read `getContent()` for fields
-the portable event does not carry.
+## Options
 
-## What you get
+`new MatrixAdapter(options)` takes `MatrixAdapterOptions`. The constructor makes no network call.
 
-- **`MatrixAdapter`** — the matrix-js-sdk wrapper implementing `BasePlatformAdapter`
-  (`connect` / `disconnect` / `sendMessage` / `onInbound`), with the SDK lazy-loaded on
-  first `connect()` and a `connect()` that returns `false` (never throws) on a bad token.
-- **Transparent federation** — the adapter delegates federation entirely to the Matrix
-  protocol; your bot receives from and replies to users on any homeserver with no extra
-  wiring. A failed send resolves to a `SendResult` with `ok: false` instead of throwing.
-- **DM detection** — Matrix has no native DM concept, so the adapter applies the canonical
-  member-count heuristic: `getJoinedMemberCount() === 2` → `channel.type: "dm"`, any other
-  count → `"group"`.
-- **Alias resolution + cache** — `sendMessage` accepts a room id (`!abc:matrix.org`) or a
-  human alias (`#general:matrix.org`); aliases are resolved to a room id on first send and
-  cached until `disconnect()`.
-- **Initial-sync history filter** — matrix-js-sdk delivers ~10 recent events per room on
-  boot, so a 50-room bot would fire ~500 stale LLM calls at startup. The adapter drops
-  events older than the freshness window (`event.getTs() < Date.now() - freshnessWindowMs`,
-  default 60s, overridable via `freshnessWindowMs`). It does not track handled event ids, so a
-  message newer than the window is dispatched again after a restart.
-- **Surrogate/raw handling** — inbound events carry the raw Matrix event under
-  `event.matrix.raw`; an inbound file, image or audio message arrives in `event.files`,
-  `event.images` or `event.audio`, read on demand, and `adapter.getClient()` is the escape hatch for anything the portable contract
-  doesn't cover.
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `homeserverUrl` | `string` | required | Base URL of the homeserver. Empty throws `homeserver_url_required`. |
+| `accessToken` | `string` | required | The bot account's access token. Empty throws `access_token_required`. |
+| `userId` | `string` | required | The bot's user id. Must start with `@`, else `user_id_required`. Used to drop the bot's own messages and to detect mentions. |
+| `freshnessWindowMs` | `number` | `60000` | Room messages older than this when they arrive are dropped. |
+| `requireMention` | `boolean` | `true` | In a room with other than two members, deliver a message only when it mentions the bot. |
+| `maxFileBytes` | `number` | `52428800` (50 MiB) | Largest file or image the adapter uploads or reads. Must be a positive safe integer, else `max_file_bytes_invalid`. |
+| `encryption` | `MatrixEncryptionOptions` | none | Turns on end-to-end encryption. Without it encrypted rooms are refused. See [Encrypted rooms](#encrypted-rooms). |
+| `acceptInvite` | `(inviter: string, roomId: string) => boolean \| Promise<boolean>` | none | Decides whether to join a room the bot is invited to. Without it the bot joins nothing. |
 
-<Callout type="info">
-  This adapter is `0.3.x` (pre-release). Without the `encryption` option, end-to-end encrypted rooms are **refused**: an
-  encrypted room's messages never reach your handler, and once the client has synced the room a
-  send returns an `encrypted_room_unsupported` result, logged once per room to stderr. A send made
-  before the first sync completes can go out unencrypted. Replies are not sent in threads, so every reply lands at the room root. The `matrix-js-sdk` peer is
-  lazy-loaded (dynamic import on `connect()`), so it costs nothing until the bot
-  connects. The sync token is process-local — a restart re-syncs, and the 60s freshness
-  filter drops events older than the window, but messages inside it are dispatched again.
-</Callout>
+Every constructor check throws a `ConfigurationError` with a `code` you can branch on:
+
+```ts
+import { ConfigurationError, MatrixAdapter } from "loopzero-gateway-matrix";
+
+const attempts = [
+  { homeserverUrl: "", accessToken: "token", userId: "@bot:example.org" },
+  { homeserverUrl: "https://matrix.example.org", accessToken: "", userId: "@bot:example.org" },
+  { homeserverUrl: "https://matrix.example.org", accessToken: "token", userId: "bot:example.org" },
+  { homeserverUrl: "https://matrix.example.org", accessToken: "token", userId: "@bot:example.org", maxFileBytes: 0 },
+  { homeserverUrl: "https://matrix.example.org", accessToken: "token", userId: "@bot:example.org", encryption: { storeDir: "./store", storageKey: new Uint8Array(16) } },
+  { homeserverUrl: "https://matrix.example.org", accessToken: "token", userId: "@bot:example.org", encryption: { storeDir: "./store", storageKey: new Uint8Array(32), storagePassword: "pw" } },
+];
+
+for (const options of attempts) {
+  try {
+    new MatrixAdapter(options);
+    console.log("built");
+  } catch (err) {
+    if (err instanceof ConfigurationError) console.log(err.code);
+    else throw err;
+  }
+}
+```
+
+```text
+homeserver_url_required
+access_token_required
+user_id_required
+max_file_bytes_invalid
+encryption_storage_key_invalid
+encryption_key_conflict
+```
+
+The `userId` check looks only at the leading `@`. A value such as `@bot` without a server name
+passes the constructor, and then never matches the ids the homeserver sends.
+
+### Configure from environment variables
+
+`matrixChannel` describes the same options as data, for `configFromEnv` and `createChannels` from
+`loopzero-gateway`. Its `transport` is `"socket"` and its `senderIdentity` is `"authenticated"`.
+
+| Config key | Env name | Required | Secret |
+| --- | --- | --- | --- |
+| `homeserverUrl` | `MATRIX_HOMESERVER_URL` | yes | no |
+| `accessToken` | `MATRIX_ACCESS_TOKEN` | yes | yes |
+| `userId` | `MATRIX_USER_ID` | yes | no |
+| `freshnessWindowMs` | `MATRIX_FRESHNESS_WINDOW_MS` | no | no |
+| `requireMention` | `MATRIX_REQUIRE_MENTION` | no | no |
+| `maxFileBytes` | `MATRIX_MAX_FILE_BYTES` | no | no |
+| `encryptionStoreDir` | `MATRIX_ENCRYPTION_STORE_DIR` | no | no |
+| `encryptionPassword` | `MATRIX_ENCRYPTION_PASSWORD` | no | yes |
+| `encryption` | none, pass a `MatrixEncryptionOptions` object | no | no |
+| `acceptInvite` | none, pass a function | no | no |
+
+Numbers accept a number or a digit string, booleans `true`, `false` or those strings. Setting
+`MATRIX_ENCRYPTION_STORE_DIR` turns encryption on with that directory, and
+`MATRIX_ENCRYPTION_PASSWORD` becomes its `storagePassword`. A wrong value throws `invalid_config`:
+
+```ts
+import { configFromEnv, createChannels } from "loopzero-gateway";
+import { matrixChannel } from "loopzero-gateway-matrix";
+
+const env = {
+  APP_MATRIX_HOMESERVER_URL: "https://matrix.example.org",
+  APP_MATRIX_ACCESS_TOKEN: "syt_example_token",
+  APP_MATRIX_USER_ID: "@bot:example.org",
+  APP_MATRIX_REQUIRE_MENTION: "false",
+};
+
+const { config, missing, secrets } = configFromEnv(matrixChannel, env, "APP_");
+console.log("missing:", missing, "secrets:", secrets.length);
+
+const { adapters, rejected } = createChannels([{ descriptor: matrixChannel, config, envPrefix: "APP_" }]);
+console.log("built:", adapters.map((a) => a.platform), "rejected:", rejected.length);
+
+const broken = createChannels([
+  { descriptor: matrixChannel, config: { ...config, encryptionPassword: "pw" }, envPrefix: "APP_" },
+]);
+console.log(broken.rejected[0]?.error.code, "-", broken.rejected[0]?.error.message);
+```
+
+```text
+missing: [] secrets: 1
+built: [ 'matrix' ] rejected: 0
+invalid_config - gateway-matrix: config.encryptionStoreDir must be set (MATRIX_ENCRYPTION_STORE_DIR) when encryptionPassword is set
+```
+
+Passing the `encryption` object together with either encryption variable is also `invalid_config`.
+
+## Inbound
+
+### The sync loop
+
+`connect()` creates a matrix-js-sdk client, calls `whoami` so the server judges the token, and
+starts the client with `initialSyncLimit: 10`. The adapter listens to `Room.timeline` and passes an
+event on only when all three hold:
+
+- its type is `m.room.message` (any `msgtype`, including `m.notice` and `m.emote`);
+- its sender is not the bot's own `userId`;
+- it is no older than `freshnessWindowMs` (60 seconds by default).
+
+The age check keeps the first sync from replaying the last ten messages of every room into your
+agent. The sync token lives in memory only, and the plain timeline path keeps no list of handled
+event ids. After a restart, a message younger than the window is delivered again.
+
+`shouldDispatchSyncEvent` is that filter, exported so you can test against it:
+
+```ts
+import { detectChannelType, matrixEventToMessageEvent, shouldDispatchSyncEvent, type MatrixEventLike } from "loopzero-gateway-matrix";
+
+const now = Date.now();
+function timelineEvent(sender: string, ageMs: number, content: ReturnType<MatrixEventLike["getContent"]>): MatrixEventLike {
+  return {
+    getId: () => "$event1:example.org",
+    getSender: () => sender,
+    getRoomId: () => "!room:example.org",
+    getType: () => "m.room.message",
+    getContent: () => content,
+    getTs: () => now - ageMs,
+  };
+}
+
+const filter = { botUserId: "@bot:example.org", freshnessWindowMs: 60_000 };
+console.log("fresh:", shouldDispatchSyncEvent(timelineEvent("@alice:example.org", 5_000, { body: "hi" }), filter));
+console.log("old:", shouldDispatchSyncEvent(timelineEvent("@alice:example.org", 120_000, { body: "hi" }), filter));
+console.log("own:", shouldDispatchSyncEvent(timelineEvent("@bot:example.org", 5_000, { body: "hi" }), filter));
+
+const room = { roomId: "!room:example.org", getJoinedMemberCount: () => 3 };
+console.log(detectChannelType(room), detectChannelType({ ...room, getJoinedMemberCount: () => 2 }));
+
+const event = matrixEventToMessageEvent(timelineEvent("@alice:example.org", 5_000, { msgtype: "m.text", body: "what is new?" }), room);
+console.log(JSON.stringify({ ...event, receivedAt: "<ts>", matrix: { ...event?.matrix, raw: "<MatrixEvent>" } }, null, 2));
+```
+
+```text
+fresh: true
+old: false
+own: false
+group dm
+{
+  "id": "$event1:example.org",
+  "platform": "matrix",
+  "sender": {
+    "id": "@alice:example.org"
+  },
+  "channel": {
+    "id": "!room:example.org",
+    "type": "group"
+  },
+  "text": "what is new?",
+  "receivedAt": "<ts>",
+  "matrix": {
+    "roomId": "!room:example.org",
+    "eventId": "$event1:example.org",
+    "memberCount": 3,
+    "raw": "<MatrixEvent>"
+  }
+}
+```
+
+### What lands in the event
+
+- `channel.type` is `"dm"` when the room has exactly two joined members and `"group"` otherwise.
+  Matrix has no DM flag, so a two-person room meant as a group also counts as a DM. Read
+  `m.direct` account data through `adapter.getClient()` if you need the real answer.
+- `channel.id` is the room id. Matrix events are never `"thread"` here.
+- `sender` carries only `id`, the Matrix user id. There is no `displayName`.
+- `text` is the event's `body`. For a file, image or audio message it is the caption: the `body`
+  when it differs from `filename`, otherwise `""`.
+- `event.matrix` has `roomId`, `eventId`, `memberCount` and `raw`, the matrix-js-sdk `MatrixEvent`
+  typed `unknown`.
+- `addressed` is set in group rooms (see below) and left unset in a DM.
+
+### Mention gating
+
+With `requireMention: true` (the default), a group-room message reaches your handler only when it
+mentions the bot:
+
+- When the event has `m.mentions`, it counts only if `m.mentions.user_ids` contains the bot's
+  `userId`. `m.mentions.room` (`@room`) alone does not count.
+- When the event has no `m.mentions` (older clients), it counts if the full `userId` appears in
+  `body` or `formatted_body`. A mention by display name alone is not seen.
+- A DM is always delivered.
+
+`adapter.deliver(event)` runs the same gate for an event you inject, and answers `"ok"` for one it
+drops:
+
+```ts
+import type { MatrixMessageEvent } from "loopzero-gateway";
+import { MatrixAdapter } from "loopzero-gateway-matrix";
+
+const adapter = new MatrixAdapter({
+  homeserverUrl: "https://matrix.example.org",
+  accessToken: "not-used-here",
+  userId: "@bot:example.org",
+});
+adapter.onInbound(async (event) => {
+  console.log(`handled "${event.text}" addressed=${event.addressed}`);
+});
+
+function roomMessage(text: string, content: Record<string, unknown>, memberCount: number): MatrixMessageEvent {
+  return {
+    id: `$${text.length}`,
+    platform: "matrix",
+    sender: { id: "@alice:example.org" },
+    channel: { id: "!room:example.org", type: memberCount === 2 ? "dm" : "group" },
+    text,
+    receivedAt: Date.now(),
+    matrix: { roomId: "!room:example.org", eventId: `$${text.length}`, memberCount, raw: { getContent: () => content } },
+  };
+}
+
+const cases = [
+  roomMessage("hello everyone", { body: "hello everyone" }, 5),
+  roomMessage("bot, a question", { body: "bot, a question", "m.mentions": { user_ids: ["@bot:example.org"] } }, 5),
+  roomMessage("@room standup", { body: "@room standup", "m.mentions": { room: true } }, 5),
+  roomMessage("ping @bot:example.org", { body: "ping @bot:example.org" }, 5),
+  roomMessage("hi in a DM", { body: "hi in a DM" }, 2),
+];
+for (const event of cases) console.log(await adapter.deliver(event));
+```
+
+```text
+ok
+handled "bot, a question" addressed=true
+ok
+ok
+handled "ping @bot:example.org" addressed=true
+ok
+handled "hi in a DM" addressed=undefined
+ok
+```
+
+The text check for clients without `m.mentions` is a plain substring test. `@bot:example.org.uk`
+in a body also counts as a mention of `@bot:example.org`.
+
+### Invites
+
+Without `acceptInvite`, the bot joins nothing and invites stay pending, so a stranger cannot pull
+it into a room. With it, the adapter calls your function for each new invite (and for invites
+pending at startup) and joins when it returns `true`. Each room is asked about once. A failed join
+is logged on stderr and asked about again on a later sync.
+
+```ts title="invites.ts"
+// Runs until you stop it.
+// Needs: matrix-js-sdk installed, MATRIX_HOMESERVER_URL, MATRIX_USER_ID and MATRIX_ACCESS_TOKEN for the bot, MATRIX_OWNER as the user id whose invites it accepts
+import { GatewayRunner } from "loopzero-gateway";
+import { MatrixAdapter } from "loopzero-gateway-matrix";
+
+const owners = new Set([process.env.MATRIX_OWNER ?? ""]);
+
+const matrix = new MatrixAdapter({
+  homeserverUrl: process.env.MATRIX_HOMESERVER_URL ?? "",
+  accessToken: process.env.MATRIX_ACCESS_TOKEN ?? "",
+  userId: process.env.MATRIX_USER_ID ?? "",
+  acceptInvite: (inviter, roomId) => {
+    console.log(`invite to ${roomId} from ${inviter}`);
+    return owners.has(inviter);
+  },
+});
+
+const runner = new GatewayRunner({
+  adapters: [matrix],
+  handler: async (event, ctx) => {
+    await ctx.reply(`You said: ${event.text}`);
+  },
+});
+
+await runner.start();
+```
+
+### Files, images and audio
+
+An inbound `m.file` arrives in `event.files`, an `m.image` in `event.images` and an `m.audio` in
+`event.audio`. Nothing is downloaded until you call `read()`; later calls return the same promise.
+
+- The read uses the authenticated `GET /_matrix/client/v1/media/download/{serverName}/{mediaId}`
+  with the token in the `Authorization` header, and times out after 60 seconds.
+- Files and images stop at `maxFileBytes`. Audio stops at 20 MiB or `maxFileBytes`, whichever is
+  lower. A declared `info.size` above the limit fails before any request.
+- `mediaType` comes from `info.mimetype`, falling back to `application/octet-stream` (files and
+  images) or `audio/ogg` (audio). Audio also has `durationSeconds` from `info.duration`.
+- A failed read rejects with `MediaReadError` (its `reason` says why; the message never contains
+  the token). An encrypted file whose SHA-256 does not match, or whose key is malformed, rejects
+  with `AttachmentDecryptionError`.
+- `m.video` and `m.location` are not read. They arrive with `text` set to their `body`.
+
+## Outbound
+
+`ctx.reply` and `adapter.sendMessage` send to `channel.id`, which may be a room id (`!abc:server`)
+or an alias (`#general:server`). Anything else returns `send_failed` with the
+`ConfigurationError` message `invalid room reference`. Aliases are resolved once and cached until
+`disconnect()`.
+
+The capabilities the adapter declares:
+
+```text
+{ edit: true, attachments: ["image", "file"], typing: true, reactions: true,
+  threads: false, files: { maxBytes: 52428800 } }
+```
+
+No buttons, no cards, no streaming preview, so `streamReply` in `createAgentHandler` sends the
+reply once.
+
+- **No threads, no reply quote.** Every message goes to the room root. `replyTo` is ignored.
+- **No splitting.** A long text goes out as one event, whatever its length.
+- **Formats.** `format: "html"` sends `formatted_body` with `format: "org.matrix.custom.html"`,
+  and puts the same HTML string in `body`. If the homeserver rejects it with 400 `M_BAD_JSON` or
+  `M_INVALID_PARAM`, the adapter retries once as plain text. `format: "markdown"` has no Matrix
+  equivalent: it is sent as plain text, with one warning on stderr per adapter.
+- **Attachments.** Kinds `image` and `file` are uploaded to the content repository
+  (`POST /_matrix/media/v3/upload`) and sent as one `m.image` or `m.file` event each, after the
+  text. All attachments are checked and uploaded before the first event, so a refusal or failed
+  upload leaves nothing in the room. The result carries the last event's id. Audio and video are
+  refused with `attachments_unsupported`.
+- **Edits.** `editMessage(messageId, out)` sends an `m.replace` event whose fallback `body` is
+  `* <text>`, and returns the original event id so a second edit targets the same message. An
+  edit with attachments is refused with `attachments_unsupported`.
+- **Reactions.** `react(roomId, eventId, emoji)` sends an `m.reaction` annotation.
+  `createAgentHandler({ ackEmoji: "👀", ... })` uses it when a turn starts.
+- **Typing.** The runner calls `startTyping` while a turn runs. The adapter sends a typing notice
+  with a 10 second timeout; errors are ignored.
+
+This program sends a file to a room alias, edits a message and reacts to it:
+
+```ts title="send.ts"
+// Needs: matrix-js-sdk installed, MATRIX_HOMESERVER_URL, MATRIX_USER_ID and MATRIX_ACCESS_TOKEN for the bot, MATRIX_ROOM as a room id or alias the bot has joined
+import { MatrixAdapter } from "loopzero-gateway-matrix";
+
+const matrix = new MatrixAdapter({
+  homeserverUrl: process.env.MATRIX_HOMESERVER_URL ?? "",
+  accessToken: process.env.MATRIX_ACCESS_TOKEN ?? "",
+  userId: process.env.MATRIX_USER_ID ?? "",
+});
+
+if (!(await matrix.connect())) throw new Error("Matrix connect failed, see stderr");
+
+const room = { id: process.env.MATRIX_ROOM ?? "", type: "group" as const };
+
+const sent = await matrix.sendMessage({
+  channel: room,
+  text: "Here is the report.",
+  attachments: [
+    { kind: "file", filename: "report.csv", mediaType: "text/csv", data: new TextEncoder().encode("day,count\nmon,3\n") },
+  ],
+});
+console.log(sent);
+
+const note = await matrix.sendMessage({ channel: room, text: "Build <b>running</b>", format: "html" });
+if (note.ok && note.messageId) {
+  console.log(await matrix.editMessage(note.messageId, { channel: room, text: "Build <b>passed</b>", format: "html" }));
+  console.log(await matrix.react(room.id, note.messageId, "✅"));
+}
+
+await matrix.disconnect();
+```
+
+### Send results and error codes
+
+`sendMessage`, `editMessage` and `react` never throw for platform errors. They return
+`{ ok: false, error: { code, message } }`:
+
+| Code | When |
+| --- | --- |
+| `empty_text` | `text` is empty and there are no attachments. |
+| `not_connected` | `connect()` has not succeeded. |
+| `encrypted_room_unsupported` | The room is encrypted and `encryption` is not set. Logged once per room on stderr. |
+| `attachment_too_large` | An attachment exceeds `maxFileBytes`, or the homeserver answers 413 / `M_TOO_LARGE`. |
+| `attachments_unsupported` | An audio or video attachment, or any attachment on an edit. |
+| `invalid_attachment` | An image with no bytes, or a file without a name or bytes. |
+| `network_error` | An upload got no answer. |
+| `rate_limit` | HTTP 429 or `M_LIMIT_EXCEEDED`. |
+| `permission_denied` | HTTP 401 or 403, or `M_FORBIDDEN`. |
+| `not_found` | HTTP 404 or `M_NOT_FOUND`. |
+| `send_failed` | Anything else, including an unreachable federated server or an invalid room reference. |
+| `invalid_message_id` | `editMessage` with an empty id. |
+| `invalid_reaction` | `react` with an empty room, event id or emoji. |
+
+## Encrypted rooms
+
+Matrix encrypts DMs and private rooms by default. Without `encryption`:
+
+- an encrypted room's messages are skipped, with one stderr line per room:
+  `room <id> is end-to-end encrypted; skipping it (set opts.encryption to talk in it)`;
+- a send to it returns `encrypted_room_unsupported`, and an attachment is not uploaded;
+- the adapter knows a room is encrypted only once the client has synced its state, so a send right
+  after `connect()` can go out unencrypted.
+
+With `encryption`, the adapter starts matrix-js-sdk's Rust crypto and keeps its store (device keys,
+Olm and Megolm sessions) on disk through `indexeddbshim`. `connect()` then waits for the first
+sync, so the client knows each room's members before it encrypts.
+
+```text
+interface MatrixEncryptionOptions {
+  storeDir: string;            // created with mode 0700 when missing; keep it across restarts
+  storageKey?: Uint8Array;     // exactly 32 bytes; encrypts the store
+  storagePassword?: string;    // or a password the key is derived from (about 1 s per connect)
+}
+```
+
+```ts title="encrypted-bot.ts"
+// Runs until you stop it.
+// Needs: matrix-js-sdk and indexeddbshim installed, MATRIX_HOMESERVER_URL, MATRIX_USER_ID and an access token from a login in MATRIX_ACCESS_TOKEN, a model provider key, and MATRIX_STORE_KEY as 32 base64 bytes
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { MatrixAdapter } from "loopzero-gateway-matrix";
+import { Agent } from "loopzero-sdk";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
+
+const matrix = new MatrixAdapter({
+  homeserverUrl: process.env.MATRIX_HOMESERVER_URL ?? "",
+  accessToken: process.env.MATRIX_ACCESS_TOKEN ?? "",
+  userId: process.env.MATRIX_USER_ID ?? "",
+  encryption: {
+    // A fresh temporary store means a new device on every run. A real bot keeps a fixed private
+    // directory here, so its keys survive a restart.
+    storeDir: mkdtempSync(join(tmpdir(), "matrix-crypto-")),
+    storageKey: new Uint8Array(Buffer.from(process.env.MATRIX_STORE_KEY ?? "", "base64")),
+  },
+});
+
+const runner = new GatewayRunner({
+  adapters: [matrix],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+await runner.start();
+console.log("Encrypted Matrix bot is running.");
+```
+
+What to know before you turn it on:
+
+- **The constructor checks the options.** An empty `storeDir` throws `encryption_store_dir_required`,
+  both `storageKey` and `storagePassword` throw `encryption_key_conflict`, a key that is not 32
+  bytes throws `encryption_storage_key_invalid`, an empty password `encryption_storage_password_invalid`.
+- **`connect()` returns `false`** (and says why on stderr) when `whoami` reports no device id for
+  the token, when the store does not open (usually a key other than the one it was created with),
+  or when `indexeddbshim` is missing (`EncryptionStoreNotInstalledError`, code
+  `indexeddbshim_not_installed`).
+- **One store per process.** The store lives in the process-wide `indexedDB` global. A second
+  `storeDir` in the same process gives `encryption_store_conflict`, and an `indexedDB` installed by
+  other code gives `indexeddb_already_installed`. Both make `connect()` return `false`.
+- **Keep `storeDir`.** Losing it gives the bot new device keys that other members have to trust
+  again. Without `storageKey` or `storagePassword`, anyone who can read the directory can read the
+  SQLite files.
+- **Undecryptable messages** inside the freshness window are reported once each on stderr with the
+  event id, room and reason. History from before the bot's device existed cannot be decrypted.
+  A message decrypted late (its key arrived after the first attempt) is still delivered, once, if
+  it is still inside the freshness window.
+- **Files in encrypted rooms** are encrypted before upload with a fresh AES-256-CTR key per file.
+  The homeserver gets only ciphertext as `application/octet-stream`, without the file name.
+  A room counts as encrypted when its state says so or the crypto API does.
+- **Not covered:** device verification, cross-signing and key backup. The bot's device stays
+  unverified, so clients set to send only to verified devices will not send it keys.
+
+## Exports
+
+| Export | Signature | What it is |
+| --- | --- | --- |
+| `MatrixAdapter` | `new MatrixAdapter(opts: MatrixAdapterOptions)` | The adapter. Also has `getClient()` (the matrix-js-sdk client, `undefined` before `connect()`) and `deliver(event)`. |
+| `matrixChannel` | `{ platform: "matrix", transport: "socket", senderIdentity: "authenticated", config, create(config) }` | The channel descriptor. |
+| `AliasCache` | `resolve(client, refOrId): Promise<string>`, `clear()`, `size()` | Alias to room id resolution with a cache. |
+| `shouldDispatchSyncEvent` | `(event, { botUserId, freshnessWindowMs }, now?) => boolean` | The sync filter. |
+| `subscribeToTimeline` | `(client, handler, opts) => { unsubscribe() }` | Attaches the filtered `Room.timeline` listener. |
+| `subscribeToDecryptedEvents` | `(client, handler, onFailure, opts) => { unsubscribe() }` | The same for `Event.decrypted`, each event id once. |
+| `matrixEventToMessageEvent` | `(event, room, media?) => MatrixMessageEvent \| undefined` | Normalizes one event. Without `media`, no files are attached. |
+| `detectChannelType` | `(room \| undefined) => "dm" \| "group"` | Two joined members is a DM. |
+
+`AliasCache` passes a room id through, resolves an alias once and refuses anything else:
+
+```ts
+import { AliasCache } from "loopzero-gateway-matrix";
+
+let lookups = 0;
+const client = {
+  async getRoomIdForAlias(alias: string) {
+    lookups++;
+    return { room_id: alias === "#general:example.org" ? "!abc123:example.org" : "!other:example.org" };
+  },
+};
+
+const cache = new AliasCache();
+console.log(await cache.resolve(client, "#general:example.org"));
+console.log(await cache.resolve(client, "#general:example.org"));
+console.log(await cache.resolve(client, "!direct:example.org"));
+console.log("lookups:", lookups, "cached:", cache.size());
+try {
+  await cache.resolve(client, "general");
+} catch (err) {
+  console.log((err as { code: string }).code);
+}
+```
+
+```text
+!abc123:example.org
+!abc123:example.org
+!direct:example.org
+lookups: 1 cached: 1
+invalid_room_ref
+```
+
+If an admin points an alias at another room, the adapter keeps sending to the cached room until
+`disconnect()`.
+
+### Error classes
+
+| Class | Extends | `code` or fields | Thrown when |
+| --- | --- | --- | --- |
+| `ConfigurationError` | `GatewayConfigurationError` | `code`, `detail` | A bad option. Codes listed above, plus `invalid_room_ref`. |
+| `SDKNotInstalledError` | `ConfigurationError` | `sdk_not_installed` | `matrix-js-sdk` cannot be imported. Caught by `connect()`, which returns `false`. |
+| `EncryptionStoreNotInstalledError` | `ConfigurationError` | `indexeddbshim_not_installed` | `encryption` is set and `indexeddbshim` cannot be imported. Caught by `connect()`. |
+| `EncryptedRoomError` | `ConfigurationError` | `encrypted_room_unsupported` | Exported, but version 0.4.0 never throws it. Encrypted rooms are reported through the send result code of the same name. |
+| `MatrixMediaError` | `Error` | `httpStatus`, `errcode` | An upload failed. Mapped to a send result, so you see it only as `attachment_too_large`, `network_error` and the like. |
+| `MediaReadError` | `Error` | `reason` | An inbound file `read()` failed. |
+| `AttachmentDecryptionError` | `Error` | `reason` | An inbound encrypted file failed its hash or key check. |
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): `createAgentHandler` options such as `ackEmoji` and `progress`.
+- [Replies](/loopzero/gateways/replies): what `ctx.reply` sends and how formats are rendered.
+- [Proactive messages](/loopzero/gateways/proactive): send to a room without an inbound message.
+- [Channels](/loopzero/gateways/channels): build several adapters from environment variables.

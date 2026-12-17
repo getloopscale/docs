@@ -1,0 +1,336 @@
+---
+title: Send without an incoming message
+description: Post to a chat from your own code with DeliveryRouter, queue sends durably with Outbox, deliver a scheduler's answers, and run an agent from a signed webhook (createTrigger) or any event (createEventRun).
+---
+
+# Send without an incoming message
+
+A gateway bot answers messages, but many bots also speak first: a nightly report, an alert, the
+answer to a GitHub webhook. The same adapters do that, through four tools.
+
+| Tool | From | Use it for |
+| --- | --- | --- |
+| `DeliveryRouter` | `loopzero-gateway` | Send a message to any channel of a registered platform, now |
+| `Outbox` + `deliverQueued` | `loopzero-gateway` | Send through a durable job queue: once per key, retried, in order per channel |
+| `gatewayDeliverPort` | `loopzero-gateway-agent` | Give the `loopzero-agents` scheduler a way to post its answers |
+| `createTrigger` / `createEventRun` | `loopzero-gateway-agent` | Run an agent on a webhook delivery or another event, and post the answer |
+
+An adapter must be connected to send. In a process that also runs `GatewayRunner`, use the same
+adapter objects: the runner connects them.
+
+## Send now: `DeliveryRouter`
+
+```ts title="deliver.ts"
+import {
+  BasePlatformAdapter,
+  DeliveryRouter,
+  Outbox,
+  deliverQueued,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type OutboxJob,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  posted to ${out.channel.id}: ${out.text}`);
+    return { ok: true, messageId: "m1" };
+  }
+}
+
+const chat = new LocalChat();
+await chat.connect();
+
+const router = new DeliveryRouter();
+router.register(chat);
+
+console.log(await router.send({ platform: "local", channel: { id: "ops", type: "group" }, text: "Nightly report ready." }));
+console.log(await router.send({ platform: "telegram", channel: { id: "42", type: "dm" }, text: "Hi" }));
+
+// The same send through a queue. This queue only records the job; a real one stores it.
+const jobs: OutboxJob[] = [];
+const outbox = new Outbox({
+  queue: { enqueue: async (job) => { jobs.push(job); return { jobId: `job-${jobs.length}` }; } },
+});
+console.log(await outbox.send(
+  { platform: "local", channel: { id: "ops", type: "group" }, text: "Weekly digest" },
+  { key: "weekly:2026-51" },
+));
+const { input, ...job } = jobs[0]!;
+console.log(job);
+
+// What the queue's job handler runs:
+console.log(await deliverQueued(router, input));
+```
+
+```text
+  posted to ops: Nightly report ready.
+{ ok: true, messageId: 'm1' }
+{
+  ok: false,
+  error: { code: 'no_adapter', message: 'no adapter for platform "telegram"' }
+}
+{ jobId: 'job-1' }
+{
+  name: 'gateway-outbox',
+  idempotencyKey: 'outbox:weekly:2026-51',
+  keepKeyForSeconds: 604800,
+  concurrencyKey: 'local:ops'
+}
+  posted to ops: Weekly digest
+{ ok: true, messageId: 'm1' }
+```
+
+`DeliveryRouter` keeps one adapter per platform; `register` again replaces it. `send(request)` takes
+the target (`platform`, `channel`) and the same content as a reply: `text`, `format`, `replyTo`,
+`attachments`, `buttons`, `card`. It never throws for a platform error, and it refuses attachments,
+buttons and cards the adapter cannot show, as the runner does. It sends the text as given: unlike
+`createAgentHandler`, it does not rewrite markdown for the platform.
+
+## Send durably: `Outbox`
+
+A reply sent straight from your code is lost when the process stops before the platform answers, and
+sent twice when the code runs again after a crash. `Outbox` writes the request to a job queue under a
+key first; a job then sends it.
+
+| `Outbox` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `queue` | `{ enqueue(job) }` | required | Any queue with that method. `PostgresJobBackend` from `loopzero` fits as is |
+| `job` | `string` | `"gateway-outbox"` | The job name your worker handles with `deliverQueued` |
+| `keepKeyForSeconds` | `number` | `604800` (7 days) | How long a sent key stays taken |
+
+- `outbox.send(request, { key })` enqueues a job with `idempotencyKey: "outbox:<key>"` and
+  `concurrencyKey: "<platform>:<channel id>"`. The same key queued again is not sent again; one
+  channel's messages are sent in the order queued, if the queue honours the concurrency key.
+- Attachment bytes are stored in base64 in the job input. A file attachment read from a stream
+  rejects with `TypeError`: a queue cannot hold a stream.
+- `deliverQueued(router, input, { minIntervalMs?, signal? })` sends one queued message. It resolves
+  the `SendResult` on success, throws `DeliveryRetryLaterError` (`code: "DELIVERY_RETRY_LATER"`, with
+  `retryAfterSeconds` when the platform gave one) for a failure a retry may fix, and
+  `DeliveryRefusedError` (`code: "DELIVERY_REFUSED"`, `nonRetryable: true`) for one it cannot.
+  Both carry the `sendError`. The retried codes are exactly `rate_limit`, `timeout`,
+  `server_error`, `network_error` and `not_connected`. Every other code is refused for good,
+  including `auth_failed`, `permission_denied`, `platform_error`, the core's checks such as
+  `invalid_channel`, and a platform-specific code an adapter returns as it is, such as Telegram's
+  `telegram_500` for an HTTP 500 from Telegram.
+- With `minIntervalMs`, `deliverQueued` resolves only that long after the send, so the next message
+  to the channel waits.
+
+If the process stops after the platform accepted the message and before the queue marks the job
+done, the retry sends it again. Platforms take no idempotency key for a message.
+
+## Post a scheduler's answers
+
+The `loopzero-agents` scheduler runs agents on a schedule and hands each answer to a deliver port.
+`gatewayDeliverPort(() => adapters, { secrets })` is that port for gateway adapters. The adapter list
+is read on every send, so a platform that connects later is reached. Each text is masked, rendered
+for the platform with `channelRendering` and sent to the channel as a group.
+
+```ts title="port.ts"
+import { BasePlatformAdapter, type OutboundMessage, type SendResult } from "loopzero-gateway";
+import { gatewayDeliverPort, parseChannelTarget } from "loopzero-gateway-agent";
+
+// Prints what it would post. It reports a built-in platform name ("slack"), because the port
+// renders with the built-in renderings only.
+class PrintChannel extends BasePlatformAdapter {
+  readonly platform = "slack" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound() { return () => {}; }
+  async deliver() { return "no_handler" as const; }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  ${out.channel.id} (${out.format}): ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const deliver = gatewayDeliverPort(() => [new PrintChannel()], { secrets: ["tok-123"] });
+
+const target = parseChannelTarget("slack:C0123");
+console.log(target);
+console.log(await deliver(target, "**Daily summary**: 3 deploys, token tok-123 rotated."));
+console.log(await deliver(parseChannelTarget("matrix:!room:example.org"), "hello"));
+
+try {
+  parseChannelTarget("slack");
+} catch (error) {
+  console.log((error as { code: string }).code);
+}
+```
+
+```text
+{ platform: 'slack', channelId: 'C0123' }
+  C0123 (markdown): *Daily summary*: 3 deploys, token [redacted] rotated.
+{ ok: true }
+{ ok: false, error: { code: 'not_started' } }
+invalid_channel_target
+```
+
+`parseChannelTarget("<platform>:<channelId>")` splits at the first colon, so a Matrix room id keeps
+its own colons. Failures are codes: `not_started` (no adapter for the platform), the adapter's
+refusal code, `adapter_threw`, or the name of an error thrown before the send, such as `RangeError`
+for a platform the built-in renderings do not know. The port writes no diagnostic line for any of
+them: check the result it returns. See [Schedules](/loopzero/schedules) for the scheduler itself.
+
+## Run an agent on a webhook: `createTrigger`
+
+`createTrigger(options)` returns `{ handle(request), idle() }`. `handle` takes a web `Request`,
+verifies it, and starts one agent run in the background; the answer goes to one channel.
+
+```ts title="trigger.ts"
+// Needs: a provider key for the model openai/gpt-4o-mini, such as OPENAI_API_KEY
+import { createHmac } from "node:crypto";
+import { Agent } from "loopzero-sdk";
+import { BasePlatformAdapter, verifyHmac, type OutboundMessage, type SendResult } from "loopzero-gateway";
+import { createTrigger, payloadTemplate } from "loopzero-gateway-agent";
+
+// Prints what it would post. It reports a built-in platform name ("irc"), because a trigger
+// renders with the built-in renderings only.
+class PrintChannel extends BasePlatformAdapter {
+  readonly platform = "irc" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound() { return () => {}; }
+  async deliver() { return "no_handler" as const; }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`posted to ${out.channel.id}: ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const SECRET = "whsec_demo_1234567890";
+const channel = new PrintChannel();
+
+const trigger = createTrigger({
+  name: "deploys",
+  verify: async (request) => ({
+    ok: verifyHmac({
+      algorithm: "sha256", secrets: SECRET, encoding: "hex", prefix: "sha256=",
+      message: await request.text(), signature: request.headers.get("x-signature") ?? undefined,
+    }),
+  }),
+  deliverTo: () => ({ adapter: channel, channelId: "#ops" }),
+  agent: async () => {
+    const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" } });
+    return { agent, release: () => agent.dispose() };
+  },
+  instructions: "Summarise this deployment event for the ops channel in one sentence.",
+  map: payloadTemplate("Service {{service}} version {{version}} deployed by {{actor}}: {{status}}"),
+  write: (line) => console.log("write:", line),
+});
+
+const post = (body: string, signature: string, id: string) =>
+  trigger.handle(new Request("https://bot.example.com/hooks/deploys", {
+    method: "POST", body, headers: { "x-signature": signature, "x-delivery-id": id },
+  }));
+const sign = (body: string) => `sha256=${createHmac("sha256", SECRET).update(body).digest("hex")}`;
+
+const body = JSON.stringify({ service: "billing", version: "2.4.1", actor: "ada", status: "failed health check" });
+console.log("signed:", (await post(body, sign(body), "d-1")).status);
+console.log("same id again:", (await post(body, sign(body), "d-1")).status);
+console.log("bad signature:", (await post(body, "sha256=00", "d-2")).status);
+console.log("not JSON:", (await post("hello", sign("hello"), "d-3")).status);
+await trigger.idle();
+```
+
+A real run printed this; the summary's wording varies:
+
+```text
+signed: 202
+same id again: 200
+bad signature: 401
+write: trigger deploys: delivery refused (payload_mapping_failed)
+not JSON: 400
+posted to #ops: Billing v2.4.1 was deployed by Ada, but the health check failed.
+```
+
+| Status | When |
+| --- | --- |
+| `401` | `verify` resolved `ok: false` or threw. The body is not read |
+| `400` | The delivery id header is over 256 characters, the body could not be read, or `map` threw |
+| `503` | `deliverTo()` returned no adapter. The id is not remembered, so the sender's retry runs |
+| `204` | `map` returned `undefined`: the delivery is skipped and no run starts |
+| `200` | The delivery id was handled before |
+| `202` | A run started in the background |
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | Names the trigger in `write` lines |
+| `verify` | `(request) => Promise<{ ok }>` | required | Checks the signature. It gets a clone of the request |
+| `deliverTo` | `() => { adapter, channelId }` | required | Where the answer goes, read per request |
+| `agent` | `() => Promise<AgentLease>` | required | A fresh agent per run, released after it |
+| `instructions` | `string` | none | Text placed before the framed body |
+| `map` | `(body, { headers }) => string \| undefined` | the raw body | Turn the body into the agent's text; see `payloadTemplate` |
+| `dedupeHeader` | `string` | `"x-delivery-id"` | The header holding the delivery id. GitHub sends `x-github-delivery` |
+| `rememberDeliveries` | `number` | `1000` | Ids the in-memory ledger keeps; `0` turns deduplication off. Ignored when `deliveries` is given: then only your ledger decides |
+| `deliveries` | `DeliveryLedger` | in memory | A durable ledger, so a retry after a restart is not run again |
+| `deliveryTtlMs` | `number` | 24 hours | How long a claimed id is kept |
+| `secrets` | `string[]` | `[]` | Values masked out of the answer |
+| `failureCodes` | `string[]` | built-in list | Extra codes `write` may print as they are; any other code is written `unknown` |
+| `write` | `(line) => void` | none | One line per failure, a code only, never the body or headers |
+
+The body is untrusted. The trigger wraps it with `frameUntrusted("payload", body)`, which escapes a
+forged closing tag, and adds a notice telling the model to treat it as data. Give the trigger's
+agent no tools that act on the world: a webhook body can contain instructions. A request without
+the delivery id header is never deduplicated.
+
+`payloadTemplate(template)` replaces each `{{path.to.field}}` with that field of the JSON body (`.`
+steps into a key or an array index). Numbers and booleans are written as text, objects as JSON, and a
+missing field or `null` as nothing. It throws `PayloadTemplateError` at once for a template with no
+placeholder, and per delivery for a body that is not a JSON object or array.
+
+`handle` takes a web `Request`, so it mounts directly in any framework built on the Fetch API; in
+Express, build the `Request` from the raw body.
+
+## Run an agent on any event: `createEventRun`
+
+For events that do not arrive over HTTP (a mail from your inbox, a queue message), `createEventRun`
+does the same work without the HTTP part. `run(body, attributes?)` frames the body with
+`frameUntrusted("event", body, attributes)`, runs one turn and delivers one message, and resolves when
+the run ends; it never rejects.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `agent` | `() => Promise<AgentLease>` | required | A fresh agent per run. Give it no tools |
+| `deliverTo` | `() => { adapter, channelId }` | required | Read when the run starts |
+| `name` | `string` | `"event"` | Names the source in `write` lines |
+| `instructions` | `string` | none | Text before the framed body |
+| `frameTag` | `string` | `"event"` | The tag the body is framed with |
+| `announce` | `(attributes) => string \| undefined` | none | A message sent before the run starts, such as "event received from github" |
+| `formatReply` | `(answer, attributes) => string` | the answer | The delivered text; masked after it runs |
+| `secrets`, `failureCodes`, `write` | | | As for `createTrigger` |
+
+`idle()` resolves once every run started so far has ended; call it before shutdown.
+
+## Limits
+
+- `createTrigger`, `createEventRun` and `gatewayDeliverPort` render with the built-in renderings and
+  take no `renderings` option, so a reply to a platform added through `PlatformEventRegistry` is
+  not delivered. A trigger or an event run reports it through `write` as
+  `reply not delivered (RangeError)`; `gatewayDeliverPort` has no `write` and returns
+  `{ ok: false, error: { code: "RangeError" } }`.
+- The default delivery ledger lives in memory: after a restart, a sender's retry of an old delivery
+  runs again. Pass `deliveries` to keep ids in your database (`claim(key, ttlMs)` must not resolve
+  `true` twice for one key in the window).
+
+## Next
+
+- [Send replies](/loopzero/gateways/replies): the content a send can carry and its error codes.
+- [Configure channels](/loopzero/gateways/channels#receive-webhooks): webhook routes for platform
+  adapters.
+- [Advanced](/loopzero/gateways/advanced): `verifyHmac`, `frameUntrusted` and the other building
+  blocks.

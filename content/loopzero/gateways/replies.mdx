@@ -1,0 +1,366 @@
+---
+title: Send replies
+description: What an adapter can send and how to find out (capabilities), the SendResult and every error code, attachments, buttons, cards, markdown per platform, edits, reactions and streamed replies.
+---
+
+# Send replies
+
+Every send goes through an adapter's `sendMessage`, whether you call `ctx.reply` in a handler,
+`DeliveryRouter.send` from a job, or the adapter directly. The first two check attachments,
+buttons and cards against the adapter before calling it; a direct call skips those checks. Platforms differ in what they can show,
+so the gateway gives you two things: `adapter.capabilities`, to choose before you send, and a
+`SendResult` with a code, so nothing is dropped in silence.
+
+## The result of a send
+
+Sends never throw for a platform error. They resolve:
+
+```text
+interface SendResult {
+  readonly ok: boolean;
+  readonly messageId?: string;           // the platform's id of the (last) message sent
+  readonly error?: {
+    readonly code: SendErrorCode | string;
+    readonly message: string;
+    readonly retryAfterMs?: number;      // set when the platform said how long to wait
+    readonly platformCode?: string;      // the platform's own code, for logs
+    readonly problems?: readonly string[]; // every problem of an invalid_card
+  };
+}
+```
+
+| Code | Meaning | Sent anything? |
+| --- | --- | --- |
+| `empty_text` | No text, no attachment, no card | No |
+| `not_connected` | The adapter is not connected | No |
+| `invalid_channel` | The adapter rejects the channel id's shape | No |
+| `attachments_unsupported` | The adapter sends no attachments, not this kind, or not this file's media type | No when the core refuses it; when the platform refuses it, text may already be sent (see below) |
+| `invalid_attachment` | An attachment has no bytes, no file name, or is not an object | No |
+| `attachment_too_large` | Over the platform's limit; for a file, `capabilities.files.maxBytes` | No when the core refuses it; when the platform refuses it, text may already be sent (see below) |
+| `buttons_unsupported` | The adapter shows no buttons, not this action kind, or not in this kind of channel | No |
+| `invalid_buttons` | An empty row, a blank label, an unknown kind, or over a declared limit | No |
+| `cards_unsupported` | The adapter shows no cards | No |
+| `invalid_card` | A malformed card, over a platform limit, or sent with attachments; see `problems` | No |
+| `rate_limit` | The platform throttled the send; see `retryAfterMs` | Not this part (see below) |
+| `permission_denied` | The credential is valid but may not post here (HTTP 403) | Not this part |
+| `auth_failed` | The credential was rejected (HTTP 401) | Not this part |
+| `timeout` | The platform or the request timed out (HTTP 408) | Not this part |
+| `server_error` | The platform failed (HTTP 5xx) | Not this part |
+| `network_error` | The request got no answer | Unknown |
+| `platform_error` | Any other refusal | Not this part |
+
+The codes the core checks before calling the platform (`empty_text` to `invalid_card`) mean nothing
+was sent when the core refuses the message. An adapter can also map a platform refusal to one of
+these codes, and then text may already be out. Slack maps `file_upload_size_restricted` to
+`attachment_too_large`, and `file_type_not_allowed`, `blocked_file_type`, `file_uploads_disabled`,
+`file_uploads_except_images_disabled`, `slack_connect_blocked_file_type` and
+`slack_connect_file_upload_sharing_blocked` to `attachments_unsupported`. What is out when the
+share fails depends on how Slack's splitter cuts the text, not on its raw length. The adapter calls
+`splitForSlack(text)` (exported by `loopzero-gateway-slack`). When it returns one part, that part
+rides as the share's caption, so nothing is delivered and you can resend the text without the files.
+For example, 4,000 letters and a newline make one part. Raw length still does not decide it in
+general: a text with an earlier newline can split into two parts even when only trailing whitespace
+passes 4,000 characters. When it returns more than one part, the parts are posted before
+the share, so they are delivered; resend only the files, or nothing, in that case. Call
+`splitForSlack` on the same text to decide. A platform refusal can come after part of a long text was delivered: an adapter that
+splits a text sends the parts one after the other and stops at the first refusal, returning that
+refusal. LINE and Telegram work this way; a test against a stand-in LINE client delivered the first
+5,000 characters of a 5,500-character text, then returned `rate_limit` for the rest. Resending the
+whole text then repeats the part already shown, so for a long text retry with care.
+
+Edits and reactions add `edit_unsupported`, `invalid_message_id`, `edit_too_long`,
+`react_unsupported` and `invalid_reaction`. An adapter may also return a platform code it has not
+mapped; the [platform pages](/loopzero/gateways/platforms) list them. `DeliveryRouter.send` adds
+`no_adapter`.
+
+## What an adapter can send
+
+`adapter.capabilities` is fixed when the adapter is built; `connect()` does not change it.
+
+| Field | Type | What it says |
+| --- | --- | --- |
+| `edit` | `boolean` | `editMessage` can replace a sent message's text |
+| `attachments` | `("image" \| "audio" \| "video" \| "file")[]` | The attachment kinds `sendMessage` sends; `[]` for none |
+| `files` | `{ maxBytes, mediaTypes? }` | Present when files are sent: the largest file, and the media types taken (absent means any) |
+| `buttons` | `{ actionKinds, maxRows?, maxButtonsPerRow?, maxCallbackDataBytes? }` | Present when buttons are shown |
+| `cards` | `{ problems(card) }` | Present when cards are shown: what this platform cannot show of a card |
+| `typing` | `boolean` | The adapter shows a typing indicator |
+| `reactions` | `boolean` | `react` adds an emoji reaction |
+| `threads` | `boolean` | Replies can go into threads |
+| `maxMessageChars` | `number` | The longest text one message holds, when the adapter knows it |
+| `streamingPreview` | `{ minUpdateIntervalMs, maxCharsPerMessage(format) }` | Present when a reply can be previewed while it is written |
+
+[Platforms](/loopzero/gateways/platforms#what-each-adapter-can-send) lists these values for every
+adapter. Read them at send time to pick a rendering, for example a card where cards exist and
+`cardPlainText(card)` elsewhere.
+
+## Attachments
+
+`ctx.reply(text, { attachments })` sends images, audio, video and files with the text.
+
+```text
+{ kind: "image" | "audio" | "video", mediaType: string, data: Uint8Array, filename?: string }
+{ kind: "file", filename: string, mediaType: string, data: Uint8Array | { size, stream() } }
+```
+
+A file's `data` may be a `Blob`, such as `await fs.openAsBlob(path)`. Its size is checked against
+the limit before any byte is read, and nothing is read until the send. It is not streamed to the
+platform: adapters read it with `readFileAttachment`, which collects the whole file into one
+`Uint8Array` first, so each upload holds the file in memory while it is sent. The bytes are passed
+by reference: do not change them until the send settles.
+
+`GatewayRunner` and `DeliveryRouter` check attachments before they call the adapter. Video and files
+are checked against `capabilities`; images and audio reach any adapter that sends attachments, which
+refuses the kinds it does not send.
+
+```ts title="attachments.ts"
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  type BaseMessageEvent,
+  type FileUploadCapability,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat that sends images and files up to 1 KB, and no video.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  override readonly supportsAttachments = true;
+  protected override readonly attachmentKinds = ["image", "file"] as const;
+  override readonly fileUpload: FileUploadCapability = { maxBytes: 1024 };
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  platform got: ${out.attachments?.map((a) => a.kind).join(", ")}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const chat = new LocalChat();
+console.log("capabilities:", JSON.stringify(chat.capabilities));
+
+const runner = new GatewayRunner({
+  adapters: [chat],
+  handler: async (_event, ctx) => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    for (const [label, attachment] of [
+      ["image", { kind: "image", mediaType: "image/png", data: png }],
+      ["video", { kind: "video", mediaType: "video/mp4", data: png }],
+      ["2 KB file", { kind: "file", filename: "report.csv", mediaType: "text/csv", data: new Uint8Array(2048) }],
+    ] as const) {
+      const result = await ctx.reply("", { attachments: [attachment] });
+      console.log(`${label}:`, result.ok ? "sent" : result.error?.code);
+    }
+  },
+});
+
+await runner.start();
+await chat.deliver({
+  id: "1", platform: "local", sender: { id: "ada" }, channel: { id: "dm-ada", type: "dm" },
+  text: "send me the files", receivedAt: Date.now(),
+});
+await runner.stop();
+```
+
+```text
+capabilities: {"edit":false,"attachments":["image","file"],"typing":false,"reactions":false,"threads":false,"files":{"maxBytes":1024}}
+  platform got: image
+image: sent
+video: attachments_unsupported
+2 KB file: attachment_too_large
+```
+
+When a video is refused, the same bytes can usually go as a `file`.
+
+## Buttons
+
+`ctx.reply(text, { buttons })` shows rows of buttons under the text, top row first. `buttons` is
+an array of rows; each row is an array of `{ label, action }`, where `label` is the text on the
+button (not blank) and `action` is one of the shapes below.
+
+```text
+type OutboundButtonRows = ReadonlyArray<ReadonlyArray<OutboundButton>>;
+interface OutboundButton { readonly label: string; readonly action: OutboundButtonAction }
+// for example:
+// [[{ label: "Docs", action: { kind: "url", url: "https://example.com/docs" } },
+//   { label: "Retry", action: { kind: "callback", data: "retry:1042" } }]]
+```
+
+| `action` | Shape | What pressing it does |
+| --- | --- | --- |
+| `url` | `{ kind: "url", url }` | Opens the address in the browser |
+| `callback` | `{ kind: "callback", data }` | Sends `data` back to your app, never shown to the person |
+| `web_app` | `{ kind: "web_app", url }` | Opens the address as an app inside the chat client (Telegram Mini Apps, private chats only) |
+
+Telegram renders `url`, `callback` and `web_app`; Slack renders `url` and `callback`. Through
+`ctx.reply`, `DeliveryRouter` or `Outbox`, every other adapter's buttons are refused with
+`buttons_unsupported` before the adapter is called. An adapter's own `sendMessage` does not check:
+called directly, an adapter without buttons may send the text and drop them while answering
+`ok: true` (a direct LINE send of text, buttons and a card did exactly that). Before calling an
+adapter yourself, check its `capabilities`, or call the exported `refuseUnsupportedButtons(adapter,
+out)` and `refuseUnsupportedCard(adapter, out)`, which return the refusal or `undefined`. How your app receives a `callback` press is
+platform-specific: see the [Telegram](/loopzero/gateways/telegram) and [Slack](/loopzero/gateways/slack)
+pages. A `pre_inbound` hook can also answer with buttons through `HookDecision.buttons`.
+
+## Cards
+
+A card is one description of a structured message, drawn by each platform in its own layout:
+Telegram, Slack, Discord and Teams show cards. Through `ctx.reply`, `DeliveryRouter` or `Outbox`,
+a card for any other adapter is refused with `cards_unsupported`; a direct `sendMessage` call is
+not checked, as for buttons.
+
+```text
+interface CardSpec {
+  readonly title?: string;
+  readonly sections: ReadonlyArray<
+    | { kind: "text"; text }
+    | { kind: "fields"; fields: { label; value }[] }
+    | { kind: "metric"; label; value; change? }
+    | { kind: "table"; columns: string[]; rows: string[][] }
+    | { kind: "image"; url; alt }
+    | { kind: "link"; label; url }
+  >;
+}
+```
+
+Every string is plain text; the adapter escapes what its platform would read as markup. Image and
+link addresses must be `http` or `https`. A card cannot be sent with attachments.
+
+```ts title="cards.ts"
+import { cardPlainText, cardSpecProblems, type CardSpec } from "loopzero-gateway";
+
+const card: CardSpec = {
+  title: "Order 1042",
+  sections: [
+    { kind: "fields", fields: [{ label: "Status", value: "Shipped" }, { label: "Total", value: "$84.00" }] },
+    { kind: "metric", label: "Delivery", value: "2 days", change: "-1 day" },
+    { kind: "table", columns: ["Item", "Qty"], rows: [["Mug", "2"], ["Tea", "1"]] },
+    { kind: "link", label: "Track", url: "https://example.com/track/1042" },
+  ],
+};
+
+console.log("problems:", cardSpecProblems(card));
+console.log(cardPlainText(card));
+
+const broken: CardSpec = {
+  sections: [
+    { kind: "table", columns: ["Item"], rows: [["Mug", "2"]] },
+    { kind: "link", label: "Track", url: "ftp://example.com" },
+  ],
+};
+console.log("problems:", cardSpecProblems(broken));
+```
+
+```text
+problems: []
+Order 1042
+
+Status: Shipped
+Total: $84.00
+
+Delivery: 2 days (-1 day)
+
+Item: Mug, Qty: 2
+Item: Tea, Qty: 1
+
+Track: https://example.com/track/1042
+problems: [
+  'section 1: row 1 must have 1 text cells, one per column',
+  'section 2: url must be an http or https address'
+]
+```
+
+`cardSpecProblems(card)` checks the shape only; `adapter.capabilities.cards.problems(card)` adds the
+platform's limits. Both return one sentence per problem, and the runner returns the same list in
+`error.problems` of an `invalid_card` result. `cardPlainText` is what to send where there are no
+cards. For a model that writes cards itself, see
+[`renderCardTool`](/loopzero/gateways/agent-handler#cards-from-the-model).
+
+## Markdown on each platform
+
+`OutboundMessage.format` tells the adapter how to read the text: `"plain"`, `"markdown"` or
+`"html"`. When it is omitted, as in `ctx.reply(text)` with no options, the adapter gets no `format`
+and uses its own default, which is not the same everywhere: Discord and Mattermost escape markup only
+for an explicit `"plain"`, so `**x**` sent without a format shows as bold there. Pass
+`format: "plain"` for text you do not control, such as a user's own words. Models write markdown, and platforms read different dialects, so
+`createAgentHandler` renders every answer with `channelRendering(event.platform)`, which returns the
+`format` to declare and a `translate` function for the text. It rewrites four inline markers (bold,
+italic, strikethrough, inline code); headings, links, lists and quotes pass through, and fenced code
+is not handled.
+
+```ts title="rendering.ts"
+import { channelRendering, type PlatformName } from "loopzero-gateway";
+
+const answer = "**bold** *italic* ~~gone~~ `code`";
+for (const platform of ["telegram", "slack", "discord", "whatsapp", "email"] as PlatformName[]) {
+  const { format, translate } = channelRendering(platform);
+  console.log(platform.padEnd(9), format.padEnd(9), translate(answer));
+}
+
+try {
+  channelRendering("local" as PlatformName);
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+```text
+telegram  plain     bold italic gone code
+slack     markdown  *bold* _italic_ ~gone~ `code`
+discord   markdown  **bold** *italic* ~~gone~~ `code`
+whatsapp  plain     *bold* _italic_ ~gone~ ```code```
+email     plain     bold italic gone code
+RangeError
+```
+
+A platform the core does not know throws `RangeError`; give `createAgentHandler` a rendering for it
+in `renderings`.
+
+| Rendering | Platforms |
+| --- | --- |
+| `markdown`, text unchanged | `discord`, `teams`, `mattermost`, `signal`, `nextcloud_talk` |
+| `markdown`, Slack's markers | `slack` |
+| `plain`, WhatsApp's markers | `whatsapp` |
+| `plain`, markers removed | every other platform, including `telegram`, `email`, `matrix` and `sms` |
+
+On Telegram the model's bold and italic are removed. To keep them, pass your own rendering in
+`renderings: { telegram: { format: "markdown", translate: (t) => t } }` and check the result on a real
+chat: Telegram refuses unbalanced markup, and the adapter then resends that part as plain text.
+`toDialect(text, platform)` is the text rewrite alone.
+
+## Long messages
+
+An adapter for a platform with a length limit splits a long text into several messages, cutting at
+paragraphs, then lines, then words, and `messageId` names the last one. The limits are on
+[Platforms](/loopzero/gateways/platforms#what-each-adapter-can-send). The splitters are exported as
+`chunkText` and `chunkByGrapheme` for your own use; see [Advanced](/loopzero/gateways/advanced#split-text).
+
+## Edit, react, stream
+
+- `adapter.editMessage(messageId, out)` replaces the text of a message the adapter sent. It answers
+  `edit_unsupported` on an adapter whose `capabilities.edit` is `false`, and refuses
+  `edit_too_long` instead of splitting. Await one edit before the next: the adapter does not order
+  edits of one message.
+- `adapter.react(channelId, messageId, emoji)` adds a reaction to an incoming message. Use
+  `inboundMessageId(event)` for the message id: `event.id` is the gateway's own id, not the
+  platform's. The default answers `react_unsupported`.
+- `ctx.stream()` shows a reply while it is written, and `ctx.checklist()` shows steps; see
+  [The reply context](/loopzero/gateways/runner#the-reply-context).
+
+## Next
+
+- [Platforms](/loopzero/gateways/platforms): the capabilities of every adapter.
+- [Send without an incoming message](/loopzero/gateways/proactive): `DeliveryRouter` and the
+  durable outbox.
+- [Write an adapter](/loopzero/gateways/write-an-adapter): declare what your own adapter can send.
+- [Advanced](/loopzero/gateways/advanced): text splitting and the errors table.

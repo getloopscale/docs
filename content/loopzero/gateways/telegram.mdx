@@ -1,98 +1,568 @@
 ---
 icon: telegram
 title: "loopzero-gateway-telegram"
-description: Telegram adapter for LoopZero gateways that wraps grammy in the BasePlatformAdapter contract, with an allow-list filter, group-chat mention gating, and 4096-char message splitting.
+description: Connect a LoopZero gateway to Telegram with grammy. Setup, every adapter option, long polling and webhooks, how messages come in and go out, buttons, cards and the error codes.
 ---
 
-`loopzero-gateway-telegram` is the Telegram platform adapter for `loopzero-gateway`. It
-wraps [grammy](https://grammy.dev/) in the `BasePlatformAdapter` contract: `connect()`
-starts long-polling in the background, inbound Telegram messages are normalized into a
-portable `MessageEvent`, and outbound replies are auto-split at Telegram's 4096-character
-cap. You construct a `TelegramAdapter`, hand it to a `GatewayRunner`, and your handler
-stays platform-agnostic — `ctx.reply` routes back to the same chat.
+# Telegram
+
+`loopzero-gateway-telegram` connects a `GatewayRunner` to a Telegram bot. It wraps
+[grammy](https://grammy.dev/): `connect()` checks the token and starts long polling, each message
+becomes a `MessageEvent` with `platform: "telegram"`, and `ctx.reply` sends the answer back to the
+same chat. Long polling needs no public URL. A webhook mode is there for apps that already receive
+Telegram's updates over HTTP.
 
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-telegram grammy loopzero-gateway loopzero-sdk
+npm install loopzero-gateway-telegram grammy loopzero-gateway loopzero-gateway-agent loopzero-sdk
 ```
 
-`grammy` is a peer dependency — install the version your bot needs. `loopzero-gateway`
-is a peer too, so there is exactly one copy in your app.
+`grammy` (`^1.30.0`) and `loopzero-gateway` (`>=0.7.0 <1.0.0`) are peer dependencies, so you
+install them yourself. The package imports `grammy` when it loads: without it,
+`import "loopzero-gateway-telegram"` fails with `ERR_MODULE_NOT_FOUND` (`Cannot find package 'grammy'`).
+`loopzero-gateway-agent` and `loopzero-sdk` are only needed for the agent wiring below. The package
+needs Node 22.19 or newer.
+
+## Set up the bot on Telegram
+
+What the adapter needs from Telegram, as its code and README state it. These steps have not been
+run against a live Telegram account for this page.
+
+1. Talk to [@BotFather](https://t.me/BotFather) in Telegram, send `/newbot` and pick a name and a
+   username. BotFather answers with the bot token, which is the adapter's `token`. The username is
+   what people write after `@` to mention the bot.
+2. Keep the token secret. Anyone who has it controls the bot. BotFather can issue a new one, which
+   ends the old one.
+3. To use the bot in a group, add it to the group. Telegram's own privacy mode, which BotFather
+   turns on by default, limits which group messages a bot receives at all. That is a Telegram
+   setting, separate from the adapter's `requireMention`.
+
+A bot cannot list the chats it is in, and it cannot write to a person who has not written to it
+first. Every chat id the adapter sends to comes from a message it received.
 
 ## Usage
 
-Construct the adapter, resolve an agent per session inside the handler, and reply:
+The adapter goes into a `GatewayRunner`, and `createAgentHandler` answers each message with an
+agent, one per session:
 
-```ts title="server/bot.ts"
-import { Agent } from 'loopzero-sdk'
-import { GatewayRunner, SessionRouter } from 'loopzero-gateway'
-import { TelegramAdapter } from 'loopzero-gateway-telegram'
+```ts title="bot.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, and grammy installed
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { TelegramAdapter } from "loopzero-gateway-telegram";
 
-const router = new SessionRouter()
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
-const adapter = new TelegramAdapter({
-  token: process.env.TELEGRAM_BOT_TOKEN!,
-  allowedUsers: ['7528967933'], // optional adapter-level allow-list
-})
+const router = new SessionRouter();
+const telegram = new TelegramAdapter({ token: process.env.TELEGRAM_TOKEN! });
 
 const runner = new GatewayRunner({
-  adapters: [adapter],
+  adapters: [telegram],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+await runner.start();
+console.log("Telegram bot is running. Send it a message.");
+```
+
+The bot answers every message that reaches it, in private chats and in groups. Set
+`requireMention: true` to answer in groups only when addressed.
+
+`runner.start()` rejects with `adapter "telegram" connect returned false` when the token is
+refused. The adapter writes the reason to stderr first, for a wrong token
+`[telegram] connect failed: Call to 'getMe' failed! (401: Unauthorized)`.
+
+`createAgentHandler` sends Telegram replies as plain text and removes the model's markdown markers
+first, because Telegram's legacy Markdown fails on much of what models write. This runs without
+Telegram and shows what a reply turns into:
+
+```ts title="rendering.ts"
+import { channelRendering } from "loopzero-gateway";
+
+const telegram = channelRendering("telegram");
+console.log(telegram.format);
+console.log(telegram.translate("**Total:** 42 items, see [the report](https://example.com/r)\n\n- `tea`\n- coffee"));
+```
+
+```text
+plain
+Total: 42 items, see [the report](https://example.com/r)
+
+- tea
+- coffee
+```
+
+Link syntax is left as it is. Pass `streamReply: true` to `createAgentHandler` to show the answer
+while the model writes it, as one message that is edited as paragraphs arrive.
+
+## `TelegramAdapter` options
+
+```text
+new TelegramAdapter(opts: TelegramAdapterOptions)
+
+interface TelegramAdapterOptions {
+  readonly token: string;
+  readonly allowedUsers?: ReadonlyArray<string>;
+  readonly inbound?: "polling" | "webhook";
+  readonly requireMention?: boolean;
+  readonly apiBase?: string;
+}
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `token` | `string` | required | The bot token from BotFather. The constructor does not check it; `connect()` does, with `getMe`. |
+| `allowedUsers` | `ReadonlyArray<string>` | everyone | Telegram user ids (as strings, such as `"7528967933"`) whose messages and button presses reach your code. Others are dropped without a reply. Empty means everyone. |
+| `inbound` | `"polling" \| "webhook"` | `"polling"` | `"polling"` pulls updates with long polling. `"webhook"` only checks the token in `connect()`; you pass each update to `deliver()` yourself. |
+| `requireMention` | `boolean` | `false` | When `true`, a group or supergroup message reaches your handler only if it addresses the bot (see below). Private chats always pass. |
+| `apiBase` | `string` | `"https://api.telegram.org"` | The Bot API root, for a self-hosted Bot API server or a fake one in tests. Every call and every file download goes there. A trailing slash is ignored. |
+
+`adapter.getBot()` returns the grammy `Bot` for Telegram features the `MessageEvent` does not
+carry, such as stickers, inline queries or edited messages. Register handlers on it before
+`runner.start()`. They run before the adapter's own, so a handler that does not call `next()`
+keeps the update from your `onInbound` and `onButtonPress` handlers.
+
+## How messages come in
+
+### Long polling
+
+`connect()` calls `getMe` to check the token and learn the bot's username, then starts grammy's
+long polling in the background. Polling starts with `drop_pending_updates`, so messages sent while
+the bot was offline are discarded, and it removes any webhook set for the bot. `disconnect()`
+stops polling.
+
+Only `message` updates become events. Edited messages, channel posts and other update kinds do not
+reach your handler; register a grammy handler through `getBot()` for those. Presses of `callback`
+buttons arrive separately ([below](#buttons)).
+
+For each message the adapter:
+
+1. Drops it when no handler is subscribed yet.
+2. Drops it when the sender is a bot (`from.is_bot`), so two bots cannot answer each other in a
+   loop. This holds even for a bot listed in `allowedUsers`.
+3. Drops it when `allowedUsers` is not empty and the sender's id is not in it.
+4. Applies the mention gate in groups and sets `addressed`.
+5. Calls your handler. A handler that throws is reported on stderr as
+   `[telegram] handler threw: <message>`, and the next message is still delivered.
+
+### Mention gating
+
+In a group or supergroup the adapter decides whether the bot was addressed. It was when the
+message:
+
+- contains `@<bot username>`, in any case,
+- replies to one of the bot's messages, or
+- starts with `/`, which is how a command looks.
+
+`event.addressed` is `true` or `false` for group messages and unset in private chats. With
+`requireMention: false` (the default) every group message is delivered with `addressed` set, so
+your handler can choose. With `requireMention: true` the ones that are not addressed are dropped.
+
+The bot's username is known after `connect()`. With `requireMention: true`, a group message that
+arrives before that is dropped, and one line goes to stderr:
+`[telegram] requireMention: bot identity not known yet; dropping group message`.
+
+### What the event holds
+
+A message from user `42` in a private chat arrives as (from a run against a fake Bot API, with
+`telegram.raw` shortened):
+
+```text
+{"id":"tg-42-1","platform":"telegram","sender":{"id":"42","username":"alice","displayName":"Alice"},
+ "channel":{"id":"42","type":"dm"},"text":"hello in dm","receivedAt":1700000000000,
+ "telegram":{"chatId":42,"messageId":1,"raw":<grammy Context>}}
+```
+
+| Field | Value |
+| --- | --- |
+| `id` | `tg-<chatId>-<messageId>` |
+| `sender` | `{ id, username, displayName }`. `id` is the user id as a string, `"anonymous"` when Telegram sent no sender. `displayName` is the first name |
+| `channel.type` | `"dm"` for a private chat, `"thread"` when the message has a `message_thread_id` (a forum topic), `"group"` otherwise |
+| `channel.id` | The chat id as a string. Group ids are negative, such as `"-100123"` |
+| `channel.topicId` | The `message_thread_id`, when there is one. Replies go to the same topic |
+| `text` | The message text, or the caption of a photo or file, or `""` |
+| `receivedAt` | Telegram's `date`, in milliseconds |
+| `replyTo` | The id of the message it replies to |
+| `addressed` | See mention gating |
+| `telegram` | `{ chatId, messageId, threadId?, raw }`. `raw` is the grammy `Context` when polling and the update object when it came through `parseInbound`. It is typed `unknown` |
+| `audio` | A voice note or an audio file, read on demand |
+| `files` | A document, read on demand |
+
+### Voice notes, audio and files
+
+Nothing is downloaded until you call `read()`, so a hook that refuses a message costs no download.
+`read()` calls `getFile`, then downloads from `<apiBase>/file/bot<token>/<path>`. The first call
+fetches and later calls return the same bytes.
+
+- `event.audio` holds a voice note (`mediaType` from Telegram, `audio/ogg` when it sends none) or
+  an audio file (`audio/mpeg` when none), with `size` and `durationSeconds`.
+- `event.files` holds one entry for a document: any file sent as a file, including a photo sent
+  uncompressed. It has `filename`, `mediaType` (`application/octet-stream` when none) and `size`.
+- A compressed photo is not read: the event carries only its caption as `text`, and no `images`.
+  Reach the photo through `telegram.raw` or a grammy handler.
+
+Telegram's `getFile` serves at most 20 MB, so `read()` refuses larger files without a request.
+The whole read, both requests included, times out after 30 seconds. A failed read rejects with
+`voice not read: <reason>`, `audio not read: <reason>` or `document not read: <reason>` and writes
+the same line to stderr. The reason is one of `too_large`, `timeout`, `get_file_failed`,
+`no_file_path`, `download_failed` or `download_status_<status>`. Neither carries the download URL,
+which contains the token.
+
+### Webhook mode
+
+With `inbound: "webhook"`, `connect()` calls `getMe` and nothing else. Your server receives the
+updates, turns each one into an event with `parseInbound`, and hands it to `adapter.deliver()`.
+`deliver()` applies the same bot filter, `allowedUsers` and mention gate as polling. Handlers you
+register through `getBot()` do not run for these updates.
+
+This server registers its own URL with Telegram, checks the secret token Telegram sends in
+`X-Telegram-Bot-Api-Secret-Token`, and answers every message:
+
+```ts title="webhook.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, a public HTTPS URL that reaches port 3000 in PUBLIC_URL, and grammy installed
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import { GatewayRunner, safeEqualString } from "loopzero-gateway";
+import { TelegramAdapter, parseButtonPress, parseInbound } from "loopzero-gateway-telegram";
+
+const telegram = new TelegramAdapter({ token: process.env.TELEGRAM_TOKEN!, inbound: "webhook" });
+const secret = randomUUID();
+
+const runner = new GatewayRunner({
+  adapters: [telegram],
   handler: async (event, ctx) => {
-    const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
-      apiKey: process.env.OPENROUTER_API_KEY!,
-      model: { id: 'openai/gpt-4o-mini' },
-    })
-    const run = await agent.send(event.text)
-    const result = await run.wait()
-    await ctx.reply(result.result ?? 'no reply')
+    await ctx.reply(`You said: ${event.text}`);
   },
-})
+});
+await runner.start();
+await telegram.getBot().api.setWebhook(`${process.env.PUBLIC_URL}/telegram`, { secret_token: secret });
 
-await runner.start()
+createServer(async (req, res) => {
+  if (req.method !== "POST" || req.url !== "/telegram") {
+    res.writeHead(404).end();
+    return;
+  }
+  const header = req.headers["x-telegram-bot-api-secret-token"];
+  if (typeof header !== "string" || !safeEqualString(secret, header)) {
+    res.writeHead(401).end();
+    return;
+  }
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  res.writeHead(200).end();
+  const update: unknown = JSON.parse(body);
+  const event = parseInbound(update);
+  if (event !== null) await telegram.deliver(event);
+  const press = parseButtonPress(update);
+  if (press !== null) await telegram.deliverButtonPress(press);
+}).listen(3000);
 ```
 
-`TelegramAdapterOptions` takes `token: string` and `allowedUsers?: readonly string[]`, plus optional `inbound`, `requireMention` and `apiBase`.
-If `allowedUsers` is non-empty, messages from any other sender id are dropped at the adapter
-before the handler runs, and messages from other bots (`ctx.from.is_bot`) are always ignored, whether they arrive by polling or through `adapter.deliver()`.
+`parseInbound(payload)` returns `null` for any update that is not a new message (an edit, a button
+press, a member change) and for a malformed body. It never throws. `deliver()` answers `"ok"`,
+`"no_handler"` or `"handler_threw"`, and `"ok"` also when it dropped the event.
 
-### Group-chat mention gating
+A webhook event carries no `audio` and no `files`: only the polled path reads media. Starting the
+adapter in polling mode later removes the webhook again.
 
-In group chats you usually don't want the bot answering every message. Pass
-`requireMention: true` to the adapter: DMs always reply, groups only reply on
-`@mention`, reply-to-bot, or a slash command. `shouldRespondInChat(ctx, policy)` applies the same rule to a grammy `Context`, which only polling provides (as `event.telegram.raw`, typed `unknown`). `stripBotMention(text, botUsername)` removes every
-`@bot` mention from the text:
+## How messages go out
 
-```ts
-import { shouldRespondInChat, stripBotMention } from 'loopzero-gateway-telegram'
+`adapter.capabilities` on version 0.5.1:
+
+| Capability | Value |
+| --- | --- |
+| `maxMessageChars` | `4096` |
+| `edit` | `true` |
+| `streamingPreview` | one update per second at most; 4096 characters per message in every format |
+| `attachments` | `["image", "audio", "video", "file"]` |
+| `files.maxBytes` | `52428800` (50 MiB), any media type |
+| `buttons` | `url`, `web_app` and `callback`; callback data up to 64 bytes |
+| `cards` | set |
+| `typing`, `reactions`, `threads` | `true` |
+
+Messages go to `channel.id`, which must be a numeric chat id: a channel username such as
+`"@news"` is refused as `invalid_channel`. With `channel.topicId` set, every message goes to that
+forum topic. With `replyTo` set, the message replies to that message id.
+
+**Splitting.** A text over 4096 characters is sent as several messages. `splitForTelegram` cuts
+inside a 4000 character window: at the last blank line, else at the last newline, else at the
+window edge. A blank line or newline in the first half of the window is not used. It keeps Markdown table rows whole, closes a fenced code block at
+the cut and reopens it in the next part, and trims a part back so it does not end inside `**`,
+`__`, `~~` or a backtick pair. The returned `messageId` is that of the last message.
+
+**Formats.** `format: "markdown"` is sent with Telegram's legacy `parse_mode: "Markdown"`, and
+`format: "html"` with `parse_mode: "HTML"`. `plain` or no format sends no parse mode. When
+Telegram cannot parse the markup of a message or an attachment caption, the adapter writes one
+stderr line ending in `resending as plain text` and sends that part again without a parse mode.
+An edit is not resent: it fails with `markdown_error`, so a streamed `markdown` reply whose
+partial text is not valid Markdown stops updating.
+
+**Attachments.** Each attachment is its own request, in order: images through `sendPhoto`, audio
+through `sendVoice`, video through `sendVideo` and files through `sendDocument`. The text is the
+caption of the first one when it is 1 to 1024 characters long. A longer text has no caption and
+follows the last attachment, split as above. Every attachment is checked, and every file read,
+before the first request. A send is refused with `invalid_attachment` when it has more than 10
+attachments, an attachment with no bytes, an image over 10 MiB, audio or video over 50 MiB, audio
+whose media type is not `audio/*`, or a video that is not `video/mp4`. A file over 50 MiB is
+`attachment_too_large`. If Telegram refuses attachment 3, attachments 1 and 2 stay sent, so a
+retry of the whole send repeats them.
+
+**Edits and streaming.** `editMessage(messageId, out)` replaces the text of a message the bot
+sent, through `editMessageText`. It keeps or replaces the buttons from `out.buttons`. A text that
+would need two messages is refused as `edit_too_long`, attachments as `attachments_unsupported`
+and a card as `cards_unsupported`, all without a request. Telegram's "message is not modified"
+answer counts as success. `ctx.stream()` uses `editMessage` to show a reply as it is written.
+
+**Reactions.** `react(chatId, messageId, emoji)` sets the bot's reaction with
+`setMessageReaction`. Telegram accepts only emoji from its own reaction list and refuses others.
+
+**Typing.** `startTyping(chatId)` sends the `typing` chat action. The runner renews it every 4
+seconds while your handler runs. It is sent to the chat without the topic, and errors are ignored.
+
+Sends do not wait for `connect()`. With a valid token and a chat id from an earlier message,
+`sendMessage` works on an adapter that was never connected.
+
+### Buttons
+
+`OutboundMessage.buttons` goes out as an inline keyboard, one keyboard row per row, under the last
+message of a split text.
+
+- `url` opens an absolute URL.
+- `web_app` opens a [Mini App](https://core.telegram.org/bots/webapps). Telegram allows it only in
+  a private chat, so in a group it is refused as `buttons_unsupported`. The URL must be `https:`.
+- `callback` sends its `data` (1 to 64 bytes) back to your app when someone presses it.
+
+Buttons together with attachments are refused as `buttons_unsupported`. An empty row, a blank
+label, a relative URL or callback data over 64 bytes is `invalid_buttons`. Every check runs before
+a request.
+
+A press of a `callback` button is not a message. It goes to the handler you register with
+`onButtonPress`, as a `TelegramButtonPress`, and a press from someone outside `allowedUsers` is
+dropped. Answer every press with `answerButtonPress`, or the person's client keeps a spinner on
+the button. This bot offers a choice and confirms it:
+
+```ts title="buttons.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, and grammy installed
+import { GatewayRunner } from "loopzero-gateway";
+import { TelegramAdapter } from "loopzero-gateway-telegram";
+
+const telegram = new TelegramAdapter({ token: process.env.TELEGRAM_TOKEN! });
+
+telegram.onButtonPress(async (press) => {
+  await telegram.answerButtonPress(press.id, { text: `You picked ${press.data}` });
+  if (press.channel !== undefined) {
+    await telegram.sendMessage({ channel: press.channel, text: `${press.from.firstName ?? press.from.id} picked ${press.data}.` });
+  }
+});
+
+const runner = new GatewayRunner({
+  adapters: [telegram],
+  handler: async (event, ctx) => {
+    await ctx.reply("Tea or coffee?", {
+      buttons: [
+        [
+          { label: "Tea", action: { kind: "callback", data: "tea" } },
+          { label: "Coffee", action: { kind: "callback", data: "coffee" } },
+        ],
+        [{ label: "Menu", action: { kind: "url", url: "https://example.com/menu" } }],
+      ],
+    });
+  },
+});
+
+await runner.start();
 ```
 
-### Platform escape hatch
+```text
+interface TelegramButtonPress {
+  readonly id: string;                 // the callback query id answerButtonPress takes
+  readonly data: string;               // the button's data, as sent
+  readonly from: { readonly id: string; readonly username?: string; readonly firstName?: string };
+  readonly channel?: { readonly id: string; readonly type: "dm" | "group"; readonly topicId?: string };
+  readonly messageId?: string;         // the message the button is on
+}
 
-For Telegram-only features, reach the underlying grammy
-`Context` via `event.telegram.raw` when polling, or register grammy handlers directly on the bot with
-`adapter.getBot()` before calling `runner.start()`. Handlers you add there run before the adapter's own, so one that does not call `next()` keeps the update from `onInbound` and `onButtonPress()`.
+adapter.onButtonPress(handler: (press: TelegramButtonPress) => Promise<void>): () => void
+adapter.deliverButtonPress(press: TelegramButtonPress): Promise<"ok" | "no_handler" | "handler_threw">
+adapter.answerButtonPress(pressId: string, opts?: { text?: string; alert?: boolean }): Promise<SendResult>
+parseButtonPress(payload: unknown): TelegramButtonPress | null
+```
 
-## What you get
+`channel` and `messageId` are absent when Telegram did not include the message, such as for a
+very old one. `answerButtonPress` with `text` shows a short notice, and with `alert: true` a
+dialog the person closes. A second `onButtonPress` replaces the first. In webhook mode, read
+presses with `parseButtonPress` and pass them to `deliverButtonPress`, as the webhook example does.
 
-- **`TelegramAdapter`** — the grammy wrapper implementing `BasePlatformAdapter`
-  (`connect` / `disconnect` / `sendMessage` / `onInbound` / `startTyping`), long-polling
-  transport that never throws on a bad token (returns `false` from `connect`).
-- **Adapter-level allow-list**: `allowedUsers` filters inbound by sender id and bot-to-bot
-  messages are blocked so loops can't form.
-- **`shouldRespondInChat(ctx, policy)` + `stripBotMention(text, botUsername)`**: group-chat mention
-  gating for a grammy `Context` (DM = always, group = mention / reply-to-bot / command).
-- **`splitForTelegram(text)`**: splitting at the 4096-char cap; breaks on
-  paragraph/line boundaries and balances markdown pairs (`**`,
-  `__`, `~~`, `` ` ``). Applied automatically by `sendMessage`.
-- **`event.telegram` fields**: `chatId`, `messageId`, optional `threadId`, and `raw`
-  (the grammy `Context` when polling, the update object from a webhook) for platform-specific work, plus `adapter.getBot()` to register
-  raw grammy handlers for updates the adapter does not handle.
+### Cards
 
-<Callout type="info">
-  This adapter is pre-release. It uses **long polling** by default, and updates queued while the
-  bot was offline are discarded on reconnect. To receive messages through a webhook, pass
-  `inbound: "webhook"`, read each update with `parseInbound`, and pass the result to `adapter.deliver()` unless it is `null`, which it is for updates that are not messages. Outbound `parse_mode` is mapped from the message
-  `format` (`markdown` → `Markdown`, `html` → `HTML`); when Telegram cannot parse the
-  markup, the adapter resends that part as plain text.
-</Callout>
+Telegram has no cards, so a card goes out as an HTML message after the text. The title and field
+labels are bold, a metric's value is bold under its label, a table is monospaced text in `<pre>`,
+and each `link` section is a URL button on its own row, above any buttons of the message. A card
+with an `image` section is sent as that photo with the HTML as its caption.
+
+For a card with the title `Order #12`, a `Status: Shipped` field, a one-row table and a link, the
+adapter sent (from a run against a fake Bot API):
+
+```text
+<b>Order #12</b>
+
+<b>Status:</b> Shipped
+
+<pre>Item  Qty
+----  ---
+Tea   2</pre>
+```
+
+A card is refused as `invalid_card`, with `error.problems` listing why, when it has more than one
+image, has nothing to show but links, or its text is over 4096 characters (1024 with an image).
+
+## Other exports
+
+```text
+splitForTelegram(text: string): string[]
+stripBotMention(text: string, botUsername: string): string
+shouldRespondInChat(ctx: Context, policy: PolicyContext): boolean
+interface PolicyContext { readonly botUsername: string; readonly botId: number }
+parseInbound(payload: unknown): TelegramMessageEvent | null
+telegramChannel: { platform: "telegram"; transport: "socket"; senderIdentity: "authenticated";
+                   config: readonly ConfigField[]; create(config): TelegramAdapter }
+class ConfigurationError extends GatewayConfigurationError
+```
+
+- `splitForTelegram` is the splitter `sendMessage` uses. A text of 4096 characters or fewer comes
+  back as one part. `splitForTelegram("a".repeat(5000))` returns parts of 4000 and 1000 characters.
+- `stripBotMention` removes every `@<username>` from the text, in any case, and trims the result.
+  `stripBotMention("@MyBot what is 2+2?", "mybot")` returns `"what is 2+2?"`. The adapter does not
+  call it: `event.text` keeps the mention.
+- `shouldRespondInChat` applies the mention rule above to a grammy `Context`, for your own grammy
+  handlers. Build the `PolicyContext` from `bot.botInfo`.
+
+This bot removes its own mention before the agent sees the text (the outputs above are from a run
+of the package with grammy 1.48.0):
+
+```ts title="strip-mention.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, and grammy installed
+import { GatewayRunner } from "loopzero-gateway";
+import { TelegramAdapter, stripBotMention } from "loopzero-gateway-telegram";
+
+const telegram = new TelegramAdapter({ token: process.env.TELEGRAM_TOKEN!, requireMention: true });
+
+const runner = new GatewayRunner({
+  adapters: [telegram],
+  handler: async (event, ctx) => {
+    const username = telegram.getBot().botInfo.username;
+    await ctx.reply(`You asked: ${stripBotMention(event.text, username)}`);
+  },
+});
+
+await runner.start();
+```
+
+### Configuration from the environment
+
+`telegramChannel` describes the channel as data, for `configFromEnv` and `createChannels` in
+`loopzero-gateway`:
+
+| Key | Variable | Required | Secret | Notes |
+| --- | --- | --- | --- | --- |
+| `token` | `TELEGRAM_TOKEN` | yes | yes | |
+| `allowedUsers` | `TELEGRAM_ALLOWED_USERS` | no | no | An array of id strings, or comma-separated ids such as `42, 43` |
+| `apiBase` | `TELEGRAM_API_BASE` | no | no | Default `https://api.telegram.org` |
+| `requireMention` | none | no | no | A boolean or `"true"`/`"false"`. Default `false`. Set it in code |
+
+`create` makes no network call. It throws this package's `ConfigurationError`, a
+`GatewayConfigurationError`, with `invalid_config` and the key in `detail` for a value of the
+wrong shape (`config.requireMention must be a boolean`), and `token_required` for an empty token.
+`createChannels` catches both and lists the channel in `rejected`. An absent token is rejected
+before `create` runs, as `missing_required_config`.
+
+```ts title="from-env.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, and grammy installed
+import { GatewayRunner, configFromEnv, createChannels } from "loopzero-gateway";
+import { telegramChannel } from "loopzero-gateway-telegram";
+
+const { config, missing } = configFromEnv(telegramChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { adapters, rejected } = createChannels([{ descriptor: telegramChannel, config }]);
+for (const { platform, error } of rejected) console.error(platform, error.code, error.message);
+
+const runner = new GatewayRunner({
+  adapters,
+  handler: async (event, ctx) => {
+    await ctx.reply(`You said: ${event.text}`);
+  },
+});
+
+await runner.start();
+```
+
+## Error codes
+
+`sendMessage`, `editMessage`, `react` and `answerButtonPress` return a result instead of throwing.
+`error.code` is one of these:
+
+| Code | Cause |
+| --- | --- |
+| `empty_text` | No text, and no card or attachment |
+| `invalid_channel` | `channel.id` is not a number |
+| `invalid_message_id` | `editMessage` with an id that is not a positive integer |
+| `edit_too_long` | An edit whose text would need more than one message |
+| `invalid_reaction` | `react` with a non-numeric chat or message id, or an empty emoji |
+| `attachments_unsupported` | Attachments on an edit, or an attachment kind the adapter does not know |
+| `invalid_attachment` | Over 10 attachments, no bytes, over the size of its kind, or a wrong media type |
+| `attachment_too_large` | A file over 50 MiB |
+| `buttons_unsupported` | Buttons with attachments, or a `web_app` button outside a private chat |
+| `invalid_buttons` | An empty row, a blank label, a bad URL, or callback data empty or over 64 bytes |
+| `invalid_card` | A card Telegram cannot show; `error.problems` lists why |
+| `cards_unsupported` | A card on an edit |
+| `rate_limit` | Telegram answered 429. `retryAfterMs` holds its `retry_after` |
+| `permission_denied` | Telegram answered 403, such as when the user blocked the bot. `platformCode` is `"403"` |
+| `markdown_error` | Telegram could not parse the markup of an edit or a card. Sends are resent as plain text instead |
+| `telegram_<status>` | Any other Bot API refusal, such as `telegram_400` for `chat not found` |
+| `network_error` | grammy could not reach the Bot API |
+| `unknown` | Any other thrown error |
+
+## Limits and surprises
+
+- Telegram's 401, such as for a token revoked while the bot runs, comes back as `telegram_401`
+  and not as the shared `auth_failed`. A 5xx comes back as `telegram_<status>`, not as
+  `server_error`.
+- The mention check is a substring match. With a bot named `mybot`, a message that mentions
+  `@mybot_helper` counts as addressed, and `stripBotMention` turns it into `_helper`.
+- Any group message that starts with `/` counts as addressed, including a command meant for
+  another bot, such as `/start@otherbot`.
+- `event.text` keeps the `@mention`. Remove it with `stripBotMention` if the model should not see it.
+- Compressed photos are not read, and webhook events carry no media at all.
+- Messages sent while the bot was offline are dropped when polling starts.
+- Telegram allows about one message per second in a chat. A long reply split into several messages,
+  or one send with many attachments, can hit `rate_limit`.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): `createAgentHandler` and agents per
+  session.
+- [Replies](/loopzero/gateways/replies): `ctx.reply`, streaming, attachments and cards on every
+  platform.
+- [Channels](/loopzero/gateways/channels): build adapters from environment variables with
+  descriptors.
+- [Discord](/loopzero/gateways/discord): the same adapter contract for Discord.

@@ -1,0 +1,270 @@
+---
+title: Configure channels
+description: Build adapters from configuration with channel descriptors, read their settings from environment variables, report bad configuration without stopping the healthy channels, and route webhook requests to the right adapter with createWebhookHandler.
+---
+
+# Configure channels
+
+Every adapter package exports a **channel descriptor** beside its adapter class: `telegramChannel`,
+`slackChannel`, `lineChannel` and so on. A descriptor describes the channel as data: the settings
+it reads (and which are secrets), the environment variable for each, how to build the adapter, and,
+for a webhook platform, how to verify and read a request. With descriptors, one loop configures
+every platform an app supports, from environment variables or a settings screen.
+
+Build adapters with `new TelegramAdapter({...})` when you have one or two fixed platforms. Use
+descriptors when the set of platforms comes from configuration.
+
+## Read settings and build adapters
+
+```ts title="channels.ts"
+import { configFromEnv, createChannels, isAuthenticatedSender } from "loopzero-gateway";
+import { ircChannel } from "loopzero-gateway-irc";
+import { zaloChannel } from "loopzero-gateway-zalo";
+
+// Usually process.env. Zalo's secret key is missing here on purpose.
+const env = {
+  BOT_IRC_HOST: "irc.libera.chat",
+  BOT_IRC_NICK: "lz-bot",
+  BOT_IRC_CHANNELS: "#lz-test,#lz-ops",
+  BOT_ZALO_APP_ID: "1234",
+  BOT_ZALO_ACCESS_TOKEN: "zat-1",
+};
+
+const irc = configFromEnv(ircChannel, env, "BOT_");
+const zalo = configFromEnv(zaloChannel, env, "BOT_");
+console.log("irc config:", irc.config, "missing:", irc.missing);
+console.log("zalo missing:", zalo.missing, "secrets read:", zalo.secrets.length);
+
+const { adapters, rejected } = createChannels([
+  { descriptor: ircChannel, config: irc.config, envPrefix: "BOT_" },
+  { descriptor: zaloChannel, config: zalo.config, envPrefix: "BOT_" },
+  { descriptor: ircChannel, config: irc.config },
+]);
+console.log("built:", adapters.map((adapter) => adapter.platform));
+for (const r of rejected) console.log(`rejected ${r.platform}: ${r.error.code}: ${r.error.message}`);
+
+console.log("irc proves the sender:", isAuthenticatedSender(ircChannel));
+console.log("zalo proves the sender:", isAuthenticatedSender(zaloChannel));
+```
+
+```text
+irc config: {
+  host: 'irc.libera.chat',
+  nick: 'lz-bot',
+  channels: '#lz-test,#lz-ops'
+} missing: []
+zalo missing: [ 'BOT_ZALO_OA_SECRET_KEY' ] secrets read: 1
+built: [ 'irc' ]
+rejected zalo: missing_required_config: channel zalo: missing required config oaSecretKey (env BOT_ZALO_OA_SECRET_KEY)
+rejected irc: duplicate_channel: channel irc: a channel for this platform was already built
+irc proves the sender: false
+zalo proves the sender: true
+```
+
+Building connects nothing: pass `adapters` to `GatewayRunner`, which connects them in `start()`,
+after you have seen what was rejected.
+
+### `configFromEnv(descriptor, env, options?)`
+
+Reads each field that has an `env` name from `env`, as `prefix + field.env`. Values are trimmed;
+empty ones count as absent. It returns `{ config, missing, secrets, enabled? }`:
+
+- `config`: the values found, by config key, as strings. Descriptors parse numbers, booleans and
+  comma-separated lists themselves.
+- `missing`: full variable names of required fields that are unset or blank.
+- `secrets`: the values of secret fields that were found. Pass them to `GatewayRunner`'s `secrets`
+  so they are masked in logs. Never log `config` whole.
+
+Options (a plain string is the `prefix`):
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `prefix` | `string` | `""` | Prepended to every variable name |
+| `rename` | `Record<string, string>` | none | A full variable name for a config key, replacing `prefix + env` |
+| `require` | `string[]` | none | Config keys required in addition to the descriptor's required fields |
+| `enabledBy` | `string` | none | A flag variable; `enabled` is `true` when it is `"true"` (any case) or `"1"` |
+
+Fields with no `env` (functions, stores, Express apps) are programmatic only: put them in `config`
+yourself. Every field of every descriptor is listed on the platform pages and in
+`descriptor.config`, each with `key`, `required`, `secret`, `description` and `env`.
+
+### `createChannels(entries)`
+
+Builds one adapter per entry and never throws for configuration: an entry it refuses lands in
+`rejected` with a `GatewayConfigurationError`, and the others are still built. It returns
+`{ adapters, channels, rejected }`, where `channels` pairs each adapter with its descriptor.
+
+| Rejection code | Why |
+| --- | --- |
+| `missing_required_config` | A required field is absent, `null` or `""` (`0` and `false` count as present). The message names each key and, with `envPrefix`, its variable. `create` is not called |
+| `duplicate_channel` | A channel for this platform was already built in this call; the first entry wins. `createWebhookHandler` routes by platform name, so it can hold one channel per platform. `GatewayRunner` itself takes two adapters of one platform and answers each message through the adapter that received it: build a second account with its adapter class |
+| `platform_mismatch` | The built adapter reports a platform other than the descriptor's |
+| `invalid_config` and adapter codes | `create` threw a `GatewayConfigurationError`, for example a value of the wrong type |
+
+Any other error thrown by `create` is a defect and propagates. An entry's `deps` are runtime objects
+passed to `create` as its second argument, such as a credential store; each descriptor documents the
+keys it reads.
+
+### Variants
+
+Some platforms take more than one shape of configuration. `selectVariant(descriptor, name)`
+returns the named one; it throws `unknown_channel_variant` for a name that does not exist, or no
+name when variants exist. Pass the variant to `createChannels` as the entry's `descriptor`.
+
+| Descriptor | Variants | What changes |
+| --- | --- | --- |
+| `whatsappChannel` | `cloud`, `baileys` | `cloud` is the Cloud API webhook, `baileys` a socket to a linked phone |
+| `googleChatChannel` | `inline`, `file` | The descriptor itself is `inline`: `serviceAccountEmail` and `privateKey` required. `file` requires `serviceAccountFile` and `audience` instead |
+
+With the default `googleChatChannel`, a config holding only `serviceAccountFile` is rejected with
+`missing_required_config` for the two inline fields. [Platforms](/loopzero/gateways/platforms#google-chat)
+has a runnable example of the `file` variant.
+
+## Who proves the sender
+
+`descriptor.senderIdentity` says whether the platform authenticates `sender.id`. Email `From`
+headers, SMS caller ids, iMessage handles and Raft wakes can be forged, so those descriptors declare
+`{ unauthenticated: <why> }`. A descriptor that declares nothing (IRC, Nostr, Nextcloud Talk) is
+treated as unauthenticated too. `isAuthenticatedSender(descriptor)` is `true` only for
+`"authenticated"`; pass it to [`createAccessPolicyHook`](/loopzero/gateways/hooks#decide-who-may-talk-to-the-agent)
+so owners and allowlists are only trusted where the platform proves the sender.
+
+## Receive webhooks
+
+Socket channels (Telegram, Slack, Discord, IRC and others) open their own connection in `connect()`.
+Webhook channels (LINE, WhatsApp Cloud, Teams, Zalo and others) receive HTTP requests your server
+gets. `createWebhookHandler` is one Fetch-style handler for all of them. Nextcloud Talk and Synology
+Chat are the exception: their `connect()` starts their own Express listener on port 3000, even when
+built from a descriptor. Give them a free `port`, or your Express server as `app`, and point the
+platform at their own route; see
+[Adapters that listen themselves](/loopzero/gateways/platforms#adapters-that-listen-themselves).
+
+```text
+createWebhookHandler({
+  channels: BuiltChannel[];                         // from createChannels; only webhook channels are routed
+  isStarted: (platform) => boolean;                 // a platform that has not started answers 503
+  maxBodyBytes?: number;                            // default 1 MiB
+  platformFor?: (url: URL) => PlatformName | undefined; // default: the last path segment after /webhooks/
+  onError?: (platform, error) => void;              // a route that throws answers 500 with no body
+}): (request: Request) => Promise<Response>
+```
+
+```ts title="webhooks.ts"
+import { createChannels, createWebhookHandler } from "loopzero-gateway";
+import { zaloChannel } from "loopzero-gateway-zalo";
+
+const { channels } = createChannels([
+  { descriptor: zaloChannel, config: { appId: "1234", oaSecretKey: "oa-secret", accessToken: "zat-1" } },
+]);
+
+let started = false;
+const handle = createWebhookHandler({ channels, isStarted: () => started });
+const post = (path: string, body = "{}") =>
+  handle(new Request(`https://bot.example.com${path}`, { method: "POST", body }));
+
+console.log("before start:", (await post("/webhooks/zalo")).status);
+started = true;
+console.log("unknown platform:", (await post("/webhooks/line")).status);
+console.log("no signature:", (await post("/webhooks/zalo")).status);
+console.log("GET:", (await handle(new Request("https://bot.example.com/webhooks/zalo"))).status);
+console.log("2 MB body:", (await post("/webhooks/zalo", "x".repeat(2_000_000))).status);
+```
+
+```text
+before start: 503
+unknown platform: 404
+no signature: 401
+GET: 405
+2 MB body: 413
+```
+
+| Status | When |
+| --- | --- |
+| `404` | No webhook channel for the platform in the path |
+| `503` | `isStarted(platform)` is `false`, or the payload holds a message and no handler is subscribed. The platform retries later |
+| `405` | A method the route does not take (`POST` unless the descriptor lists more; WhatsApp, WeChat and WeCom also take `GET` for their subscription check) |
+| `413` | The body is over `maxBodyBytes` |
+| `400` | The body could not be read, is not JSON, or the adapter found the payload malformed |
+| `401` | The signature check failed |
+| `500` | The route threw; `onError` gets the error, the response has no body |
+| `200` | The payload was delivered to the runner |
+
+`200` means the runner accepted the message, nothing more. The runner starts its work for the
+message and returns at once, so the platform is not kept waiting. The `pre_inbound` hooks run after
+the answer: one of them may still block the message, and the handler (an agent turn) may not have
+started when the platform reads `200`. The reply is sent later. Platform routes may answer
+differently for their own checks; the platform pages list them.
+
+### Mount it in a server
+
+`handle` takes a web `Request`, so frameworks built on the Fetch API mount it as is. With Node's
+`http` module:
+
+```ts title="server.ts"
+// Runs until you stop it.
+// Needs: a LINE Messaging API channel: LINE_CHANNEL_SECRET and LINE_CHANNEL_ACCESS_TOKEN, and @line/bot-sdk installed
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter, configFromEnv, createChannels, createWebhookHandler } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { lineChannel } from "loopzero-gateway-line";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const env = configFromEnv(lineChannel, process.env);
+const { adapters, channels, rejected } = createChannels([{ descriptor: lineChannel, config: env.config }]);
+for (const r of rejected) console.error(`${r.platform}: ${r.error.message}`);
+
+const router = new SessionRouter();
+const runner = new GatewayRunner({
+  adapters,
+  secrets: env.secrets,
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), { model: { id: "openai/gpt-4o-mini" } });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+const handle = createWebhookHandler({
+  channels,
+  isStarted: (platform) => runner.connected().some((adapter) => adapter.platform === platform),
+});
+
+createServer(async (req, res) => {
+  const hasBody = req.method !== "GET" && req.method !== "HEAD";
+  const request = new Request(`https://${req.headers.host}${req.url}`, {
+    method: req.method,
+    headers: req.headers as Record<string, string>,
+    body: hasBody ? (Readable.toWeb(req) as ReadableStream<Uint8Array>) : undefined,
+    duplex: "half",
+  } as RequestInit);
+  const response = await handle(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}).listen(3000);
+
+await runner.start();
+console.log("LINE webhook: POST https://<your host>/webhooks/line");
+```
+
+Point the platform's webhook at `https://<your host>/webhooks/<platform>`, using the platform name
+from [Platforms](/loopzero/gateways/platforms) (`line`, `whatsapp`, `google_chat`...). Some adapter
+packages also ship their own Express server (`createWebhookServer`); their pages say when to prefer
+it.
+
+## Next
+
+- [Platforms](/loopzero/gateways/platforms): every descriptor's transport, sender identity and
+  capabilities.
+- [Hooks](/loopzero/gateways/hooks#decide-who-may-talk-to-the-agent): admit senders only where the
+  platform proves them.
+- [Write an adapter](/loopzero/gateways/write-an-adapter#4-describe-it-as-a-channel): a descriptor for
+  your own adapter.

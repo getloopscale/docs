@@ -1,0 +1,421 @@
+---
+title: Hooks
+description: Gate, observe and recover around your handler with pre_inbound, post_outbound and on_error hooks, and the hooks that ship ready to use, from access control with sender pairing to chat commands, group activation and chat approvals.
+---
+
+# Hooks
+
+A hook runs around your handler without changing it. Hooks belong to the gateway, not the agent:
+they see platform events before any agent runs and every send after.
+
+```text
+interface GatewayHook {
+  readonly name: string;
+  pre_inbound?(ctx: { event }): HookDecision | void | Promise<HookDecision | void>;
+  post_outbound?(ctx: { event, outbound, result }): void | Promise<void>;
+  on_error?(ctx: { event, error }): void | Promise<void>;
+}
+
+interface HookDecision {
+  readonly block?: boolean;           // true stops the message: no handler, no later hook
+  readonly message?: string;          // with block, replied before stopping
+  readonly buttons?: OutboundButtonRows; // with message, shown under it
+}
+```
+
+Pass hooks to `GatewayRunner` in `hooks`. They run in the order given.
+
+| Fire point | When | If it throws |
+| --- | --- | --- |
+| `pre_inbound` | Before the handler, one hook after another. The first `{ block: true }` stops the chain | Counts as a block. The runner replies `Request blocked: hook "<name>" failed.` and writes the error to stderr |
+| `post_outbound` | After every reply attempt (`ctx.reply`, a hook's `message`, a finished `ctx.stream`), with the adapter's `SendResult` | Logged to stderr. It cannot change what the caller of `reply` receives |
+| `on_error` | When the handler throws, with the error. `createAgentHandler` throws `AgentTurnError` for a failed turn | Logged to stderr |
+
+Every hook is awaited. Put cheap checks first: a `pre_inbound` hook that blocks saves every hook and
+agent turn after it.
+
+## Ready-made hooks
+
+| Hook | From | What it does |
+| --- | --- | --- |
+| `createAccessPolicyHook` | `loopzero-gateway` | Who may talk to the agent: owners, an allowlist, pairing codes, groups |
+| `commandHook` | `loopzero-gateway` | Many chat commands in one hook, with usage checks and `/help` |
+| `groupActivationHook` | `loopzero-gateway` | In groups, answer only messages that address the bot, per room |
+| `createChatApprover(...).hook` | `loopzero-gateway-agent` | Ask an owner in the chat to `/approve` or `/deny`, and wait for the answer |
+
+## Decide who may talk to the agent
+
+`createAccessPolicyHook(options)` blocks senders you did not admit. In `"pairing"` mode a stranger
+gets a six-digit code, and an owner admits them by sending `/approve <code>`.
+
+```ts title="access.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  createAccessPolicyHook,
+  createFilePairingStore,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  bot -> ${out.channel.id}: ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const pairing = createFilePairingStore({ dir: mkdtempSync(join(tmpdir(), "pairing-")) });
+const access = createAccessPolicyHook({
+  owners: new Set(["local:owner"]),
+  dm: "pairing",
+  pairing,
+  isAuthenticated: () => true, // the local chat proves who sent each message
+});
+
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  hooks: [access],
+  handler: async (event, ctx) => { await ctx.reply(`(agent answers ${event.sender.id})`); },
+});
+
+const say = async (from: string, text: string, type: "dm" | "group" = "dm") => {
+  console.log(`${from}: ${text}`);
+  await chat.deliver({
+    id: `${from}-${text}`, platform: "local", sender: { id: from },
+    channel: { id: type === "dm" ? `dm-${from}` : "team-room", type }, text, receivedAt: Date.now(),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
+await runner.start();
+await say("grace", "hello?");
+await say("grace", "hello again?");
+await say("grace", "hi all", "group");
+const code = pairing.issue("local", "grace"); // the code Grace was given: the same while pending
+await say("owner", `/approve ${code}`);
+await say("grace", "hello now?");
+await runner.stop();
+```
+
+A run printed this; the code is random:
+
+```text
+grace: hello?
+  bot -> dm-grace: Your pairing code is 194584. Ask the owner to send /approve 194584.
+grace: hello again?
+grace: hi all
+owner: /approve 194584
+  bot -> dm-owner: Paired.
+grace: hello now?
+  bot -> dm-grace: (agent answers grace)
+```
+
+Grace's second message gets no answer: a stranger is answered at most once per
+`refusalIntervalMs` (one hour by default), so a bot cannot be used to flood a chat. Her group
+message is dropped in silence, as `groups: "silent"` does by default.
+
+### How a message is decided
+
+1. `passThrough(event)` returns `true`: the message goes through untouched.
+2. The platform does not authenticate senders (`isAuthenticated` returns `false`): **blocked in
+   silence, whoever sent it**. With this hook, email and SMS reach no agent, because their sender id
+   can be forged.
+3. An owner: `/approve <6 digits>` is answered by the hook; any other message goes through.
+4. An `allowed` sender, or one already paired: goes through.
+5. A stranger in a group: blocked in silence, unless `groups: "open"`.
+6. A stranger in a DM, by `dm`: `"open"` lets it through; `"disabled"` blocks in silence;
+   `"allowlist"` answers `refusalText` once per interval; `"pairing"` answers a code once per
+   interval.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `owners` | `Set<string>` | required | `<platform>:<senderId>` keys of people who may approve codes. Email ids compare without case |
+| `dm` | `"pairing"` \| `"allowlist"` \| `"open"` \| `"disabled"` | required | What a stranger's direct message gets |
+| `isAuthenticated` | `(platform) => boolean` | required | Which platforms prove the sender id. Build it from the descriptors: `isAuthenticatedSender(telegramChannel)` |
+| `allowed` | `Set<string>` | empty | Senders admitted without pairing |
+| `groups` | `"silent"` \| `"open"` | `"silent"` | Whether strangers' group messages go through |
+| `pairing` | `PairingStore` | none | Required with `dm: "pairing"` |
+| `refusalText` | `string` | `"Sorry, you are not authorized to use this assistant."` | The `"allowlist"` refusal |
+| `messages` | `AccessPolicyMessages` | built-in wording | Replace `pairingCode(code)`, `invalidCode`, `failedSave`, `paired` or `pairingOff` |
+| `refusalIntervalMs` | `number` | `3600000` | How often one stranger is answered |
+| `passThrough` | `(event) => boolean` | none | Let some messages through untouched, such as a webhook's own events |
+| `clock` | `() => number` | `Date.now` | For tests |
+| `write` | `(line) => void` | stderr | Where a failure of the hook is reported. A failing hook blocks in silence |
+
+`createAccessPolicyHook` throws `GatewayConfigurationError` with code `pairing_store_required` for
+`dm: "pairing"` without `pairing`, and `unauthenticated_owner` when an owner or allowed key names a
+platform `isAuthenticated` rejects.
+
+`createFilePairingStore({ dir })` keeps approved senders in `<dir>/pairing.json` (mode 0600). Pending
+codes live in memory for one hour, so a restart forgets them. `approve` resolves
+`{ ok: false, reason: "unknown_or_expired" }` or `"write_failed"` on failure, which the hook answers
+with `invalidCode` or `failedSave`. Implement `PairingStore` (`issue`, `approve`, `isPaired`) to keep
+pairings in your database.
+
+## Chat commands
+
+`commandHook(commands, options?)` handles many commands in one `pre_inbound` hook. It also answers
+`/help` with each command's usage and description.
+
+```ts title="commands.ts"
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  commandHook,
+  groupActivationHook,
+  type BaseMessageEvent,
+  type GroupActivationMode,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  bot: ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+// Per-room activation mode, changed at run time by a command.
+const modes = new Map<string, GroupActivationMode>();
+
+const commands = commandHook([
+  {
+    name: "activation",
+    description: "Answer every message in this room, or only mentions.",
+    arg: "required",
+    usage: "/activation always|mention",
+    run: (event, arg) => {
+      if (arg !== "always" && arg !== "mention") return { block: true, message: "Use always or mention." };
+      modes.set(event.channel.id, arg);
+      return { block: true, message: `Activation is now ${arg}.` };
+    },
+  },
+]);
+
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  // Commands first, so /activation works even when the bot is not mentioned.
+  hooks: [commands, groupActivationHook({ mode: "mention", modeFor: (room) => modes.get(room) })],
+  handler: async (event, ctx) => { await ctx.reply(`(agent answers "${event.text}")`); },
+});
+
+const say = async (text: string, addressed: boolean) => {
+  console.log(`ada${addressed ? " (mentions the bot)" : ""}: ${text}`);
+  await chat.deliver({
+    id: text, platform: "local", sender: { id: "ada" }, channel: { id: "room-1", type: "group" },
+    text, receivedAt: Date.now(), addressed,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+};
+
+await runner.start();
+await say("/help", false);
+await say("lunch at noon?", false);
+await say("what is 2 + 2?", true);
+await say("/activation", false);
+await say("/activation always", false);
+await say("lunch at noon?", false);
+await runner.stop();
+```
+
+```text
+ada: /help
+  bot: /activation always|mention - Answer every message in this room, or only mentions.
+ada: lunch at noon?
+ada (mentions the bot): what is 2 + 2?
+  bot: (agent answers "what is 2 + 2?")
+ada: /activation
+  bot: /activation always|mention
+ada: /activation always
+  bot: Activation is now always.
+ada: lunch at noon?
+  bot: (agent answers "lunch at noon?")
+```
+
+| `ChatCommand` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | required | Matched without case, exactly: `/new chat` is `/new` with argument `chat`, `/newer` is not `/new` |
+| `description` | `string` | required | Shown by `/help` |
+| `arg` | `"none"` \| `"optional"` \| `"required"` | `"optional"` | A command given the wrong arity is answered with its usage line, and `run` is not called |
+| `usage` | `string` | `"/<name>"` | The usage line in `/help` and in arity errors |
+| `run` | `(event, arg) => HookDecision \| undefined` | required | Return `{ block: true, message }` to answer; `undefined` lets the message reach the handler |
+
+The parser accepts one leading mention before the command (`<@U123> /help`, `@bot /help`) and
+Telegram's suffix (`/help@my_bot`). `options.helpCommand` renames `/help`, or `false` turns it off;
+`options.name` names the hook. Two commands with one name throw when the hook is built.
+`parseChatCommand(text, { prefixes })` is the parser on its own: it returns `{ name, arg }` or
+`undefined`. The default prefix is `/`.
+
+`runner.command(name, handler)` is the other way to add a command: it runs a full handler with a
+`ctx`, after the hooks. Use `commandHook` when the answer is a short text and you want `/help`.
+
+## Answer in groups only when addressed
+
+`groupActivationHook({ mode, modeFor?, name? })` blocks a group or thread message when the mode for
+its channel is `"mention"` and the adapter reported `addressed: false`. `modeFor(channelId)` is read
+on every message, so a command can change a room's mode at run time, as above. Direct messages, and
+events where the adapter could not tell (`addressed` unset), always pass.
+
+Several adapters also filter by mention themselves, with a `requireMention` option. Those drop the
+message before it reaches the runner; the hook lets you decide per room instead.
+
+## Ask an owner before acting
+
+`createChatApprover` from `loopzero-gateway-agent` lets your code ask a question in a conversation
+and wait for an owner to answer `/approve`, `/approve always` or `/deny`. Use it inside a tool that
+must not run unattended.
+
+```ts title="approver.ts"
+// Runs until you stop it.
+// Needs: a Telegram bot token in TELEGRAM_TOKEN, your Telegram user id in OWNER_ID, grammy installed, and a provider key for openai/gpt-4o-mini
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter, type MessageEvent } from "loopzero-gateway";
+import { createAgentHandler, createChatApprover } from "loopzero-gateway-agent";
+import { TelegramAdapter } from "loopzero-gateway-telegram";
+import { z } from "zod";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This demo uses a fresh
+// temporary folder; a real bot runs from one fixed folder so conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
+const telegram = new TelegramAdapter({ token: process.env.TELEGRAM_TOKEN! });
+
+// The approval key must be the same for the person who asks and the owner who answers, so it is
+// the chat, not the agent id: in a group, SessionRouter's default id includes the sender.
+const chatOf = (event: MessageEvent) => `${event.platform}:${event.channel.id}`;
+
+const approver = createChatApprover({
+  conversationOf: chatOf,
+  isOwner: (event) => event.sender.id === process.env.OWNER_ID,
+  send: async (event, text) => {
+    const sent = await telegram.sendMessage({ channel: event.channel, text, format: "plain" });
+    // A refusal must throw: only a throw or a rejection makes ask() answer deny at once.
+    if (!sent.ok) throw new Error(sent.error?.code ?? "send_failed");
+  },
+});
+
+const runner = new GatewayRunner({
+  adapters: [telegram],
+  hooks: [approver.hook],
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const conversation = router.resolveAgentId(event);
+      const chat = chatOf(event);
+      const refund = Tool.create({
+        name: "refund_order",
+        description: "Refund an order. An owner must approve it in the chat.",
+        inputSchema: z.object({ orderId: z.string() }),
+        handler: async ({ orderId }) => {
+          const { answer } = await approver.ask(chat, `Refund order ${orderId}?`);
+          return answer === "deny" ? "The owner refused the refund." : `Order ${orderId} refunded.`;
+        },
+      });
+      const agent = await Agent.getOrCreate(conversation, { model: { id: "openai/gpt-4o-mini" }, tools: [refund] });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+
+await runner.start();
+process.once("SIGINT", () => void runner.stop());
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `conversationOf` | `(event) => string` | required | The key of an event's conversation; must match what you pass to `ask`. The requester's messages and the owner's `/approve` must get the same key, so use the chat (`platform:channel.id`), not `SessionRouter`'s id, which includes the sender in groups |
+| `isOwner` | `(event) => boolean` | required | Who may answer |
+| `send` | `(event, text) => Promise<void>` | required | Posts the question into the conversation of the last event seen with that key. Only a throw or a rejection counts as a failed send; an adapter's `SendResult` with `ok: false` must be turned into a throw, or `ask` waits for the timeout |
+| `timeoutMs` | `number` | `120000` | How long `ask` waits |
+| `format` | `(question, timeoutMs) => string` | `"Run this?\n<question>\nReply /approve, /approve always or /deny within <n> s."` | The question's text |
+
+`ask(conversation, question)` resolves `{ answer: "once" | "always" | "deny", by? }`. It resolves
+`deny` without asking when the hook has seen no event for that conversation, when a question is
+already waiting there, when sending fails, and when no one answers in time. The hook answers
+"Only an owner can do that." to anyone else, "Nothing is waiting for approval." when no question is
+open, and "Approved." or "Denied." otherwise. What `"always"` means is up to your code: the approver
+does not remember it.
+
+The approver's `/approve` has no argument (or `always`); the access policy's `/approve` takes a
+six-digit code. Both hooks can run in one runner.
+
+## Write your own
+
+A hook is a plain object. This one limits each sender to five messages a minute and logs refused
+sends:
+
+```ts title="rate-limit.ts"
+import type { GatewayHook } from "loopzero-gateway";
+
+const recent = new Map<string, number[]>();
+
+export const rateLimit: GatewayHook = {
+  name: "rate-limit",
+  pre_inbound: ({ event }) => {
+    const key = `${event.platform}:${event.sender.id}`;
+    const now = Date.now();
+    const times = (recent.get(key) ?? []).filter((t) => now - t < 60_000);
+    times.push(now);
+    recent.set(key, times);
+    return times.length > 5 ? { block: true, message: "Slow down, please." } : undefined;
+  },
+  post_outbound: ({ event, result }) => {
+    if (!result.ok) console.error(`send to ${event.platform} refused: ${result.error?.code}`);
+  },
+};
+
+console.log(await rateLimit.pre_inbound?.({
+  event: { id: "1", platform: "irc", sender: { id: "ada" }, channel: { id: "#lobby", type: "group" },
+    text: "hi", receivedAt: Date.now(), irc: { target: "#lobby", nick: "ada", action: false, tags: {}, raw: "" } },
+}));
+```
+
+```text
+undefined
+```
+
+## Next
+
+- [Run the gateway](/loopzero/gateways/runner#what-happens-to-a-message): where hooks run in the
+  flow of a message.
+- [The agent handler](/loopzero/gateways/agent-handler#stop-or-steer-a-running-turn): a `/stop`
+  command that cancels a running turn.
+- [Platforms](/loopzero/gateways/platforms): which platforms authenticate the sender.
+- [Advanced](/loopzero/gateways/advanced): `HookExecutor` and the errors table.

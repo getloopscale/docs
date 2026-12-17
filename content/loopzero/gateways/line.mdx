@@ -1,89 +1,583 @@
 ---
 icon: line
 title: "loopzero-gateway-line"
-description: LINE Messaging API adapter for LoopZero gateways — webhook-only with HMAC-SHA256 signature validation, reply-token-then-push delivery, source-type mapping, mentionee-based mention gating, and surrogate-safe 5000-char splitting.
+description: Connect an agent to LINE. Receive signed webhooks through the package's Express server or your own route, gate group messages on mentions, and answer with the free reply token before falling back to push.
 ---
 
-`loopzero-gateway-line` is the LINE platform adapter for `loopzero-gateway`. LINE has no
-WebSocket gateway, so this adapter is **webhook-only**: `createWebhookServer` validates the
-`X-Line-Signature` HMAC on every POST, hands the batch envelope to the `LineAdapter`, and your
-handler stays platform-agnostic. Inbound LINE events
-are normalized into a portable `MessageEvent`, and outbound replies use LINE's free one-shot
-reply token first, falling back to the Push API when it expires.
+# LINE
+
+`loopzero-gateway-line` connects a gateway to a LINE Messaging API channel. LINE has no socket
+connection for bots: it POSTs every event to an HTTPS URL you expose. The adapter does not open
+that URL itself. Your app receives the request, checks the `x-line-signature` header, and hands
+the events to the adapter, either through the package's Express server or through a route you
+host.
+
+Inbound text and audio messages become a `MessageEvent` with `platform: "line"`. Replies are plain
+text, split at 5000 UTF-16 units, and go out through LINE's reply API while the event's reply
+token is fresh, then through the push API.
 
 ## Install
 
 ```bash
-pnpm add loopzero-sdk loopzero-gateway loopzero-gateway-line@^0.3.1
-pnpm add @line/bot-sdk express
+pnpm add loopzero-gateway-line loopzero-gateway loopzero-gateway-agent loopzero-sdk @line/bot-sdk express
 ```
 
-`@line/bot-sdk` and `express` are optional peers — install them to run the built-in webhook
-server. `loopzero-gateway` is a peer too, and it has `loopzero-sdk` as its own peer, so there is
-exactly one copy of each in your app.
+| Peer | Needed for | What happens without it |
+| --- | --- | --- |
+| `loopzero-gateway` | Everything | The package does not load |
+| `@line/bot-sdk` (`^9` or `^11`) | `connect()`, so every send and `GatewayRunner.start()` | The package loads. `connect()` writes `[gateway-line] connect failed: gateway-line: peer-dep "@line/bot-sdk" not installed. Run: pnpm add @line/bot-sdk` to stderr and returns `false`, so `runner.start()` rejects with `adapter "line" connect returned false` |
+| `express` (4 or 5) | `createWebhookServer` only | `createWebhookServer` rejects with `ConfigurationError` coded `express_not_installed` |
 
-## Usage
+Both optional peers are loaded with a dynamic `import()` when first used. The signature helpers,
+`lineChannel` and `splitForLine` work with neither installed.
 
-Construct the adapter with your channel secret and access token, hand it to a `GatewayRunner`,
-then start the webhook server:
+## Set up the LINE channel
 
-```ts title="server/bot.ts"
-import { GatewayRunner } from 'loopzero-gateway'
-import { LineAdapter, createWebhookServer } from 'loopzero-gateway-line'
+These steps come from the package README. They have not been checked against a live LINE channel
+for this page.
+
+1. In the [LINE Developers Console](https://developers.line.biz/console), create a provider and
+   a Messaging API channel.
+2. On the Basic settings tab, copy the **Channel secret** into `LINE_CHANNEL_SECRET`. It signs
+   every webhook.
+3. On the Messaging API tab, issue a long-lived **Channel access token** and put it in
+   `LINE_CHANNEL_ACCESS_TOKEN`. Every send uses it.
+4. Set the webhook URL to your public HTTPS address plus the route: `https://<host>/line` for
+   `createWebhookServer`, or `https://<host>/webhooks/line` for `createWebhookHandler`. For local
+   work, a tunnel such as `ngrok http 3000` gives you an HTTPS URL.
+5. Turn on **Use webhook**. Turn off **Auto-reply messages** and **Greeting messages**, or LINE
+   answers before your agent does.
+6. Add the bot as a friend from a LINE account so direct messages reach it.
+
+For mention gating in groups you also need the bot's own user ID (`U...`), passed as `botUserId`.
+LINE returns it from `GET /v2/bot/info`; after `connect()`, `adapter.getClient()?.getBotInfo()`
+calls that endpoint for you.
+
+## Run a bot
+
+The adapter, a runner with an agent handler, and the package's webhook server on port 3000:
+
+```ts title="line-bot.ts"
+// Runs until you stop it.
+// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { LineAdapter, createWebhookServer } from "loopzero-gateway-line";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
 
 const adapter = new LineAdapter({
   channelSecret: process.env.LINE_CHANNEL_SECRET!,
   channelAccessToken: process.env.LINE_CHANNEL_ACCESS_TOKEN!,
-  // botUserId: 'Uxxxxxx',   // your bot's LINE user ID; enables the mention guard
-  // requireMention: true,   // default
-})
+  botUserId: process.env.LINE_BOT_USER_ID, // optional: turns on mention gating in groups
+});
 
 const runner = new GatewayRunner({
   adapters: [adapter],
-  handler: async (event, ctx) => {
-    if (event.platform !== 'line') return
-    await ctx.reply(`Echo: ${event.text}`)
-  },
-})
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
 
-await runner.start()
+await runner.start(); // connect() loads @line/bot-sdk and checks the token with GET /v2/bot/info
 
-const server = await createWebhookServer({ adapter, port: 3000 })
-await server.start()
+const server = await createWebhookServer({ adapter, port: 3000 });
+await server.start();
+console.log("LINE webhook on http://localhost:3000/line");
 ```
 
-Point your LINE channel's webhook URL at `https://<public-url>/line` (for local dev,
-`ngrok http 3000`). The channel secret is required at construction — the adapter refuses to
-start without it, since there is no unsigned mode.
+Start the runner before the server. Until the runner subscribes, the adapter has no handler, and
+`createWebhookServer` still answers 200 (see [Limits and surprises](#limits-and-surprises)).
 
-## What you get
+## Options
 
-- **`LineAdapter`** — implements `BasePlatformAdapter` (`connect` / `disconnect` /
-  `sendMessage` / `onInbound`) over the LINE Messaging API. Construction fails fast if
-  `channelSecret` or `channelAccessToken` is empty.
-- **Webhook-only with HMAC-SHA256 validation** — `createWebhookServer({ adapter, port })`
-  verifies the `X-Line-Signature` on every POST before any event reaches your handler; there
-  is no WebSocket transport and no insecure mode.
-- **Reply-token-then-push delivery** — the first outbound to a user consumes the free one-shot
-  reply token (cached per chat, ~60s TTL); once it expires the adapter auto-falls-back to the
-  Push API. A bounded cache (1000 entries) manages the lifecycle.
-- **Source-type mapping** — LINE `user` sources map to a `dm` channel; `group` and `room`
-  sources both map to `group`. The original is preserved on `event.line.sourceType`.
-- **Mentionee-based mention guard**: LINE sends each mention as metadata alongside the text, and the `@name` text stays in `event.text`.
-  With `requireMention` (default) and `botUserId` set, group messages only dispatch when
-  your bot's user ID appears in `event.line.mentionees`; DMs always dispatch.
-- **Surrogate-safe splitting** — `splitForLine(text)` breaks text longer than LINE's 5000-char
-  cap on grapheme-cluster boundaries (via `Intl.Segmenter`), so emoji and combined characters
-  are never cut in half. Applied automatically by `sendMessage`.
-- **Escape hatch**: `adapter.getClient()` returns the thin client the adapter sends with
-  (`replyMessage`, `pushMessage`, `getBotInfo`), or `undefined` before `connect()`.
+`new LineAdapter(options)`:
 
-<Callout type="info">
-  This adapter is `0.3.x` (pre-release) and is **webhook-only**, because LINE offers no WebSocket
-  gateway, so you must expose an HTTPS endpoint. Only `message` events of type `text` or `audio`
-  reach your handler (an audio message arrives with empty `text` and `event.audio`); other webhook
-  event types (`follow`, `unfollow`, `join`, `leave`, `postback`, `beacon`, `accountLink`,
-  `things` and more) and other messages (image/video/sticker/location) are filtered out. The reply token is one-shot with a ~60s TTL, so replies
-  sent after that window (or to a user who never spoke) go out via the Push API, which is
-  metered beyond the free tier.
-</Callout>
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `channelSecret` | `string` | required | Verifies `x-line-signature` on every webhook. An empty string throws `ConfigurationError` coded `channel_secret_required`; there is no unsigned mode |
+| `channelAccessToken` | `string` | required | Bearer token for sends, `GET /v2/bot/info` and audio downloads. An empty string throws `access_token_required` |
+| `botUserId` | `string` | unset | The bot's own LINE user ID. With `requireMention`, a group or room message must mention it. Also sets `event.addressed` on group messages. Unset turns the gate off |
+| `requireMention` | `boolean` | `true` | `false` lets every group message through. Has no effect without `botUserId` |
+
+The constructor does no I/O. `connect()` loads `@line/bot-sdk`, builds its `MessagingApiClient`
+(or the older `Client` on SDK versions that lack it), and calls `getBotInfo()` so a bad token
+fails at start instead of at the first send. Any failure is written to stderr as
+`[gateway-line] connect failed: <message>` and `connect()` returns `false`; it never throws.
+`disconnect()` drops the client, the handler and every cached reply token.
+
+### As a channel descriptor
+
+`lineChannel` describes the same adapter as data for `createChannels`:
+
+| Key | Env variable | Required | Secret |
+| --- | --- | --- | --- |
+| `channelSecret` | `LINE_CHANNEL_SECRET` | yes | yes |
+| `channelAccessToken` | `LINE_CHANNEL_ACCESS_TOKEN` | yes | yes |
+| `botUserId` | none | no | no |
+| `requireMention` | none | no | no |
+
+It declares `transport: "webhook"`, `senderIdentity: "authenticated"` and takes `POST` only.
+`configFromEnv(lineChannel, process.env)` reads only the two variables in the table; pass
+`botUserId` and `requireMention` in `config` yourself. `create` accepts `requireMention` as a
+boolean or the strings `"true"` and `"false"`, and refuses a value of the wrong type with
+`ConfigurationError` coded `invalid_config`, with the key in `detail`.
+
+## Receive webhooks
+
+LINE signs each request with `base64(HMAC-SHA256(channelSecret, rawBody))` in `x-line-signature`.
+The check must run on the exact bytes LINE sent: a body parsed and serialised again no longer
+matches. There are three ways to wire the route.
+
+### The package's Express server
+
+```text
+createWebhookServer(opts: {
+  adapter: LineAdapter;
+  path?: string;   // default "/line"
+  port?: number;   // default 3000, used only when the package creates the app
+  app?: Express;   // mount the route on your own app instead
+}): Promise<{ start(): Promise<void>; stop(): Promise<void> }>
+```
+
+It mounts one `POST` route that captures the raw body and then answers:
+
+| Status | Body | When |
+| --- | --- | --- |
+| 401 | `invalid signature` | Header missing, malformed or wrong |
+| 400 | `invalid JSON body` | Signed body that is not JSON |
+| 400 | `missing 'events' array of objects` | JSON without an `events` array, or with an event that is not an object |
+| 413 | `{"error":"request body too large"}` | Body over 1 MiB (`DEFAULT_WEBHOOK_MAX_BYTES`) |
+| 200 | empty | Everything else. Dispatch starts in the background after the answer |
+
+With `app`, `start()` and `stop()` open and close nothing; your app listens. Mount the route
+before any global body parser such as `express.json()`. A parser that ran first leaves no raw
+body: the package writes `raw body already consumed before signature capture` to stderr and every
+request gets 401.
+
+`start()` rejects with the bind error (`EADDRINUSE` for a taken port), and can be called again
+after `stop()`.
+
+This block runs the server on a local port and posts to it:
+
+```ts title="line-server-local.ts"
+import { LineAdapter, computeLineSignature, createWebhookServer } from "loopzero-gateway-line";
+
+const channelSecret = "local-channel-secret";
+const adapter = new LineAdapter({ channelSecret, channelAccessToken: "not-used-without-connect" });
+const server = await createWebhookServer({ adapter, port: 3917 });
+await server.start();
+
+const body = JSON.stringify({
+  destination: "Ubot",
+  events: [{
+    type: "message",
+    replyToken: "reply-token-1",
+    source: { type: "user", userId: "U1" },
+    message: { type: "text", id: "m1", text: "hello" },
+  }],
+});
+const post = (signature?: string) =>
+  fetch("http://localhost:3917/line", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(signature ? { "x-line-signature": signature } : {}) },
+    body,
+  });
+
+console.log("no handler yet:", (await post(computeLineSignature(channelSecret, body))).status);
+
+adapter.onInbound(async (event) => console.log("handler got:", event.text));
+console.log("unsigned:", (await post()).status);
+console.log("signed:", (await post(computeLineSignature(channelSecret, body))).status);
+
+await new Promise((resolve) => setTimeout(resolve, 100));
+await server.stop();
+```
+
+```text
+no handler yet: 200
+unsigned: 401
+handler got: hello
+signed: 200
+```
+
+The first request is acknowledged with 200 although nothing received it.
+
+### Your own route, with `lineChannel`
+
+`createWebhookHandler` from `loopzero-gateway` turns `lineChannel` into a Fetch handler,
+`(request: Request) => Promise<Response>`. It routes by the last path segment after `/webhooks/`,
+so LINE's URL is `https://<host>/webhooks/line`. Unlike the Express server, it waits for
+`ingest` and maps the outcome to a status, so LINE can redeliver what was not taken:
+
+| Status | When |
+| --- | --- |
+| 404 | The path names no webhook channel |
+| 503 | `isStarted("line")` is false, or `ingest` answered `"no_handler"` (a text or audio message for the handler, and none subscribed) |
+| 405 | A method other than `POST`, with an `allow: POST` header |
+| 413 | Body over `maxBodyBytes` (default 1 MiB) |
+| 401 | `verify` failed |
+| 400 | Unreadable body, body not JSON, or `ingest` answered `"malformed"` (no `events` array, or a non-object event) |
+| 500 | `verify` or `ingest` threw; `onError(platform, error)` is called |
+| 200 | `ingest` answered `"delivered"`, which includes a batch with nothing for the handler (follows, stickers, LINE's empty verification request) |
+
+With a `GatewayRunner`, `"delivered"` means the handler was started. The runner's inbound wrapper
+runs the handler in the background, so the 200 goes back before the agent answers.
+
+```ts title="line-route.ts"
+// Runs until you stop it.
+// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { Agent } from "loopzero-sdk";
+import { GatewayRunner, SessionRouter, configFromEnv, createChannels, createWebhookHandler } from "loopzero-gateway";
+import { createAgentHandler } from "loopzero-gateway-agent";
+import { lineChannel } from "loopzero-gateway-line";
+
+// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// temporary folder; a real bot keeps one folder so its conversations survive a restart.
+process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
+
+const router = new SessionRouter();
+const { config, missing } = configFromEnv(lineChannel, process.env);
+if (missing.length > 0) throw new Error(`Set ${missing.join(", ")}`);
+
+const { channels, adapters, rejected } = createChannels([
+  { descriptor: lineChannel, config: { ...config, botUserId: process.env.LINE_BOT_USER_ID } },
+]);
+for (const r of rejected) console.error(`${r.platform}: ${r.error.code} ${r.error.message}`);
+
+const runner = new GatewayRunner({
+  adapters,
+  handler: createAgentHandler({
+    agentFor: async (event) => {
+      const agent = await Agent.getOrCreate(router.resolveAgentId(event), {
+        model: { id: "openai/gpt-4o-mini" },
+      });
+      return { agent, release: () => {} };
+    },
+  }),
+});
+await runner.start();
+
+const handle = createWebhookHandler({
+  channels,
+  isStarted: (platform) => runner.connected().some((adapter) => adapter.platform === platform),
+  onError: (platform, error) => console.error(platform, error),
+});
+
+createServer(async (req, res) => {
+  const method = req.method ?? "GET";
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(req.headers)) if (typeof value === "string") headers.set(key, value);
+  const init: RequestInit & { duplex: "half" } = { method, headers, duplex: "half" };
+  if (method !== "GET" && method !== "HEAD") init.body = Readable.toWeb(req) as ReadableStream<Uint8Array>;
+  const response = await handle(new Request(`http://localhost${req.url}`, init));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}).listen(3000, () => console.log("LINE webhook on http://localhost:3000/webhooks/line"));
+```
+
+The same route can be tried locally with no LINE account. Here the adapter is never connected, so
+it can receive but not send, and the handler is subscribed directly instead of through a runner:
+
+```ts title="line-route-local.ts"
+import { createChannels, createWebhookHandler } from "loopzero-gateway";
+import { computeLineSignature, lineChannel } from "loopzero-gateway-line";
+
+const channelSecret = "local-channel-secret";
+const { channels } = createChannels([
+  { descriptor: lineChannel, config: { channelSecret, channelAccessToken: "not-used-without-connect", botUserId: "Ubot" } },
+]);
+const handle = createWebhookHandler({ channels, isStarted: () => true });
+
+const send = async (body: string, signature?: string) => {
+  const response = await handle(new Request("http://localhost/webhooks/line", {
+    method: "POST",
+    headers: signature ? { "x-line-signature": signature } : {},
+    body,
+  }));
+  return response.status;
+};
+
+const body = JSON.stringify({
+  events: [
+    { type: "message", replyToken: "t1", source: { type: "group", groupId: "C1", userId: "U1" },
+      message: { type: "text", id: "m1", text: "no mention here" } },
+    { type: "message", replyToken: "t2", source: { type: "group", groupId: "C1", userId: "U1" },
+      message: { type: "text", id: "m2", text: "@bot hi", mention: { mentionees: [{ index: 0, length: 4, type: "user", userId: "Ubot" }] } } },
+    { type: "follow", source: { type: "user", userId: "U2" } },
+  ],
+});
+const signature = computeLineSignature(channelSecret, body);
+
+console.log("no handler:", await send(body, signature));
+channels[0]!.adapter.onInbound(async (event) => {
+  if (event.platform === "line") console.log("handler got:", event.text, event.channel, event.addressed, event.line.mentionees);
+});
+console.log("bad signature:", await send(body, "AAAA"));
+console.log("no events array:", await send("{}", computeLineSignature(channelSecret, "{}")));
+console.log("delivered:", await send(body, signature));
+```
+
+```text
+no handler: 503
+bad signature: 401
+no events array: 400
+handler got: @bot hi { id: 'C1', type: 'group' } true [ 'Ubot' ]
+delivered: 200
+```
+
+The message without a mention and the follow event never reach the handler.
+
+### Verifier helpers
+
+```text
+computeLineSignature(channelSecret: string, rawBody: string): string
+verifyLineSignature(channelSecret: string, rawBody: string, signatureHeader: string | undefined): boolean
+lineWebhookVerifier(source: string | { getChannelSecret(): string }):
+  (request: Request) => Promise<{ ok: true } | { ok: false; reason: string }>
+```
+
+`verifyLineSignature` compares in constant time and never throws: a missing header, a malformed
+one and an empty secret all return `false`. `lineWebhookVerifier` reads the request body with
+`request.text()`, so pass a clone if you need the body afterwards. It accepts a `LineAdapter`
+directly, since the adapter has `getChannelSecret()`.
+
+```ts title="line-signature.ts"
+import { computeLineSignature, lineWebhookVerifier, verifyLineSignature } from "loopzero-gateway-line";
+
+const channelSecret = "my-channel-secret";
+const rawBody = '{"destination":"Ubot","events":[]}';
+const signature = computeLineSignature(channelSecret, rawBody);
+
+console.log(signature);
+console.log(verifyLineSignature(channelSecret, rawBody, signature));
+console.log(verifyLineSignature(channelSecret, rawBody + " ", signature));
+console.log(verifyLineSignature(channelSecret, rawBody, undefined));
+
+const verify = lineWebhookVerifier(channelSecret);
+const request = (headers: Record<string, string>) =>
+  new Request("https://example.com/line", { method: "POST", headers, body: rawBody });
+console.log(await verify(request({ "x-line-signature": signature })));
+console.log(await verify(request({})));
+console.log(await verify(request({ "x-line-signature": "nope" })));
+```
+
+```text
+rUzSMRbualRbKpl5100mQd99aCLHzgpwjoWs9I+rVAI=
+true
+false
+false
+{ ok: true }
+{ ok: false, reason: 'missing x-line-signature header' }
+{ ok: false, reason: 'signature mismatch' }
+```
+
+### `adapter.dispatchWebhookBody` and `adapter.deliver`
+
+For any other HTTP stack, verify the signature yourself and pass the parsed body to
+`adapter.dispatchWebhookBody(envelope)`. It resolves `"no_handler"` (dispatching nothing and
+caching no reply token) when the batch holds a message for the handler and none is subscribed,
+otherwise `"ok"`. Answer `"no_handler"` with a non-2xx status. A handler that throws is written to
+stderr as `[gateway-line] handler threw: <message>` and the next event still runs.
+
+`adapter.deliver(event)` takes an already built `MessageEvent` and resolves
+`"ok" | "no_handler" | "handler_threw"`. It applies the mention gate, but it does not cache a reply
+token, so the answer to an event delivered this way goes out by push.
+
+## What reaches your handler
+
+Only `message` events whose message is `text` or `audio` reach the handler. Follow, unfollow,
+join, leave, postback, beacon and other events, and image, video, sticker and location messages,
+are skipped without error. A message with no source ID is skipped too.
+
+| Field | Value |
+| --- | --- |
+| `id` | LINE's message ID, or `line-<timestamp>` when absent |
+| `sender.id` | `source.userId`, or the group or room ID when the source has no `userId` |
+| `channel.id` | `groupId`, else `roomId`, else `userId`. Replies go here |
+| `channel.type` | `"dm"` for a `user` source; `"group"` for `group` and `room` |
+| `text` | The message text, mentions included as typed (`"@bot hi"`); `""` for audio |
+| `receivedAt` | LINE's event `timestamp` |
+| `addressed` | Group and room messages only, when `botUserId` is set: whether the bot was mentioned |
+| `audio` | Audio messages only; see below |
+| `line.sourceType` | `"user"`, `"group"` or `"room"` |
+| `line.sourceId` | `userId ?? groupId ?? roomId`. In a group this is the sender, not the group |
+| `line.messageId` | LINE's message ID |
+| `line.mentionees` | User IDs from `message.mention.mentionees`. `@All` carries no user ID and is not listed |
+| `line.replyToken` | The event's reply token. The adapter uses it; you do not need to |
+| `line.raw` | The whole LINE event, including `webhookEventId` |
+
+### Mention gating
+
+With `botUserId` set and `requireMention` left at `true`, a group or room message reaches the
+handler only when `line.mentionees` contains `botUserId`. Direct messages always pass. Without
+`botUserId` the gate is off and every group message passes. To let all group messages through but
+still know which ones were for the bot, set `requireMention: false` and read `event.addressed`, or
+use `groupActivationHook` from [hooks](/loopzero/gateways/hooks).
+
+### Audio
+
+An audio message arrives with `text: ""` and `event.audio`:
+
+- `mediaType` is always `"audio/mp4"`.
+- `durationSeconds` is LINE's `message.duration` rounded to whole seconds, or 0.
+- `read()` downloads on the first call. Audio a LINE user sent comes from
+  `https://api-data.line.me/v2/bot/message/<id>/content` with the access token. Audio with
+  `contentProvider.type: "external"` comes from its `originalContentUrl` with no credential, and
+  only over HTTPS.
+- A read stops at 20 MiB or 30 seconds. A failure rejects with `InboundAudioReadError` from
+  `loopzero-gateway`; its `reason` is `too_large`, `timeout`, `download_failed`,
+  `download_status_<code>`, or `insecure_url` for a non-HTTPS external URL.
+
+### No deduplication
+
+The adapter keeps no record of events it has seen. If you turn on webhook redelivery in the LINE
+console, a redelivered event reaches the handler again. Drop repeats yourself, for example by
+keeping `event.line.raw.webhookEventId` in a `SeenIds` from `loopzero-gateway`, whose `add(id)`
+returns `false` for an ID it already holds.
+
+## Send
+
+`sendMessage` and `ctx.reply` send text only. The adapter declares no capabilities: no edit, no
+attachments, no buttons, no cards, no typing, no reactions, no threads.
+
+### Reply token, then push
+
+LINE has two send APIs. The reply API needs the one-shot reply token that came with an inbound
+event and is not billed. The push API needs only the chat ID and counts against your plan's
+message quota.
+
+1. When an event arrives, its reply token is cached under `channel.id` for 60 seconds. A newer
+   event in the same chat replaces it. The cache holds at most 1000 chats and drops the oldest.
+2. The next send to that chat takes the token and sends its first part with the reply API. A
+   token is used once.
+3. Every other part, and every send with no live token, goes out by push. The adapter writes
+   `[gateway-line] no reply token for <chat> ... using push API` to stderr when a send starts
+   with push.
+
+An agent turn that takes longer than 60 seconds answers by push. If the reply API refuses the
+token, the send fails with `invalid_request`; the adapter does not retry it as a push.
+
+### Splitting and formatting
+
+Text longer than 5000 UTF-16 units is split into several messages, each sent with its own API call.
+Cuts fall on grapheme boundaries, so emoji are never cut in half, and a Markdown table row that
+fits in one message is moved whole to the next one.
+
+```ts title="line-split.ts"
+import { splitForLine } from "loopzero-gateway-line";
+
+console.log(splitForLine("short reply"));
+console.log(splitForLine("a".repeat(12000)).map((part) => part.length));
+console.log(splitForLine("😀".repeat(3000)).map((part) => part.length));
+```
+
+```text
+[ 'short reply' ]
+[ 5000, 5000, 2000 ]
+[ 5000, 1000 ]
+```
+
+A LINE text message has no markup. `createAgentHandler` already removes `**`, `_`, `~~` and
+backtick markers from the model's answer for LINE and sends it as plain text. If your own code
+sends `format: "markdown"` or `"html"`, the text goes out as is and the adapter writes a warning
+to stderr once.
+
+### Escape hatch
+
+`adapter.getClient()` returns the client the adapter sends with, or `undefined` before
+`connect()`:
+
+```text
+interface LineSdkClient {
+  replyMessage(replyToken: string, messages: Array<{ type: "text"; text: string }>): Promise<unknown>;
+  pushMessage(to: string, messages: Array<{ type: "text"; text: string }>): Promise<unknown>;
+  getBotInfo(): Promise<{ userId?: string; displayName?: string }>;
+}
+```
+
+It is typed for text messages only. For Flex messages, templates or quick replies, use
+`@line/bot-sdk`'s `messagingApi.MessagingApiClient` directly.
+
+## Other exports
+
+| Export | Signature | What it does |
+| --- | --- | --- |
+| `lineEventToMessageEvent` | `(event: LineWebhookEvent, audioSource?: { channelAccessToken: string; fetch: (url: string, init: RequestInit) => Promise<Response> }) => LineMessageEvent \| undefined` | The normalisation above, without the mention gate. Without `audioSource`, audio messages return `undefined` |
+| `mapSourceType` | `(sourceType: string) => "dm" \| "group" \| "thread"` | `"user"` is `"dm"`; anything else is `"group"` |
+| `ReplyTokenCache` | `new ReplyTokenCache({ ttlMs?, capacity? })` with `put`, `take`, `size`, `clear` | The cache class, defaults 60000 ms and 1000. The adapter's own cache is private |
+| `LineAdapter.getChannelSecret()` | `() => string` | The secret, for your own verifier |
+| Types | `LineAdapterOptions`, `LineWebhookEnvelope`, `LineWebhookEvent`, `LineSource`, `LineMessage`, `LineWebhookVerifyResult`, `WebhookServer`, `WebhookServerOptions` | Shapes of the options and of the LINE payload subset the package reads |
+
+## Errors
+
+Thrown, all `ConfigurationError` (a `GatewayConfigurationError` from `loopzero-gateway`):
+
+| Code | From | Cause |
+| --- | --- | --- |
+| `channel_secret_required` | `new LineAdapter` | Empty `channelSecret` |
+| `access_token_required` | `new LineAdapter` | Empty `channelAccessToken` |
+| `invalid_config` | `lineChannel.create` | A field of the wrong type; `detail` is the key |
+| `express_not_installed` | `createWebhookServer` | `express` cannot be imported |
+| `sdk_not_installed` | `connect()` | `SDKNotInstalledError`, a subclass. `connect()` catches it, logs it and returns `false` |
+
+`createChannels` adds `missing_required_config` (for example
+`channel line: missing required config channelAccessToken (env LINE_CHANNEL_ACCESS_TOKEN)`) and
+`duplicate_channel`, reported in `rejected` rather than thrown.
+
+`sendMessage` never throws. It resolves `{ ok: false, error: { code, message } }`:
+
+| Code | Cause |
+| --- | --- |
+| `not_connected` | `connect()` has not succeeded |
+| `empty_text` | `text` is `""` |
+| `attachments_unsupported` | `attachments` is not empty |
+| `rate_limit` | LINE answered 429 |
+| `permission_denied` | LINE answered 401 or 403 |
+| `invalid_request` | LINE answered 400, including a refused reply token |
+| `send_failed` | Any other failure |
+
+A failed part stops the send; parts already sent stay sent. On success `messageId` is a local
+value, `line-<ms>-<part index>`, not an ID LINE issued.
+
+## Limits and surprises
+
+- `createWebhookServer` answers 200 before it dispatches. A request that arrives while no handler
+  is subscribed (before `runner.start()`, after `runner.stop()`, or after a failed connect) is
+  acknowledged and dropped, and LINE does not redeliver it. Use `createWebhookHandler` with
+  `lineChannel` when that matters; it answers 503.
+- A handler error behind `createWebhookServer` never changes the status: it is already 200.
+- LINE must reach your webhook URL over public HTTPS. Inbound does not work behind a firewall
+  without a tunnel.
+- The adapter does not deduplicate redelivered events.
+- Only text and audio messages reach the handler. Images, video, stickers, locations and postbacks
+  are skipped.
+- A reply that starts more than 60 seconds after the message, every part after the first, and any
+  proactive send go through push and use quota.
+
+## Next
+
+- [Connect an agent](/loopzero/gateways/connect-an-agent): the handler, sessions and replies in
+  one walkthrough.
+- [Channels](/loopzero/gateways/channels): `createChannels`, `configFromEnv` and
+  `createWebhookHandler` for every webhook platform.
+- [Hooks](/loopzero/gateways/hooks): `groupActivationHook` and other inbound filters.
+- [Replies](/loopzero/gateways/replies): what `ctx.reply` does with long and formatted text.

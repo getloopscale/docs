@@ -1,0 +1,303 @@
+---
+title: Run the gateway
+description: GatewayRunner options, what happens to each message, commands, the reply context (reply, stream, checklist), connect failures and retries, and how stop() drains.
+---
+
+# Run the gateway
+
+`GatewayRunner` from `loopzero-gateway` holds your adapters, runs your hooks and handler for every
+incoming message, and routes each reply back to the platform it came from. You build one per
+process, call `start()` once and `stop()` once.
+
+## Options
+
+```text
+new GatewayRunner(options: GatewayRunnerOptions)
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `adapters` | `BasePlatformAdapter[]` | required | The adapters to run. Each reply goes back through the adapter that received the message, so two adapters for one platform (two bot accounts) both work. `runner.adapter(platform)` returns the first one listed |
+| `handler` | `(event, ctx) => Promise<void>` | required | Called for every message no hook blocked and no command matched. `createAgentHandler` returns one |
+| `hooks` | `GatewayHook[]` | `[]` | `pre_inbound`, `post_outbound` and `on_error` hooks, run in order. See [Hooks](/loopzero/gateways/hooks) |
+| `drainTimeoutMs` | `number` | `10000` | How long `stop()` waits for running handlers before it disconnects anyway |
+| `commandPrefixes` | `string[]` | `["/"]` | Prefixes `runner.command()` matches. `["!"]` suits Discord, `["/", "!"]` accepts both |
+| `connectFailure` | `"rollback"` \| `"isolate"` | `"rollback"` | What `start()` does when an adapter fails to connect |
+| `reconnect` | `ReconnectPolicy` | off | Under `"isolate"`, retry adapters that failed with a transient error |
+| `connectTimeoutMs` | `number` | none | Under `"isolate"`, give up on one adapter's `connect()` after this long |
+| `onAdapterState` | `(platform, state, reason?) => void` | none | Under `"isolate"`, called as each adapter becomes `connected`, `failed`, `retrying` or `timed_out`. `reason` is redacted |
+| `secrets` | `string[]` | `[]` | Exact values (tokens, keys) masked in every reason and log line the runner writes |
+
+## What happens to a message
+
+For each event an adapter delivers, the runner:
+
+1. Runs every `pre_inbound` hook in order. The first that returns `{ block: true }` stops the
+   message; if it also returned a `message`, the runner replies with it first. A hook that **throws**
+   counts as a block, and the runner replies `Request blocked: hook "<name>" failed.`
+2. Looks for a command registered with `runner.command()`. A match runs that command's handler in
+   place of `handler`.
+3. Starts the adapter's typing indicator on the channel and renews it every 4 seconds until the
+   handler settles. On an adapter without typing this does nothing.
+4. Calls the handler. If it throws, the runner calls the `on_error` hooks and writes one redacted
+   line to stderr: `[gateway] handler error: <message>`. The adapter keeps running.
+5. Finishes any `ctx.stream()` or `ctx.checklist()` the handler left open.
+
+### The runner does not wait for a message
+
+The runner starts the steps above for each message as it arrives and returns to the adapter at
+once, without waiting for the previous message, even in the same conversation. An adapter's
+`deliver(event)` resolves `"ok"` once the runner has taken the event. The runner starts the hooks
+and the handler without awaiting them, so `"ok"` says nothing about how far they got. A test with a
+50 ms async hook saw `deliver` resolve before the handler ran; a test with a synchronous hook saw the
+hook decide before `deliver` resolved. To know what happened to a message,
+watch what the adapter sends or use `post_outbound` and `on_error`.
+
+Handlers of two quick messages from one person do run side by side. Their agent turns do not,
+when both messages reach the same agent: `agent.send` on one agent waits for the running turn to
+finish and then runs the next one (`queueMode: "followup"`, the SDK default). The replies are not
+ordered by that queue: the agent handler decorates and sends each reply after its turn ends, so a
+slow `decorateReply` or a slow send on the first message lets the second reply go out first. A test
+that delayed the first `decorateReply` by 1.5 seconds saw the second reply delivered before the first.
+The runner has no option that keeps replies in arrival order. A promise chain keyed by `sessionKey`
+around your handler orders messages only in the order they reach the handler, and the
+`pre_inbound` hooks run before that, without waiting for the previous message. Such a chain does
+not guarantee arrival order, for two reasons. A hook that awaits (a store lookup, a delay) can let a
+later message overtake: a test with a 50 ms delay in the hook for the first message printed
+`reply 2` before `reply 1`. And a hook that blocks a message with a reply sends that reply itself
+and never enters the handler, so the chain does not hold it back: a test with a synchronous hook
+blocking message 2 and a 50 ms delay inside the chained handler for message 1 also printed
+`reply 2` before `reply 1`. With `Agent.getOrCreate` both handlers hold the same agent object, so a
+`release` that disposes it breaks the other turn: keep `release: () => {}` for cached agents. To
+stop the running turn, or to fold a new message into it, see
+[Stop or steer a running turn](/loopzero/gateways/agent-handler#stop-or-steer-a-running-turn).
+
+## Commands
+
+`runner.command(name, handler)` registers a handler for one command. It matches when the text is
+exactly the prefix and name (`/help`), or starts with it followed by a space (`/help billing`) or
+`@` (`/help@my_bot`, Telegram's group form). `/helpme` does not match `/help`.
+
+```ts title="commands.ts"
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type OutboundMessage,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// A chat in this process, so the example needs no platform account.
+class LocalChat extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect() { return true; }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(out: OutboundMessage): Promise<SendResult> {
+    console.log(`  bot: ${out.text}`);
+    return { ok: true, messageId: "1" };
+  }
+}
+
+const chat = new LocalChat();
+const runner = new GatewayRunner({
+  adapters: [chat],
+  handler: async (event, ctx) => { await ctx.reply(`(the agent would answer "${event.text}")`); },
+  hooks: [
+    {
+      name: "boom",
+      pre_inbound: ({ event }) => {
+        if (event.text === "crash the hook") throw new Error("hook failed");
+      },
+    },
+  ],
+});
+runner.command("help", async (_event, ctx) => { await ctx.reply("Commands: /help"); });
+
+await runner.start();
+for (const text of ["/help", "/help@my_bot", "/helpme", "crash the hook"]) {
+  console.log(`user: ${text}`);
+  await chat.deliver({
+    id: text, platform: "local", sender: { id: "ada" },
+    channel: { id: "dm-ada", type: "dm" }, text, receivedAt: Date.now(),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+await runner.stop();
+```
+
+```text
+user: /help
+  bot: Commands: /help
+user: /help@my_bot
+  bot: Commands: /help
+user: /helpme
+  bot: (the agent would answer "/helpme")
+user: crash the hook
+[gateway] pre_inbound hook "boom" threw: hook failed
+  bot: Request blocked: hook "boom" failed.
+```
+
+The `[gateway]` line goes to stderr. Commands run after the `pre_inbound` hooks, so an access hook
+also guards them. For commands with usage checks and a generated `/help`, use
+[`commandHook`](/loopzero/gateways/hooks#chat-commands) instead.
+
+## The reply context
+
+The handler's second argument, `ctx`, answers the conversation of `ctx.event`.
+
+### `ctx.reply(text, options?)`
+
+Sends one message to the event's channel and resolves a `SendResult`. It never throws for a platform
+error: check `ok`. The runner calls the adapter's `sendMessage` once and does not retry a refusal;
+for retries, see [Send durably](/loopzero/gateways/proactive#send-durably-outbox).
+
+| Option | Type | What it does |
+| --- | --- | --- |
+| `format` | `"plain"` \| `"markdown"` \| `"html"` | How the adapter reads `text`. Omitted, the adapter gets no `format` and applies its own default, which differs: Discord and Mattermost escape markup only for an explicit `"plain"`, so markup in unformatted text is shown formatted there. Pass `format: "plain"` for text you do not control |
+| `attachments` | `OutboundAttachment[]` | Images, audio, video or files to send with the text |
+| `buttons` | `OutboundButton[][]` | Rows of buttons under the text |
+| `card` | `CardSpec` | A card after the text; the text may then be empty |
+
+The runner refuses what the adapter cannot show before calling it, so nothing is dropped in silence:
+`attachments_unsupported`, `buttons_unsupported`, `invalid_buttons`, `cards_unsupported` and
+`invalid_card`. [Send replies](/loopzero/gateways/replies) has the shapes and every error code.
+`post_outbound` hooks receive each attempt with its result.
+
+### `ctx.stream(options?)`
+
+Starts a reply written a piece at a time. Call `append(text)` for each piece and `finish()` once.
+On an adapter that declares a streaming preview (Telegram, Slack, Discord), the first text is sent
+once it holds 30 non-blank characters (`minInitialChars`), and that message is edited as text
+arrives, no more often than the platform allows. Elsewhere `finish()` sends the whole text once, as
+`reply` would. `post_outbound` fires once, on `finish()`. A stream the handler leaves open is
+finished when the handler settles, unless it holds no text.
+
+`ctx.stream` takes two options: `format` and `minInitialChars` (default 30). The other
+`StreamingReplyOptions` are for building a `StreamingReply` yourself; see
+[Advanced](/loopzero/gateways/advanced#stream-and-checklist-options).
+
+### `ctx.checklist(options?)`
+
+Starts a list of steps shown as one message edited in place, sent as a reply to the incoming
+message. `add(label)` returns a step id, `set(id, state)` moves it (`pending`, `running`, `done`,
+`failed`, `skipped`), and `finish("done" | "failed" | "cancelled")` shows the final state. On an
+adapter that cannot edit, nothing is shown and `isLive` is `false`. A list the handler leaves open
+is finished `done` when the handler returns and `failed` when it throws.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `title` | `string` | none | A first line above the steps |
+| `buttons` | `OutboundButtonRows` | none | Buttons under the list while the task runs, such as a Stop button. `finish()` takes them off |
+| `showAfterMs` | `number` | `0` | Send nothing until the task has run this long, so a quick task shows no list |
+| `minUpdateIntervalMs` | `number` | the adapter's preview interval, else `1000` | Least time between two edits. It can only raise the adapter's own interval |
+| `maxChars` | `number` | the adapter's preview size, else `4000` | Target size in characters. Older finished steps are folded into one line (`✅ 5 steps done`) to fit. Steps that are not finished are never cut, so a list of long running steps can still exceed it |
+| `maxRetryAfterMs` | `number` | `10000` | Longest `retryAfterMs` that `finish()` waits for when the final edit gets `rate_limit`; it retries once |
+
+A value that is not a non-negative integer throws `GatewayConfigurationError` with code
+`invalid_checklist_option`. Between edits only the latest state is sent, and a `rate_limit` reply
+delays the next edit by its `retryAfterMs`.
+
+## When an adapter cannot connect
+
+`start()` connects every adapter in parallel.
+
+- **`"rollback"` (default):** if any connect fails, the adapters that did connect are disconnected
+  and `start()` rejects with the first error. All or nothing.
+- **`"isolate"`:** the adapters that connected keep running and `start()` resolves with the others in
+  `failed`, each with a redacted `reason`.
+
+```ts title="isolate.ts"
+import {
+  BasePlatformAdapter,
+  GatewayRunner,
+  type BaseMessageEvent,
+  type MessageEvent,
+  type SendResult,
+} from "loopzero-gateway";
+
+declare module "loopzero-gateway" {
+  interface PlatformEventRegistry {
+    local: BaseMessageEvent & { readonly platform: "local" };
+  }
+}
+
+// An adapter whose platform refuses the connection.
+class Unreachable extends BasePlatformAdapter {
+  readonly platform = "local" as const;
+  async connect(): Promise<boolean> { throw new Error("connect ECONNREFUSED 10.0.0.5:443"); }
+  async disconnect() {}
+  onInbound(handler: (event: MessageEvent) => Promise<void>) { return this.subscribe(handler); }
+  deliver(event: MessageEvent) { return this.deliverInbound(event); }
+  async sendMessage(): Promise<SendResult> { return { ok: true }; }
+}
+
+const rollback = new GatewayRunner({ adapters: [new Unreachable()], handler: async () => {} });
+try {
+  await rollback.start();
+} catch (error) {
+  console.log("rollback rejects:", (error as Error).message);
+}
+
+const isolate = new GatewayRunner({
+  adapters: [new Unreachable()],
+  handler: async () => {},
+  connectFailure: "isolate",
+  onAdapterState: (platform, state) => console.log("state:", platform, state),
+});
+console.log("isolate resolves:", JSON.stringify(await isolate.start()));
+await isolate.stop();
+```
+
+```text
+rollback rejects: connect ECONNREFUSED 10.0.0.5:443
+state: local failed
+isolate resolves: {"connected":[],"failed":[{"platform":"local","reason":"connect ECONNREFUSED 10.0.0.5:443"}]}
+```
+
+### Retry in the background
+
+Under `"isolate"`, `reconnect` retries an adapter whose `connect()` threw a transient error
+(connection refused, DNS, HTTP 5xx). An adapter that connects on a retry is wired for messages and
+joins `runner.connected()`. A `connect()` that throws a credential error (HTTP 401 or 403, Matrix
+`M_UNKNOWN_TOKEN` or `M_FORBIDDEN`, "unauthorized") is reported once and never retried. One that
+resolves `false` is not retried either, unless you set `retryFalse: true`. `reconnect` is ignored
+under `"rollback"`.
+
+| `ReconnectPolicy` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `initialDelayMs` | `number` | `1000` | Delay before the first retry |
+| `maxDelayMs` | `number` | `60000` | Cap on the delay between attempts |
+| `factor` | `number` | `2` | Multiplier per attempt: attempt n waits `min(initialDelayMs * factor^(n-1), maxDelayMs)` |
+| `maxAttempts` | `number` | unlimited | Give up after this many retries |
+| `retryFalse` | `boolean` | `false` | Retry a `connect()` that resolves `false` like a transient error |
+
+`connectTimeoutMs` reports an adapter whose `connect()` hangs as `timed_out`. If that connect later
+resolves `true`, the runner disconnects it; with `reconnect` set, it is retried.
+
+## Start and stop
+
+- `start()` resolves `{ connected, failed }`. A second call after the first resolved returns the
+  same result without connecting again. Overlapping calls share one start.
+- `stop()` waits up to `drainTimeoutMs` for running handlers, then disconnects every adapter, even
+  if some handlers are still running. A disconnect that fails is written to stderr and does not make
+  `stop()` reject. `stop()` is idempotent.
+- A stopped runner is spent: `start()` throws `GatewayLifecycleError` with code `runner_stopped`.
+  Build a new runner.
+- `runner.adapter(platform)` returns the registered adapter for a platform, connected or not.
+  `runner.connected()` returns the adapters connected now.
+
+## Next
+
+- [The agent handler](/loopzero/gateways/agent-handler): what to pass as `handler`.
+- [Hooks](/loopzero/gateways/hooks): access control, commands and group activation.
+- [Send replies](/loopzero/gateways/replies): attachments, buttons, cards and error codes.
+- [Platforms](/loopzero/gateways/platforms): which adapters edit, stream and send files.
