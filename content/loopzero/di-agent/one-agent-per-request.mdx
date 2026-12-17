@@ -1,0 +1,311 @@
+---
+title: One agent per request
+description: Build a fresh agent for every request from that request's data with createAgentBoundary, share it with the services that handle the request, and have it disposed when the request ends.
+---
+
+# One agent per request
+
+A server that keeps one agent for every user mixes their conversations: the agent's history, its
+memory and its system prompt belong to whoever spoke last. `createAgentBoundary` gives each request its
+own agent instead, built from what identifies the request (a user, a tenant, a plan), and disposes it
+when the request is done.
+
+## Example
+
+Two requests arrive at the same time. Each one gets an agent whose system prompt names its caller.
+
+<include cwd lang="ts" meta='title="di-agent-boundary.ts"'>examples/di-agent-boundary.ts</include>
+
+## Output
+
+Recorded from a real model run. The wording of the replies changes from run to run; each one names its
+own caller and plan. The example checks the shape in `examples/expectations.json`: each line
+starts with the caller and `finished`, the reply names that caller, and the agents are separate.
+
+<include cwd lang="text">components/example-outputs/di-agent-boundary.txt</include>
+
+## What it shows
+
+- The factory receives the seed you pass to `withAgent`, here a `Caller` object. It may return the
+  agent or a promise of it, so `Agent.create(...)` can be returned as is.
+- The two calls ran concurrently and got two agents with different `agentId`s. Neither saw the other's
+  system prompt.
+- `work` waits for the run with `run.wait()` before it returns. When `work` settles, the agent is
+  disposed; a run that is still going is cancelled ([see below](#wait-for-the-run-inside-work)).
+- `memory: { enabled: false }` and `local: { registry: false }` are `Agent.create` options. Without
+  them, each request leaves its caller's data on disk ([What stays on disk](#what-stays-on-disk)).
+
+## `createAgentBoundary` options
+
+```text
+createAgentBoundary<TSeed, TAgent>(options: AgentBoundaryOptions<TSeed, TAgent>): AgentBoundary<TSeed, TAgent>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `factory` | `(seed: TSeed) => TAgent \| Promise<TAgent>` | required | Builds the agent. Called once per `withAgent` call, inside its request scope, with that call's seed. |
+| `container` | `Container` from `loopzero-di` | a new `Container()` | The container the agent provider is registered in. Pass yours to share the agent with your own providers. It must not have resolved anything yet. |
+
+`createAgentBoundary` registers the provider at once, when you call it, not on the first request.
+
+## `withAgent(seed, work)`
+
+```text
+withAgent<R>(seed: TSeed, work: (agent: TAgent) => R | Promise<R>): Promise<R>
+```
+
+| Parameter | What it is |
+| --- | --- |
+| `seed` | Any value, `undefined` and `null` included. It is passed to `factory` and returned by `container.requestSeed()` during `work`. |
+| `work` | Your handler. It receives the agent; what it returns is what `withAgent` resolves with. |
+
+If `factory` throws or rejects, `withAgent` rejects with that same error and `work` is not called. If
+`work` throws, the agent is still disposed and `withAgent` rejects with the error of `work`, unless
+`dispose()` throws too ([Disposal](#disposal)).
+
+## Use it in an HTTP server
+
+Create the boundary once, at startup, and call `withAgent` in the handler. This server answers
+`POST /chat` with a JSON body `{ "user": "Ada", "message": "Hello" }`:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { Agent } from "loopzero-sdk";
+import { createAgentBoundary } from "loopzero-di-agent";
+
+const boundary = createAgentBoundary({
+  factory: (user: string) =>
+    Agent.create({
+      model: { id: "openai/gpt-4o-mini" },
+      systemPrompt: `You are the support assistant of ${user}. Be brief.`,
+      memory: { enabled: false },
+      local: { registry: false },
+    }),
+});
+
+const server = createServer(async (req, res) => {
+  if (req.method !== "POST" || req.url !== "/chat") {
+    res.writeHead(404).end();
+    return;
+  }
+  let body = "";
+  try {
+    for await (const chunk of req) body += chunk;
+  } catch {
+    return; // the client disconnected before sending the whole body
+  }
+
+  let input: { user: string; message: string };
+  try {
+    input = JSON.parse(body);
+  } catch {
+    res.writeHead(400).end("body must be JSON: {\"user\": ..., \"message\": ...}");
+    return;
+  }
+
+  try {
+    const answer = await boundary.withAgent(input.user, async (agent) => {
+      const run = await agent.send(input.message);
+      const result = await run.wait();
+      return { status: result.status, reply: result.result };
+    });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
+  } catch (error) {
+    res.writeHead(500).end(String(error));
+  }
+});
+
+const port = Number(process.env.PORT ?? 3000);
+server.listen(port, () => console.log(`listening on http://localhost:${port}`));
+```
+
+Try it with `curl -s localhost:3000/chat -d '{"user":"Ada","message":"Hello"}'`, or set `PORT` to
+listen elsewhere. A body that is not JSON gets a 400, a client that hangs up mid-upload is dropped,
+and the server keeps running in both cases. Each request builds and disposes its own agent, so no
+live agent, history or system prompt is shared between requests. To keep a conversation across
+requests, keep it outside the request agent, for example with [sessions](/loopzero/sessions).
+
+## What stays on disk
+
+Disposing an agent does not delete what it wrote. A `loopzero-sdk` agent created with the defaults
+writes two files under the process's working directory, and both outlive the request:
+
+| File | What it holds | Turn it off with |
+| --- | --- | --- |
+| `.loopzero/memory/sessions/<runId>.md` | The user's message and the agent's reply, for every run that finished | `memory: { enabled: false }` |
+| `.loopzero/agents/registry.json` | Every agent's options, its `systemPrompt` included | `local: { registry: false }` |
+
+With the defaults, a server that puts the caller's name in the system prompt and receives private
+questions keeps both on disk, for every request, in one shared folder. Set both options in the
+factory, as the examples on this page do, unless you want those records. The transcripts are what
+`memory_search({ corpus: "sessions" })` reads, so keep memory on only if an agent needs to search
+earlier conversations.
+
+## Share the agent with your services
+
+Pass your own `container` and the agent becomes a dependency like any other. A provider with
+`scope: Scope.REQUEST` that lists `AGENT_TOKEN` in `inject` receives the request's agent, and can read the
+seed with `container.requestSeed()`:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN, createAgentBoundary } from "loopzero-di-agent";
+
+interface Caller {
+  name: string;
+}
+
+class Greeter {
+  constructor(
+    readonly agent: SDKAgent,
+    private readonly caller: Caller,
+  ) {}
+
+  async greet(): Promise<string> {
+    const run = await this.agent.send(`Greet ${this.caller.name} in five words or fewer.`);
+    return String((await run.wait()).result);
+  }
+}
+
+const container = new Container({
+  providers: [
+    {
+      provide: Greeter,
+      useFactory: (agent: SDKAgent) => new Greeter(agent, container.requestSeed<Caller>()),
+      inject: [AGENT_TOKEN],
+      scope: Scope.REQUEST,
+    },
+  ],
+});
+
+const boundary = createAgentBoundary({
+  container,
+  factory: (caller: Caller) =>
+    Agent.create({
+      model: { id: "openai/gpt-4o-mini" },
+      name: `agent-for-${caller.name}`,
+      memory: { enabled: false },
+      local: { registry: false },
+    }),
+});
+
+await boundary.withAgent({ name: "Grace" }, async (agent) => {
+  const greeter = await container.resolveAsync(Greeter);
+  console.log("same agent:", greeter.agent === agent);
+  console.log("greeting:", await greeter.greet());
+});
+```
+
+It prints `same agent: true` and a short greeting for Grace. The providers here are plain factories, so
+the block needs no decorators. With decorators, the class form is
+[`@InjectAgent()`](/loopzero/di-agent/concepts/inject-agent).
+
+Resolve those services inside `work`, from the same container. Resolving a REQUEST-scoped provider
+outside any `withAgent` call throws `ScopeViolationError`.
+
+## Wait for the run inside `work`
+
+`agent.send()` returns as soon as the run has started. If `work` returns the run without waiting for
+it, the request scope ends, the agent is disposed and the run is cancelled before it reaches the model:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent } from "loopzero-sdk";
+import { createAgentBoundary } from "loopzero-di-agent";
+
+const boundary = createAgentBoundary({
+  factory: () => Agent.create({ model: { id: "openai/gpt-4o-mini" }, memory: { enabled: false }, local: { registry: false } }),
+});
+
+// Wrong: the run escapes the request.
+const run = await boundary.withAgent("Ada", (agent) => agent.send("Hello"));
+console.log("returned the run:", (await run.wait()).status);
+
+// Right: wait inside work.
+const status = await boundary.withAgent("Ada", async (agent) => (await (await agent.send("Hello")).wait()).status);
+console.log("waited inside:", status);
+```
+
+It prints `returned the run: cancelled`, then `waited inside: finished`. The same applies to streaming:
+consume `run.stream()` inside `work`. The README of the package shows the first form, which returns a
+run that ends `cancelled`.
+
+## One boundary per container
+
+`createAgentBoundary` registers its provider when you call it, so the container must not have resolved
+anything yet. Otherwise `loopzero-di` refuses the registration:
+
+```ts
+import { Container } from "loopzero-di";
+import { createAgentBoundary } from "loopzero-di-agent";
+
+const container = new Container({ providers: [{ provide: "config", useValue: { region: "eu" } }] });
+container.resolve("config"); // the first resolve freezes the container
+
+try {
+  createAgentBoundary({ container, factory: () => ({ name: "agent" }) });
+} catch (error) {
+  console.log((error as Error).name);
+  console.log((error as Error).message);
+}
+```
+
+It prints:
+
+```text
+ContainerFrozenError
+Container is frozen — cannot register "loopzero-di-agent:Agent" after first resolve(). Pass { allowDynamicRegistration: true } to the Container constructor to opt out (recommended for tests only).
+```
+
+Create the boundary right after the container, before anything resolves from it.
+
+Both boundaries register under the same `AGENT_TOKEN`. A second `createAgentBoundary` on the same
+container replaces the first one's provider: `loopzero-di` prints `[loopzero-di] Warning: provider for
+token "loopzero-di-agent:Agent" replaced.` and from then on both boundaries build agents with the second
+factory. Use one boundary per container, and pick the agent inside its factory from the seed.
+
+## Disposal
+
+The container disposes the agent when `work` settles, by calling its `dispose()` (or
+`Symbol.asyncDispose`). A `loopzero-sdk` agent has `dispose()`; calling `send()` on it afterwards
+throws `AgentDisposedError`. A factory may return any object; one without `dispose()` is simply dropped.
+
+If `dispose()` throws, `withAgent` rejects with an `AggregateError` (`One or more instances failed to
+dispose.`), even when `work` succeeded. Its `errors` hold what `dispose()` threw, and nothing else.
+When `work` and `dispose()` both throw, the disposal error wins and the error of `work` is lost:
+
+```ts
+import { createAgentBoundary } from "loopzero-di-agent";
+
+const boundary = createAgentBoundary({
+  factory: () => ({
+    dispose() {
+      throw new Error("dispose failed");
+    },
+  }),
+});
+
+try {
+  await boundary.withAgent("Ada", () => {
+    throw new Error("work failed");
+  });
+} catch (error) {
+  const aggregate = error as AggregateError;
+  console.log(aggregate.name, "|", aggregate.message);
+  console.log("errors:", aggregate.errors.map((e: Error) => e.message));
+}
+```
+
+It prints `AggregateError | One or more instances failed to dispose.` and `errors: [ 'dispose failed' ]`.
+If you need the error of `work` in that case, catch it inside `work` and keep it yourself.
+
+## Next
+
+- [Inject the agent into classes](/loopzero/di-agent/concepts/inject-agent): the same agent through
+  `createAgentProvider` and `@InjectAgent()`, and the other scopes.
+- [Test agent code](/loopzero/di-agent/testing): the same boundary against a scripted model.
+- [Advanced](/loopzero/di-agent/advanced#errors): every error in one table.

@@ -1,84 +1,332 @@
 ---
-title: Workflow builder
-description: Author a workflow with @Step / @Workflow and compile it into a loopzero-sdk Workflow via buildWorkflow.
+title: Workflows from classes
+description: Mark methods with @Step, name the workflow with @Workflow, and compile an instance into a loopzero-sdk Workflow with buildWorkflow. Ordering, data flow, errors and limits.
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+# Workflows from classes
 
-Unlike the [declarative decorators](/loopzero/di-agent/concepts/decorators), `@Step` and
-`@Workflow` have a real materializer: `buildWorkflow()` compiles a decorated class instance
-into a runnable `loopzero-sdk` `Workflow`.
+`buildWorkflow` turns an object whose methods carry `@Step` into a `loopzero-sdk`
+[`Workflow`](/loopzero/workflows). Each step is a method; `after` names the method it runs after; the
+value a step returns is the input of the next one. Use it for a linear pipeline you would rather write
+as a class, for example one whose steps share an agent or a client through `this`.
 
-<Callout type="info">
-  `buildWorkflow` is the one bridge module that imports the `loopzero-sdk` peer directly
-  (via `loopzero-sdk/workflow`). It composes the existing `Workflow` engine — it adds no
-  orchestration of its own.
-</Callout>
+In a project compiled with `"experimentalDecorators": true`, a workflow class looks like this:
 
-## @Step
-
-Marks a method as a workflow step. A step receives its upstream step's return value (or the
-workflow input, if it's the entry step) and returns its own output.
-
-```ts
-interface StepMetadata {
-  after?: string; // method name of the upstream step; omitted = entry step
-  name?: string;  // step id, defaults to the method name
-}
-```
-
-## @Workflow
-
-Marks the class as a workflow and names it. `name` is used as the compiled workflow's name;
-the other fields are declarative options.
-
-```ts
-interface WorkflowOptions {
-  name?: string;
-  retryPolicy?: unknown;
-  inputSchema?: unknown;
-  outputSchema?: unknown;
-}
-```
-
-## buildWorkflow
-
-Pass an **instance** of a `@Step`-decorated class. `buildWorkflow` reads the step metadata,
-topologically orders steps by their single `after` dependency into a linear chain, threads
-each step's output into the next, and returns a committed `Workflow`.
-
-```ts
-import { Workflow as WorkflowDecorator, Step, buildWorkflow } from "loopzero-di-agent";
-
-@WorkflowDecorator({ name: "onboarding" })
-class OnboardingFlow {
-  @Step() // entry step — receives the workflow input
-  createUser(input: { email: string }) {
-    return { userId: "u_123", email: input.email };
-  }
+```text
+@Workflow({ name: "onboarding" })
+class Onboarding {
+  @Step()
+  createUser(input: { email: string }) { ... }
 
   @Step({ after: "createUser" })
+  sendWelcome(user: { userId: string; email: string }) { ... }
+}
+```
+
+A decorator is a function, and `@Step()` above a method is the call
+`Step()(Class.prototype, "method", descriptor)`. The blocks on this page make those calls directly, so
+they run with `npx tsx` and no `tsconfig.json`. Without `experimentalDecorators`, `tsx` compiles `@`
+syntax as standard decorators, which record nothing here: `buildWorkflow` then throws
+`buildWorkflow: class "Onboarding" has no @Step methods`.
+
+```ts
+import { Step, Workflow, buildWorkflow } from "loopzero-di-agent";
+
+class Onboarding {
+  createUser(input: { email: string }) {
+    return { userId: "u_1", email: input.email };
+  }
+
   sendWelcome(user: { userId: string; email: string }) {
-    return { sent: true, userId: user.userId };
+    return { sent: true, to: user.email };
   }
 }
 
-const workflow = buildWorkflow(new OnboardingFlow());
-// workflow is a loopzero-sdk Workflow — run it with the SDK's workflow runtime
+// The same as @Workflow(...) on the class and @Step(...) on each method.
+Workflow({ name: "onboarding" })(Onboarding);
+Step()(Onboarding.prototype, "createUser", {});
+Step({ after: "createUser" })(Onboarding.prototype, "sendWelcome", {});
+
+const run = await buildWorkflow(new Onboarding()).run({ email: "ada@example.com" });
+console.log(run.status, run.output);
 ```
 
-## Validation (fail-fast)
+It prints `completed { sent: true, to: 'ada@example.com' }`.
 
-`buildWorkflow` validates the step graph before building, and throws when:
+## Give a step an agent
 
-- the class has **no** `@Step` methods;
-- a step's `after` references an **unknown** step;
-- the `after` graph contains a **cycle**.
+Steps are methods, so they reach whatever the instance holds. This one gives a step an agent through
+`this`:
 
-<Callout type="warn">
-  The MVP supports a **single upstream dependency per step** — a linear `then(...)` chain.
-  Branching and fan-out remain on the imperative `loopzero-sdk` `Workflow` surface; reach
-  for that directly when you need more than a linear pipeline. Today, `buildWorkflow` does not
-  reject two steps with the same `after`: all steps still run as one chain, and each step
-  receives the output of the step just before it in that chain, which may not be its `after` step.
-</Callout>
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Step, Workflow, buildWorkflow } from "loopzero-di-agent";
+
+interface Signup {
+  name: string;
+  email: string;
+}
+
+class Onboarding {
+  constructor(private readonly agent: SDKAgent) {}
+
+  createUser(input: Signup) {
+    return { userId: `u_${input.name.toLowerCase()}`, ...input };
+  }
+
+  async writeWelcome(user: Signup & { userId: string }) {
+    const run = await this.agent.send(`Write a one-sentence welcome message for ${user.name}.`);
+    return { ...user, welcome: String((await run.wait()).result) };
+  }
+}
+
+// The same as @Workflow(...) on the class and @Step(...) on each method.
+Workflow({ name: "onboarding" })(Onboarding);
+Step()(Onboarding.prototype, "createUser", {});
+Step({ after: "createUser" })(Onboarding.prototype, "writeWelcome", {});
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, memory: { enabled: false }, local: { registry: false } });
+const workflow = buildWorkflow(new Onboarding(agent));
+const run = await workflow.run({ name: "Ada", email: "ada@example.com" });
+
+console.log("workflow:", run.name, "| status:", run.status);
+console.log("steps:", run.stepResults.map((step) => `${step.stepId}=${step.status}`).join(", "));
+console.log("output:", run.output);
+await agent.dispose();
+```
+
+It prints `workflow: onboarding | status: completed`, then `steps: createUser=completed,
+writeWelcome=completed`, then the output object: the user with `userId: 'u_ada'` and a `welcome`
+sentence written by the model.
+
+## `@Step` options
+
+```text
+Step(metadata?: StepMetadata): MethodDecorator
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `after` | `string` | none: the step is an entry step | The **method name** of the step this one runs after. It does not match a step's `name`. |
+| `name` | `string` | the method name | The step id in the built workflow: `run.stepResults[].stepId`, `workflow.describe()`, stream events. |
+
+The step id, `name` or the method name when `name` is unset, must be 1 to 64 characters, start with a
+letter or a digit, and contain only letters, digits, `-` and `_`. A method called `send_welcome` is a
+valid id; `sendWelcome` is too. A method name that starts with `_` is not, so give that step a `name`.
+Two steps may not have the same id. `loopzero-sdk` checks both inside `buildWorkflow`
+([errors](#when-buildworkflow-throws)).
+
+## `@Workflow` options
+
+```text
+Workflow(options?: WorkflowOptions): ClassDecorator
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `name` | `string` | `"workflow"` | The name of the built workflow (`run.name`). 1 to 128 characters, any characters. |
+| `retryPolicy` | `unknown` | none | Recorded only. `buildWorkflow` does not read it. |
+| `inputSchema` | `unknown` | none | Recorded only. `buildWorkflow` does not read it. |
+| `outputSchema` | `unknown` | none | Recorded only. `buildWorkflow` does not read it. |
+
+`@Workflow` is optional. Without it, `buildWorkflow` still builds the workflow, named `"workflow"`.
+`readStepMetadata(Class)` and `readWorkflowMetadata(Class)` return what was recorded.
+
+## How `buildWorkflow` builds the chain
+
+```text
+buildWorkflow(instance: object): Workflow   // the Workflow class of loopzero-sdk/workflow
+```
+
+1. It reads the `@Step` records of `instance.constructor`, in the order the methods were decorated.
+2. It checks that each one is a method and that each `after` names another `@Step` method.
+3. It orders the steps so that each comes after its `after` step, and rejects a cycle.
+4. It creates `Workflow.create({ name })` and adds each step with `.then(fn(id, input => method(input)))`,
+   then returns the committed workflow.
+
+What follows from that:
+
+- The steps form **one chain**. Each step receives the return value of the step just before it in the
+  chain; the first one receives the input of `run(input)`.
+- A step may be `async`. Its resolved value is what the next step receives.
+- Each method is called with `this` set to the instance you passed. That instance is shared by every
+  run of the workflow, so state you keep on it is shared too, including between concurrent runs.
+- A step receives only its input. The SDK's step context (`ctx`, with the run id and shared state) is
+  not passed to the method.
+
+## Run, stream and describe
+
+`buildWorkflow` returns an ordinary `Workflow`, so everything on [Run a workflow](/loopzero/workflows/run-a-workflow)
+applies: `run(input)`, `stream(input)`, `describe()`. A step that throws does not make `run()` reject:
+the run ends with `status: "failed"` and the error on `run.error`.
+
+```ts
+import { Step, buildWorkflow } from "loopzero-di-agent";
+
+class Import {
+  parse(csv: string) {
+    return csv.split(",").map(Number);
+  }
+
+  check(values: number[]) {
+    if (values.some(Number.isNaN)) throw new Error("not a number in the input");
+    return values.reduce((sum, value) => sum + value, 0);
+  }
+}
+Step({ name: "parse-csv" })(Import.prototype, "parse", {});
+Step({ after: "parse", name: "sum" })(Import.prototype, "check", {});
+
+const workflow = buildWorkflow(new Import());
+console.log(JSON.stringify(workflow.describe()));
+
+const ok = await workflow.run("1,2,3");
+console.log(ok.status, ok.output);
+
+const bad = await workflow.run("1,x,3");
+console.log(bad.status, bad.error?.message);
+console.log(bad.stepResults.map((step) => `${step.stepId}=${step.status}`).join(", "));
+```
+
+It prints:
+
+```text
+{"name":"workflow","steps":[{"id":"parse-csv","kind":"fn"},{"id":"sum","kind":"fn"}]}
+completed 6
+failed not a number in the input
+parse-csv=completed, sum=failed
+```
+
+`after: "parse"` names the method; `"parse-csv"` is only the id the workflow reports.
+
+## When `buildWorkflow` throws
+
+`buildWorkflow` checks the `@Step` records first and throws a plain `Error`:
+
+| Cause | Message |
+| --- | --- |
+| No `@Step` method on the class | `buildWorkflow: class "Empty" has no @Step methods` |
+| `@Step` on something that is not a method, such as a field | `buildWorkflow: @Step "retries" is not a method` |
+| `after` names no `@Step` method (a step `name` does not count) | `buildWorkflow: @Step "b" declares after: "a1" which is not a known @Step (unknown upstream)` |
+| `after` forms a cycle, including a step that names itself | `buildWorkflow: cycle detected in @Step "after" graph at "a"` |
+
+Then `loopzero-sdk` validates the workflow it builds, and throws its own errors:
+
+| Error | Code | Cause | Message |
+| --- | --- | --- | --- |
+| `WorkflowDuplicateStepIdError` | `workflow_duplicate_step_id` | Two steps have the same id | `Duplicate step id "same" in workflow.` |
+| `ConfigurationError` | `invalid_identifier` | A step id has a character outside letters, digits, `-` and `_`, or starts with `-` or `_` | `Identifier contains invalid characters: "a b"` |
+| `ConfigurationError` | `invalid_identifier` | A step id is longer than 64 characters | `Identifier length out of range (1-64): "..."` |
+| `ZodError` (from `zod`) | none | The `@Workflow` name is empty or longer than 128 characters | A JSON list of issues, such as `Too small: expected string to have >=1 characters` at path `name` |
+
+`WorkflowDuplicateStepIdError` is exported by `loopzero-sdk/workflow`, `ConfigurationError` by
+`loopzero-sdk/errors`. Check `code` rather than the class when you catch them.
+
+```ts
+import { Step, Workflow, buildWorkflow } from "loopzero-di-agent";
+
+class Empty {}
+
+class ByName {
+  a(input: number) {
+    return input;
+  }
+  b(input: number) {
+    return input;
+  }
+}
+Step({ name: "a1" })(ByName.prototype, "a", {});
+Step({ after: "a1" })(ByName.prototype, "b", {});
+
+class Cycle {
+  a() {}
+  b() {}
+}
+Step({ after: "b" })(Cycle.prototype, "a", {});
+Step({ after: "a" })(Cycle.prototype, "b", {});
+
+class SameId {
+  a() {}
+  b() {}
+}
+Step({ name: "same" })(SameId.prototype, "a", {});
+Step({ name: "same", after: "a" })(SameId.prototype, "b", {});
+
+class BadId {
+  _load() {}
+}
+Step()(BadId.prototype, "_load", {});
+
+class NoName {
+  a() {}
+}
+Workflow({ name: "" })(NoName);
+Step()(NoName.prototype, "a", {});
+
+for (const instance of [new Empty(), new ByName(), new Cycle(), new SameId(), new BadId(), new NoName()]) {
+  try {
+    buildWorkflow(instance);
+  } catch (error) {
+    const { name, code, message } = error as Error & { code?: string };
+    console.log(`${name}${code ? ` (${code})` : ""}: ${message.split("\n")[0]}`);
+  }
+}
+```
+
+It prints:
+
+```text
+Error: buildWorkflow: class "Empty" has no @Step methods
+Error: buildWorkflow: @Step "b" declares after: "a1" which is not a known @Step (unknown upstream)
+Error: buildWorkflow: cycle detected in @Step "after" graph at "a"
+WorkflowDuplicateStepIdError (workflow_duplicate_step_id): Duplicate step id "same" in workflow.
+ConfigurationError (invalid_identifier): Identifier contains invalid characters: "_load"
+ZodError: [
+```
+
+## Limits
+
+- **One upstream per step.** Two steps with the same `after`, or two steps without `after`, are not
+  rejected. They are still placed in one chain, and the later one receives the output of the step just
+  before it, not of its `after` step or of the workflow input. For branches and parallel steps, build
+  the workflow with `Workflow.create` ([Control flow](/loopzero/workflows/control-flow)).
+
+  ```ts
+  import { Step, buildWorkflow } from "loopzero-di-agent";
+
+  class Fan {
+    a(input: string) {
+      return `${input}>a`;
+    }
+    b(input: string) {
+      return `${input}>b`;
+    }
+    c(input: string) {
+      return `${input}>c`;
+    }
+  }
+  Step()(Fan.prototype, "a", {});
+  Step({ after: "a" })(Fan.prototype, "b", {});
+  Step({ after: "a" })(Fan.prototype, "c", {});
+
+  console.log((await buildWorkflow(new Fan()).run("in")).output);
+  ```
+
+  It prints `in>a>b>c`: `c` received the output of `b`.
+- **Instance methods only.** `@Step` on a `static` method writes its record onto the global `Function`,
+  so the class never sees it.
+- **String-named methods only.** `@Step` records a method keyed by a symbol, but `buildWorkflow`
+  looks the method up by `String(key)`, finds nothing, and throws
+  `buildWorkflow: @Step "Symbol(hi)" is not a method` for a method named `[Symbol("hi")]`.
+- **Subclasses share the parent's records.** Decorating a subclass adds its steps to the parent class
+  too, so `buildWorkflow(new Parent())` then fails with `@Step "<subclass method>" is not a method`.
+  Keep `@Step` classes out of inheritance chains.
+- The options of `@Workflow` other than `name` are not used. Validate input inside the first step, or
+  use `Workflow.create` with `inputSchema` ([State and validation](/loopzero/workflows/state-and-validation)).
+
+## Next
+
+- [Run a workflow](/loopzero/workflows/run-a-workflow): results, statuses and streaming of the workflow
+  `buildWorkflow` returns.
+- [Metadata decorators](/loopzero/di-agent/concepts/decorators): the decorators nothing reads.
+- [Advanced](/loopzero/di-agent/advanced): the metadata keys behind `@Step` and `@Workflow`.

@@ -1,92 +1,300 @@
 ---
-title: InjectAgent
-description: createAgentProvider, @InjectAgent, AGENT_TOKEN, and per-request Agent isolation.
+title: Inject the agent into classes
+description: Register the agent with createAgentProvider, inject it with @InjectAgent(), choose its scope, seed it from the request, and wire it without decorators when your runner does not emit decorator metadata.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
-The core of `loopzero-di-agent` is a small, sharp integration: register an Agent factory
-under a well-known token, scoped so each request gets its own instance.
+# Inject the agent into classes
 
-## createAgentProvider
+`createAgentBoundary` is the short way to get one agent per request. When your application already
+builds its services with a `loopzero-di` container, register the agent there with `createAgentProvider`
+and inject it with `@InjectAgent()`, like any other dependency.
 
-Returns a `FactoryProvider` bound to `AGENT_TOKEN`. You supply the factory that builds an
-Agent; the package supplies the scope + token wiring. The default scope is `REQUEST`.
+## With decorators
 
-```ts
-import { createAgentProvider } from "loopzero-di-agent";
-import { Agent } from "loopzero-sdk";
+In a project compiled by `tsc` with `"experimentalDecorators": true` and `"emitDecoratorMetadata": true`,
+the service and its module look like this:
 
-createAgentProvider({
-  factory: () => Agent.create({ apiKey: process.env.OPENROUTER_API_KEY!, model: { id: "openai/gpt-4o-mini" } }),
-});
-```
-
-```ts
-interface CreateAgentProviderOptions<TAgent> {
-  factory: () => TAgent | Promise<TAgent>;
-  scope?: Scope; // default: Scope.REQUEST
+```text
+@Injectable()
+class ChatService {
+  constructor(@InjectAgent() readonly agent: SDKAgent) {}
 }
+
+@Module({ providers: [createAgentProvider({ factory: () => Agent.create({ ... }) }), ChatService] })
+class AppModule {}
 ```
 
-The options are deliberately structural — the package doesn't hard-depend on the SDK's
-`AgentOptions` type. Your `factory` typically wraps `Agent.create({...})`, but any producer
-works.
-
-## @InjectAgent
-
-A parameter decorator that injects the Agent bound to `AGENT_TOKEN`. It is exactly
-`@Inject(AGENT_TOKEN)` — the named decorator just documents intent at the call site.
+A decorator is a function, so the program below makes the same calls by hand: `@InjectAgent()` on
+the first constructor parameter is `InjectAgent()(ChatService, undefined, 0)`, and the
+`design:paramtypes` entry is the one `tsc` writes. That way it runs with plain `npx tsx`, which writes
+no decorator metadata of its own:
 
 ```ts
-import { Injectable, Scope } from "loopzero-di";
-import { InjectAgent } from "loopzero-di-agent";
-import type { SDKAgent } from "loopzero-sdk";
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import "reflect-metadata";
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Container, Injectable, Module } from "loopzero-di";
+import { InjectAgent, createAgentProvider } from "loopzero-di-agent";
 
-@Injectable({ scope: Scope.REQUEST })
-class ChatController {
-  constructor(@InjectAgent() private readonly agent: SDKAgent) {}
+class ChatService {
+  constructor(readonly agent: SDKAgent) {}
+
+  async ask(message: string): Promise<string> {
+    const run = await this.agent.send(message);
+    return String((await run.wait()).result);
+  }
 }
+
+// What tsc emits for @Injectable() and @InjectAgent() on ChatService.
+InjectAgent()(ChatService, undefined, 0);
+Reflect.defineMetadata("design:paramtypes", [Object], ChatService);
+Injectable()(ChatService);
+
+class AppModule {}
+Module({
+  providers: [
+    createAgentProvider({
+      factory: () =>
+        Agent.create({
+          model: { id: "openai/gpt-4o-mini" },
+          systemPrompt: "Answer in one sentence.",
+          memory: { enabled: false },
+          local: { registry: false },
+        }),
+    }),
+    ChatService,
+  ],
+})(AppModule);
+
+const container = new Container();
+container.registerModule(AppModule);
+
+async function handleRequest(message: string) {
+  return container.runInRequest(async () => {
+    const chat = await container.resolveAsync(ChatService);
+    return { agentId: chat.agent.agentId, reply: await chat.ask(message) };
+  });
+}
+
+const first = await handleRequest("What is dependency injection?");
+const second = await handleRequest("What is a request scope?");
+console.log("first: ", first.reply);
+console.log("second:", second.reply);
+console.log("separate agents:", first.agentId !== second.agentId);
 ```
 
-## AGENT_TOKEN
+It prints a one-sentence answer to each question and `separate agents: true`: each `runInRequest`
+built its own agent. The `Object` in `design:paramtypes` only gives the container the parameter count;
+the token from `@InjectAgent()` decides what is injected.
 
-The string token the provider and decorator share:
+- `import "reflect-metadata"` comes first, before any decorated class is defined.
+- `Agent.create` returns a promise, so the first resolve of the agent in a request must be
+  `resolveAsync`. `resolve` throws `AsyncProviderInSyncResolveError` until then. Once `resolveAsync`
+  has built the agent, `resolve` in the same request returns that cached agent.
+- `ChatService` keeps the default scope. In `loopzero-di` 0.2.2 a class that depends on a REQUEST
+  provider is cached per request, so each request still gets a `ChatService` with its own agent. Mark it
+  `@Injectable({ scope: Scope.REQUEST })` if you want the scope to be visible in the code.
+- Resolving `ChatService` outside `runInRequest` throws `ScopeViolationError`: `Scope violation for
+  token ChatService: REQUEST scope requires container.runInRequest(...) to be active.`
 
-```ts
-export const AGENT_TOKEN = "loopzero-di-agent:Agent";
-```
-
-Import it directly when you want to register a custom Agent factory (or a mock in tests)
-under the same token without using `createAgentProvider`:
-
-```ts
-import { AGENT_TOKEN } from "loopzero-di-agent";
-
-const testProvider = { provide: AGENT_TOKEN, useValue: fakeAgent }; // e.g. in a test module
-```
-
-## Request isolation
-
-REQUEST scope is what makes this safe under concurrency. Within a single
-`container.runInRequest(...)` boundary, every `@InjectAgent()` resolves the **same** Agent;
-across two concurrent requests, they resolve **different** Agents. The Agent is disposed
-when the request settles. A class that injects it must be REQUEST-scoped (as above) or TRANSIENT,
-not SINGLETON: a SINGLETON class keeps the Agent of the first request that built it.
-
-```ts
-await container.runInRequest(async () => {
-  const a = await container.resolveAsync(ChatController);
-  const b = await container.resolveAsync(ChatController);
-  // a.agent === b.agent within this request; a different Agent in the next request
-});
-```
-
-<Callout type="warn">
-  Resolving an `@InjectAgent()` dependency **outside** `runInRequest(...)` throws
-  `ScopeViolationError` (from `loopzero-di`). For CLI/cron/single-tenant use where a shared
-  Agent is fine, register it as `SINGLETON`:
-  `createAgentProvider({ factory, scope: Scope.SINGLETON })`.
+<Callout type="warn" title="tsx and esbuild do not emit decorator metadata">
+  Written with `@` syntax, this file needs `tsc`. Under `tsx`, a parameter decorator without
+  `experimentalDecorators` in a `tsconfig.json` is a syntax error, and with it the container still
+  throws `TypeError: Class ChatService has @Injectable() but no constructor metadata.`, because esbuild
+  never writes `design:paramtypes`. Use `tsc`, the calls above, or the form below.
 </Callout>
 
-See [Scopes](/loopzero/di/concepts/scopes) for the underlying scope model.
+## Without decorators
+
+A factory provider takes its dependencies from `inject`, so it needs neither `@Injectable()` nor
+metadata. List `AGENT_TOKEN` there and the factory receives the request's agent. This runs with `tsx`:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN, createAgentProvider } from "loopzero-di-agent";
+
+class ChatService {
+  constructor(readonly agent: SDKAgent) {}
+
+  async ask(message: string): Promise<string> {
+    const run = await this.agent.send(message);
+    return String((await run.wait()).result);
+  }
+}
+
+const container = new Container({
+  providers: [
+    createAgentProvider({
+      factory: () => Agent.create({ model: { id: "openai/gpt-4o-mini" }, systemPrompt: "Answer in one sentence." }),
+    }),
+    {
+      provide: ChatService,
+      useFactory: (agent: SDKAgent) => new ChatService(agent),
+      inject: [AGENT_TOKEN],
+      scope: Scope.REQUEST,
+    },
+  ],
+});
+
+const reply = await container.runInRequest(async () => {
+  const chat = await container.resolveAsync(ChatService);
+  return chat.ask("Name one benefit of dependency injection.");
+});
+console.log(reply);
+```
+
+It prints one sentence. The class is ordinary TypeScript and the wiring lives in the provider list.
+
+## `createAgentProvider`
+
+`createAgentProvider` returns a `FactoryProvider` for `loopzero-di`:
+`{ provide: AGENT_TOKEN, useFactory, scope }`. Put it in a module's `providers`, in
+`new Container({ providers })`, or pass it to `container.register()`. It has two forms.
+
+```text
+createAgentProvider<TAgent>(options: CreateAgentProviderOptions<TAgent>): FactoryProvider<TAgent>
+createAgentProvider<TSeed, TAgent>(options: CreateSeededAgentProviderOptions<TSeed, TAgent>): FactoryProvider<TAgent>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `factory` | `() => TAgent \| Promise<TAgent>`, or `(seed: TSeed) => ...` in the seeded form | required | Builds the agent. Called once per scope: per request, once in total, or on every resolve. |
+| `scope` | `Scope` from `loopzero-di` | `Scope.REQUEST` | How long one agent lives. See the table below. |
+| `container` | `Container` | none | Seeded form only. The container whose `runInRequest(cb, { seed })` carries the seed. When it is set, `factory` is called with `container.requestSeed()`. |
+
+The factory may return anything. The package does not import the SDK's agent type, so a stub works
+the same way, which is what makes [testing](/loopzero/di-agent/testing) easy.
+
+## Scopes
+
+| `scope` | Who gets the same agent | Disposed | Outside `runInRequest` |
+| --- | --- | --- | --- |
+| `Scope.REQUEST` (default) | Everything resolved in one `runInRequest` call | When that call's callback settles | `ScopeViolationError` |
+| `Scope.SINGLETON` | Every resolve, in every request, for the life of the container | On `container.dispose()` | Resolves |
+| `Scope.TRANSIENT` | Nobody: every resolve builds a new agent | Never by the container. Dispose them yourself | Resolves |
+
+That last column holds for the form without a seed. The seeded form (with `container`) calls
+`container.requestSeed()` inside the factory, which changes what happens outside `runInRequest`:
+
+- **Seeded `REQUEST`** fails the same way as without a seed: the container checks the scope before it
+  calls the factory, so the error names the agent token
+  (`Scope violation for token "loopzero-di-agent:Agent": REQUEST scope requires container.runInRequest(...) to be active.`).
+- **Seeded `SINGLETON`** throws `ScopeViolationError` for the token `requestSeed` only while no agent
+  is cached. It builds the agent once, from the seed of the first request that resolves it, and then
+  returns that same agent everywhere: to later requests and to resolves outside any request. After Ada's
+  request has built it, a request from Linus and a resolve with no request both get Ada's agent. Do not
+  combine a seed with `SINGLETON` when the seed is a user or a tenant.
+- **Seeded `TRANSIENT`** builds a new agent from the current request's seed on every resolve, and
+  throws `ScopeViolationError` for the token `requestSeed` on every resolve outside a request.
+
+`SINGLETON` suits a CLI, a cron job or a single-tenant worker, where one conversation for the whole
+process is what you want:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN, createAgentProvider } from "loopzero-di-agent";
+
+const container = new Container({
+  providers: [
+    createAgentProvider({
+      factory: () => Agent.create({ model: { id: "openai/gpt-4o-mini" } }),
+      scope: Scope.SINGLETON,
+    }),
+  ],
+});
+
+const agent = await container.resolveAsync<SDKAgent>(AGENT_TOKEN); // no request scope needed
+const again = await container.runInRequest(() => container.resolveAsync<SDKAgent>(AGENT_TOKEN));
+console.log("same agent:", agent === again);
+
+await container.dispose(); // disposes the singleton agent
+```
+
+It prints `same agent: true`.
+
+## Seed the agent from the request
+
+The seeded form passes the request's data to the factory. Open each request with
+`runInRequest(callback, { seed })`, and pass the same container to `createAgentProvider`, because a
+factory provider gets no container of its own:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent, type SDKAgent } from "loopzero-sdk";
+import { Container } from "loopzero-di";
+import { AGENT_TOKEN, createAgentProvider } from "loopzero-di-agent";
+
+interface Tenant {
+  id: string;
+}
+
+const container = new Container();
+container.register(
+  createAgentProvider({
+    container,
+    factory: (tenant: Tenant) =>
+      Agent.create({ model: { id: "openai/gpt-4o-mini" }, name: `support-${tenant.id}` }),
+  }),
+);
+
+for (const id of ["acme", "globex"]) {
+  const name = await container.runInRequest(
+    async () => (await container.resolveAsync<SDKAgent>(AGENT_TOKEN)).name,
+    { seed: { id } },
+  );
+  console.log("built", name);
+}
+
+try {
+  await container.runInRequest(() => container.resolveAsync(AGENT_TOKEN)); // no seed
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+It prints `built support-acme`, `built support-globex`, then `MissingRequestSeedError`: a request
+opened without `{ seed }` has nothing to pass to the factory. The message of that error is `The active
+request scope has no seed. Pass { seed } to runInRequest: container.runInRequest(cb, { seed }).`
+
+`createAgentBoundary` is this seeded provider plus the `runInRequest` call, in one object.
+
+## `@InjectAgent()` and `AGENT_TOKEN`
+
+`@InjectAgent()` is `@Inject(AGENT_TOKEN)` from `loopzero-di`, under a name that says what it injects.
+`AGENT_TOKEN` is the string `"loopzero-di-agent:Agent"`. Use the token directly in `inject` lists, in
+`container.resolveAsync(AGENT_TOKEN)`, or to register your own provider in place of
+`createAgentProvider`:
+
+```ts
+import { Container } from "loopzero-di";
+import { AGENT_TOKEN } from "loopzero-di-agent";
+
+const fakeAgent = { agentId: "fake", send: async (message: string) => `echo: ${message}` };
+const container = new Container({ providers: [{ provide: AGENT_TOKEN, useValue: fakeAgent }] });
+
+const agent = await container.resolveAsync<typeof fakeAgent>(AGENT_TOKEN);
+console.log(await agent.send("hi"));
+```
+
+It prints `echo: hi`. A `useValue` provider is one shared object: it resolves outside requests and
+the container never disposes it. It accepts no scope or `scope: Scope.SINGLETON`; `Scope.REQUEST` or
+`Scope.TRANSIENT` throws a `TypeError` when the container is created.
+
+There is one token, so a container holds one agent provider. Registering a second provider for
+`AGENT_TOKEN` replaces the first and `loopzero-di` prints a warning. To serve several kinds of agent,
+choose inside the factory, from the seed.
+
+## Next
+
+- [One agent per request](/loopzero/di-agent/one-agent-per-request): the same wiring through
+  `createAgentBoundary`.
+- [Test agent code](/loopzero/di-agent/testing): replace the agent in tests.
+- [Scopes in loopzero-di](/loopzero/di/concepts/scopes): how REQUEST scope is implemented.
+- [Advanced](/loopzero/di-agent/advanced): what `@InjectAgent()` does as a function call, and the
+  errors.

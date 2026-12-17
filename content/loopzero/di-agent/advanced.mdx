@@ -1,0 +1,243 @@
+---
+title: Advanced
+description: The parts behind createAgentBoundary and the decorators. The provider object, AGENT_TOKEN, @InjectAgent as a function call, writing your own boundary, the metadata keys, and every error.
+---
+
+# Advanced
+
+## The provider `createAgentProvider` returns
+
+`createAgentProvider` builds a plain `loopzero-di` factory provider. Nothing else is registered and no
+global state is kept:
+
+```ts
+import { Scope } from "loopzero-di";
+import { createAgentProvider } from "loopzero-di-agent";
+
+const provider = createAgentProvider({ factory: () => ({ name: "agent" }) });
+console.log(provider);
+
+const shared = createAgentProvider({ factory: () => ({ name: "agent" }), scope: Scope.SINGLETON });
+console.log(shared.scope);
+```
+
+It prints:
+
+```text
+{
+  provide: 'loopzero-di-agent:Agent',
+  useFactory: [Function: useFactory],
+  scope: 'request'
+}
+singleton
+```
+
+The provider has no `inject` list, so the factory receives no dependencies. In the seeded form,
+`useFactory` calls `factory(container.requestSeed())`; otherwise it calls `factory()`. To build an agent
+from other services in the container, write the provider yourself and list them in `inject`:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { Agent } from "loopzero-sdk";
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN } from "loopzero-di-agent";
+
+interface Settings {
+  model: string;
+  tone: string;
+}
+
+const container = new Container({
+  providers: [
+    { provide: "settings", useValue: { model: "openai/gpt-4o-mini", tone: "formal" } satisfies Settings },
+    {
+      provide: AGENT_TOKEN,
+      useFactory: (settings: Settings) =>
+        Agent.create({ model: { id: settings.model }, systemPrompt: `Write in a ${settings.tone} tone.` }),
+      inject: ["settings"],
+      scope: Scope.REQUEST,
+    },
+  ],
+});
+
+const status = await container.runInRequest(async () => {
+  const agent = await container.resolveAsync<Awaited<ReturnType<typeof Agent.create>>>(AGENT_TOKEN);
+  return (await (await agent.send("Say hello.")).wait()).status;
+});
+console.log(status);
+```
+
+It prints `finished`. `@InjectAgent()` and `resolveAsync(AGENT_TOKEN)` work with any provider registered
+under `AGENT_TOKEN`. `createAgentBoundary` does not: it always registers its own provider, so on a
+container that already has one, it replaces it with a warning and `withAgent` uses the boundary's
+factory. With a provider of your own, open the request yourself
+([Write your own boundary](#write-your-own-boundary)).
+
+## What `@InjectAgent()` records
+
+`@InjectAgent()` returns `Inject(AGENT_TOKEN)` from `loopzero-di`. It writes no key of
+`AGENT_METADATA_KEYS`. It adds the token to a `Map` from parameter index to token, stored under
+`METADATA_KEYS.INJECT_TOKENS` of `loopzero-di` (`"getloopscale:di:inject-tokens"`), which the container
+reads when it builds the class:
+
+```ts
+import "reflect-metadata";
+import { METADATA_KEYS } from "loopzero-di";
+import { AGENT_METADATA_KEYS, InjectAgent } from "loopzero-di-agent";
+
+class ChatService {
+  constructor(
+    readonly logger: unknown,
+    readonly agent: unknown,
+  ) {}
+}
+// What tsc emits for @InjectAgent() on the second constructor parameter.
+InjectAgent()(ChatService, undefined, 1);
+
+console.log(METADATA_KEYS.INJECT_TOKENS);
+console.log(Reflect.getMetadata(METADATA_KEYS.INJECT_TOKENS, ChatService));
+console.log("in AGENT_METADATA_KEYS:", Object.values<string>(AGENT_METADATA_KEYS).includes(METADATA_KEYS.INJECT_TOKENS));
+```
+
+It prints `getloopscale:di:inject-tokens`, `Map(1) { 1 => 'loopzero-di-agent:Agent' }` and
+`in AGENT_METADATA_KEYS: false`. A complete class wired this way, with the `design:paramtypes` entry
+that `tsc` would write, is on
+[Inject the agent into classes](/loopzero/di-agent/concepts/inject-agent#with-decorators).
+
+## Write your own boundary
+
+`withAgent` is three calls on the container: open a request scope with the seed, resolve
+`AGENT_TOKEN` in it, and run your callback. Write them yourself when the request needs more than one
+seeded value or when you want to resolve your own services in the same scope:
+
+```ts
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN, createAgentProvider } from "loopzero-di-agent";
+
+interface RequestInfo {
+  user: string;
+  traceId: string;
+}
+
+const container = new Container();
+container.register(
+  createAgentProvider({
+    container,
+    factory: (info: RequestInfo) => ({ owner: info.user, dispose: () => console.log(`disposed agent of ${info.user}`) }),
+  }),
+);
+container.register({
+  provide: "logger",
+  useFactory: () => {
+    const { traceId } = container.requestSeed<RequestInfo>();
+    return { log: (line: string) => console.log(`[${traceId}] ${line}`) };
+  },
+  scope: Scope.REQUEST,
+});
+
+async function handle(info: RequestInfo) {
+  return container.runInRequest(
+    async () => {
+      const agent = await container.resolveAsync<{ owner: string }>(AGENT_TOKEN);
+      const logger = await container.resolveAsync<{ log(line: string): void }>("logger");
+      logger.log(`agent for ${agent.owner}`);
+    },
+    { seed: info },
+  );
+}
+
+await handle({ user: "Ada", traceId: "t-1" });
+```
+
+It prints `[t-1] agent for Ada`, then `disposed agent of Ada` when the scope ends.
+
+## Metadata keys
+
+The sixteen metadata decorators (`@Step`, `@Workflow` and the fourteen deprecated ones) store their
+record under a key of `AGENT_METADATA_KEYS`, with `Reflect.defineMetadata` on the class.
+`@InjectAgent()` is the exception ([above](#what-injectagent-records)). The strings are the same as `METADATA_KEYS` in `loopzero-di`, so records written through
+either package read back through both.
+
+| Key | Value | Written by |
+| --- | --- | --- |
+| `STEP` | `"getloopscale:di:step"` | `@Step` |
+| `WORKFLOW` | `"getloopscale:di:workflow"` | `@Workflow` |
+| `TOOL` | `"getloopscale:di:tool"` | `@Tool` |
+| `SUBAGENT` | `"getloopscale:di:subagent"` | `@SubAgent` |
+| `SQUAD` | `"getloopscale:di:squad"` | `@Squad` |
+| `CRON` | `"getloopscale:di:cron"` | `@Cron` |
+| `HITL` | `"getloopscale:di:hitl"` | `@Hitl` |
+| `RETRIEVER` | `"getloopscale:di:retriever"` | `@Retriever` |
+| `RERANKER` | `"getloopscale:di:reranker"` | `@Reranker` |
+| `TEXT_SPLITTER` | `"getloopscale:di:text-splitter"` | `@TextSplitter` |
+| `MEMORY_SCOPE` | `"getloopscale:di:memory-scope"` | `@MemoryScopeDecorator` |
+| `SANDBOX` | `"getloopscale:di:sandbox"` | `@UseSandbox` |
+| `SUBSCRIPTION` | `"getloopscale:di:subscription"` | `@Subscription` |
+| `AUTH` | `"getloopscale:di:auth"` | `@Auth` |
+| `AUTO_SUMMARIZE` | `"getloopscale:di:auto-summarize"` | `@AutoSummarize` |
+| `EVAL` | `"getloopscale:di:eval"` | `@EvalDecorator` |
+
+Member decorators store a `Map` from member name to options; class decorators store the options
+object. The readers return that stored value itself, not a copy, so do not change what they return.
+
+```ts
+import { AGENT_METADATA_KEYS, Step, readStepMetadata } from "loopzero-di-agent";
+
+class Pipeline {
+  load() {}
+}
+Step({ name: "load-data" })(Pipeline.prototype, "load", {});
+
+const raw = Reflect.getMetadata(AGENT_METADATA_KEYS.STEP, Pipeline);
+console.log(raw);
+console.log(raw === readStepMetadata(Pipeline));
+```
+
+It prints `Map(1) { 'load' => { name: 'load-data' } }` and `true`. `Reflect.getMetadata` follows the
+prototype chain, which is why a subclass decorator ends up in its parent's map
+([Limits](/loopzero/di-agent/concepts/workflow-builder#limits)).
+
+The readers take a `DecoratedClass`, exported as a type: `abstract new (...args: never) => unknown`.
+A class with a public constructor fits it, abstract ones included. An instance does not, and neither
+does a class whose constructor is `private` or `protected` (TypeScript reports `Cannot assign a 'private' constructor type to a 'public' constructor type.`).
+
+## Every export
+
+[All exports](/loopzero/di-agent/exports) lists the 61 exports of `loopzero-di-agent` with the page
+that runs each one, including the six that have no page in the generated API reference. It also lists
+where the doc comments of the published types disagree with the code.
+
+## Errors
+
+| Error | From | When | Message |
+| --- | --- | --- | --- |
+| `ScopeViolationError` | `loopzero-di` | A REQUEST-scoped agent, or a class that depends on it, is resolved outside `runInRequest` | `Scope violation for token "loopzero-di-agent:Agent": REQUEST scope requires container.runInRequest(...) to be active.` |
+| `ScopeViolationError` | `loopzero-di` | `container.requestSeed()` outside a request | `Scope violation for token "requestSeed": requestSeed() requires container.runInRequest(...) to be active.` |
+| `MissingRequestSeedError` | `loopzero-di` | The seeded provider runs in a request opened without `{ seed }` | `The active request scope has no seed. Pass { seed } to runInRequest: container.runInRequest(cb, { seed }).` |
+| `AsyncProviderInSyncResolveError` | `loopzero-di` | `container.resolve(AGENT_TOKEN)` when the factory returns a promise and no `resolveAsync` has built the agent in this scope yet | `Provider for token "loopzero-di-agent:Agent" is async (factory returned a Promise). Use container.resolveAsync() instead of container.resolve().` |
+| `ContainerFrozenError` | `loopzero-di` | `createAgentBoundary` or `register` on a container that has already resolved something | [On the boundary page](/loopzero/di-agent/one-agent-per-request#one-boundary-per-container) |
+| `TypeError` | `loopzero-di` | An `@Injectable()` class with constructor parameters and no `design:paramtypes`, as under `tsx` | `` Class ChatService has @Injectable() but no constructor metadata. Add `"emitDecoratorMetadata": true` to your tsconfig.json. `` |
+| `TypeError` | `loopzero-di` | `{ provide: AGENT_TOKEN, useValue, scope }` with `Scope.REQUEST` or `Scope.TRANSIENT` (no scope and `Scope.SINGLETON` are accepted) | `Provider "loopzero-di-agent:Agent" uses useValue with scope "request", but a ready-made value is one shared object and cannot be scoped per request or per resolve. Use useFactory to build a new value for each scope, or drop the scope.` |
+| `AggregateError` | `loopzero-di` | The agent's `dispose()` threw at the end of a request. It replaces any error `work` threw, which is lost | `One or more instances failed to dispose.` |
+| `AgentDisposedError` | `loopzero-sdk` | The agent is used after its request ended (code `agent_disposed`) | `Agent "<agentId>" has been disposed. Create a new agent or use Agent.resume().` |
+| `Error` | `loopzero-di-agent` | `buildWorkflow` found no steps, a non-method, an unknown `after` or a cycle | [Four messages](/loopzero/di-agent/concepts/workflow-builder#when-buildworkflow-throws) |
+| `WorkflowDuplicateStepIdError` | `loopzero-sdk` | `buildWorkflow` on two steps with the same id (code `workflow_duplicate_step_id`) | `Duplicate step id "same" in workflow.` |
+| `ConfigurationError` | `loopzero-sdk` | `buildWorkflow` on a step id that is not 1 to 64 letters, digits, `-` or `_` starting with a letter or digit (code `invalid_identifier`) | `Identifier contains invalid characters: "a b"` or `Identifier length out of range (1-64): "..."` |
+| `ZodError` | `zod`, through `loopzero-sdk` | `buildWorkflow` with a `@Workflow` name that is empty or longer than 128 characters | A JSON list of issues at path `name` |
+| `ScopeViolationError` | `loopzero-di` | A seeded `SINGLETON` provider resolved outside `runInRequest` before any request built it, or a seeded `TRANSIENT` provider resolved outside `runInRequest` | The `requestSeed` message above. A seeded `REQUEST` provider gives the agent-token message in the first row. A seeded `SINGLETON` that a request already built resolves outside a request without error, returning that request's agent |
+| Error from the factory | your code | `factory` threw or rejected | Rejected by `withAgent` and `resolveAsync` as is |
+
+The `loopzero-di` errors are exported by `loopzero-di`; `AgentDisposedError` by `loopzero-sdk` and
+`loopzero-sdk/errors`. Two problems surface before any of these: without `experimentalDecorators`,
+`tsx` refuses decorator syntax on parameters with `Parameter decorators only work when experimental
+decorators are enabled`; and a second provider for `AGENT_TOKEN` is a warning, not an error
+([One boundary per container](/loopzero/di-agent/one-agent-per-request#one-boundary-per-container)).
+
+## Next
+
+- [All exports](/loopzero/di-agent/exports): every export, the page that runs it, and the doc comments
+  that are wrong.
+- [API reference](/loopzero/di-agent/reference): the generated signature and fields of 55 exports.
+- [Scopes](/loopzero/di/concepts/scopes) and [Lifecycle](/loopzero/di/concepts/lifecycle) in
+  `loopzero-di`: request scopes and disposal in the container.
+- [Overview](/loopzero/di-agent): back to the start.

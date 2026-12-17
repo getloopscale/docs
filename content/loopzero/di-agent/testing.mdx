@@ -1,0 +1,177 @@
+---
+title: Test agent code
+description: Test code that receives a request-scoped agent without calling a model, with a stub agent, a real agent against the scripted model server, or a replacement provider under AGENT_TOKEN.
+---
+
+# Test agent code
+
+Your handlers get their agent from a factory, so a test only has to give them a different factory.
+There are three levels:
+
+| What you replace | Use it to test | Calls a model |
+| --- | --- | --- |
+| The whole agent, with a stub object | Your own logic around the agent: what you send, what you do with the reply | No |
+| The model, with `startScriptedModelServer` from `loopzero-sdk/testing` | The real SDK agent with fixed replies: system prompts, tools, run statuses | No, a local server answers |
+| The provider under `AGENT_TOKEN` | A container built by your application, with one registration swapped | Depends on what you register |
+
+## A real agent against a scripted model
+
+The scripted model server is a local HTTP server that answers each model request with the next step
+of a script. Point the factory at it and the agents are real `loopzero-sdk` agents that never leave the
+machine. This example checks that each request built its own agent from its own seed, and that the
+agent was disposed afterwards:
+
+<include cwd lang="ts" meta='title="di-agent-testing.ts"'>examples/di-agent-testing.ts</include>
+
+The output is the same on every run:
+
+<include cwd lang="text">components/example-outputs/di-agent-testing.txt</include>
+
+- `model.model` is the model selection that points at the local server; `apiKey: "test"` satisfies
+  `Agent.create`, which the server does not check.
+- `model.requests` holds each request the agents sent, so a test can assert on the system prompt, the
+  messages and the tools.
+- Steps are used in the order requests arrive, whichever agent sends them. Run requests one after the
+  other in a test, or script replies that do not depend on the order.
+- `model.assertConsumed()` throws `UnconsumedModelStepsError` (code `unconsumed_model_steps`, message
+  `1 scripted model step remain unconsumed.`) when steps are left.
+- A request after the last step gets an HTTP 500, and the run ends with `status: "error"` and
+  `no scripted model step left` in its error message. The server also remembers that call: a later
+  `model.assertConsumed()` throws `UnexpectedModelCallError` (code `unexpected_model_call`), with the
+  message `Unexpected model call 2: the script has only 1 step.` for a second call against one step.
+  A test that provokes the extra call on purpose should expect `assertConsumed()` to throw.
+
+## In a test runner
+
+The same setup inside `node:test`, which `tsx` runs when you execute the file:
+
+```ts
+// Scripted model: a unit test must not depend on a live model, so the reply is fixed.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { createAgentBoundary } from "loopzero-di-agent";
+
+async function answer(boundary: ReturnType<typeof makeBoundary>, user: string, question: string) {
+  return boundary.withAgent(user, async (agent) => {
+    const result = await (await agent.send(question)).wait();
+    return { status: result.status, text: String(result.result) };
+  });
+}
+
+function makeBoundary(model: Awaited<ReturnType<typeof startScriptedModelServer>>) {
+  return createAgentBoundary({
+    factory: (user: string) =>
+      Agent.create({ apiKey: "test", model: model.model, systemPrompt: `You help ${user}.` }),
+  });
+}
+
+test("answer() sends the question with the user's system prompt", async () => {
+  const model = await startScriptedModelServer({ steps: [{ text: "Paris." }] });
+  try {
+    const reply = await answer(makeBoundary(model), "Ada", "Capital of France?");
+
+    assert.deepEqual(reply, { status: "finished", text: "Paris." });
+    const sent = model.requests[0]!.messages;
+    assert.equal(sent.find((m) => m.role === "system")?.content, "You help Ada.");
+    model.assertConsumed();
+  } finally {
+    await model.close();
+  }
+});
+```
+
+It prints the runner's report with `# pass 1` and `# fail 0`.
+
+## A stub agent
+
+`createAgentBoundary` and `createAgentProvider` accept any factory result, so a plain object works when
+the agent itself is not what you are testing. Give it the methods your code calls:
+
+```ts
+import assert from "node:assert/strict";
+import { createAgentBoundary } from "loopzero-di-agent";
+
+// The code under test only needs send() and wait() from the agent.
+interface ChatAgent {
+  send(message: string): Promise<{ wait(): Promise<{ status: string; result?: string }> }>;
+}
+
+async function shout(agent: ChatAgent, message: string) {
+  const result = await (await agent.send(message)).wait();
+  return String(result.result).toUpperCase();
+}
+
+const sent: string[] = [];
+let disposed = 0;
+const boundary = createAgentBoundary({
+  factory: (): ChatAgent & { dispose(): void } => ({
+    async send(message) {
+      sent.push(message);
+      return { wait: async () => ({ status: "finished", result: `echo ${message}` }) };
+    },
+    dispose() {
+      disposed += 1;
+    },
+  }),
+});
+
+const reply = await boundary.withAgent("Ada", (agent) => shout(agent, "hello"));
+assert.equal(reply, "ECHO HELLO");
+assert.deepEqual(sent, ["hello"]);
+assert.equal(disposed, 1);
+console.log("stub test passed:", reply);
+```
+
+It prints `stub test passed: ECHO HELLO`. The `dispose()` method lets the test check that the request
+released its agent.
+
+## Replace the provider in your application's container
+
+When the application builds its own container, register a different provider under `AGENT_TOKEN` in the
+test. Registering a second provider for a token replaces the first, with a warning on the console, as
+long as nothing has been resolved yet:
+
+```ts
+import { Container, Scope } from "loopzero-di";
+import { AGENT_TOKEN, createAgentProvider } from "loopzero-di-agent";
+
+// What the application registers.
+function buildContainer() {
+  const container = new Container();
+  container.register(
+    createAgentProvider({ factory: () => ({ name: "production agent", reply: (q: string) => `real: ${q}` }) }),
+  );
+  container.register({
+    provide: "answerService",
+    useFactory: (agent: { reply(q: string): string }) => ({ ask: (q: string) => agent.reply(q) }),
+    inject: [AGENT_TOKEN],
+    scope: Scope.REQUEST,
+  });
+  return container;
+}
+
+// In the test: same container, another agent.
+const container = buildContainer();
+container.register(createAgentProvider({ factory: () => ({ name: "test agent", reply: (q: string) => `fake: ${q}` }) }));
+
+const answer = await container.runInRequest(async () => {
+  const service = await container.resolveAsync<{ ask(q: string): string }>("answerService");
+  return service.ask("ping");
+});
+console.log(answer);
+```
+
+It prints `fake: ping`. On stderr, `loopzero-di` writes `[loopzero-di] Warning: provider for token
+"loopzero-di-agent:Agent" replaced.` when the second provider is registered. After the first `resolve`, the container is frozen and `register` throws
+`ContainerFrozenError`; `new Container({ allowDynamicRegistration: true })` lifts that, for tests only.
+
+A `{ provide: AGENT_TOKEN, useValue: stub }` registration works too. It is one shared object: it is
+resolved outside requests, every request gets the same stub, and the container never disposes it.
+
+## Next
+
+- [One agent per request](/loopzero/di-agent/one-agent-per-request): the boundary these tests exercise.
+- [Inject the agent into classes](/loopzero/di-agent/concepts/inject-agent): the providers you replace.
+- [Advanced](/loopzero/di-agent/advanced#errors): the errors a test may assert on.
