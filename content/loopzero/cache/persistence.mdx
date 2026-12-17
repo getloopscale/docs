@@ -1,0 +1,130 @@
+---
+title: Keep the cache on disk
+description: The JSON backend - where the file goes, when it is read and written, flush() before exit, sharing a directory, what is stored in plain text, and the limits with several processes.
+---
+
+# Keep the cache on disk
+
+By default the cache lives in memory and is gone when the process ends. That suits a server that runs
+for days. A command-line tool that runs once per call never sees a hit that way: give it the JSON
+backend.
+
+```text
+persistence?: {
+  backend: "memory" | "json";   // default "memory"
+  dir?: string;                 // required when backend is "json"
+}
+```
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `backend` | `"memory" \| "json"` | `"memory"` | `"json"` keeps a copy of the entries in a file. Any other value throws a `ZodError` |
+| `dir` | `string` | none | The directory of the file. Without it, `"json"` throws `ZodError` with `persistence.dir is required when backend = "json"` |
+
+## Try it
+
+The example runs two processes one after the other over the same directory. The first misses and
+stores an answer; the second finds it in the file:
+
+<include cwd lang="ts" meta='title="persistence.ts"'>examples/cache-persistence.ts</include>
+
+<include cwd lang="text">components/example-outputs/cache-persistence.txt</include>
+
+## The file
+
+- **Name.** One file per namespace: `<dir>/<namespace>.json`, so `support.json` above. A relative
+  `dir` is resolved against the process's working directory.
+- **Created on the first write**, with any missing parent directories.
+- **Contents.** `{ "_schemaVersion": 1, "namespace": "...", "entries": [...] }`. Each entry holds the
+  prompt, the response, the vector, and the times it was created, expires and was last read. The
+  full shape is in [Advanced](/loopzero/cache/advanced#the-stored-entry).
+- **Plain text.** Anyone who can read the file can read every prompt and answer. Do not point `dir`
+  at a folder you commit, and do not cache prompts that hold secrets or personal data.
+- **Size.** Every entry stores its vector as JSON numbers. A file of 1000 short questions measured
+  about 1 MB with the lexical embedder, whose vectors are mostly zeros. With 1536 numbers per vector
+  from an embedding model, 100 entries measured about 3 MB, so 1000 entries are about 30 MB.
+
+## When it reads and writes
+
+**Read once, at `Cache.semantic`.** The file is read before `Cache.semantic` returns, so the first
+`consult` already sees it. `await cache.ready()` resolves at once; it is kept for code written for
+older versions. A missing file is an empty cache.
+
+**Writes wait up to 200 ms.** The first change after a write starts a 200 ms timer. Changes made
+while it runs do not restart it; they go out with the same write of the whole snapshot. So a burst of
+writes becomes one file write. The 200 ms is when the write starts, not a deadline for the disk: the
+timer can fire late, and the write that follows is asynchronous, so waiting 200 ms does not prove a
+change is saved. Use `flush()` for that. The file is replaced in one step (written beside it, then renamed),
+so a reader never sees half a file.
+
+**`flush()` writes now.** `await cache.flush()` writes any pending change and resolves when it is on
+disk. On the memory backend it does nothing.
+
+| How the process ends | A write still pending |
+| --- | --- |
+| The script runs to its end | Written: the pending timer keeps Node.js alive until it fires and the write finishes |
+| `process.exit()`, a crash or a kill signal before the timer fires | Lost |
+| `await cache.flush()` first | Written |
+
+The cache installs no exit handler. Call `flush()` before you call `process.exit()`, and in your
+shutdown handler.
+
+With [the plugin](/loopzero/cache/plugin), the store runs in the background when the run ends, so a
+`flush()` right after `wait()` can run before the entry exists. The package gives no signal when that
+store has finished, and `stats().entries` cannot stand in for one: a write that replaces an entry,
+evicts another or is skipped leaves the count unchanged. When an answer must be on disk before the
+process exits, store it with `remember`, which you can await, and then call `flush()`.
+
+`clear()` empties the store and writes the empty file at once.
+
+**Only changes are written.** `remember`, `clear()` and an `evictExpired()` that removed something
+start a write. Lookups do not. A hit updates the entry's `accessCount`, `accessedAt` and its place in
+the least-recently-used order, and an exact lookup deletes an expired entry it finds, but all of that
+stays in memory until the next change is written. A `flush()` after lookups alone writes nothing, so
+a restart loads the access data and expired entries of the last write.
+
+## A broken file
+
+A file that is not valid JSON, or has another `_schemaVersion`, does not stop the cache. It prints a
+`[cache]` warning, such as `[cache] corrupt snapshot at <path>, starting fresh: ...`, and starts empty.
+The next write replaces the file. Keep a copy if you want to look at it.
+
+## Counters are not saved
+
+`stats()` counts the current process only. A restarted process reports zeros for every counter, and
+`entries` for what it loaded from the file.
+
+## Two caches, one directory
+
+Within one process, two `Cache.semantic` calls with the same `dir` (after resolving it to an absolute
+path) and the same `namespace` share one store: what one writes the other sees at once, and only one
+write timer runs. The `maxEntries` of the first call applies; the second one's is ignored.
+
+Two caches with the same `dir` and different namespaces have separate files and separate stores.
+
+## Several processes
+
+There is no lock between processes. Each process reads the file once, at start, and from then on
+writes its own whole copy:
+
+- A process does not see entries another process writes after it started.
+- When two processes write, the file holds the last writer's entries. The other process's new entries
+  are lost from the file, though that process still has them in memory.
+
+Use the JSON backend for one process at a time: a CLI, a script, a single worker. Several workers
+that share answers need a shared store that this package does not ship.
+
+## Limits
+
+- `maxEntries` is applied on writes, not on load. A file with 1000 entries opened with `maxEntries: 10`
+  holds 1000 entries until the next write, which then keeps the 10 most recently used and counts the
+  others in `evicted`.
+- Expired entries are loaded with the rest. They are never returned, and go from memory when an
+  exact lookup finds them, on `evictExpired()`, or on a write that pushes them out. The file loses
+  them on the next write.
+
+## Next
+
+- [Expiry, exclusions and size](/loopzero/cache/expiry-and-size): `ttl` and `maxEntries`.
+- [Cache inside the agent loop](/loopzero/cache/plugin): when the plugin writes.
+- [Advanced](/loopzero/cache/advanced): the stored entry and every option.

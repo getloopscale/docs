@@ -1,0 +1,170 @@
+---
+title: How prompts match
+description: When two prompts count as the same. Covers the exact key, cosine distance, choosing a threshold from your own prompts, and how namespace, modelId and the embedder keep entries apart.
+---
+
+# How prompts match
+
+A lookup has two stages. The exact stage compares a normalized copy of the prompt and costs no
+embedding. The similar stage embeds the prompt and compares vectors. This page shows both with the
+built-in lexical embedder, which makes no network call, so the output is the same on every run.
+
+<include cwd lang="ts" meta='title="matching.ts"'>examples/cache-matching.ts</include>
+
+## Output
+
+<include cwd lang="text">components/example-outputs/cache-matching.txt</include>
+
+## What it shows
+
+- **The exact stage ignores case and spacing.** Before hashing, the prompt is trimmed, every run of
+  whitespace becomes one space, and the text is lowercased. `"  how do I DEPLOY the app? "` is the same
+  key as `"How do I deploy the app?"`. Punctuation is kept: `"How do I deploy the app"` without the
+  question mark is a different key, and only the similar stage can match it.
+- **The similar stage compares words, with the lexical embedder.** Two words differ between
+  `"How do I deploy my application?"` and the stored prompt, and the distance is 0.33.
+- **A small distance is not the same meaning.** `"How do I delete the app?"` is one word away, at
+  0.17, closer than the reworded question, and it gets the deploy answer. The lexical embedder sees
+  shared words, not what they mean. An embedder backed by an embedding model separates these better;
+  see [Embedders](/loopzero/cache/embedders).
+- **`stats()` counts by stage**: `kvHits`, `semanticHits` and `misses`.
+
+## Distance
+
+The similar stage uses cosine distance, `1 - cosine similarity`:
+
+| Distance | Means |
+| --- | --- |
+| 0 | The vectors point the same way. With the lexical embedder: the same words in any order, or different words that land in the same hash buckets |
+| 1 | Nothing in common. A vector of zeros, such as a prompt of only spaces, is always at 1 |
+| 2 | Opposite directions. The lexical embedder never produces it, because its vectors have no negative values |
+
+A stored entry is a hit when its distance is less than or equal to `threshold`. When several entries
+qualify, the closest one wins. On a tie the cache keeps the first entry it scanned, and a hit moves
+the winner to the end of the scan order, so two entries at the same distance take turns: the same
+prompt asked four times returns answer A, B, A, B. With the lexical embedder this happens when two
+stored prompts have the same words in another order. `threshold` accepts 0 to 2; any other value makes `Cache.semantic`
+throw a `ZodError`.
+
+`threshold` is a distance, so a higher value matches more. The default is 0.85, which is loose.
+With the lexical embedder, "What is the capital of France?" is at 0.83 from "How do I deploy the
+app?", so at the default it gets the deploy answer.
+
+## Choose a threshold
+
+Measure distances on pairs of prompts from your own traffic: pairs that should share an answer and
+pairs that must not. This program prints the distance of each pair. It sets `threshold: 2`, so every
+eligible entry is a hit and reports its distance:
+
+```ts title="distances.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const embedder = createLexicalEmbedder();
+
+async function distance(stored: string, asked: string): Promise<number | "exact"> {
+  const cache = Cache.semantic({ embedder, threshold: 2 }); // a fresh cache per pair
+  await cache.remember(stored, "answer");
+  const result = await cache.consult(asked);
+  if (!result.hit) throw new Error("unreachable with threshold 2");
+  return result.source === "kv" ? "exact" : (result.distance ?? 0);
+}
+
+const pairs: Array<[string, string, "same" | "different"]> = [
+  ["How do I reset my password?", "how do i reset my password?", "same"],
+  ["How do I reset my password?", "How can I reset my password?", "same"],
+  ["How do I reset my password?", "I forgot my password, what do I do?", "same"],
+  ["How do I reset my password?", "How do I change my email?", "different"],
+  ["Summarize ticket 812: login fails on Safari", "Summarize ticket 907: checkout fails on Firefox", "different"],
+];
+
+for (const [stored, asked, expected] of pairs) {
+  const d = await distance(stored, asked);
+  console.log(`${expected.padEnd(9)} ${String(typeof d === "number" ? d.toFixed(4) : d).padEnd(6)} ${asked}`);
+}
+```
+
+```text
+same      exact  how do i reset my password?
+same      0.1667 How can I reset my password?
+same      0.4836 I forgot my password, what do I do?
+different 0.2783 How do I change my email?
+different 0.4286 Summarize ticket 907: checkout fails on Firefox
+```
+
+"How do I change my email?" must not get the password answer, yet it is closer (0.2783) than "I
+forgot my password, what do I do?" (0.4836), which should. No threshold keeps one and rejects the
+other: the lexical embedder counts shared words such as "How do I" and "my". To reject the email
+question the threshold must be below its unrounded distance, 0.2783121635129676: 0.2783 and
+0.27831 still reject it, while 0.28 accepts it. A pair is accepted when its unrounded distance is less
+than or equal to the threshold, so print full distances when you set the boundary. The ticket prompts share "Summarize", "ticket", "fails" and
+"on", and a threshold of 0.45 would answer ticket 907 with the summary of ticket 812.
+
+Pick a threshold below the smallest distance of a "different" pair, and accept the "same" pairs it
+loses, or move to an embedder that compares meaning. Two rules follow:
+
+- **Keep variable data out of cached prompts.** A prompt built from a template plus a ticket, an
+  order or a document differs from the next one in a few words. Cache the questions people ask, not
+  prompts that embed records.
+- **`threshold: 0` is not "the same words only" with the lexical embedder.** A distance of 0 means
+  the same buckets, in any order. "deploy the app now" and "now deploy the app" match, and so do two
+  different words that hash to the same bucket: a stored "buy" answers "cancel" at distance 0. If a
+  wrong answer is worse than a miss, use an exact-match-only cache: an embedder that returns a vector
+  of zeros, which is at distance 1 from everything, with any `threshold` below 1.
+
+## What keeps entries apart
+
+The exact key is built from `namespace`, the embedder `id`, `modelId` and the prompt hash, joined
+with colons. The similar stage checks the first three fields one by one, and the vector length too:
+
+| Field | Set by | Default | Checked in | Changing it |
+| --- | --- | --- | --- | --- |
+| `namespace` | `Cache.semantic({ namespace })`, 1 to 64 characters | `"global"` | Both stages | Separate cache. Use one per tenant, or per user when answers are personal |
+| `modelId` | `Cache.semantic({ modelId })`, 1 to 128 characters | `"unknown"` | Both stages | Separate cache. Set it to the id you pass to `Agent.create({ model })` |
+| Embedder `id` | The embedder, e.g. `loopzero-lexical-v1-d256` | none | Both stages | Separate cache. Vectors from two embedders are never compared |
+| Vector length | The embedder's `dimension` | none | Similar stage only | Entries of another length are skipped in the similar stage, but an exact match still returns them. Change the embedder `id` when you change `dimension` |
+
+The fields are joined without escaping, so a colon inside one can make two different combinations
+produce the same key. Embedder id `"a:b"` with modelId `"c"` and embedder id `"a"` with modelId
+`"b:c"` both give `<namespace>:a:b:c:<hash>`, and in a shared JSON store the second cache gets the
+first one's answer as a `kv` hit. Keep colons out of `namespace`, embedder ids and `modelId` when
+caches share a store.
+
+`namespace` and `modelId` only matter when two caches share a store, which happens with the JSON
+backend (same `dir` and `namespace` in one process, or a file read by a later process). Two in-memory
+caches never share anything. This block shows that the fields keep entries apart even in a shared
+JSON store:
+
+```ts title="isolation.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const dir = mkdtempSync(join(tmpdir(), "cache-"));
+const embedder = createLexicalEmbedder();
+// Plain names here; in an app, use the id you pass to Agent.create({ model }).
+const open = (modelId: string) =>
+  Cache.semantic({ embedder, modelId, namespace: "support", persistence: { backend: "json", dir } });
+
+const small = open("small-model");
+const large = open("large-model"); // same dir and namespace: the same store
+
+await small.remember("What plans do you offer?", "Free and Pro.");
+
+console.log("small-model:", await small.consult("What plans do you offer?"));
+console.log("large-model:", await large.consult("What plans do you offer?"));
+console.log("entries in the shared store:", large.stats().entries);
+```
+
+```text
+small-model: { hit: true, response: 'Free and Pro.', source: 'kv' }
+large-model: { hit: false }
+entries in the shared store: 1
+```
+
+## Next
+
+- [Embedders](/loopzero/cache/embedders): what the lexical embedder can and cannot match, and how to
+  bring one backed by an embedding model.
+- [Expiry, exclusions and size](/loopzero/cache/expiry-and-size): keep stale and personal answers out.
+- [Monitor the cache](/loopzero/cache/monitor): watch `semanticHits` while you tune `threshold`.

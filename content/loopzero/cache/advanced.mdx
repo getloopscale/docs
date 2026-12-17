@@ -1,89 +1,182 @@
 ---
 title: Advanced
-description: Wire the cache as an agent plugin, tune threshold + TTL with an exclude regex, persist to JSON, read stats, and distinguish it from agent.invalidateCache.
+description: Every Cache.semantic option and Cache method, the stored entry and its key, one cache per tenant, how the response cache differs from agent.invalidateCache, and every error and warning.
 ---
 
 # Advanced cache
 
-Verified against `loopzero-sdk-cache`.
+## What the package exports
 
-## Transparent caching — `asPlugin()`
-
-The explicit `consult` / `remember` API is one way in, and the only one that skips the model call on a hit.
-The other is to let the cache work on every `send()`:
-
-```ts
-import { Agent } from "loopzero-sdk";
-import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
-
-const cache = Cache.semantic({ embedder: createLexicalEmbedder() });
-
-const agent = await Agent.create({
-  apiKey, model,
-  plugins: [cache.asPlugin()],   // caches replies; a hit is injected as context, the model is still called
-});
-```
-
-`asPlugin()` is **memoized** — repeated calls return the same `Plugin`, so wiring it into multiple
-agents shares one store.
+| Export | Kind | What it is |
+| --- | --- | --- |
+| `Cache` | class | The cache. Build it with `Cache.semantic(options)`; `new Cache()` does not compile |
+| `createLexicalEmbedder` | function | The built-in embedder ([Embedders](/loopzero/cache/embedders)) |
+| `CacheInvalidTtlError` | class | Thrown on a write when `ttl.default` cannot be parsed |
+| `CacheSemanticOptions`, `CacheTTLConfig`, `CachePersistenceOptions`, `CacheEmbedderRuntime`, `CacheStats`, `CacheEntry` | types | The shapes on this page |
 
 ## `Cache.semantic` options
 
-```ts
-import { Cache } from "loopzero-sdk-cache";
+`Cache.semantic(options)` checks the options and throws a `ZodError` when one breaks a rule below.
+It checks that `ttl.default` is a string or a finite number, but not that the string parses or that
+the number is zero or more; a string that does not parse or a negative number fails on the first
+write. `0` is accepted and stores an entry that has already expired.
 
-Cache.semantic({
-  embedder,                 // REQUIRED — no autoselect (avoids surprise API calls)
-  threshold: 0.85,          // cosine distance 0..2; LOWER = stricter. Default 0.85
-  ttl: { default: "1h" },   // TTL config (see below). Default { default: "1h" }
-  namespace: "global",      // multi-tenant isolation. Default "global"
-  modelId: "gpt-4o-mini",   // modelId stamped on entries. Default "unknown"
-  maxEntries: 1000,         // LRU eviction cap. Default 1000
-  persistence: { backend: "memory" }, // or { backend: "json", dir }
-});
-```
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `embedder` | `CacheEmbedderRuntime` | required | Turns prompts into vectors. Must have a string `id`, a number `dimension` and an `embed` function |
+| `threshold` | `number`, 0 to 2 | `0.85` | The largest cosine distance that counts as a similar match. Lower is stricter ([choose one](/loopzero/cache/how-prompts-match#choose-a-threshold)) |
+| `ttl.default` | `string \| number` | `"1h"` | How long an entry lives. A number is seconds; a string is a whole number with `s`, `m`, `h`, `d` or `w` |
+| `ttl.exclude` | `RegExp` | none | Prompts that match are never looked up or stored. Do not use the `g` or `y` flag |
+| `namespace` | `string`, 1 to 64 characters | `"global"` | Keeps entries apart. Also the plugin name suffix and the JSON file name |
+| `modelId` | `string`, 1 to 128 characters | `"unknown"` | Keeps answers of different models apart. Set it to the id of the model you call |
+| `maxEntries` | integer, 1 to 1,000,000 | `1000` | The most entries kept. A write past it removes the least recently used |
+| `persistence.backend` | `"memory" \| "json"` | `"memory"` | Where entries live ([Keep the cache on disk](/loopzero/cache/persistence)) |
+| `persistence.dir` | `string` | none | The directory of `<namespace>.json`. Required with `"json"` |
 
-## TTL + never-cache exclude
+When you pass `ttl`, pass `default` too: `ttl: { exclude }` alone is rejected.
 
-```ts
-ttl: {
-  default: "30m",              // "1h" | "30m" | 86400 (seconds)
-  exclude: /weather|today|now/i, // queries matching this are NEVER cached
+## `Cache` methods
+
+| Method | Returns | What it does |
+| --- | --- | --- |
+| `consult(prompt)` | `Promise<{ hit: false } \| { hit: true; response; source: "kv" \| "semantic"; distance? }>` | Looks a prompt up. Never throws for an embedder failure |
+| `remember(prompt, response, { usedTools? })` | `Promise<void>` | Stores a pair, or nothing for the cases in [How a write works](/loopzero/cache#how-a-write-works). Throws `CacheInvalidTtlError` for a bad `ttl.default` |
+| `asPlugin()` | `Plugin` | The same plugin object on every call. Register it once: listed twice, its hooks run twice ([Cache inside the agent loop](/loopzero/cache/plugin)) |
+| `stats()` | `CacheStats` | The counters ([Monitor the cache](/loopzero/cache/monitor)) |
+| `evictExpired(now?)` | `number` | Removes expired entries and returns how many. `now` defaults to `Date.now()` |
+| `clear()` | `Promise<void>` | Removes every entry; keeps the counters. Writes the JSON file at once |
+| `flush()` | `Promise<void>` | Writes a pending JSON snapshot now. Does nothing on the memory backend |
+| `ready()` | `Promise<void>` | Resolves at once. The JSON file is read inside `Cache.semantic` |
+
+## The stored entry
+
+Entries are not returned by any method. You see them in a JSON snapshot:
+
+```text
+interface CacheEntry {
+  readonly key: string;            // the exact-match key, see below
+  readonly namespace: string;
+  readonly embedderId: string;     // the embedder's id when the entry was written
+  readonly modelId: string;
+  readonly prompt: string;         // as you passed it, not normalized
+  readonly response: string;
+  readonly vector: ReadonlyArray<number>;  // the prompt's embedding, `dimension` numbers
+  readonly createdAt: number;      // milliseconds since 1970
+  readonly expiresAt: number;      // createdAt + ttl.default
+  readonly accessedAt: number;     // the last hit (in a JSON file: as of the last write)
+  readonly accessCount: number;    // hits so far (in a JSON file: as of the last write)
 }
 ```
 
-The `exclude` regex is the escape hatch for time-sensitive prompts — a "what's the weather now?" answer
-should never be served stale.
+The key is `<namespace>:<embedder id>:<modelId>:<hash>`, where the hash is the first 16 hexadecimal
+characters of the SHA-256 of the prompt after trimming, collapsing whitespace and lowercasing. For
+example `support:loopzero-lexical-v1-d256:unknown:7785e261323ec495`. A write with the same key
+replaces the entry. The vector length is not in the key, and the fields are joined without escaping,
+so a colon inside a namespace, embedder id or modelId can make two caches that share a JSON store
+read each other's exact answers ([details](/loopzero/cache/how-prompts-match#what-keeps-entries-apart)).
 
-## Persistence
+## One cache per tenant
 
-```ts
-persistence: { backend: "json", dir: "./.cache" } // survives restarts
+When answers differ per customer, give each customer a namespace. Keep one cache per namespace for
+the life of the process, so its entries are found again:
+
+```ts title="per-tenant.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const embedder = createLexicalEmbedder();
+const caches = new Map<string, Cache>();
+
+function cacheFor(tenantId: string): Cache {
+  let cache = caches.get(tenantId);
+  if (cache === undefined) {
+    cache = Cache.semantic({ embedder, namespace: `tenant-${tenantId}`, maxEntries: 200 });
+    caches.set(tenantId, cache);
+  }
+  return cache;
+}
+
+await cacheFor("acme").remember("Which plan are we on?", "Acme is on the Pro plan.");
+
+console.log("acme: ", await cacheFor("acme").consult("Which plan are we on?"));
+console.log("globex:", await cacheFor("globex").consult("Which plan are we on?"));
 ```
 
-`"memory"` (default) is process-local; `"json"` loads `dir` before `Cache.semantic` returns
-and persists entries across runs. Writes are debounced by 200 ms, so call
-`await cache.flush()` before a short process exits. With `asPlugin()`, the reply is stored in the background after `run.wait()` resolves,
-so a flush right after it can still write nothing today.
-
-## Stats + maintenance
-
-```ts
-await cache.ready();    // resolves at once; the snapshot is already loaded
-cache.stats();          // { entries, kvHits, semanticHits, misses, excluded, evicted, embedderFailures }
-cache.evictExpired();   // drop expired entries now; returns the count removed
-await cache.clear();    // empty the store
+```text
+acme:  { hit: true, response: 'Acme is on the Pro plan.', source: 'kv' }
+globex: { hit: false }
 ```
 
-## Not to be confused with `agent.invalidateCache`
+A namespace has at most 64 characters. Each cache has its own `maxEntries`, so total memory grows
+with the number of tenants. With the JSON backend, each namespace is its own file in `dir`.
 
-`loopzero-sdk-cache` caches **whole responses** by prompt similarity. Separately,
-`agent.invalidateCache?.(reason, { applyNow? })` is optional on the agent type and a no-op on cloud agents.
-On a local agent the default reloads local context, skills, plugins and subagents at the next `send()`;
-it sends nothing to the provider. `applyNow: true` disposes the agent immediately (recreate to continue). See
-[Agents › Advanced](/loopzero/agents/advanced).
+For answers that are personal to a user, rather than to a tenant, skip the cache, or exclude those
+prompts with `ttl.exclude`.
 
-## Read more
+## Not the same as `agent.invalidateCache`
 
-- [Semantic cache](/loopzero/concepts/cache)
-- [`loopzero-sdk-cache` on npm](https://www.npmjs.com/package/loopzero-sdk-cache)
+The agent handle has an optional `invalidateCache(reason, { applyNow? })`. It does not touch this
+package and does not clear any response cache.
+
+- On a local agent it marks the agent to reload its context files, skills, plugins and subagents at
+  the start of the next `send()`. With `{ applyNow: true }` it disposes the agent at once, and you
+  create a new one to continue.
+- On a cloud agent it does nothing.
+
+It is optional on the agent type, so call it as `agent.invalidateCache?.(...)`. See
+[Agents › Advanced](/loopzero/agents/advanced). To empty this package's cache, call `cache.clear()`.
+
+## Errors and warnings
+
+Thrown:
+
+| Error | Thrown by | Issue code at path | Message |
+| --- | --- | --- | --- |
+| `ZodError` | `Cache.semantic` | `custom` at `embedder` | `embedder must be a CacheEmbedderRuntime with { id, dimension, embed }` |
+| `ZodError` | `Cache.semantic` | `too_small` at `threshold` | `Too small: expected number to be >=0` |
+| `ZodError` | `Cache.semantic` | `too_big` at `threshold` | `Too big: expected number to be <=2` |
+| `ZodError` | `Cache.semantic` | `invalid_union` at `ttl.default` | `Invalid input`: `default` missing, or not a string or finite number |
+| `ZodError` | `Cache.semantic` | `invalid_type` at `ttl.exclude` | `Invalid input: expected RegExp, received string` (for a string) |
+| `ZodError` | `Cache.semantic` | `too_small` / `too_big` at `namespace` | `Too small: expected string to have >=1 characters` / `Too big: expected string to have <=64 characters` |
+| `ZodError` | `Cache.semantic` | `too_small` / `too_big` at `modelId` | `Too small: expected string to have >=1 characters` / `Too big: expected string to have <=128 characters` |
+| `ZodError` | `Cache.semantic` | `invalid_type` at `maxEntries` | `Invalid input: expected int, received number` (for a fraction such as 1.2) |
+| `ZodError` | `Cache.semantic` | `too_small` / `too_big` at `maxEntries` | `Too small: expected number to be >=1` / `Too big: expected number to be <=1000000` |
+| `ZodError` | `Cache.semantic` | `custom` at `persistence` | `persistence.dir is required when backend = "json"` |
+| `ZodError` | `Cache.semantic` | `invalid_value` at `persistence.backend` | `Invalid option: expected one of "memory"\|"json"` |
+| `CacheInvalidTtlError` | `remember`, and the plugin's store | none | `Invalid TTL value: "<value>". Expected number (seconds) or string like "1h" / "30m" / "7d".` Its `input` property holds the value. For a negative number or a string that does not parse |
+| `RangeError` | the lexical embedder's `embed` | none | `Invalid array length`, for a negative or fractional `dimension`. The cache catches it and prints an embedder warning |
+
+`ZodError` comes from `zod`; each problem is in its `issues` array with the option's `path`:
+
+```ts title="bad-options.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+import { ZodError } from "zod";
+
+try {
+  Cache.semantic({ embedder: createLexicalEmbedder(), threshold: 3, maxEntries: 0 });
+} catch (error) {
+  if (!(error instanceof ZodError)) throw error;
+  for (const issue of error.issues) console.log(`${issue.code} ${issue.path.join(".")}: ${issue.message}`);
+}
+```
+
+```text
+too_big threshold: Too big: expected number to be <=2
+too_small maxEntries: Too small: expected number to be >=1
+```
+
+Printed with `console.warn`, never thrown:
+
+| Warning | When |
+| --- | --- |
+| `[cache] embedder failed during lookup, degrading to miss: <message>` | The embedder threw during a lookup |
+| `[cache] embedder failed during store, skipping cache write: <message>` | The embedder threw during a write |
+| `[cache] corrupt snapshot at <file>, starting fresh: <message>` | The JSON file is not valid JSON |
+| `[cache] unsupported schema v<n> at <file>, starting fresh` | The JSON file has another `_schemaVersion` |
+| `[cache] failed to read <file>: <message>` | The JSON file exists but cannot be read |
+| `[cache] debounced flush failed: <message>` | A delayed JSON write failed. `flush()` and `clear()` reject instead |
+
+## Next
+
+- [Overview](/loopzero/cache): when to use the cache and how a lookup works.
+- [Cache an agent's answers](/loopzero/cache/cache-agent-answers): the pattern end to end.
+- [Monitor the cache](/loopzero/cache/monitor): counters and spans.

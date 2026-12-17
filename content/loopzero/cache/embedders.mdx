@@ -1,0 +1,163 @@
+---
+title: Embedders
+description: The embedder turns a prompt into a vector for the similar-match stage. What the built-in lexical embedder matches, how to wrap an embedding API, and what happens when an embedder fails.
+---
+
+# Embedders
+
+`Cache.semantic` requires an `embedder`. It is used by the similar-match stage of `consult` and by
+every `remember` that is not skipped. An exact-key hit never calls it, and neither does a lookup or
+write skipped for an empty prompt, `ttl.exclude`, an empty answer or `usedTools`.
+
+The package ships one embedder, `createLexicalEmbedder()`. Any object with the four members below
+works too, so you can wrap an embedding API.
+
+## The embedder shape
+
+```text
+interface CacheEmbedderRuntime {
+  readonly id: string;
+  readonly model: string;
+  readonly dimension: number;
+  embed(texts: ReadonlyArray<string>): Promise<number[][]>;
+}
+```
+
+| Member | What the cache does with it |
+| --- | --- |
+| `id` | Part of every key and of the similar-match filter. Entries written under one `id` are not returned under another, as long as no colon in an id, `namespace` or `modelId` makes two keys equal ([details](/loopzero/cache/how-prompts-match#what-keeps-entries-apart)). Change it whenever the model, its settings or the dimension change: an exact match does not check the vector length, so an old entry under the same `id` is still returned |
+| `model` | Nothing. It is a name for your own diagnostics |
+| `dimension` | Must be a number, or `Cache.semantic` throws. The similar-match stage skips stored vectors whose length differs from the new prompt's vector |
+| `embed(texts)` | Called with exactly one text; the cache reads the first vector of the result |
+
+`Cache.semantic` checks only that `id` is a string, `dimension` a number and `embed` a function.
+Anything else throws a `ZodError` with the message
+`embedder must be a CacheEmbedderRuntime with { id, dimension, embed }`.
+
+## The lexical embedder
+
+```text
+createLexicalEmbedder(dimension?: number): CacheEmbedderRuntime   // dimension defaults to 256
+```
+
+| Property | Value |
+| --- | --- |
+| `id` | `loopzero-lexical-v1-d<dimension>`, e.g. `loopzero-lexical-v1-d256` |
+| `model` | `loopzero-lexical-hash` |
+| Network | None |
+| `dimension` | A positive integer. `Cache.semantic` accepts any number, but `embed` rejects with `RangeError: Invalid array length` for a negative or fractional one, so every write fails and every lookup past the exact stage is a miss. `0` gives empty vectors, at distance 1 from everything: below a `threshold` of 1 only exact matches hit. At 1 or above, a lookup that gets past the blank-prompt check, `ttl.exclude` and the exact stage is a semantic hit when the store holds an unexpired entry with the same `namespace`, `modelId` and embedder `id`, and a vector of length 0. Entries written by an embedder with another `id` or dimension never match. A blank prompt stays a miss, an excluded prompt stays an exclusion, and an exact repeat stays a `kv` hit |
+| Same text | Same vector, in every process |
+
+It lowercases the text, splits it on whitespace, hashes each word into one of `dimension` buckets,
+counts the words per bucket and scales the vector to length 1. That gives these properties:
+
+- **It matches shared words, not meaning.** "How can I reset my password?" is close to "How do I reset
+  my password?". "I forgot my password" is far from it, and "How do I change my email?" is closer to
+  it than that.
+- **Word order does not count.** "deploy the app now" and "now deploy the app" are at distance 0.
+- **Punctuation is part of a word.** "password?" and "password" are different words, so a prompt
+  without its question mark is one word away.
+- **Unrelated words can collide.** Two words that hash to the same bucket count as the same word.
+  A larger `dimension` makes that rarer. `createLexicalEmbedder(1024)` is a different `id`, so
+  switching to it starts from an empty cache.
+- **A prompt of only whitespace never reaches the embedder.** `consult` counts it as a miss and
+  returns `{ hit: false }` at any `threshold`, and `remember` stores nothing for it.
+
+Use it for exact repeats and near-repeats in wording, in tests, and when an embedding API call per
+lookup costs more than it saves.
+
+## Wrap an embedding API
+
+To match by meaning, wrap an embedding model. This one calls the OpenAI embeddings endpoint with
+`fetch`:
+
+```ts title="openai-embedder.ts"
+// Needs: OPENAI_API_KEY in the environment
+import { Cache, type CacheEmbedderRuntime } from "loopzero-sdk-cache";
+
+function openAiEmbedder(model = "text-embedding-3-small", dimension = 1536): CacheEmbedderRuntime {
+  return {
+    id: `openai-${model}-d${dimension}`, // a new id whenever the model or dimension changes; no colons
+    model,
+    dimension,
+    async embed(texts) {
+      const response = await fetch("https://api.openai.com/v1/embeddings", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+        },
+        body: JSON.stringify({ model, input: texts, dimensions: dimension }),
+      });
+      if (!response.ok) throw new Error(`embeddings request failed: ${response.status}`);
+      const body = (await response.json()) as { data: Array<{ embedding: number[] }> };
+      return body.data.map((item) => item.embedding);
+    },
+  };
+}
+
+const cache = Cache.semantic({ embedder: openAiEmbedder(), threshold: 0.2 });
+
+await cache.remember("How do I reset my password?", "Open Settings, then Security, then Reset password.");
+console.log(await cache.consult("I forgot my password, what do I do?"));
+console.log(cache.stats());
+```
+
+Measure distances with your embedder before you pick `threshold`: an embedding model spreads
+vectors differently from the lexical embedder, so its distances for the same pairs differ.
+[How prompts match](/loopzero/cache/how-prompts-match#choose-a-threshold) has a program for that.
+This block was compiled but not run here, as it needs an OpenAI key.
+
+Each `remember` that is not skipped makes one embedding call, and so does each lookup that gets past
+the empty-prompt and `ttl.exclude` checks and misses the exact stage. A JSON
+snapshot stores every vector: with 1536 dimensions, 1000 entries make a file of about 30 MB.
+
+## When the embedder fails
+
+The cache does not pass an embedder error on. A failed lookup is a miss and a failed write stores
+nothing. Each failure prints one `[cache]` line with `console.warn` and adds 1 to
+`stats().embedderFailures`:
+
+```ts title="failing-embedder.ts"
+import { Cache, type CacheEmbedderRuntime } from "loopzero-sdk-cache";
+
+const down: CacheEmbedderRuntime = {
+  id: "embeddings-v1",
+  model: "example",
+  dimension: 3,
+  async embed() {
+    throw new Error("embedding service unavailable");
+  },
+};
+
+const cache = Cache.semantic({ embedder: down });
+
+await cache.remember("How do I reset my password?", "Open Settings.");
+console.log(await cache.consult("How do I reset my password?"));
+console.log(cache.stats());
+```
+
+```text
+[cache] embedder failed during store, skipping cache write: embedding service unavailable
+[cache] embedder failed during lookup, degrading to miss: embedding service unavailable
+{ hit: false }
+{
+  entries: 0,
+  kvHits: 0,
+  semanticHits: 0,
+  misses: 0,
+  excluded: 0,
+  evicted: 0,
+  embedderFailures: 2
+}
+```
+
+A failed lookup counts in `embedderFailures` and not in `misses`. A cache that stops hitting while
+`embedderFailures` grows has a broken embedder, not cold data. Entries already stored still answer
+exact matches, since that stage needs no embedding.
+
+## Next
+
+- [How prompts match](/loopzero/cache/how-prompts-match): distances and choosing a `threshold`.
+- [Monitor the cache](/loopzero/cache/monitor): alert on `embedderFailures`.
+- [Keep the cache on disk](/loopzero/cache/persistence): what the stored vectors cost on disk.

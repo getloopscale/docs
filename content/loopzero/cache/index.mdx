@@ -1,46 +1,118 @@
 ---
 title: Overview
-description: A semantic LLM response cache — serve a cached answer when a new prompt is close enough, cutting cost and latency.
+description: What the semantic response cache is, when it saves a model call and when it does not, how a lookup and a write work, and when to use provider prompt caching or memory instead.
 ---
 
 # Cache
 
-`loopzero-sdk-cache` is a **semantic** response cache: it embeds prompts and serves a stored answer
-when a new prompt is similar enough. To skip the provider call, look the prompt up with `consult`
-before you call the agent.
+`loopzero-sdk-cache` stores prompt and answer pairs and gives a stored answer back when a new prompt
+is the same, or close enough. You call `cache.consult(prompt)` before you call the model. On a hit you
+use the stored answer and make no model call. On a miss you call the model and store its answer
+with `cache.remember(prompt, answer)`.
 
-```ts
-import { Agent } from "loopzero-sdk";
-import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+It is a separate package. It needs `loopzero-sdk` and `zod` 4 beside it, and Node.js 22.19 or later:
 
-const cache = Cache.semantic({ embedder: createLexicalEmbedder() });
-const agent = await Agent.create({ apiKey, model, plugins: [cache.asPlugin()] });
+```bash
+pnpm add loopzero-sdk-cache loopzero-sdk zod
 ```
 
-- **`Cache.semantic(options)`** — build the cache (`embedder` is required; tune `threshold`, `ttl`,
-  `namespace`, `maxEntries`, `persistence`).
-- **`cache.asPlugin()`**: a `Plugin` you add to `Agent.create({ plugins })`. On a hit it adds the
-  cached answer to the prompt. The model is still called.
-- **`cache.consult(prompt)` / `cache.remember(prompt, response)`** — the explicit API: look up or feed
-  the cache by hand (no agent required).
-- **`createLexicalEmbedder()`** — a dependency-free lexical embedder for the similarity match (no API
-  calls). Swap in a real embedding provider for production-grade semantics.
-- **`cache.stats()`** — hit/miss counters (`CacheStats`: `kvHits`, `semanticHits`, `misses`, …).
-- **`agent.invalidateCache?.(reason, { applyNow? })`**: optional on the agent type, so call it with `?.`. On a local agent, reload its context, skills, plugins
-  and subagents at the start of the next `send()`. It sends nothing to the provider to clear its prompt
-  cache, and `{ applyNow: true }` disposes the agent instead (see [Agents › Advanced](/loopzero/agents/advanced)).
+```ts title="run.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
 
-<Callout type="info">
-Cache ships as a separate package, **`loopzero-sdk-cache`**, and its factory is `Cache.semantic(...)`
-(the embedding strategy is the constructor). Install it alongside `loopzero-sdk`.
-</Callout>
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), threshold: 0.4 });
+
+await cache.remember("How do I reset my password?", "Open Settings, then Security, then Reset password.");
+
+const hit = await cache.consult("how do I reset my password?");
+console.log(hit); // { hit: true, response: "Open Settings, then Security, then Reset password.", source: "kv" }
+```
+
+That block calls no model and needs no key. [Cache an agent's answers](/loopzero/cache/cache-agent-answers)
+puts the same two calls around a real agent.
+
+## When to use it
+
+Use it when the same questions come back and one answer serves everyone who asks: a support bot
+answering "how do I reset my password", a docs assistant, a classifier fed repeated inputs. Each hit
+is a model call you do not pay for and do not wait for.
+
+Do not use it when the answer depends on who asks, on the time, or on data that changes. A cached
+answer is returned as it was stored, to anyone whose prompt is close enough. Leave such prompts out
+with `ttl.exclude`, keep users apart with `namespace`, or do not cache them.
+
+Three LoopZero features reuse earlier work, and they do different jobs:
+
+| | Response cache (this package) | [Provider prompt caching](/loopzero/agents/configure) | [Memory](/loopzero/memory) |
+| --- | --- | --- | --- |
+| What it stores | Whole answers, keyed by prompt | The provider keeps the start of the request (system prompt, tools, conversation) | Facts about the user or the project |
+| Model call on a hit | Skipped, with `consult` | Made, at a lower price for the cached part | Made, with the facts added to the prompt |
+| Where it lives | Your process, or a JSON file | The provider's servers | The agent's memory store |
+| Turn it on | `Cache.semantic(...)` and your own `consult`/`remember` calls | On for the system prompt of Anthropic models (also on Bedrock and Vertex); `promptCache` in the send options extends it to tools and the conversation | `memory` on `Agent.create` |
+| Good for | Repeated questions with one right answer | Long system prompts and long conversations | Personal context across sessions |
+
+## Two ways to wire it
+
+| | `consult` + `remember` | `cache.asPlugin()` |
+| --- | --- | --- |
+| Who calls the cache | Your code | The agent, on every `send()` |
+| Model call on a hit | Skipped | Still made: the stored answer is added to the prompt as context |
+| What a hit saves | The whole call | Nothing today. The model can reuse the stored answer, but it still runs |
+| Replies from runs that called tools | Stored unless you pass `{ usedTools: true }` | Never stored |
+
+Use `consult` and `remember` when the point is to save calls. The plugin is covered in
+[Cache inside the agent loop](/loopzero/cache/plugin), with what the model receives on a hit.
+
+## How a lookup works
+
+`cache.consult(prompt)` goes through these steps and stops at the first that answers:
+
+1. An empty or whitespace-only prompt returns `{ hit: false }` and counts as a miss.
+2. A prompt that matches `ttl.exclude` returns `{ hit: false }` and counts as `excluded`.
+3. **Exact match.** The prompt is trimmed, runs of whitespace become one space, and it is lowercased.
+   The cache hashes that text together with the namespace, the embedder's `id` and the `modelId`.
+   An entry stored under that key and not yet expired is a `kv` hit. No embedding is computed.
+4. **Similar match.** The embedder turns the prompt into a vector. The cache compares it with every
+   stored entry of the same namespace, embedder `id`, `modelId` and vector length that has not
+   expired, and takes the closest one. If its cosine distance is at most `threshold`, it is a
+   `semantic` hit, returned with its `distance`.
+5. Otherwise the result is `{ hit: false }` and counts as a miss.
+
+If the embedder throws in step 4, `consult` does not throw. It prints a `[cache]` warning, counts an
+`embedderFailures`, and returns `{ hit: false }`.
+
+## How a write works
+
+`cache.remember(prompt, response)` stores nothing, and still resolves, when the prompt is empty, the
+response is empty, `usedTools` is `true`, the prompt matches `ttl.exclude`, or the embedder throws.
+Otherwise it embeds the prompt and stores the entry with an expiry of now plus `ttl.default`; a
+`ttl.default` it cannot parse makes it reject with `CacheInvalidTtlError`. A
+second write with the same key replaces the first. When the cache holds more than `maxEntries`
+entries, the least recently used one is dropped.
+
+The scan in step 4 compares the prompt with every eligible entry, one by one. With the default
+`maxEntries` of 1000 that is fast; there is no vector index.
+
+## What it does not do
+
+- It does not choose an embedder for you. `embedder` is required, so turning on a cache never starts
+  calls to an embedding API you did not pick. The package ships one, `createLexicalEmbedder()`, which
+  matches shared words, not meaning. See [Embedders](/loopzero/cache/embedders).
+- It does not share entries between two `Cache.semantic(...)` calls in memory. Each in-memory cache
+  has its own store. Two caches with the same JSON `dir` and `namespace` in one process share one store.
+- It does not clear a provider's prompt cache. `agent.invalidateCache()` on an agent is a different
+  feature; see [Advanced](/loopzero/cache/advanced#not-the-same-as-agentinvalidatecache).
 
 ## Next
 
-- [Cache similar prompts](/loopzero/cache/cache-similar-prompts) — a runnable `consult`/`remember` example.
-- [Advanced](/loopzero/cache/advanced) — the plugin path, threshold + TTL tuning, persistence, and stats.
-
-## Read more
-
-- [Semantic cache](/loopzero/concepts/cache)
-- [`loopzero-sdk-cache` on npm](https://www.npmjs.com/package/loopzero-sdk-cache)
+- [Cache an agent's answers](/loopzero/cache/cache-agent-answers): `consult` and `remember` around a
+  real agent, end to end.
+- [How prompts match](/loopzero/cache/how-prompts-match): exact keys, distances, choosing a
+  `threshold`, namespaces and model ids.
+- [Embedders](/loopzero/cache/embedders): the lexical embedder and how to bring your own.
+- [Expiry, exclusions and size](/loopzero/cache/expiry-and-size): `ttl`, `exclude`, `maxEntries`
+  and cleanup.
+- [Keep the cache on disk](/loopzero/cache/persistence): the JSON backend and `flush()`.
+- [Cache inside the agent loop](/loopzero/cache/plugin): what `asPlugin()` does and does not save.
+- [Monitor the cache](/loopzero/cache/monitor): `stats()` and OpenTelemetry spans.
+- [Test code that uses the cache](/loopzero/cache/testing): deterministic tests, with no model.
+- [Advanced](/loopzero/cache/advanced): every option, the stored entry, sharing a cache, and the errors.

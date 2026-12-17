@@ -1,0 +1,150 @@
+---
+title: Cache an agent's answers
+description: Put consult and remember around agent.send so a repeated question is answered from the cache with no model call. A complete program with a real model.
+---
+
+# Cache an agent's answers
+
+The pattern has three steps: look the prompt up, call the agent only on a miss, and store what it
+answered. This page builds it around a real agent and shows what each call does.
+
+## The complete program
+
+It calls `openai-chatgpt/gpt-6-luna`, which signs in with a ChatGPT login stored in
+`~/.loopzero/auth.json` (or in the directory `LOOPZERO_AUTH_HOME` names). Without that login the first
+run ends with status `"error"` and code `missing_credential`, and the program stops with
+`Error: run ended with status error: missing_credential`. To use another model, change `model.id` and set
+`LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create`; with no key, `Agent.create` throws an
+`AuthenticationError` with code `missing_api_key`.
+
+<include cwd lang="ts" meta='title="cache-agent.ts"'>examples/cache-agent-answers.ts</include>
+
+Save it as `cache-agent.ts` and run it with `npx tsx cache-agent.ts`. The `agent.send calls` line
+counts how many questions reached the model: the two cache hits skip `agent.send`.
+
+## What it prints
+
+This is the output recorded from a real run against `openai-chatgpt/gpt-6-luna`:
+
+<include cwd lang="text">components/example-outputs/cache-agent-answers.txt</include>
+
+The program prints where each answer came from, not the answer, so these lines are the same on
+every run whatever the model says.
+
+The first question goes to the model and takes as long as a model call. The second is an exact hit
+and the third a similar hit: both return the first answer, word for word, in about a millisecond and
+with no model call. The fourth matches `ttl.exclude`, so it goes to the model and is not stored. The
+model's wording changes from run to run; these lines do not.
+
+`remember` checks `ttl.exclude` again and stores nothing for the fourth question, without counting
+it. A write can still change counters: one that pushes the store past `maxEntries` adds to
+`evicted`, and one whose embedder throws adds to `embedderFailures`.
+
+## Serve from a warmed cache
+
+You can fill the cache before the first request, for example with answers from your FAQ that you
+have already approved. Every question below hits, so the agent is created but `agent.send` never
+runs, and the program prints the same lines with or without a model login:
+
+<include cwd lang="ts" meta='title="warm-cache.ts"'>examples/cache-warm.ts</include>
+
+<include cwd lang="text">components/example-outputs/cache-warm.txt</include>
+
+`remember` stores an answer under the `namespace` and `modelId` of the cache, so a warmed answer
+is only served to the model you set in `modelId`. A question that misses still goes to the agent
+and is stored like any other answer.
+
+## Each step
+
+**Build the cache once.** Create it at start-up and share it between requests. Two in-memory
+`Cache.semantic(...)` calls make two separate stores, so an in-memory cache built per request never
+hits. Two JSON caches with the same `dir` and `namespace` in one process share one store
+([Keep the cache on disk](/loopzero/cache/persistence#two-caches-one-directory)).
+
+**Set `modelId` to the model you call.** It is part of every key. Leave it out and it is the string
+`"unknown"`, which only matches other entries written with `"unknown"`. Setting it means switching the
+agent to another model starts from an empty cache, instead of serving the old model's answers.
+
+**Consult before you send.** `consult` resolves to `{ hit: false }` or to
+`{ hit: true, response, source, distance? }`. `source` is `"kv"` for an exact match and `"semantic"`
+for a similar one; only a semantic hit has `distance`. It never throws because of the embedder.
+
+**Store only answers you would give again.** Check that the run finished before you call
+`remember`. A failed or cancelled run has no answer worth replaying. `remember` resolves when it
+stores nothing, for an empty prompt or answer, `usedTools`, `ttl.exclude` or a failing embedder.
+It rejects with `CacheInvalidTtlError` when `ttl.default` is a negative number or a string it cannot
+parse ([Expiry](/loopzero/cache/expiry-and-size#how-long-entries-live-ttldefault)).
+
+**Do not store answers that did something.** If the agent has tools that write, send or pay, a
+stored answer replays the text without the action. Pass `{ usedTools: true }` and `remember` skips
+the write:
+
+```ts title="tools.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder() });
+
+// The reply came from a run that called a tool such as create_ticket: do not replay it.
+await cache.remember("Open a ticket for the login bug", "Ticket #123 created.", { usedTools: true });
+
+console.log(cache.stats().entries); // 0
+```
+
+To find out whether a run called a tool, read its events. A run's `stream()` replays them after
+`wait()`:
+
+```ts title="used-tools.ts"
+// Needs: a model key in LOOPZERO_API_KEY (or pass apiKey to Agent.create)
+import { Agent, Tool } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+import { z } from "zod";
+
+const model = { id: "openai/gpt-4o-mini" };
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), modelId: model.id });
+
+const createTicket = Tool.create({
+  name: "create_ticket",
+  description: "Open a support ticket and return its number.",
+  inputSchema: z.object({ title: z.string() }),
+  async handler({ title }) {
+    return `Ticket #123 created: ${title}`;
+  },
+});
+
+const agent = await Agent.create({
+  model,
+  systemPrompt: "Use create_ticket when the user asks to open a ticket. Answer in one sentence.",
+  tools: [createTicket],
+});
+
+const prompt = "Open a ticket titled 'Login fails on Safari'.";
+const run = await agent.send(prompt);
+const result = await run.wait();
+
+let usedTools = false;
+for await (const event of run.stream()) {
+  if (event.type === "tool_call") usedTools = true;
+}
+
+await cache.remember(prompt, result.result ?? "", { usedTools });
+console.log("called a tool:", usedTools);
+console.log("entries stored:", cache.stats().entries);
+await agent.dispose?.();
+```
+
+With a model that calls the tool, as models do for this prompt, it prints `called a tool: true` and
+`entries stored: 0`.
+
+## Choose the threshold for your prompts
+
+The `threshold` of 0.35 above is a choice for short questions and the lexical embedder. The default,
+0.85, is much looser: with the lexical embedder, "What is the capital of France?" is a hit for a
+stored "How do I deploy the app?" at that setting. Pick the value from your own prompts, as shown
+in [How prompts match](/loopzero/cache/how-prompts-match#choose-a-threshold).
+
+## Next
+
+- [How prompts match](/loopzero/cache/how-prompts-match): what counts as the same prompt.
+- [Expiry, exclusions and size](/loopzero/cache/expiry-and-size): `ttl`, `exclude` and `maxEntries`.
+- [Keep the cache on disk](/loopzero/cache/persistence): survive a restart.
+- [Monitor the cache](/loopzero/cache/monitor): see what the cache saves in production.

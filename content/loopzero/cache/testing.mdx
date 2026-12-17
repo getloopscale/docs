@@ -1,0 +1,117 @@
+---
+title: Test code that uses the cache
+description: Deterministic tests for cached code - the lexical embedder, a fresh cache per test, expiry without waiting, a failing embedder, and the scripted model server to check what the plugin sends on a hit.
+---
+
+# Test code that uses the cache
+
+Everything in the cache can run in a test with no network: the lexical embedder is deterministic,
+the in-memory store starts empty, and the clock it reads is `Date.now()`. For code that uses the
+plugin, `startScriptedModelServer` from `loopzero-sdk/testing` stands in for the model and records
+what the agent sent it.
+
+## Check what the plugin sends on a hit
+
+The test below runs two turns with the same prompt against a scripted model. It checks when the
+reply is stored, and reads the second request to see the cached answer the model received:
+
+<include cwd lang="ts" meta='title="cache-plugin.test.ts"'>examples/cache-plugin-test.ts</include>
+
+<include cwd lang="text">components/example-outputs/cache-plugin-test.txt</include>
+
+What it shows:
+
+- `entries` is 0 right after `wait()` and 1 a moment later: the plugin stores in the background. The
+  count works as a signal here only because the first write goes into an empty cache. A write that
+  replaces an entry, evicts another or is skipped leaves it unchanged, so a test that waits for it to
+  change can wait forever. Wait with a time limit, or test the store through `remember`, which you
+  can await.
+- The second request reached the model, so `model.requests.length` is 2. A plugin hit adds context;
+  it does not answer for the model.
+- The cached answer arrives as a `<memory-context>` block in front of the user message.
+
+## A fresh cache per test
+
+Build a new cache in each test. Two in-memory caches never share entries.
+
+The JSON backend is different: within one process, every cache with the same `dir` and `namespace`
+shares one store. Give each test its own temporary directory, or its own namespace:
+
+```ts title="fresh-dir.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+function freshCache() {
+  const dir = mkdtempSync(join(tmpdir(), "cache-test-"));
+  return Cache.semantic({ embedder: createLexicalEmbedder(), persistence: { backend: "json", dir } });
+}
+
+const a = freshCache();
+await a.remember("How do I deploy?", "Run ship.");
+const b = freshCache();
+console.log("a:", (await a.consult("How do I deploy?")).hit, "| b:", (await b.consult("How do I deploy?")).hit);
+await a.flush();
+```
+
+```text
+a: true | b: false
+```
+
+## Expiry without waiting
+
+Lookups compare an entry's expiry with `Date.now()`. Move the clock forward in the test instead of
+sleeping. With a test runner, use its fake timers; in plain code, replace `Date.now` for the duration:
+
+```ts title="expiry.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), ttl: { default: "30m" } });
+await cache.remember("How do I deploy?", "Run ship.");
+
+const realNow = Date.now;
+try {
+  Date.now = () => realNow() + 31 * 60_000; // 31 minutes later
+  console.log("after 31 minutes:", await cache.consult("How do I deploy?"));
+} finally {
+  Date.now = realNow;
+}
+console.log(cache.stats());
+```
+
+```text
+after 31 minutes: { hit: false }
+{
+  entries: 0,
+  kvHits: 0,
+  semanticHits: 0,
+  misses: 1,
+  excluded: 0,
+  evicted: 1,
+  embedderFailures: 0
+}
+```
+
+The exact stage found the expired entry, deleted it and counted it in `evicted`. To remove every
+expired entry at a given time, call `cache.evictExpired(timestamp)`, which takes the time as an
+argument.
+
+## Other cases worth a test
+
+| Case | How |
+| --- | --- |
+| The embedder is down | An embedder whose `embed` throws. `consult` returns `{ hit: false }` and `embedderFailures` grows ([example](/loopzero/cache/embedders#when-the-embedder-fails)) |
+| A prompt must never be cached | Assert that `consult` on it leaves `misses` unchanged and adds to `excluded` |
+| A tool run is not cached | `remember(prompt, reply, { usedTools: true })`, then `stats().entries` is unchanged. On the plugin path, script a step with `toolCalls` |
+| An answer must not leak to another tenant | Two caches with different `namespace` on one JSON `dir`; the second misses |
+| The threshold | A table of prompt pairs and the expected hit or miss, as in [How prompts match](/loopzero/cache/how-prompts-match#choose-a-threshold) |
+
+Every warning the cache prints starts with `[cache]`, on `console.warn`. A test that should run
+cleanly can fail on any such line.
+
+## Next
+
+- [Cache inside the agent loop](/loopzero/cache/plugin): what the plugin does on each send.
+- [Monitor the cache](/loopzero/cache/monitor): the counters these tests assert on.
+- [Advanced](/loopzero/cache/advanced): every option and the errors.

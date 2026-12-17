@@ -1,0 +1,206 @@
+---
+title: Expiry, exclusions and size
+description: How long entries live (ttl), which prompts are never cached (exclude, usedTools), how many entries the cache keeps (maxEntries), and how to remove entries yourself.
+---
+
+# Expiry, exclusions and size
+
+Three settings decide what stays in the cache: `ttl.default` for how long, `ttl.exclude` for what never
+goes in, and `maxEntries` for how many. All three are options of `Cache.semantic`.
+
+```ts title="settings.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({
+  embedder: createLexicalEmbedder(),
+  ttl: {
+    default: "30m", //                                each entry lives 30 minutes from its write
+    exclude: /\b(today|now|latest|my account)\b/i, // these prompts are never looked up or stored
+  },
+  maxEntries: 500, //                                 the 501st entry drops the least recently used one
+});
+
+await cache.remember("What is on the menu today?", "Soup.");
+await cache.remember("What is the soup of the day?", "Tomato.");
+console.log(cache.stats().entries); // 1: the first prompt matches exclude
+```
+
+## How long entries live: `ttl.default`
+
+| Value | Means |
+| --- | --- |
+| A number | Seconds. `3600` is one hour. `0` makes every entry expire at once |
+| `"<n>s"`, `"<n>m"`, `"<n>h"`, `"<n>d"`, `"<n>w"` | Seconds, minutes, hours, days or weeks. The unit is case insensitive and a space before it is allowed: `"1H"` and `"1 h"` work |
+| Left out | `ttl` defaults to `{ default: "1h" }` |
+
+Only whole numbers work in a string: `"1.5h"` is rejected, write `"90m"`. A bare number in a string,
+such as `"3600"`, is rejected too, and so are a negative number and any other unit, such as `"1y"`.
+
+Bad values fail in two places. `Cache.semantic` checks the shape and throws a `ZodError`: a `ttl`
+without `default`, or a `default` that is neither a string nor a finite number (`Infinity`, `NaN`),
+gives issue code `invalid_union` at path `ttl.default` with the message `Invalid input`. It does not
+parse strings or check the sign, so a negative number and a string such as `"3600"`, `"1.5h"` or
+`"1y"` pass, and throw `CacheInvalidTtlError` on the first write, from `remember` or from the
+plugin's store after a reply:
+
+```ts title="bad-ttl.ts"
+import { Cache, CacheInvalidTtlError, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), ttl: { default: "3600" } });
+console.log("Cache.semantic accepted the value");
+
+try {
+  await cache.remember("How do I reset my password?", "Open Settings.");
+} catch (error) {
+  if (error instanceof CacheInvalidTtlError) {
+    console.log(error.name, "|", error.message, "| input:", error.input);
+  } else {
+    throw error;
+  }
+}
+```
+
+```text
+Cache.semantic accepted the value
+CacheInvalidTtlError | Invalid TTL value: "3600". Expected number (seconds) or string like "1h" / "30m" / "7d". | input: 3600
+```
+
+On the plugin path the agent catches the error, the run finishes normally, and nothing is stored.
+Nothing is printed either, unless you pass a function to `setDiagnosticsSink` from `loopzero-sdk`,
+which then receives `[loopzero-sdk] post_assistant_reply hook failed: Invalid TTL value: "3600". …`.
+To make a bad TTL fail at start-up, call `remember` once with a test prompt right after
+`Cache.semantic`, then `clear()`.
+
+The expiry is fixed when an entry is written: now plus `ttl.default`. Reading an entry does not
+extend it. Writing the same prompt again replaces the entry and starts a new expiry. With
+[the plugin](/loopzero/cache/plugin), every reply is written, so a prompt asked again and again keeps
+getting a fresh entry with the model's latest reply.
+
+An expired entry is never returned. In the exact stage it is deleted when it is found and counted in
+`evicted`. The similar stage skips expired entries without deleting them; `evictExpired()` removes those.
+
+## What is never cached: `ttl.exclude`
+
+`exclude` is a regular expression tested on the raw prompt. A prompt that matches is not looked up
+(`consult` returns `{ hit: false }` and counts it in `excluded`) and not stored (`remember` returns
+without writing, and counts nothing). Use it for answers that go stale or depend on the person:
+"today", "now", "latest", "my order".
+
+Test the expression on real prompts. One that matches most questions turns the cache off while
+`misses` stays low; `excluded` is the counter that shows it.
+
+<Callout type="warn" title="No g or y flag">
+  `RegExp.test` with the `g` or `y` flag remembers where it stopped and starts from there on the next
+  call. The cache reuses your object, so every other call does not match:
+
+  ```ts title="sticky-flag.ts"
+  import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+  const cache = Cache.semantic({
+    embedder: createLexicalEmbedder(),
+    ttl: { default: "1h", exclude: /\btoday\b/gi }, // the g flag is the mistake
+  });
+
+  for (let i = 0; i < 4; i += 1) await cache.consult("What is on the menu today?");
+  const { excluded, misses } = cache.stats();
+  console.log({ excluded, misses });
+  ```
+
+  ```text
+  { excluded: 2, misses: 2 }
+  ```
+
+  Half of the lookups ran as if the prompt were allowed, and the same happens to writes.
+</Callout>
+
+## Replies that came from tools
+
+A reply produced by a run that called a tool should not be replayed: a stored "Ticket #123 created"
+hands the next person a ticket number for a ticket that was never created.
+
+- `remember(prompt, response, { usedTools: true })` writes nothing. `usedTools` defaults to `false`.
+  [Cache an agent's answers](/loopzero/cache/cache-agent-answers#each-step) shows how to read it from
+  a run.
+- The plugin reads it from the run for you and never stores such a reply.
+
+## Empty prompts and answers
+
+An empty or whitespace-only prompt is never looked up or stored; `consult` counts it in `misses`. An
+empty response is not stored either.
+
+## How many entries: `maxEntries`
+
+`maxEntries` is an integer from 1 to 1,000,000, default 1000. A write that takes the store over the
+limit removes the least recently used entry and adds 1 to `evicted`. A hit in either stage counts
+as a use, so an entry that keeps answering stays:
+
+```ts title="lru.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), maxEntries: 2, threshold: 0 });
+
+await cache.remember("first question", "1");
+await cache.remember("second question", "2");
+await cache.consult("first question"); //   a hit: "first question" is now the most recently used
+await cache.remember("third question", "3"); // over the limit: "second question" goes
+
+for (const prompt of ["first question", "second question", "third question"]) {
+  console.log(prompt, "->", (await cache.consult(prompt)).hit ? "hit" : "miss");
+}
+console.log("evicted:", cache.stats().evicted);
+```
+
+```text
+first question -> hit
+second question -> miss
+third question -> hit
+evicted: 1
+```
+
+Each entry keeps its full vector in memory: `dimension` numbers. For the lexical embedder that is 256
+numbers per entry; for a 1536-dimension embedding model, six times as many.
+
+## Remove entries yourself
+
+| Method | What it does |
+| --- | --- |
+| `evictExpired(now?)` | Deletes every expired entry, returns how many and adds that to `evicted`. `now` is a timestamp in milliseconds, default `Date.now()`; pass a later time to test expiry without waiting |
+| `clear()` | Deletes every entry. Returns a promise. The counters are kept, so `entries: 0` beside earlier hits is expected. With the JSON backend it also writes the empty file at once |
+
+There is no method to delete one entry. To drop one answer, `remember` the same prompt with a new
+answer, or use a `namespace` you can clear on its own.
+
+```ts title="cleanup.ts"
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), ttl: { default: "1m" } });
+await cache.remember("question one", "a");
+await cache.remember("question two", "b");
+
+console.log("expired now:", cache.evictExpired());
+console.log("expired two minutes from now:", cache.evictExpired(Date.now() + 2 * 60_000));
+console.log(cache.stats());
+```
+
+```text
+expired now: 0
+expired two minutes from now: 2
+{
+  entries: 0,
+  kvHits: 0,
+  semanticHits: 0,
+  misses: 0,
+  excluded: 0,
+  evicted: 2,
+  embedderFailures: 0
+}
+```
+
+You do not need to call `evictExpired` for correctness. It frees memory held by expired entries that
+nobody asks for.
+
+## Next
+
+- [Keep the cache on disk](/loopzero/cache/persistence): entries that survive a restart.
+- [Monitor the cache](/loopzero/cache/monitor): what each counter tells you.
+- [Advanced](/loopzero/cache/advanced): every option in one table, and the errors.

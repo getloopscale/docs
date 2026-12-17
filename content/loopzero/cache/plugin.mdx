@@ -1,0 +1,166 @@
+---
+title: Cache inside the agent loop
+description: What cache.asPlugin() does on every send - the lookup before the run, the cached answer added to the prompt, the store after the run - and why a hit still calls the model.
+---
+
+# Cache inside the agent loop
+
+`cache.asPlugin()` returns a plugin for `Agent.create({ plugins })`. The agent then consults the
+cache before every `send()` and stores every reply after it, with no `consult` or `remember` in your
+code.
+
+<Callout type="warn" title="A plugin hit does not skip the model call">
+  On a hit, the plugin adds the stored answer to the prompt and the model is called as usual. The
+  request costs tokens and takes as long as any other, and the model's reply need not be the stored
+  text. To skip the call, use [`consult` and `remember`](/loopzero/cache/cache-agent-answers).
+</Callout>
+
+```ts title="plugin.ts"
+// Needs: a model key in LOOPZERO_API_KEY (or pass apiKey to Agent.create)
+import { Agent } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const model = { id: "openai/gpt-4o-mini" };
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), modelId: model.id });
+
+const agent = await Agent.create({
+  model,
+  systemPrompt: "Answer in one short sentence.",
+  plugins: [cache.asPlugin()],
+});
+
+const prompt = "Name one prime number greater than 50. Answer with the number only.";
+
+const first = await (await agent.send(prompt)).wait();
+await new Promise((resolve) => setTimeout(resolve, 100)); // the store runs after wait(), in the background
+console.log("run 1:", first.result, "| tokens:", first.usage?.totalTokens, "|", cache.stats());
+
+const second = await (await agent.send(prompt)).wait();
+console.log("run 2:", second.result, "| tokens:", second.usage?.totalTokens, "|", cache.stats());
+
+await agent.dispose?.();
+```
+
+The second run is a `kv` hit and still makes a model call: it reports tokens, more than the first,
+because it carries the stored answer and the first turn of the conversation. The model is free to
+answer differently. In this run it did:
+
+```text
+run 1: 53 | tokens: 36 | {
+  entries: 1,
+  kvHits: 0,
+  semanticHits: 0,
+  misses: 1,
+  excluded: 0,
+  evicted: 0,
+  embedderFailures: 0
+}
+run 2: 59 | tokens: 92 | {
+  entries: 1,
+  kvHits: 1,
+  semanticHits: 0,
+  misses: 1,
+  excluded: 0,
+  evicted: 0,
+  embedderFailures: 0
+}
+```
+
+## What happens on each send
+
+1. **Before the run**, the plugin looks up the text of the message you sent, through the same stages
+   as `consult`, and counts the result in `stats()`.
+2. **On a hit**, the stored answer becomes recalled context. The agent puts it in front of your
+   message, and the model receives this as the user message:
+
+   ```text
+   <memory-context>
+   Run `npm run ship`.
+   </memory-context>
+
+   How do I deploy?
+   ```
+
+   Memory plugins use the same block. When several plugins return context, the agent joins them with a
+   blank line. Past `maxRecallContextBytes` characters (an `Agent.create` option, default 16,000), the
+   text is cut and ends with `…[truncated]`.
+3. **On a miss**, the message goes to the model unchanged.
+4. **After the run** ends, the agent runs the plugin's store, whether or not you call `wait()` or
+   `stream()`. It stores your message with the run's final text, through the same checks as `remember`. A run that
+   called a tool is never stored. An empty reply is never stored.
+
+The store does not hold up `wait()`. It runs right after, in the background: `cache.stats().entries`
+read on the next line can still show the old count, and a `flush()` on the next line can run before
+the entry exists.
+
+Every reply is stored under the message you sent. After a `kv` hit that is the same key, so the new
+reply replaces the entry and starts its `ttl` over: a prompt that keeps being asked keeps the model's
+latest answer. After a `semantic` hit the message is a different key, so the reply is added as a new
+entry. The new entry counts toward `maxEntries`, and when the cache is full the least recently
+used entry is evicted. The lookup made the matched entry the most recently used, so it survives
+unless `maxEntries` is 1 or other sends pushed it to the oldest place before the reply was stored.
+With `maxEntries: 1`, a semantic hit leaves only the new reply, and the original prompt then gets
+that reply as a semantic hit.
+
+Errors in either step do not reach your code. A failing embedder prints a `[cache]` warning. Any
+other error, such as an invalid `ttl.default`, is dropped without output unless you set
+`setDiagnosticsSink` from `loopzero-sdk`.
+
+## Use the plugin and `consult` together
+
+`consult` before `send` skips the model on a hit, and the plugin stores the replies, so you do not
+write `remember` yourself or read `usedTools`:
+
+```ts title="consult-and-plugin.ts"
+// Needs: a model key in LOOPZERO_API_KEY (or pass apiKey to Agent.create)
+import { Agent } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const model = { id: "openai/gpt-4o-mini" };
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), modelId: model.id, threshold: 0.3 });
+const agent = await Agent.create({ model, plugins: [cache.asPlugin()] });
+
+async function ask(prompt: string): Promise<string> {
+  const cached = await cache.consult(prompt);
+  if (cached.hit) return `[cache] ${cached.response}`;
+  const result = await (await agent.send(prompt)).wait();
+  return `[model] ${result.result}`;
+}
+
+console.log(await ask("What is the capital of Japan? One word."));
+await new Promise((resolve) => setTimeout(resolve, 100)); // let the plugin store the reply
+console.log(await ask("What is the capital of Japan? One word."));
+console.log(cache.stats());
+await agent.dispose?.();
+```
+
+The first line comes from the model and the second from the cache. On a miss the plugin looks the
+prompt up a second time, so each miss counts twice in `misses`: `{ kvHits: 1, misses: 2, ... }`.
+
+## The plugin object
+
+| Property | Value |
+| --- | --- |
+| `name` | `cache-semantic-<namespace>`, e.g. `cache-semantic-global` |
+| Hooks | `pre_user_send` (lookup) and `post_assistant_reply` (store) |
+| Calling `asPlugin()` again | Returns the same object. Adding it twice to `plugins` still registers the hooks twice: each send does two lookups and two stores, counted twice in `stats()` and with twice the embedding calls. Add it once |
+| Several agents | Pass the same plugin, or plugins of the same cache, to share one store |
+
+Both hooks are described in [Plugin hooks](/loopzero/hooks/plugin-hooks).
+
+## When to use it
+
+The plugin gives the model its earlier answer to a similar question, which can keep answers
+consistent from one run to the next. It does not lower cost or latency today. If either is the goal,
+use `consult` before `send`, alone or with the plugin storing replies as above.
+
+The hooks run in the local agent's send path. A cloud agent does not get them: for
+`Agent.create({ cloud, plugins })`, the SDK sends only plugin names given as `{ enabled: [...] }`, and
+drops an array of plugin objects such as `[cache.asPlugin()]`. This was checked in the SDK code, not
+on a live cloud agent. With a cloud agent, use `consult` and `remember` around `send()`.
+
+## Next
+
+- [Cache an agent's answers](/loopzero/cache/cache-agent-answers): the path that skips the call.
+- [Test code that uses the cache](/loopzero/cache/testing): check what the model receives on a hit.
+- [Monitor the cache](/loopzero/cache/monitor): count the plugin's hits and misses.

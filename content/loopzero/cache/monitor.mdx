@@ -1,0 +1,164 @@
+---
+title: Monitor the cache
+description: Read cache.stats() to tell a cold cache from a too-broad exclude, a too-strict threshold or a broken embedder, and trace each lookup and write with OpenTelemetry spans.
+---
+
+# Monitor the cache
+
+The cache tells you what it does in two ways: counters from `cache.stats()`, and an OpenTelemetry
+span for every lookup and write when `@opentelemetry/api` is installed.
+
+## `stats()`
+
+`cache.stats()` returns a snapshot of these counters. It is synchronous.
+
+| Counter | Counts |
+| --- | --- |
+| `entries` | Entries in the store now, expired ones included until they are removed |
+| `kvHits` | Lookups answered by the exact stage, with no embedding |
+| `semanticHits` | Lookups answered by the similar stage |
+| `misses` | Lookups that found nothing, plus lookups of an empty or whitespace-only prompt |
+| `excluded` | Lookups skipped because the prompt matched `ttl.exclude` |
+| `evicted` | Entries removed for `maxEntries`, for expiry when an exact lookup found them, or by `evictExpired()` |
+| `embedderFailures` | Lookups and writes whose embedding call threw |
+
+"Lookups" means `consult` calls and the plugin's lookup before each send. Writes change only
+`entries`, `evicted` and `embedderFailures`.
+
+Every counter except `entries` only goes up and is kept by `clear()`. `entries` is the current size
+of the store: it falls on `clear()` and when expired entries are removed. When a write
+adds a new key to a full cache, the new entry goes in first and the oldest comes out, so `entries` stays at
+`maxEntries` while `evicted` rises by 1. A write to a key that is already stored replaces that entry
+and makes it the newest, so it is evicted last: `entries` and `evicted` do not change. A JSON snapshot loaded at start-up is not trimmed to `maxEntries`.
+If a new process opens a snapshot of 3 entries with `maxEntries: 1`, `entries` is 3 until the
+first write. A write of a new key adds a fourth entry and evicts down to the limit in one go: `entries`
+falls from 3 to 1 and `evicted` rises by 3. A write to one of the 3 stored keys replaces it and then
+evicts the other 2: `evicted` rises by 2. All of them
+belong to the process: the JSON backend saves
+entries, not counters. Two caches that [share a JSON store](/loopzero/cache/persistence#two-caches-one-directory)
+share the counters too.
+
+### What the counters tell you
+
+| You see | It means | Do this |
+| --- | --- | --- |
+| `misses` high, hits low, early on | The cache is cold | Wait for traffic. Check that one cache instance serves every request |
+| `misses` high and `entries` stays low | Answers are not stored | Check that your code calls `remember` on a miss, and that answers are not empty |
+| `kvHits` healthy, `semanticHits` 0 | `threshold` is too strict for your embedder | [Measure distances](/loopzero/cache/how-prompts-match#choose-a-threshold) and raise it |
+| `semanticHits` high, users report wrong answers | `threshold` is too loose | Lower it |
+| `excluded` high | `ttl.exclude` matches more than you meant | Test the expression on real prompts |
+| `embedderFailures` rising, hits dropping | The embedder is failing. A failed lookup returns `{ hit: false }` but counts in `embedderFailures`, not in `misses` | Fix the embedder. Exact hits keep working |
+| `evicted` rising fast | `maxEntries` is too small for your traffic, or `ttl` is short | Raise `maxEntries` or the TTL |
+
+The hit rate is `(kvHits + semanticHits) / (kvHits + semanticHits + misses)`. Leave `excluded` out: those
+prompts never had a chance to hit. This rate covers only lookups the cache could finish. A lookup
+whose embedder threw is in none of the three counters, so an embedder outage does not lower it: one
+exact hit and one failed lookup give 100%. `embedderFailures` also counts failed writes, so it cannot
+be added to the denominator; alert on it separately.
+
+```ts title="hit-rate.ts"
+import { Cache, createLexicalEmbedder, type CacheStats } from "loopzero-sdk-cache";
+
+function hitRate(s: CacheStats): number {
+  const looked = s.kvHits + s.semanticHits + s.misses;
+  return looked === 0 ? 0 : (s.kvHits + s.semanticHits) / looked;
+}
+
+const cache = Cache.semantic({ embedder: createLexicalEmbedder(), threshold: 0.2 });
+await cache.remember("How do I reset my password?", "Open Settings, then Security.");
+
+for (const prompt of [
+  "How do I reset my password?",
+  "How can I reset my password?",
+  "How do I cancel my plan?",
+  "How do I reset my password?",
+]) {
+  await cache.consult(prompt);
+}
+
+const stats = cache.stats();
+console.log(stats);
+console.log(`hit rate: ${(hitRate(stats) * 100).toFixed(0)}%`);
+```
+
+```text
+{
+  entries: 1,
+  kvHits: 2,
+  semanticHits: 1,
+  misses: 1,
+  excluded: 0,
+  evicted: 0,
+  embedderFailures: 0
+}
+hit rate: 75%
+```
+
+The counters live in the process. To graph them, read `stats()` on a timer and send the values to
+your metrics system. Graph the change per interval for the counters that only grow, and `entries` as a
+level.
+
+## OpenTelemetry spans
+
+When `@opentelemetry/api` can be loaded from the `loopzero-sdk-cache` package's location, the cache
+records a span on the global tracer provider for every lookup and every write. The tracer is named
+`loopzero-sdk/cache`.
+
+| Span | Attribute | Value |
+| --- | --- | --- |
+| `cache.lookup`, `cache.store` | `cache.namespace` | The cache's namespace |
+| | `cache.embedder_id` | The embedder's `id` |
+| `cache.lookup` | `cache.hit` | `"kv"`, `"semantic"` or `"miss"` |
+| | `cache.distance` | The distance, on a semantic hit |
+| | `cache.ttl_remaining_s` | Seconds the matched entry has left, on a hit |
+| `cache.lookup`, `cache.store` | `cache.bypass_reason` | Why the step was skipped: `"empty_prompt"`, `"exclude_regex"` or `"embedder_failure"`; on a store also `"empty_response"` or `"used_tools"` |
+| `cache.store` | `cache.stored` | `true` when an entry was written |
+
+This block records spans in memory and prints them:
+
+```ts title="spans.ts"
+import { trace } from "@opentelemetry/api";
+import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const exporter = new InMemorySpanExporter();
+trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] }));
+
+const cache = Cache.semantic({
+  embedder: createLexicalEmbedder(),
+  threshold: 0.4,
+  ttl: { default: "1h", exclude: /\btoday\b/i },
+});
+
+await cache.remember("How do I deploy the app?", "Run ship.");
+await cache.consult("How do I deploy the app?");
+await cache.consult("How do I deploy my application?");
+await cache.consult("What is the weather today?");
+await cache.consult("Something unrelated");
+
+for (const span of exporter.getFinishedSpans()) {
+  const { ["cache.namespace"]: _ns, ["cache.embedder_id"]: _id, ...rest } = span.attributes;
+  console.log(span.name.padEnd(12), JSON.stringify(rest));
+}
+```
+
+```text
+cache.store  {"cache.stored":true}
+cache.lookup {"cache.hit":"kv","cache.ttl_remaining_s":3599}
+cache.lookup {"cache.hit":"semantic","cache.distance":0.33333333333333315,"cache.ttl_remaining_s":3599}
+cache.lookup {"cache.bypass_reason":"exclude_regex"}
+cache.lookup {"cache.hit":"miss"}
+```
+
+`cache.ttl_remaining_s` is rounded down, so it reads 3599 or 3600 for a fresh one-hour entry.
+
+`@opentelemetry/api` is an optional peer dependency of `loopzero-sdk-cache`; install it yourself.
+If it cannot be loaded from the package's location, which can happen with an isolated `node_modules`
+layout where only another package has it, the cache records no spans and prints nothing about it.
+When no span appears, check that first.
+
+## Next
+
+- [How prompts match](/loopzero/cache/how-prompts-match): tune `threshold` with the counters.
+- [Embedders](/loopzero/cache/embedders): what an embedder failure looks like.
+- [Observability](/loopzero/observability): tracing for the rest of the agent.
