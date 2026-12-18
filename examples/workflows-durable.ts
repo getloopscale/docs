@@ -1,4 +1,10 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Workflow, fn } from "loopzero-sdk/workflow";
+
+// A new directory for each run, so no snapshot from an earlier run is listed.
+const dir = mkdtempSync(join(tmpdir(), "workflows-durable-"));
 
 let warehouseUp = false;
 
@@ -6,7 +12,7 @@ let warehouseUp = false;
 // keepHistory keeps all of them, so history() and rerunFrom() can use them.
 const order = Workflow.create({
   name: "order",
-  persistence: { backend: "json", dir: ".loopzero/workflows", durability: "step", keepHistory: true },
+  persistence: { backend: "json", dir, durability: "step", keepHistory: true },
 })
   .then(fn("price", (input: { qty: number }) => input.qty * 12))
   .then(fn("reserve", (total: number) => {

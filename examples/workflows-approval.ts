@@ -1,7 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Workflow, fn } from "loopzero-sdk/workflow";
 
 // Snapshots go to JSON files, so a resume could happen in another process after a restart.
-const persistence = { backend: "json" as const, dir: ".loopzero/workflows" };
+// A new directory for each run of this example, so earlier snapshots are not counted.
+const dir = mkdtempSync(join(tmpdir(), "workflows-approval-"));
+const persistence = { backend: "json" as const, dir };
 
 function buildRefundFlow() {
   return Workflow.create({ name: "refund", persistence })
