@@ -24,7 +24,7 @@ description: Open the memory index from your own code, keep it in Postgres, cons
 | `namespace`, `storePath` | string | none | Do not change where memory is stored. `Agent.create` still refuses a `storePath` that contains `..` or is absolute | |
 | `scope` | `"agent"`, `"user"` or `"team"` | none | Does not change where memory is stored | |
 
-Three `Agent.create` options sit next to `memory`: `memoryContext` and `plugins` for
+Four `Agent.create` options sit next to `memory`: `memoryContext` and `plugins` for
 [adapters](/loopzero/memory/adapters), `memoryProvider` [below](#replace-the-memory-layer), and
 `maxRecallContextBytes` for [hooks](#recall-through-a-plugin-hook).
 
@@ -89,11 +89,12 @@ An unknown `embedding.provider` throws a plain `Error`:
 ## Keep the index in Postgres
 
 `index.store` moves the search index out of the SQLite file into any `MemoryIndexStore`. The fact
-files stay on disk; only the index moves. `loopzero-storage-postgres` ships one, backed by
-pgvector:
+files stay on disk; only the index moves. `loopzero-storage-postgres` ships one. Without
+`index.embedding`, as below, it keeps keyword search only and does not need pgvector; with one, it
+creates the pgvector extension and a vector column:
 
 ```ts
-// Needs: PostgreSQL with pgvector, DATABASE_URL, and an OpenAI API key in OPENAI_API_KEY
+// Needs: a PostgreSQL server in DATABASE_URL, and an OpenAI API key in OPENAI_API_KEY
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -158,8 +159,8 @@ example under [failures](#when-a-sweep-fails) shows a call.
 | `cwd` | string | required | The project folder |
 | `directory` | string | `<cwd>/.loopzero/memory` | Where the note is written, and the first folder read, when the agent set `memory.directory`. Absolute or `~/` |
 | `embedding` | `{ provider, model? }` | required | Embeddings to compare facts. `ollama` works here, with a local server |
-| `dedupThreshold` | number, 0 to 1 | `0.95` | Cosine similarity at or above which two facts count as one |
-| `clusterThreshold` | number, 0 to 1 | `0.75` | Similarity at or above which facts join a cluster |
+| `dedupThreshold` | number (meant as 0 to 1, not checked) | `0.95` | Cosine similarity at or above which two facts count as one |
+| `clusterThreshold` | number (meant as 0 to 1, not checked) | `0.75` | Similarity at or above which facts join a cluster |
 
 What the sweep does:
 
@@ -184,9 +185,10 @@ What the sweep does:
    With a built-in embedding provider, "embedded" does not always mean a request: a fact text
    already in the shared 5,000-entry cache (the one active recall and search use) is not sent
    again. A second sweep of unchanged facts in the same process makes no request only while
-   every vector it needs is still in that cache. The deduplication step embeds every `project`
-   fact before the 500 cap, so with more than about 5,000 distinct fact texts the cache evicts
-   some and later sweeps send requests again.
+   every vector it needs is still in that cache. A sweep embeds every `project` fact (when
+   there are two or more) plus up to 500 facts for clustering. The cache holds one entry per
+   distinct model and text, so a fact in both groups counts once. When the distinct texts are
+   more than 5,000, the cache evicts some and later sweeps send requests again.
 4. Writes one note, `notes/dreamed-<time>.md`, in the write folder, and adds an entry to
    `dream-diary.md`.
 
@@ -292,8 +294,8 @@ A provider implements `MemoryProvider`:
 | `buildTools(handle, { agentId, model })` | yes | At the start of each run | The tools to give the model |
 | `runActivePass(handle, { userMessage, history, agentId })` | yes | Before the model runs | `{ facts, systemPromptAdditions?, breakerTripped? }`. Only `systemPromptAdditions` reaches the model, in the system prompt. `facts` is not injected: put the text you want the model to see in `systemPromptAdditions` |
 | `dispose(handle)` | yes | At the end of each run | |
-| `sync?(handle)` | no | At the end of each run | |
-| `recordSessionSummary?(args)` | no | After a finished run, when memory is not disabled | Replaces the built-in transcript writer. `args` has `cwd` (the agent's `local.cwd`), `memoryRoot` (the resolved write folder, with `userId`), `runId`, `agentId`, `userText`, `assistantText`, `status` (always `"finished"`, since only finished runs get here) and `at` (epoch ms). Leave it out to keep the built-in transcripts |
+| `sync?(handle)` | no | At the end of each run whose status is `finished`; failed and cancelled runs skip it | A failure is recorded only as a `memory.sync.failed` event on the send's tracing span |
+| `recordSessionSummary?(args)` | no | After a finished run that has a `result`, when memory is not disabled | Replaces the built-in transcript writer. `args` has `cwd` (the agent's `local.cwd`), `memoryRoot` (the resolved write folder, with `userId`), `runId`, `agentId`, `userText`, `assistantText`, `status` (always `"finished"`, since only finished runs get here) and `at` (epoch ms). Leave it out to keep the built-in transcripts |
 
 Read the workspace from `recordSessionSummary`'s `cwd` or from your own options, since `init`
 gets the process directory.
@@ -511,12 +513,16 @@ word that matched can be missing from `text`. The returned object is also a tool
 
 ## See what memory did
 
-Memory problems never fail a run. Each one is reported in one of three places:
+Memory problems during a send do not fail the run. Two things are outside this section: bad
+memory options throw at `Agent.create` (for example `memory_path_traversal` for a `storePath`
+outside the workspace), and a failed `MemoryProvider.sync` or `MemoryProvider.dispose` is recorded only on the tracing
+span (`memory.dispose.failed` for dispose).
+The rest is reported in one of three places:
 
 | Where | What arrives there | How to read it |
 | --- | --- | --- |
-| stderr, or your sink | A capture that stored nothing, a refused `userId` or `directory` (once per process for each `cwd` and `directory`, then once per failed `Remember:`), a full store, a failed review or mirror call | Lines starting with `[loopzero-sdk]` |
-| Diagnostics channel only | A missing embedding key, missing `sqlite-vec`, an unavailable adapter, a failed dreaming sweep, a failed hook | Install a sink; without one these are dropped |
+| stderr, or your sink | A capture that stored nothing, a refused `userId` or `directory` (once per process for each `cwd` and `directory`, then once per failed `Remember:`), a full store, a failed review or mirror call, missing `sqlite-vec` with an embedding set (search falls back to keywords) | Lines starting with `[loopzero-sdk]` |
+| Diagnostics channel only | A missing embedding key or unknown embedding model, an unavailable adapter, a failed dreaming sweep, a failed hook | Install a sink; without one these are dropped |
 | `memory_degraded` run event | A `MemoryProvider` stage that threw: `stage` is `init`, `buildTools` or `activePass` | `onRunEvent` on `send()` |
 
 `setDiagnosticsSink` receives both kinds of diagnostics. Once a sink is set, stderr gets no copy:
@@ -566,13 +572,13 @@ sent. What the platform does with memory was not checked for this page.
 | `memory_ceiling_reached` | `ConfigurationError` | `addMemoryFact`; reported, not thrown, for `Remember:` and reviews | The store holds `maxFacts` facts |
 | `memory_threat_rejected` | `ConfigurationError` | same | The text looks like an attempt to steer the model |
 | `invalid_memory_directory` | `ConfigurationError` | `listMemoryFacts`, `addMemoryFact`, `removeMemoryFact`, `runDreamingSweep`; reported once on sends | `directory` is blank or relative: `memory.directory must be an absolute path or start with "~/". Received: "rel"` |
-| `invalid_identifier` | `ConfigurationError` | the same functions except the sweep; reported once on sends | `userId` does not match `[a-z0-9][a-z0-9-_]*` (`Identifier contains invalid characters: "../x"`) or is not 1 to 64 characters (`Identifier length out of range (1-64): "..."`) |
+| `invalid_identifier` | `ConfigurationError` | the same functions except the sweep; reported once on sends | `userId` does not match `[a-z0-9][a-z0-9-_]*`, ignoring case (`Identifier contains invalid characters: "../x"`), or is not 1 to 64 characters (`Identifier length out of range (1-64): "..."`). An accepted `userId` is lowercased, so `Ada` and `ada` share one folder |
 | `memory_path_traversal` | `ConfigurationError` | `Agent.create` | `storePath` contains `..` or is absolute: `Memory storePath must stay inside the workspace; got "/x"` |
 | `memory_fact_not_removable` | `MemoryFactNotRemovableError` | `removeMemoryFact` | `Memory fact "<id>" is in <folder>, outside the write root, so it is not removed.` |
 | `memory_fact_ambiguous` | `MemoryFactAmbiguousError` | `removeMemoryFact` | `Memory fact id "<id>" is in more than one root (<folders>); nothing removed.` |
 | `memory_path_escapes_root` | `ConfigurationError` | the `memory_get` tool | The path leaves the memory folder. The model gets the error as the tool result |
 | `memory_tool_bad_args` | `ConfigurationError` | the `memory_search` and `memory_get` tools | `query is required` or `path is required`. The model gets the error as the tool result |
-| `invalid_memory_backend`, `lance_requires_embedding`, `lance_backend_unavailable`, `memory_index_store_conflict`, `sqlite_vec_unavailable`, `embedding_unknown_model` | `ConfigurationError` | `Memory.openIndex`. `embedding_unknown_model` also `runDreamingSweep`. On an agent, the last two go to the diagnostics channel | Messages [above](#open-the-index-yourself) |
+| `invalid_memory_backend`, `lance_requires_embedding`, `lance_backend_unavailable`, `memory_index_store_conflict`, `sqlite_vec_unavailable`, `embedding_unknown_model` | `ConfigurationError` | `Memory.openIndex`. `embedding_unknown_model` also `runDreamingSweep`. On an agent, `sqlite_vec_unavailable` makes search fall back to keywords with a warning on stderr or your sink, and `embedding_unknown_model` goes to the diagnostics channel | Messages [above](#open-the-index-yourself) |
 | `embedding_missing_api_key` | `AuthenticationError` | `Memory.openIndex`, `runDreamingSweep`; on an agent, the diagnostics channel | `<KEY VARIABLE> missing` |
 | `memory_backend_unknown`, `memory_backend_missing_key` | `ConfigurationError` | `memoryBackendFromEnv`, thrown at once | [Above](#pick-a-backend-from-the-environment) |
 | `memory_backend_unavailable` | `ConfigurationError` | `agentOptions()` of the backend `memoryBackendFromEnv` returned, as a rejected promise | [Above](#pick-a-backend-from-the-environment) |

@@ -10,8 +10,8 @@ A stored fact reaches the model in one of three ways:
 | Way | What the model gets | When | Costs |
 | --- | --- | --- | --- |
 | `<memory>` block | Up to 10 facts in the system prompt | Every send, unless `autoInject: false` | Prompt tokens on every turn |
-| `memory_search`, `memory_get` | Search hits and file excerpts, when it calls the tools | When the model decides to | One extra round trip per call |
-| `<active-memory>` block | The top 5 search hits as one short summary | Every send, with `activeRecall.enabled` and `index.tools` left on | One index search before the model runs, plus an embedding request with an embedding provider |
+| `memory_search`, `memory_get` | Search hits and file excerpts, when it calls the tools | When the model decides to | One more model round after the tool results. Calls the model makes in the same turn share that round |
+| `<active-memory>` block | The top 5 search hits as one short summary | Every send, with `activeRecall.enabled` and `index.tools` left on | One index search before the model runs. With an embedding provider, also an embedding of the query unless it is cached |
 
 The first two are on by default. Active recall is opt-in.
 
@@ -36,16 +36,22 @@ refers to a mark the model never sees.
 
 ### Which facts are picked
 
-With 10 facts or fewer, all of them go in. Past that, the SDK ranks them:
+The SDK ranks the facts on every send, however many there are, and takes at most 10:
 
-1. Facts that share a word with the message come first, scored with BM25. Words shorter than three
-   letters and common words such as "the", "what" or "please" do not count. Among these, a newer
-   fact and one stored more than once rank higher.
-2. The other facts follow, newest first.
-3. Facts without a `modified` date, such as bullets you wrote under `## Facts`, keep up to 5 of
-   the 10 places for themselves, so newer facts cannot push all of them out. They are ranked by
-   BM25 alone: their `observations` count plays no part.
-4. The total is capped at 55,500 characters. A fact too long for the space left is skipped.
+1. It splits them into dated facts, which have a `modified` date (every fact the SDK stores has
+   one), and undated facts, such as bullets you wrote under `## Facts`.
+2. Dated facts that share a word with the message come first. Their order adds up three rankings
+   with equal weight: the BM25 score, recency, and whether the fact was stored more than once (twice
+   ranks the same as a hundred times; a fact with no count ranks between once and more than once). Words shorter
+   than three letters and common words such as "the", "what" or "please" do not count. The other
+   dated facts follow, newest first. A message with no countable words ranks dated facts newest
+   first.
+3. Undated facts are ranked by BM25 alone: their `observations` count plays no part.
+4. Undated facts keep up to 5 of the 10 places for themselves, so newer facts cannot push all of
+   them out. The SDK takes dated facts first, then undated ones, so in the block a dated fact that
+   matches no word can come before an undated fact that does.
+5. The total is capped at 55,500 characters. A fact too long for the space left is skipped, even
+   when there are fewer than 10 facts.
 
 A word is a run of the ASCII letters `a` to `z` and digits, after lowercasing. Any other character
 splits words, so `café` counts as `caf`, and text in a script such as Greek, Cyrillic or Chinese
@@ -124,21 +130,22 @@ It returns JSON:
 {
   "hits": [
     {
-      "path": "deploy-command-make-ship.md",
-      "startLine": 10,
-      "endLine": 11,
-      "score": 0.1269,
-      "textScore": 0.3173,
-      "snippet": "the deploy command is 'make ship'\n",
+      "path": "MEMORY.md",
+      "startLine": 3,
+      "endLine": 4,
+      "score": 5.966092796336169e-7,
+      "textScore": 0.000001491523199084042,
+      "snippet": "- [Deploy command make ship](deploy-command-make-ship.md) — the deploy command is 'make ship'\n",
       "source": "memory",
-      "citation": "deploy-command-make-ship.md:10-11"
+      "citation": "MEMORY.md:3-4"
     }
   ],
   "truncated": false
 }
 ```
 
-A longer snippet is cut to 500 characters followed by `…`. Hits stop once the answer passes about 16,000 characters, and
+This hit came from a store holding only that one fact, searched for `deploy`. Keyword scores are
+computed against the whole store, and in a store this small they are close to 0. A longer snippet is cut to 500 characters followed by `…`. Hits stop once the answer passes about 16,000 characters, and
 `truncated` is then `true`. Only the write folder is indexed: facts from the other folders recall
 reads, such as the Claude Code CLI's, reach the `<memory>` block but not `memory_search`.
 
@@ -164,8 +171,10 @@ A call without `query` (for `memory_search`) or `path` (for `memory_get`) fails 
 
 ## Keyword search
 
-Without an embedding provider, the index is SQLite full-text search. A hit must contain every word
-of the query:
+Without an embedding provider, the index is SQLite full-text search. Plain words must all be in a
+hit. The query keeps the full-text operators `OR`, `NOT` and a `*` prefix, so those work. A query
+the full-text engine rejects, such as one with `?`, falls back to a plain substring scan for the
+whole query text:
 
 | Query | Finds "The deploy command is make ship." |
 | --- | --- |
@@ -174,10 +183,15 @@ of the query:
 | `deploy OR rollback` | Yes |
 | `deplo*` | Yes, `*` matches a prefix |
 | `deploy command rollback` | No, `rollback` is missing |
-| `How do I deploy?` | No, `how` is missing, and `?` stops the word from matching |
+| `How do I deploy?` | No. The `?` makes the full-text query fail, and the substring scan finds no `How do I deploy?` |
+| `deploy NOT ship` | No, `NOT` excludes `ship` |
 
-Models often search with a whole question. When `memory_search` comes back empty although the fact
-exists, this is the reason: an embedding provider fixes it.
+When `memory_search` comes back empty although the fact exists, look at the query the model
+sent: a word the fact does not contain finds nothing with keywords. A question the full-text
+engine accepts, such as `How do I deploy`, needs every word but not their order, so it finds
+"I do know how to deploy.". A question it rejects, such as one ending in `?`, goes to the
+substring scan, which needs the whole text but ignores ASCII case. An
+embedding provider adds hits by meaning, which can find such a fact.
 
 Without vectors, `score` is 0.4 times `textScore`. Keep that in mind when a prompt asks the model to
 pass `minScore`.
@@ -194,8 +208,9 @@ memory: {
 }
 ```
 
-Vectors need two optional packages next to `loopzero-sdk`: `better-sqlite3` and `sqlite-vec`.
-Without `better-sqlite3` the SDK opens the index with Node's built-in `node:sqlite`, which cannot
+With the default SQLite index, vectors need two optional packages next to `loopzero-sdk`:
+`better-sqlite3` and `sqlite-vec`. `backend: "lance"` and an `index.store` keep vectors elsewhere
+and do not need them. Without `better-sqlite3` the SDK opens the index with Node's built-in `node:sqlite`, which cannot
 load the `sqlite-vec` extension.
 
 | `provider` | Key from | Base URL from | Default `model` |
@@ -207,7 +222,8 @@ load the `sqlite-vec` extension.
 | `deepinfra` | `DEEPINFRA_API_KEY` | `DEEPINFRA_API_BASE_URL` | `BAAI/bge-large-en-v1.5` |
 
 `Memory.openIndex` and the dreaming sweep also accept `ollama` (a local server at `OLLAMA_HOST`,
-default `http://localhost:11434`, model `nomic-embed-text`); `index.embedding` on an agent does not.
+default `http://localhost:11434`, model `nomic-embed-text`). The type of `index.embedding` on an
+agent leaves `ollama` out, but the agent accepts it at run time if you cast the value.
 
 `model` is a plain string in the types, but each provider accepts only the models in its table,
 because the index needs to know the vector length:
@@ -224,8 +240,8 @@ because the index needs to know the vector length:
 Another model fails with `ConfigurationError` code `embedding_unknown_model`, for example
 `ollama adapter: model "llama3" is not in the dimension table. Use one of: ...`. A missing key
 fails with `AuthenticationError` code `embedding_missing_api_key`: `OPENAI_API_KEY missing`.
-`Memory.openIndex` and the dreaming sweep throw these. On an agent they end up on the diagnostics
-channel, as the next table shows.
+`Memory.openIndex` and the dreaming sweep throw these. On an agent they go to the diagnostics
+channel and search falls back to keywords, as the next table shows.
 
 What happens when a piece is missing:
 
@@ -233,13 +249,15 @@ What happens when a piece is missing:
 | --- | --- |
 | No `index.embedding` | Both tools, keyword search |
 | `index.embedding` set, its key variable unset, or a `model` not in the table | Both tools, keyword search |
-| Key set, `sqlite-vec` not installed | Neither tool |
+| Key set, `sqlite-vec` not installed | Both tools, keyword search |
 | `backend: "lance"` without `@lancedb/lancedb` or without `index.embedding` | Neither tool |
 
-In each case the run finishes and the `<memory>` block is still there. The SDK reports the problem
-only on its [diagnostics channel](/loopzero/memory/advanced#see-what-memory-did), which prints
-nothing unless you install a sink. The third row is a defect: today a missing `sqlite-vec` removes
-search entirely instead of falling back to keywords.
+In each case the run finishes and the `<memory>` block is still there. A missing `sqlite-vec`
+prints `[loopzero-sdk] memory: embeddings are configured but sqlite-vec could not load, so
+memory_search uses keyword search only.` followed by the loader's error to stderr (or your sink),
+once per distinct error message in a process. The other
+problems go only to the [diagnostics channel](/loopzero/memory/advanced#see-what-memory-did),
+which prints nothing unless you install a sink.
 
 Calls to the embedding provider were not made for this page; the vector path is read from the
 code. `backend: "lance"` keeps vectors in LanceDB for large stores: see the
@@ -248,19 +266,19 @@ code. `backend: "lance"` keeps vectors in LanceDB for large stores: see the
 ## Active recall
 
 Active recall searches the index with the user's message before the model runs, and puts the best
-hits in an `<active-memory>` block above the `<memory>` block. The model sees them without calling
+hits in an `<active-memory>` block. For most models the block comes first in the system prompt,
+before the `<memory>` block; for Anthropic models it comes after the system prompt. The model sees them without calling
 a tool. It runs no chat model; it is one index search. With an
 [embedding provider](#search-by-meaning), a turn can make an embedding request, with the text of the
 user's message, before the main model runs. Two caches cut those requests:
 
-- Each agent keeps the result of active recall for 15 seconds, keyed by the message text (up to
-  1,000 entries). The same message sent again within 15 seconds searches nothing and gets the same
-  `<active-memory>` block, even if a fact was saved in between.
 - The process keeps the last 2,000 query vectors, keyed by the query text.
 - Every built-in embedding provider also shares one process-wide cache of 5,000 vectors, keyed by
   model and text, with the facts it embeds.
 
-A query makes a request only when it is in neither cache. A query evicted from the 2,000-entry
+The active-recall result itself is not reused across sends: the memory state is built fresh for
+each run, so sending the same message twice searches twice. A query makes an embedding request
+only when it is in neither vector cache. A query evicted from the 2,000-entry
 cache can still be served from the 5,000-entry one, so the request count can be lower than the
 first cache alone suggests.
 
@@ -296,10 +314,12 @@ The block lists up to 5 hits as `- <citation>: <snippet>`:
 </active-memory>
 ```
 
-With keyword search, the query is the whole message, and every one of its words must be in a hit.
-A question such as "How do I deploy?" finds nothing, and the `"recent"` and `"full"` modes join
-several messages into one query, which finds even less. The transcript written by
-`persistTranscripts` then shows `"status": "no-recall"`. Active recall is useful with an
+With keyword search, the query is the whole message, searched as [above](#keyword-search): plain
+words must all be in a hit, operators such as `OR` keep their meaning, and a question such as
+"How do I deploy?" finds only a stored text that contains it word for word, such as an earlier
+session transcript where the same question was asked. The `"recent"` and `"full"` modes join several messages into one
+query, which adds more words that must all match. When nothing matches, the transcript written by
+`persistTranscripts` shows `"status": "no-recall"`. Active recall is useful with an
 embedding provider; with keywords only, prefer the `<memory>` block and the tools.
 
 When the search fails or times out, the turn runs without the block.
