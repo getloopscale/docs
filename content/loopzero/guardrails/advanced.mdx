@@ -74,8 +74,13 @@ and `createTokenLimiter(options)` return the same processors as `UnicodeNormaliz
 Output processors skip a round with no text, such as a round of tool calls only. A round that fails
 mid-stream still has its partial text processed before it is shown, unless the run was aborted, and
 the run then ends in `error`, also when a processor aborted on that partial text: the `tripwire`
-event fires, but `wait()` returns `status: "error"` and no `tripwire`. Rounds that passed before a
-cancel or an error keep their processed text.
+event fires, but `wait()` returns `status: "error"` and no `tripwire`. A processor that throws can
+end the run the same way.
+
+A processor block and `run.cancel()` both end the run `cancelled`, but they leave different
+conversations. After a block, `run.conversation()` keeps the earlier rounds of the run (see the
+table below). After you call `run.cancel()` yourself, `run.conversation()` is `[]`, even when
+earlier rounds finished: their processed text is only in the events already emitted.
 
 A tool with `endsRun: true` is the other exception. When it succeeds, the round's text passes the
 output processors, the tool runs, and then its result goes through `processOutput` again as the
@@ -93,14 +98,17 @@ gives the reply. These cases skip that second call:
   the reply is processed. From the third time, the feedback is ignored and the reply is processed.
 
 By the time of the second
-call, the tool step has already gone out live on `run.stream()` and `run.events()`. It is not yet in
+call, the tool step has already gone out live on `run.stream()` and `run.events()`. That step
+carries `stdout`, `stderr` and `exitCode`: a string result is there in `stdout`, but a structured
+result (content blocks) streams with an empty `stdout`. The result is not yet in
 `run.conversation()` or the transcript on disk: the SDK fills `run.conversation()` when the loop
-returns and writes the transcript after the run resolves. Both then hold the original tool result,
-also after a block or a rewrite. An abort on the reply cancels the run. A rewrite changes `result`,
-and what the next turn in this process gets depends on the replacement:
+returns and writes the transcript after the run resolves. Both then hold the tool result as it left
+`toolResultGuard` and the plugin hooks, also after a block or a rewrite, and the transcript masks
+it with the secret patterns of `Security.redact` (see below). An abort on the reply cancels the run.
+A rewrite changes `result`, and what the next turn in this process gets depends on the replacement:
 
-- A nonempty replacement: the history gets the original tool call and result, then the replacement
-  as an assistant message. The model reads both in the next request.
+- A nonempty replacement: the history gets the tool call and its result, with secret patterns
+  masked, then the replacement as an assistant message. The model reads both in the next request.
 - An empty string: `result` is undefined. The history keeps the user message, which was added
   before the run, but gets no tool call, tool result or reply from this turn.
 
@@ -116,23 +124,30 @@ the exact request, test against the scripted model server and read its `requests
 
 | What happened | Next turn in this process | Transcript on disk | `run.stream()`, `run.events()`, `run.conversation()` |
 | --- | --- | --- | --- |
-| Input rewritten | Holds the rewritten message | Original message | The `user` message of the stream holds the rewritten text |
-| Input blocked | Message left out | Original message | Nothing: the stream is empty, `conversation()` is `[]` |
+| Input rewritten | Holds the rewritten message | Original message, secret patterns masked | The `user` message of the stream holds the rewritten text |
+| Input blocked | Message left out | Original message, secret patterns masked | Nothing: the stream is empty, `conversation()` is `[]` |
 | Output rewritten | Holds the processed final reply. The earlier rounds of the turn are kept too when the turn had tool calls and each one has its result. A final reply rewritten to `""` is not recorded, and what survives depends on the earlier rounds. If an earlier round of the turn had nonempty processed text, `result` keeps the last such text and the next turn keeps the earlier rounds, their tool steps and that text. If every earlier round was silent (tool calls only), the run has no `result` and the next turn keeps only the user message: the tool steps of the turn are dropped too | Processed text | Processed text |
 | Output blocked | Only the user message: the earlier rounds of the cancelled run are left out too | No blocked model text | No blocked model text; earlier rounds of the run stay |
 
+Everything the SDK writes to the transcript passes through `Security.redact` first, unless
+`LOOPZERO_REDACT_SECRETS` turns redaction off: user text, model text, tool calls and tool results.
+A test with an `InMemorySessionStore` stored `token=***` where the message and the reply held
+`token=123456789`, while `run.conversation()` kept the exact text. The history of the next turn in
+this process is masked the same way when the turn had tool calls, because the SDK rebuilds it from
+transcript records. After a turn of text only, the next request held the exact text.
+
 The rows above are about the model's own text. The result of a tool with `endsRun: true` is a tool
-result first: it is on `run.stream()` and `run.events()` before the output processors see it, and it
-lands in `run.conversation()` and the transcript after the run ends, whether they rewrite it or block
-it.
+result first: a string result is in the `stdout` of the tool step on `run.stream()` and
+`run.events()` before the output processors see it, and the result lands in `run.conversation()`
+and the transcript after the run ends, whether they rewrite it or block it.
 
 Output processors process the visible text the model writes before it reaches the stream, the
 result, the conversation, the transcript and the next request. Two things see the model's text
 outside them: a plugin's `transform_llm_output` hook runs on the original text first when the round's
 stream completed (it does not run on the partial text of a failed stream), and reasoning
 is delivered on its own path without passing through them. They do not cover tool results, except
-the reply of a tool with `endsRun: true`, and even then a nonempty rewrite leaves the original result
-in the history (above). By default a string tool result goes back to the model with leading and
+the reply of a tool with `endsRun: true`, and even then a nonempty rewrite leaves the tool result,
+with secret patterns masked, in the history (above). By default a string tool result goes back to the model with leading and
 trailing whitespace trimmed, and otherwise as the tool returned it. `processRequest` sees it in the
 messages of the next request before the model does. The
 `toolResultGuard` send option, a plugin's `transform_tool_result` hook and the `pruneToolResults`
@@ -220,11 +235,13 @@ The send option masks emails and phone numbers in tool results without a process
 see [Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results).
 
 The transcript file is the exception on the input side. Today it stores each user message as it was
-passed to `send()`, before the input processors, and a message an input processor blocked is stored
-too. An agent reopened with `Agent.resume` loads that file, so the model then gets the unrewritten
-message and the blocked message. If that text must never reach the model or rest on disk, keep
-`local.sessionDir` on storage you control, do not resume a conversation that had an input block,
-and redact secrets before you call `send()`.
+passed to `send()`, before the input processors, with only the secret patterns of `Security.redact`
+masked (`token=123456789` is stored as `token=***`). A message an input processor blocked is stored
+too. An agent reopened with `Agent.resume` loads that file, so the model then gets the message as
+written before your processors ran, rewritten by nothing but that masking, and the blocked message
+as well. If that text must never reach the model or rest on disk, keep `local.sessionDir` on
+storage you control, do not resume a conversation that had an input block, and remove it before
+you call `send()`.
 
 ## What processors do not cover
 
@@ -332,8 +349,8 @@ system prompt and the tools the SDK adds later.
 
 ## See `onViolation` failures
 
-The SDK reports an `onViolation` that throws through its diagnostics, which print nothing until you
-install a sink:
+The SDK reports an `onViolation` that throws through its diagnostics. This report goes nowhere
+until you install a sink. Some other SDK failures fall back to `process.stderr` when no sink is set.
 
 ```ts
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
