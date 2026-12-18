@@ -32,7 +32,8 @@ npm install loopzero-sdk loopzero-sdk-tools
 Each factory returns a tool, or a list of tools, for `tools`. Most factories take optional `name`
 and `description` to rename the tool or reword what the model reads. These do not:
 `createTodolistTool()` and `createUpdatePlanTool()` take no argument, `createGoalTool()` takes only
-`maxGoalChars`, `ReasoningTools.create()` takes only `analyze`, and `createWriteStdinTool` accepts
+`maxGoalChars`, `ReasoningTools.create()` takes only `analyze`, `createComputerTool` has no
+`name` or `description` option and always names its tool `computer`, and `createWriteStdinTool` accepts
 `name` and `description` in its type but always uses `write_stdin` and its own text. For those,
 wrap the tool with `withName(tool, name)` and `withDescription(tool, text)` from
 `loopzero-sdk-tools` ([details](/loopzero/tools/advanced#rename-and-reword-existing-tools)).
@@ -55,7 +56,10 @@ const projectRoot = process.cwd();
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [
     createReadFileTool({ projectRoot }),
     createListDirTool({ projectRoot }),
@@ -82,7 +86,17 @@ The package README shows `createReadFileTool({ cwd })`. The option is `projectRo
 
 ### Files
 
-All file tools take `projectRoot`, the boundary every path is checked against.
+All file tools take `projectRoot`, and a relative path is checked against it. Two cases skip that
+check: `allowAbsolute: true` on `read_file`, `list_dir` and `search_text` accepts absolute paths
+outside `projectRoot`, and `read_file`, `write_file` and `list_dir` given a `filesystem` backend
+pass the path to that backend, which applies its own rules. The name checks below still run first.
+An absolute path that `list_dir` accepts through `allowAbsolute` is always read from the local
+disk, even when a `filesystem` backend is set. The other file tools (`edit_file`, `apply_patch`,
+`glob_files`, `search_text`, `view_image`, `read_pdf`, `extract_document`) check the path against
+`projectRoot` even with a backend, so `../other` from the project root returns `path_traversal`
+and the backend never sees it. One gap: `edit_file` with a `baseDir` below `projectRoot` checks
+`../other` against `baseDir`, finds it inside the project, and then passes `../other` unchanged to
+the backend, which resolves it on its own terms.
 
 | Factory | Tool | Input | Notable options (default) |
 | --- | --- | --- | --- |
@@ -115,10 +129,62 @@ in tool results: the Anthropic wire only. On the other wires that result ends th
 `ConfigurationError` ([why](/loopzero/tools/define-a-tool#what-the-handler-returns)). Its failures
 are JSON text like the other tools.
 
+#### Failure codes of the file tools
+
+A failure the tool expects comes back as `{"ok":false,"error":"<code>",...}`. Beyond
+`forbidden_path` and `path_traversal` (next section), from a probe of the published handlers and
+the code:
+
+| Tool | Code | When |
+| --- | --- | --- |
+| `read_file` | `not_found` | The file does not exist |
+| `read_file` | `too_large` | Over 5 MB; adds `size` and `limit` |
+| `read_file`, `write_file` | `binary_file` | On local disk, a zero byte in the first 8 KiB; `write_file` then refuses to overwrite. A zero byte later in the file is not seen, so `read_file` returns it as text and `write_file` overwrites it. With a backend, `read_file` checks the whole content and `write_file` does no check |
+| `write_file` | `read_required`, `stale_file` | See [Read before write](#read-before-write) |
+| `write_file`, `apply_patch` | `read_only` | The `filesystem` backend is read-only |
+| `write_file` | `write_failed` | The backend threw any other `FilesystemError` |
+| `list_dir` | `not_found` | The directory does not exist. A path that is a file also gives `not_found` on local disk, but with the SDK's `LocalFilesystem` backend the handler throws a `FilesystemError` (`ENOTDIR`) instead |
+| `edit_file` | `no_change` | `old_string` equals `new_string` |
+| `edit_file` | `no_match` | `old_string` is not in the file, even after whitespace normalization |
+| `edit_file` | `not_found` | The file does not exist |
+| `edit_file` | `unsafe_backup_path` | The `.bak` path is a symlink |
+| `apply_patch` | `parse_error` | The patch is not valid V4A; `detail` says why |
+| `apply_patch` | `file_exists` | `Add File` names a file that exists |
+| `apply_patch` | `not_found` | `Update File` or `Delete File` names a missing file |
+| `apply_patch` | `patch_failed` | Context or removed lines do not match; `detail` quotes them |
+| `apply_patch` | `duplicate_target` | Two hunks touch the same path |
+| `apply_patch` | `io_error` | A file operation threw while applying; `detail` holds the message |
+| `search_text` | `invalid_regex` | `regex: true` and `query` does not compile |
+| `view_image` | `unsupported_image_type` | The extension is not `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp`; adds `supported` |
+| `view_image` | `image_too_large` | Over `maxBytes`; adds `bytes` and `limit_bytes` |
+| `view_image` | `not_found` | The file does not exist |
+| `read_pdf` | `not_found` | The file does not exist |
+| `read_pdf` | `not_a_pdf` | The path is not a file, or the file does not start with `%PDF-` |
+| `read_pdf` | `pdf_too_large` | Over `maxBytes`; adds `bytes` and `limit_bytes` |
+| `read_pdf` | `pdf_unreadable` | Opening the file or extracting its text failed; adds `message` |
+| `read_pdf` | `pdf_engine_missing` | The optional peer `unpdf` is not installed; adds `install` (`npm install unpdf`) and `message` |
+| `extract_document` | `unsupported_document_type` | The extension is not `.docx`; adds `supported` |
+| `extract_document` | `not_found` | The file does not exist |
+| `extract_document` | `not_a_document` | The path is not a file, or the file does not start with the bytes `50 4B 03 04` (`PK\x03\x04`). Only these four bytes are checked: a file with this prefix goes on to the extraction engine (mammoth, or your `extractText`), and the result depends on that engine. It may fail with `document_unreadable` or return `ok: true`. On success the engine's text is trimmed of surrounding whitespace, `chars` is the trimmed length, and `text` is cut to `maxChars` with `truncated: true` when it was longer |
+| `extract_document` | `document_too_large` | Over `maxBytes`; adds `bytes` and `limit_bytes` |
+| `extract_document` | `document_unreadable` | Opening the file or extracting its text failed; adds `message` |
+| `extract_document` | `document_engine_missing` | The optional peer `mammoth` is not installed; adds `install` (`npm install mammoth`) and `message` |
+
+Other errors are thrown from the handler instead of returned as JSON. `read_file` or `write_file`
+on a directory on local disk throws `EISDIR: illegal operation on a directory, read`, and an
+operating system error such as a permission failure is rethrown too. Inside an agent a thrown
+handler error becomes an error result like any tool's
+([Results and errors](/loopzero/tools/results-and-errors)); code that calls `handler` directly
+must catch it.
+
 #### Which paths the file tools refuse
 
-Every file tool returns `path_traversal` for a path that resolves outside `projectRoot`, such as
-`../x`. An absolute path inside `projectRoot` is accepted, except by `list_dir` without
+Without a `filesystem` backend, every file tool refuses a relative path that resolves outside
+`projectRoot`, such as `../x`, with `path_traversal`. The exceptions are the `allowAbsolute` and
+`filesystem` cases above. `read_file`, `write_file`, `edit_file` and `list_dir` run the name
+checks first, so a path that fails both, such as `../package-lock.json`, gets `forbidden_path`
+from them and `path_traversal` from `apply_patch`, `view_image`, `read_pdf` and
+`extract_document`. Handle both codes as a refusal. An absolute path inside `projectRoot` is accepted, except by `list_dir` without
 `allowAbsolute`. Beyond that,
 the factories use two different name lists and do not agree.
 
@@ -149,8 +215,8 @@ So with `projectRoot` `/srv/app`, `read_file` and `write_file` accept `dummy/.en
 [permission rule](/loopzero/permissions/gate-tool-calls) or a `pre_tool_call` hook.
 
 `allowAbsolute: true` on `read_file`, `list_dir` and `search_text` lets the model read absolute
-paths anywhere on the machine. Only the any-depth list then protects names below the first
-segment: `read_file` refuses `/home/u/x/.env` and `/home/u/x/id_rsa`, and reads
+paths anywhere on the machine. Below the first segment, only the any-depth list and the last-segment
+names of the shared list (keys, lock files, `.pem` and the like) then protect anything: `read_file` refuses `/home/u/x/.env` and `/home/u/x/id_rsa`, and reads
 `/home/u/.ssh/config`. `list_dir` lists the names inside such folders. `search_text` under an
 absolute path returns matching lines of `.env` and `.ssh` files. Do not turn on `allowAbsolute`
 on a machine that holds secrets.
@@ -214,7 +280,7 @@ work on storage other than the local disk. See [Filesystem](/loopzero/filesystem
 | `createGitDiffTool` | `git_diff` | `path`, `cached` | `timeoutMs` (`30000`), `maxStdoutBytes` (5 MiB), `sandbox` | `git` on `PATH`, or in the sandbox |
 | `createGitStatusTool` | `git_status` | `path` | `timeoutMs` (`30000`), `maxStdoutBytes` (5 MiB), `includeBranch` (`true`), `sandbox` | `git` on `PATH`, or in the sandbox |
 | `createRunVitestTool` | `run_vitest` | `path` | `timeoutMs` (`120000`), `maxStdoutBytes` (10 MiB) | Vitest installed in the project; it runs `npx --no-install vitest run` |
-| `createRestartSandboxTool` | `restart_sandbox` | none | `sandbox` (required) | a sandbox with `restart` and `reset` |
+| `createRestartSandboxTool` | `restart_sandbox` | none | `sandbox` (required) | a sandbox with `restart`, `reset` or both; it tries `restart` first and falls back to `reset` when the sandbox is gone |
 
 `shell_exec` refuses commands it recognises as destructive before running them, unless
 `allowCatastrophic` is `true`. The refusal is the tool result
@@ -224,8 +290,8 @@ disk. This is a pattern check, not a sandbox: run untrusted work in a [sandbox](
 `catastrophicShellReason(command)` returns the reason, or `null`, if you want the same check in
 your own tool.
 
-`yield_time_ms` is a positive integer: how long to wait for output before the call returns, clamped
-by the interactive provider. `maxStdoutBytes` caps the output a host git or Vitest call keeps. The
+`yield_time_ms` is a positive integer: how long to wait for output before the call returns. The tool
+passes it to the interactive provider as is; any limit comes from the provider. `maxStdoutBytes` caps the output a host git or Vitest call keeps. The
 `sandbox` option of the git tools takes a `SandboxProvider` from `loopzero-sdk/sandbox` and runs
 `git` there instead of on the host. Both tools then skip their check for `<projectRoot>/.git` on the
 host and ask the sandbox, so the repository can live only inside the sandbox.
@@ -254,7 +320,7 @@ On the sandbox path, both tools pass `timeoutMs` to the sandbox's `execute` and 
 | `maxRedirects` | `number` | `5` | Redirect hops; each hop is screened again. `0` refuses any redirect with `redirect_blocked` |
 | `contentExtractor` | `WebFetchContentExtractor` | none | Turns HTML into readable content. Adds the `extract_mode` and `max_chars` inputs |
 | `defaultExtractMode` | `"raw" \| "markdown" \| "text"` | `"raw"` | Mode when the model passes no `extract_mode`. Anything but `"raw"` needs `contentExtractor` |
-| `maxExtractedChars` | `number`, integer of 1 or more | `20000` | Most characters of extracted content; the model's `max_chars` can only lower it |
+| `maxExtractedChars` | `number`, integer of 1 or more | `20000` | Most characters of extracted content kept; the model's `max_chars` can only lower it. When content is cut, a line `[content truncated: showing the first N of M characters; ...]` is added after it, so `content` is longer than the limit |
 | `fetchImpl`, `lookup` | functions | global `fetch`, DNS lookup | Replace the HTTP client and the DNS lookup, for tests or proxies |
 
 The raw body is capped at 1 MB. `createReadableContentExtractor()` from
@@ -279,7 +345,10 @@ const webFetch = createWebFetchTool({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [webFetch],
   onToolEnd: (e) => console.log(String(e.result).slice(0, 300)),
 });
@@ -358,7 +427,10 @@ const tools: CustomTool[] = [goal as unknown as CustomTool];
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools,
 });
 await (await agent.send('Set your goal to "ship the release notes" with the goal tool.')).wait();
@@ -426,7 +498,10 @@ const callApi = secrets.withSecrets(
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [secrets, callApi],
 });
 const run = await agent.send("Call the API once with the API_KEY secret as a Bearer token.");
@@ -441,8 +516,9 @@ for (const turn of await run.conversation()) {
 await agent.dispose();
 ```
 
-A run prints the handler's line first, because the conversation is read after the run. The model
-never sees the key:
+A run prints the handler's line first, because the conversation is read after the run. The key
+does not reach the model here, because the result is a string that contains it and the wrapper
+masks it back:
 
 ```text
 handler got: Bearer sk-demo-123
@@ -453,11 +529,12 @@ model read: sent Bearer {{secret:API_KEY}}
 ```
 
 An unknown reference is left as written. A secret whose value is the empty string is never masked
-back. Results that are content blocks are not masked.
+back. Results that are content blocks are not masked, and neither is the message of an error the
+wrapped handler throws, so a handler that echoes the key in an error leaks it.
 
 The tools that call outside services (GitHub, Hugging Face, the search adapters, xAI, media
-generation, the computer tool) were checked against their code and types only, not run against the
-live services.
+generation, the computer tool) are described here from their published code and types. Their
+behaviour against the live services is untested.
 
 ## Next
 

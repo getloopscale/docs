@@ -10,12 +10,14 @@ blocked call, the model gets a tool result that says so. It can then fix its arg
 tool or explain the problem to the user. Two things end the run instead:
 
 - **Three error rounds in a row.** After each step the SDK checks whether any result of that step
-  is marked as error. On the third such step in a row the run ends with status `error`, no
-  `result` and no `error` object, and the model never reads the third set of errors. A step whose
+  is marked as error. On the third such step in a row the run ends with status `error` and no
+  `error` object. Its `result` is the last non-empty text the model wrote in the run, which can
+  come from an earlier step when it wrote nothing beside its last calls, or `undefined` when it
+  never wrote any, and the model never reads the third set of errors. A step whose
   results are all fine resets the count. This limit is not configurable.
 - **A gate that throws.** A `pre_tool_call` plugin hook that throws ends the run with status
-  `error` and error code `agent_loop_failed`, whose message is the thrown message. Only a throwing
-  handler becomes an error result.
+  `error` and error code `agent_loop_failed`, whose message is the thrown message. A handler that throws does not
+  end the run: it becomes an error result, as the table below shows.
 
 ## What the model receives
 
@@ -25,7 +27,7 @@ tool or explain the problem to the user. Two things end the run instead:
 | The input fails the Zod parse | `[stderr]` and a line break, then the Zod issues as JSON | Yes | `onToolError`, `ZodError` |
 | `outputSchema` refuses the return value | The same, for the output | Yes | `onToolError`, `ZodError` |
 | The handler throws `ToolError` | The `ToolError` content, as written | Yes | `onToolError`, `ToolError` |
-| The handler throws any other error | `[stderr]`, a line break, then `error.message` | Yes | `onToolError` |
+| The handler throws any other error | `[stderr]`, a line break, then `error.message`, with the whole text trimmed. An empty message gives an empty result, without the prefix | Yes | `onToolError` |
 | No tool has that name | `[stderr]` `Unknown tool cancel_order` | Yes | `onToolError` |
 | The call took longer than `perToolTimeoutMs` | `[stderr]` `tool execution timed out` | Yes | `onToolError` |
 | The run was cancelled during the call | Nothing: the run ends with status `cancelled` before the next model call | | `onToolError`, message `tool execution aborted` |
@@ -36,12 +38,15 @@ tool or explain the problem to the user. Two things end the run instead:
 | A `pre_tool_call` plugin threw | Nothing: the run ends with status `error`, code `agent_loop_failed` | | none |
 
 "Marked as error" sets `isError` on the tool result. The Anthropic wire passes it to the model as
-`is_error`; the OpenAI-compatible wire has no such field, so the `[stderr]` prefix is the only sign.
+`is_error`; the OpenAI-compatible wire has no such field, so the model sees only the text: the `[stderr]`
+prefix where there is one, and no marker at all for a `ToolError` or an error with an empty message.
+Write `ToolError` text that says it is an error.
 A blocked call is not run, so no tool hook fires for it.
 
 ### The built-in floor
 
-The floor runs on every call, before permission rules and plugins, with no configuration and no
+The floor runs on every call that gets past cancellation, the `activeTools` check and the
+[repeated-call window](/loopzero/tools/control-tool-calls#stop-repeated-calls), before permission rules and plugins, with no configuration and no
 way to turn it off. It looks only at the tool name and two kinds of argument:
 
 - **A write to a protected path.** The tool name starts with `write`, `edit`, `create`,
@@ -120,7 +125,10 @@ const report = Tool.create({
 const errors = new Set<string>();
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   systemPrompt: "Make each call the user asks for exactly once. Never retry a failed call.",
   tools: [refund, lookup, report],
   onToolError: (e) => {
@@ -224,7 +232,10 @@ const fetchPage = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [fetchPage],
   onToolError: (e) => console.log("onToolError code:", (e.error as ToolError).code),
 });
@@ -264,9 +275,11 @@ same rule as an image result: it reaches Anthropic models only, and ends the run
 
 ## Watch calls with the lifecycle hooks
 
-Three callbacks on `Agent.create` observe every call that runs. They cannot change the call or its
-result: each receives its own copy of the arguments and the result. A callback that throws is
-logged and ignored.
+Three callbacks on `Agent.create` observe every call that runs. Each receives its own copy of the
+arguments and the result, so changing those does not change the call. The `error` passed to
+`onToolError` is the original object: changing the `content` of a `ToolError` there changes what
+the model receives. A callback that throws is ignored; its error goes to the diagnostics sink set
+with `setDiagnosticsSink` from `loopzero-sdk`, and nowhere when none is set.
 
 | Hook | Fires | Fields |
 | --- | --- | --- |
@@ -305,7 +318,10 @@ const report = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [report],
   onToolError: (e) => console.log("onToolError:", e.error.message),
 });
@@ -354,7 +370,10 @@ const report = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [report],
   onToolError: (e) => console.log("onToolError:", e.error.message),
 });
@@ -401,7 +420,10 @@ const download = Tool.create({
 let cancel = () => {};
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [download],
   onToolStart: () => void setTimeout(() => cancel(), 500), // cancel half a second into the call
   onToolError: (e) => console.log("onToolError:", e.error.message),
@@ -455,7 +477,10 @@ const listFiles = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [listFiles],
   onToolEnd: (e) => console.log(e.toolName, "->", e.result),
 });

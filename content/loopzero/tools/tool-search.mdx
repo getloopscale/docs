@@ -5,9 +5,9 @@ description: Keep a large tool catalog out of every request. The model gets a to
 
 # Tool search
 
-Every declared tool costs tokens on every request: its name, description and schema. With dozens
-of tools, often from MCP servers, the catalog can outweigh the conversation, and a long list makes
-the model pick the wrong tool more often.
+Every request carries the name, description and schema of each declared tool. With dozens of
+tools, for example from several MCP servers, that catalog adds a large block of input to every
+request.
 
 `toolSearch` on `Agent.create` holds tools back. The model starts with a few tools and a
 `tool_search` tool. When it needs something else, it searches, and the matching tools are declared
@@ -38,7 +38,10 @@ const tools = [
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools,
   toolSearch: { mode: "always", alwaysLoaded: ["get_time"] },
   onToolStart: (e) => console.log("call:", e.toolName),
@@ -63,8 +66,10 @@ call: get_air_quality
 | `alwaysLoaded` | `string[]` | `[]` | Tools never held back, by the name the model sees: a custom tool's `name`, or the MCP tool's name ([how it is formed](/loopzero/tools#where-tools-come-from)) |
 | `maxResults` | `number`, an integer of 1 or more | `5` | Most tools one word search loads. A `select:` search loads every name it lists, whatever this value |
 
-Only custom tools and MCP tools are held back. The SDK's builtins (`shell`, `memory_search`,
-`memory_get`) and `tool_search` itself are always declared. A tool already called earlier in the
+Only custom tools and MCP tools can be held back. The SDK's `shell`, when you turn it on, and
+`tool_search` itself are never held back. `memory_search` and `memory_get`, from
+`memory: { enabled: true }` or any other memory provider, are added as custom tools, so they can
+be held back; put their names in `alwaysLoaded` when the model needs them from the first request. A tool already called earlier in the
 conversation stays declared on later turns, so the replayed history still makes sense.
 
 Leaving `toolSearch` out declares every tool on every request.
@@ -117,7 +122,9 @@ tool_search: `query` must be a non-empty string
 
 A loaded tool is declared from the next model request to the end of the run, and runs like any
 other: same hooks, permissions and MCP calls. A call to a tool still held back gets
-`Unknown tool <name>`, which tells the model to search first.
+an error result with `[stderr]`, a line break and `Unknown tool <name>`; when the name starts with
+`mcp_`, the text ends with ` (not offered by any connected MCP server)`. The text does not mention
+search; the `tool_search` description is what tells the model to look there.
 
 ## Try it
 
@@ -144,7 +151,10 @@ const tools = names.map((name) =>
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   systemPrompt: "Search for a tool at most once, then call it.",
   tools,
   toolSearch: { mode: "always", alwaysLoaded: ["get_weather"], maxResults: 2 },
@@ -181,14 +191,17 @@ status: finished
 Five tools were held back. `maxResults: 2` is not a limit on what one search can load: it caps
 only a search in words. The model chooses the query form, and a `select:` query loads every name
 it lists, so this model could load all five in one call. The query is the model's own words, so
-how many tools it loads, and which ones, can change from run to run. The program prints only what stays the same: the search found `refund_payment`
-and the model called it. For the query `refund a payment` the second tool loaded is
+how many tools it loads, and which ones, can change from run to run. The program prints only the
+calls and the result. In the recorded run the search found `refund_payment` and the model called
+it; a model that searches with other words may find nothing and answer without calling it. For the query `refund a payment` the second tool loaded is
 `create_invoice`, which matches on the word "a" inside its name.
 
 The ranking works like this, so you can predict it:
 
 1. The query is split into words: camelCase is split (`sendEmail` is `send email`), everything is
-   lower-cased, and anything other than ASCII letters and digits separates words. A word that
+   lower-cased, and anything other than a letter, a combining mark or a number character, in any
+script, separates words. Number characters include digits and also signs such as `½` or `Ⅻ`, so
+`abc½def` stays one word. A word that
    appears twice counts once.
 2. A tool whose whole name equals the whole query, ignoring case and outer spaces, gets 10 points.
 3. Each query word then adds points:
@@ -197,22 +210,25 @@ The ranking works like this, so you can predict it:
    | --- | --- |
    | is a word of the tool name | 5 |
    | otherwise, occurs anywhere in the tool name | 3 |
-   | is a word of an MCP tool's server name or its own name without the prefix | 3 |
+   | is a word of an MCP tool's server name or its own name without the prefix (a keyword) | 3 |
    | is a word of the description | 2 |
    | otherwise, starts a word of the description | 1 |
 
 4. Tools with 0 points are dropped. The rest are sorted by points, and equal scores keep the order
    of the catalog. The first `maxResults` are loaded.
 
-Non-ASCII letters are separators, so a query in another script finds nothing. Write names and
-descriptions with the words a user would use for the task, since they are all the search has to go on.
+Letters of every script count. Han, Hiragana, Katakana, Thai, Lao, Khmer and Myanmar are written
+without spaces, so a query word in those scripts also scores 1 when it appears anywhere inside a
+description word: `天气` finds a tool described as `查询天气预报`. Write names and descriptions
+with the words a user would use for the task: apart from the MCP server and tool names of an MCP
+tool, they are all the search has to go on.
 
 ## Limits
 
 - Ranking is by words, not meaning. "bill the customer" does not find `create_invoice` unless a
   word of the query appears in its name or description.
-- Loaded tools are added at the end of the tool list and never removed during the run. This keeps
-  the start of each request the same, which helps provider prompt caches.
+- Loaded tools are added at the end of the tool list and never removed during the run, so the
+  tools declared earlier keep their place in later requests.
 - A custom tool named `tool_search` cannot coexist with search: when search turns on, the run
   ends with status `error`, whose cause is a `ConfigurationError` with code
   `tool_search_name_taken`. Rename the tool or turn search off.
@@ -267,7 +283,10 @@ for (const threshold of [3, 10]) {
     systemPrompt: "Do what the user asks with the tools you have. Do not ask questions.",
     tools,
     toolSearch: { mode: "auto", threshold },
-    local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+    local: {
+      cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+      sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    },
     onToolStart: (e) => { if (!called.includes(e.toolName)) called.push(e.toolName); },
   });
   const result = await (await agent.send("Send an email to the account owner.")).wait();
@@ -286,5 +305,5 @@ threshold 10  status: finished  tools called: send_email
 ## Next
 
 - [Control tool calls](/loopzero/tools/control-tool-calls): other ways to narrow the catalog.
-- [MCP](/loopzero/mcp): where large catalogs usually come from.
+- [MCP](/loopzero/mcp): servers whose tools can be held back too.
 - [Skill search](/loopzero/skills/skill-search): the same idea for skills.

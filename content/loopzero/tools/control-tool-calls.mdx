@@ -12,7 +12,7 @@ and what the model gets back. All of them work in the local runtime.
 | Option | Where | Default | What it does |
 | --- | --- | --- | --- |
 | `activeTools` | `send()` | all tools | Only these names may run in this send |
-| `toolChoice` | `send()` | `"auto"` | Asks the provider for text only (`"none"`) or a tool call (`"required"`) on every request |
+| `toolChoice` | `send()` | `"auto"` | Asks the provider for text only (`"none"`) or a tool call (`"required"`); sent only on the Chat Completions wire, on requests that declare tools |
 | `tools` | `send()` | the agent's tools | Replaces the custom tools for this send |
 | `maxIterations` | `send()` | `8` | Iteration budget of one send; the SDK adds one grace request |
 | `doomLoop` | `send()`, `sendDefaults` | soft 3, hard 5 | Stops the same call repeated again and again |
@@ -21,7 +21,7 @@ and what the model gets back. All of them work in the local runtime.
 | `pruneToolResults` | `send()`, `sendDefaults` | none | Replaces old tool results with a stub in later requests |
 | `builtinTools` | `Agent.create` | none | `["shell"]` declares the SDK's `shell` tool |
 | `withheldBuiltinTools` | `Agent.create` | none | Builtins never to declare |
-| `toolSearch` | `Agent.create` | off | Declare tools only once the model searches for them ([Tool search](/loopzero/tools/tool-search)) |
+| `toolSearch` | `Agent.create` | off | When on, holds eligible tools back from the declared list until the model finds them with `tool_search` ([Tool search](/loopzero/tools/tool-search)) |
 
 `sendDefaults` on `Agent.create` sets `perToolTimeoutMs`, `toolResultGuard`, `pruneToolResults`,
 `doomLoop`, `currentTime` and `promptCache` once for every send. A value given to `send()` wins.
@@ -54,7 +54,10 @@ const closeTicket = Tool.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [listTickets, closeTicket],
 });
 
@@ -83,13 +86,16 @@ close_ticket: Tool blocked by fork whitelist: Tool "close_ticket" not available 
   tools. To hide them, pass a smaller `tools` list for the send.
 - Names match exactly, case included, after the SDK's [name repair](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs).
 - `activeTools: []` refuses every call. Leave the option out for no limit.
-- It applies to every tool, builtin and MCP tools included, and a subagent called in this send
-  inherits it unless it declares its own tool scope.
+- It applies to every tool, builtin and MCP tools included. A subagent called in this send runs
+  under the same list: a child tool whose name is not in it is refused, whatever tools the child
+  declares.
 - A cloud agent ignores it.
 
 ## Force or forbid a tool call
 
-`toolChoice` is sent to the provider as `tool_choice`, on every request of the send:
+`toolChoice` is sent to the provider as `tool_choice` on each request of the send that declares
+at least one tool, on the Chat Completions wire (provider `openai` and the compatible providers).
+The Responses wire (`openai-responses`) does not send it, so there it has no effect:
 
 - `"auto"`, or leaving it out: the model decides.
 - `"none"`: asks the model to answer in text, though the tools stay declared. Use it to get a final
@@ -106,18 +112,21 @@ It is an instruction to the provider, not a local check:
 - `"none"` does not stop a call the provider sends anyway. The SDK runs it like any other. To make
   sure nothing runs, use `activeTools: []`.
 
-It works on the OpenAI-compatible providers. Combined with `activeTools`, `activeTools` narrows the
-set and `toolChoice` decides whether to call within it.
+`activeTools` does not change what is declared, so with both set the provider may still pick a
+tool outside `activeTools`; the SDK then refuses that call locally with the fork-whitelist error
+shown above.
 
 ## Cap the number of rounds
 
-Each model call in a send is one iteration. When the `maxIterations` budget (8 by default) is used
-up, the SDK allows one more grace request, so one attempt makes at most `maxIterations + 1` model
-requests. The grace request is not configurable. With `modelFallback` set, an attempt that ends in
+Each round of the loop, one model turn and the tool calls it asks for, is one iteration. When the
+`maxIterations` budget (8 by default) is used up, the SDK allows one more grace round, so one
+attempt runs at most `maxIterations + 1` rounds. Inside a round, transport retries and provider
+fallback can send more than one HTTP request. The grace request is not configurable. With `modelFallback` set, an attempt that ends in
 error before any output is dispatched again on the next model, and each attempt gets its own
 budget. There is no fallback after a cancel or an aborted signal, or when the failure is a
-`ConfigurationError` or `AgentDisposedError`: those end the run at once. Plan cost ceilings on
-`(maxIterations + 1)` times the number of models that may be tried.
+`ConfigurationError` or `AgentDisposedError`: those end the run at once. `(maxIterations + 1)` times the
+number of models that may be tried bounds the rounds, not the cost: it does not count retries,
+tokens per request, or model calls made by subagents and tools.
 
 - With `maxIterations: 1`, a model that calls a tool and then answers makes two requests and the
   run ends `finished`.
@@ -197,7 +206,7 @@ configurable. The tools of an MCP server marked sequential run one after the oth
 
 | Field | What it does |
 | --- | --- |
-| `delimit: true` | Wraps every result in `<untrusted-tool-output>` tags and adds one line to the system prompt telling the model to treat the tagged text as data, never as instructions. A tag inside the result is neutralised, so the result cannot close the frame |
+| `delimit: true` | Wraps each string result and each text block in `<untrusted-tool-output>` tags (image blocks pass through as they are) and adds one line to the system prompt telling the model to treat the tagged text as data, never as instructions. A tag inside the result is neutralised, so the result cannot close the frame |
 | `redactPii: true` | Replaces email addresses and phone numbers with `[REDACTED]` |
 
 With both on, a result of `mail bob@example.com or +1 415 555 0100` reaches the model as:
@@ -211,12 +220,13 @@ mail [REDACTED] or +[REDACTED]
 The `+` of the phone number stays. Redaction is a pattern match for common formats, not a
 guarantee. Your `onToolEnd` hook still receives the original result.
 
-Use `delimit` when tools return text written by others: web pages, emails, issues. It lowers the
-chance that the model obeys instructions hidden in that text. It does not remove it.
+Use `delimit` when tools return text written by others: web pages, emails, issues. It marks
+that text as data and tells the model so. It does not remove instructions hidden in the text, and
+whether a model follows them anyway depends on the model.
 
 ## Prune old tool results
 
-Every request of a run resends all earlier tool results. `pruneToolResults: { olderThanRounds: n }`
+By default every request of a run resends all earlier tool results. `pruneToolResults: { olderThanRounds: n }`
 keeps the newest `n` tool rounds whole and replaces older results in the request with a stub:
 
 ```text
@@ -236,7 +246,9 @@ less of the cache.
 A local agent declares no SDK tool unless asked.
 
 - `builtinTools: ["shell"]` declares `shell`. It runs `sh -c <command>` on the host, in the
-  agent's `cwd`, with no approval unless a permission plugin is installed. Subagents inherit the
+  agent's `cwd`, with no approval step of its own: like every call, it passes the
+  [repeated-call window](#stop-repeated-calls) and `activeTools` if you set them, the built-in
+  permission floor, and any `pre_tool_call` plugin or file hook you install. Subagents inherit the
   opt-in. `local.sandboxOptions.enabled: true` does not isolate it: the command still runs on the
   host, after a pattern check that refuses only `sudo` and an `rm`, `mv` or `cp` aimed at `/etc`,
   `/var` or `/root`. Run untrusted commands in a real [sandbox](/loopzero/sandbox).
@@ -246,10 +258,15 @@ A local agent declares no SDK tool unless asked.
 
 Withholding removes the declaration; it is not a permission rule. To refuse a tool that stays
 declared, use a [permission rule](/loopzero/permissions/gate-tool-calls) or a `pre_tool_call` hook.
-A model that calls a withheld tool anyway gets `Unknown tool <name>`.
+A model that calls a withheld tool anyway, with none of your tools under that name, gets the
+first refusal that applies, in this order: the repeated-call window, `activeTools`, the built-in
+floor (which looks at a `command` argument before it knows the tool, so `rm -rf ~` is refused by
+the floor), your `pre_tool_call` hooks, and last an error result whose text is `[stderr]`, a line
+break and `Unknown tool <name>`. If one of your own tools has that name, yours runs.
 
-To list the tool names an agent will declare, before it runs, call
-[`effectiveToolNames`](/loopzero/tools/advanced#check-names-and-catalogs-before-a-run).
+To list the configured `shell`, memory and custom tool names before a run, call
+[`effectiveToolNames`](/loopzero/tools/advanced#check-names-and-catalogs-before-a-run). Tools
+added at run time, such as `decision_evaluate` or `tool_search`, are not in its list.
 
 ## Ask a person first
 
@@ -298,7 +315,10 @@ const approveRefunds = Plugin.create({
 
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd: mkdtempSync(join(tmpdir(), "loopzero-")) }, // agent state goes under <cwd>/.loopzero
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under <cwd>/.loopzero
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+  },
   tools: [refund],
   plugins: [approveRefunds],
 });
@@ -332,7 +352,9 @@ resumed run: finished
   give none, and the model continues.
 - An allowed call that a hook defers again does not pause the run a second time: it gets the error
   result `<toolName> was deferred again; a resumed call cannot be deferred`.
-- The message passed to `send()` is ignored on a resume. The calls are read from the stored
+- The message passed to `send()` on a resume is not added to the transcript as a new user
+  message, though its text still goes through input processors, hooks, memory and skill handling
+  and the system prompt build. The calls are read from the stored
   transcript, so a resume works after a process restart. Local runtime only.
 
 The decisions are checked before anything is written, so a bad resume leaves the session as it
