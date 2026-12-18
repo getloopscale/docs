@@ -115,7 +115,18 @@ function symbolsOf({ name, source }) {
       });
     }
   }
-  return { version: manifest.version, symbols: found };
+  // Two exports whose names differ only in case (evalMatchers and EvalMatchers) would share one file on a
+  // case-insensitive file system, so the type-only one gets the slug <Name>-type.
+  const sameName = new Map();
+  for (const s of found.values()) sameName.set(s.name.toLowerCase(), (sameName.get(s.name.toLowerCase()) ?? 0) + 1);
+  const slugs = new Map();
+  for (const s of found.values()) {
+    s.slug = sameName.get(s.name.toLowerCase()) > 1 && s.typeOnly ? `${s.name}-type` : s.name;
+    const other = slugs.get(s.slug.toLowerCase());
+    if (other) throw new Error(`${name}: exports ${other} and ${s.name} would share the page ${s.slug}.mdx; give one of them a slug`);
+    slugs.set(s.slug.toLowerCase(), s.name);
+  }
+  return { version: manifest.version, symbols: new Map([...found.values()].map((s) => [s.slug, s])) };
 }
 
 const firstLine = (s) => {
@@ -144,7 +155,7 @@ function indexOf(pkg, version, symbols) {
   for (const [kind, title] of GROUPS) {
     const list = symbols.filter((s) => s.kind === kind);
     if (list.length === 0) continue;
-    out.push(`## ${title}`, "", ...list.map((s) => `- [\`${s.name}\`](/${pkg.route}/${s.name})${s.summary ? `: ${toMdx(firstLine(s))}` : ""}`), "");
+    out.push(`## ${title}`, "", ...list.map((s) => `- [\`${s.name}\`](/${pkg.route}/${s.slug})${s.summary ? `: ${toMdx(firstLine(s))}` : ""}`), "");
   }
   return `${out.join("\n").trimEnd()}\n`;
 }
@@ -170,7 +181,7 @@ for (const pkg of PACKAGES) {
     pages.delete(n);
   }
   const listed = [...pages].sort((a, b) => a.localeCompare(b, "en")).map((n) => symbols.get(n));
-  for (const s of listed) write(path.join(dir, `${s.name}.mdx`), pageOf(s));
+  for (const s of listed) write(path.join(dir, `${s.slug}.mdx`), pageOf(s));
   write(path.join(dir, "index.mdx"), indexOf(pkg, version, listed));
   const metaFile = path.join(dir, "meta.json");
   const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
