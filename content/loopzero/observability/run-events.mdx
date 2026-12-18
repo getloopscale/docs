@@ -34,14 +34,14 @@ description: Every RunEvent type with its fields, the code path that emits it an
 | `toolName` | `string` | The tool the model called, after the SDK repaired its name if needed |
 | `toolCallId` | `string` | The `call_id` of the matching `tool_call` message in `run.stream()` |
 | `source` | `"plugin" \| "file_hook" \| "fork_whitelist" \| "floor"` | The layer that refused the call |
-| `message` | `string` | The reason. The model receives it in the tool result |
+| `message` | `string` | The reason. The model receives it in the tool result too, except for a file hook that gave no reason: the event says `blocked by hook` and the model gets `no reason given` |
 
 The checks run in this order, and the first refusal ends the call:
 
 | `source` | Refused by |
 | --- | --- |
 | `fork_whitelist` | The tool is not in `activeTools` of this `send()`, or not in `allowedTools` of a fork |
-| `floor` | The protected-path floor, which runs for every call in every permission mode |
+| `floor` | The protected-path floor. It runs in every permission mode, for each call the whitelist let through |
 | `plugin` | A plugin's `pre_tool_call` hook, which includes the [permission rules](/loopzero/permissions) |
 | `file_hook` | A `preToolUse` [file hook](/loopzero/hooks/add-a-file-based-hook) that blocked the call |
 
@@ -141,10 +141,16 @@ Without a key the event still fires, with `complete: false` and a reason that st
 | The connection drops after some text arrived | The partial text is parsed as the verdict: `partial` gives `judge response malformed: "partial"`, and `DONE: yes` gives `complete: true`, reason `yes` |
 | The judge agent cannot be set up, for example an `apiKey` shorter than 16 characters | `complete: false`, reason starts with `judge call failed:` |
 
-In every case `wait()` resolves and the event fires. A failed judge request reaches you as the text
+In these cases `wait()` resolves and the event fires. A failed judge request reaches you as the text
 it got so far, so a bad judge key or model looks like a malformed verdict, and a truncated reply that
-already starts with `DONE:` counts as complete. `JudgeCredentialError` is exported, but today a
-401, 403 or 404 from the judge does not raise it.
+already starts with `DONE:` counts as complete. One case throws: when setting up or running the
+judge agent throws an error with status 401, 403 or 404, `wait()` rejects with
+`JudgeCredentialError` (code `judge_credential`). The SDK reads the error's `status`, or its
+`statusCode` when `status` is missing. A numeric value decides alone: an error with status 500 and
+message `upstream 401` gives `judge call failed: upstream 401` and `wait()` resolves. When the value
+is not a number, the message is searched for `401`, `403` or `404` as a word. So a non-numeric
+`status` such as `"error"` hides a numeric `statusCode`: with `statusCode: 500` and message
+`upstream 401`, `wait()` rejects with `JudgeCredentialError` and HTTP status 401.
 
 The event has only `complete` and `reason`. To tell a real "not complete" from a judge that gave no
 usable verdict, read `completionCheck.parseFailed` on the result of `run.wait()`. It is `true` for a
@@ -183,7 +189,8 @@ judge gave no verdict: judge unavailable: OPENROUTER_API_KEY missing and no over
 ```
 
 With a key that reaches the judge model, the last line is `judge verdict: complete` or
-`judge verdict: not complete`, depending on the reply.
+`judge verdict: not complete` when the judge's reply parses, and `judge gave no verdict:` with a
+`judge response malformed:` reason when it does not.
 
 ## Compaction
 
@@ -233,8 +240,11 @@ not fail the run: its tools are missing for that run.
 
 The model sees an MCP tool as `mcp_<server>_<tool>` when the server name has only letters, digits
 and `-`, the tool name only letters, digits, `_` and `-`, and the result is at most 64 characters.
-Otherwise the name is `mcp__` followed by a shortened readable part and a 32-character hash, so you
-cannot rebuild it from the two names.
+Otherwise the name is `mcp__`, then a readable part, `_` and the first 32 hex characters of the
+SHA-256 of `JSON.stringify([serverName, toolName])`. The readable part takes each name, replaces each
+run of characters other than letters, digits and `-` with one `_`, strips leading and trailing `_`
+and `-`, joins the two with `_` and cuts the result to 26 characters. So `my..server` becomes
+`my_server`. The name depends only on the two names.
 
 ### `memory_degraded`
 
@@ -264,8 +274,11 @@ each with a `message` attribute, with or without `includeContent`. To catch them
 | `task_completed` | `taskId` | `string` | The task id |
 | | `status` | `"completed" \| "failed" \| "stopped"` | `"failed"` when the work threw, `"stopped"` when it was cancelled |
 
-`Task.submit` resolves as soon as the task is queued, before the work starts. Right after it,
-`handle.state` is `"queued"` and the array below is empty. Wait for the end with `Task.subscribe`,
+`Task.submit` stores the task as queued, waits for a free slot when `Task.configure({ maxConcurrent })`
+limits how many run at once, starts the work in the background and resolves with the handle it
+stored when the task was queued. That handle is a snapshot: `handle.state` stays `"queued"` even
+after the work has started. The events are live: `task_started` reaches the sink synchronously,
+before the work function runs, so by the time the work runs the array already holds it. Wait for the end with `Task.subscribe`,
 which closes after the terminal event:
 
 ```ts

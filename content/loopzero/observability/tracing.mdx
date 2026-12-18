@@ -1,12 +1,12 @@
 ---
 title: Traces and metrics
-description: Record OpenTelemetry spans and histograms for every run, model call and tool call, export them over OTLP with registerTelemetry, and know every span name, attribute, metric and limit.
+description: Record OpenTelemetry spans and histograms for runs, model calls and tool calls, export them over OTLP with registerTelemetry, and know every span name, attribute, metric and limit.
 ---
 
 # Traces and metrics
 
-With `telemetry: { enabled: true }`, an agent records an OpenTelemetry span for each run, model call
-and tool call, and histogram measurements of durations and token counts ([which calls they
+With `telemetry: { enabled: true }`, a local agent records an OpenTelemetry span for each run, each
+model call and each tool call it dispatches, and histogram measurements of durations and token counts ([which calls they
 include](#metrics)). It records them through
 the global OpenTelemetry API. It does not export them: a tracer and meter provider registered in the
 process does that. `registerTelemetry` from `loopzero-sdk/telemetry-node` registers one that sends
@@ -21,9 +21,8 @@ npm install @opentelemetry/api@1.9 @opentelemetry/sdk-trace-base@2 @opentelemetr
   @opentelemetry/resources@2 @opentelemetry/exporter-trace-otlp-http@0.223 @opentelemetry/exporter-metrics-otlp-http@0.223
 ```
 
-These versions install together with `loopzero-sdk` without a peer conflict. Today
-`@opentelemetry/sdk-trace-base` 2.12 accepts `@opentelemetry/api` below 1.10, and the 0.303 exporters
-ask for 1.10 or later, so installing the latest exporters makes npm stop with `ERESOLVE`.
+These are the versions these pages were checked with: `@opentelemetry/api` 1.9.1,
+`sdk-trace-base` 2.12.0, `sdk-metrics` and `resources` 2.12.2, and the two exporters 0.223.3.
 
 Register the providers first, then create agents:
 
@@ -116,9 +115,11 @@ Which peers must be installed depends on the options:
 It rejects with a `ConfigurationError` when the endpoint is not `http(s)`
 (`telemetry_endpoint_invalid`), when a peer is missing (`telemetry_peer_missing`), or when a tracer
 or meter provider is already registered in the process (`telemetry_provider_registered`). An
-invalid `metricIntervalMs` or `exportTimeoutMs` rejects with a plain `Error` from the
-OpenTelemetry metrics SDK, with no `code`: `metricIntervalMs: 1000` alone rejected with
-`exportIntervalMillis must be greater than or equal to exportTimeoutMillis`. The messages are in
+invalid `metricIntervalMs` or `exportTimeoutMs` rejects with a plain `Error` from OpenTelemetry,
+with no `code`: `metricIntervalMs: 1000` alone rejected with
+`exportIntervalMillis must be greater than or equal to exportTimeoutMillis` from the metrics SDK,
+and with the default OTLP exporters an `exportTimeoutMs` of `0` is rejected first by the exporter
+with `Configuration: timeoutMillis is invalid, expected number greater than 0 (actual: '0')`. The messages are in
 the [errors table](/loopzero/observability/advanced#errors). Call it once per process, and await
 `prometheusEndpoint` if you serve Prometheus, so a bind failure does not go unseen.
 
@@ -129,7 +130,7 @@ the [errors table](/loopzero/observability/advanced#errors). Call it once per pr
 | `agent.create` | none* | `Agent.create`, including validation | `runtime` (`local` or `cloud`), `pluginCount`, `agentId`, `workspaceCwd` |
 | `agent.send` | none* | One `send()`, until the transcript is saved | `agentId`, `runId`, `model`, `model.id`, `status`, `totalInputTokens`, `totalOutputTokens`, `totalCostUsd` when the price is known, `stoppedByDoomLoop` when the loop guard stopped the run |
 | `llm.call` | `agent.send` | One model request, retries of a 429 included | `model.id`, `provider` (the wire client, such as `openai`), `stopReason` (`error` when the request failed), `inputTokens`, `outputTokens` (only on a request that finished) |
-| `tool.call` | `agent.send` | One tool call, from the permission checks to the result | `tool.name`, `tool.origin` (`custom`, `mcp`, … or `unknown`), `callId`, `exitCode`; `tool.vetoed` and `tool.veto_source` when refused, `tool.deferred` when deferred, `tool.repairs` when the SDK repaired the call |
+| `tool.call` | `agent.send` | One tool call, from the protected-path floor to the result. A call stopped earlier, by the repeated-call guard, an aborted run or the fork whitelist, has no span | `tool.name`, `tool.origin` (`custom`, `mcp`, … or `unknown`), `callId`, `exitCode`; `tool.vetoed` and `tool.veto_source` when refused, `tool.deferred` when deferred, `tool.repairs` when the SDK repaired the call |
 | `memory.recall` | none* | The active-recall pass before a run ([when](#memory-recall)) | `queryMode`, `userId`, `namespace`, `scope`, `hits`, `status`, `durationMs` |
 
 \* With `registerTelemetry` these are root spans. With a context manager registered, they are children
@@ -233,8 +234,9 @@ The default local agent builds a new recall cache and circuit breaker each time 
 a run, and passes no cancellation signal to the recall. So a repeated query is searched again, and
 timeouts in earlier sends do not add up to a `skipped` pass.
 
-With `prometheusPort`, the histograms are served in Prometheus text format, for example
-`loopzero_llm_call_duration_ms_count{provider="openai",otel_scope_name="loopzero-sdk",…} 2`.
+With `prometheusPort`, the histograms are served in Prometheus text format by
+`@opentelemetry/exporter-prometheus`, which sets the metric names and labels. That peer was not
+installed where these pages were checked, so the served text was not checked.
 
 ## Content on spans
 
@@ -249,12 +251,11 @@ By default no message text reaches a span. `includeContent: true` adds span even
 
 `llm.call` never carries content.
 
-The `response` event and the `status` attribute are stamped before output processors run. They hold
-what the model said, not what your code received. With an output processor that aborted a reply of
-`PRIVATE`, `run.wait()` returned `cancelled` with no reply, while `agent.send` had `status:
-"finished"` and a `response` event of `PRIVATE`. Text an output processor blocks or rewrites still
-reaches your tracing backend with `includeContent: true`. Keep it off when you rely on output
-processors to hide text.
+The `response` event and the `status` attribute are stamped after output processors run, so they
+hold what your code received. With an output processor that rewrote a reply of `PRIVATE` to
+`PUBLIC`, the `response` event held `PUBLIC`. With one that aborted the reply, `agent.send` had
+`status: "cancelled"` and no `response` event. Output processors do not touch the `prompt` event or
+the tool events, so with `includeContent: true` those reach your tracing backend as they were.
 
 On the agent's spans (`agent.create`, `agent.send`, `llm.call`, `tool.call`, `memory.recall`), every
 string attribute, event attribute, status message and recorded exception goes through the SDK's

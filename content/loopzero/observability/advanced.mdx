@@ -9,7 +9,8 @@ description: What telemetry auto-detection does for each vendor library, using y
 
 When an agent is created with `telemetry.enabled: true` and `autoDetect` is not `false`, the SDK looks
 for seven vendor libraries in the project and runs a small adapter for each one it finds. It does this
-each time it builds an agent's telemetry: in `Agent.create` and again in every `send()`. An adapter
+each time it builds an agent's telemetry: in `Agent.create`, when a local agent is constructed, and
+when a local run prepares its model loop. A cloud agent builds it once and reuses it. An adapter
 that returns is recorded and not run again by the same loaded SDK module. The ESM and CommonJS builds
 each keep their own record, so a process that loads both can run an adapter twice. An adapter that throws is not recorded, so
 it runs again on the next attempt. Name a vendor in `disable` to skip it:
@@ -41,7 +42,7 @@ With none of the vendor packages installed, it prints only `status: finished`. W
 | `disable` name | Package looked for | What the adapter does |
 | --- | --- | --- |
 | `langfuse` | `@langfuse/otel` | Adds a `LangfuseSpanProcessor` to the registered tracer provider, only when both `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set and not blank. Without them it reports `detected but nothing was wired` (since 0.10.1). It looks for a Langfuse processor already on the provider only through `getActiveSpanProcessor()`, which the OpenTelemetry 2.x `BasicTracerProvider` lacks. So with both keys set, a provider you built with your own `LangfuseSpanProcessor` gets a second one. On a 2.x provider that second processor is forwarded only the spans agent telemetry starts (see below), so those spans reach Langfuse twice and your other spans once; pass `disable: ["langfuse"]` in that case |
-| `sentry` | `@sentry/node` | Adds a Sentry event processor that copies the trace and span id of the active span into Sentry events. The SDK never makes its own spans active, so only spans your code made active are copied |
+| `sentry` | `@sentry/node` | Adds a Sentry event processor that copies the trace and span id of the OpenTelemetry span active when the event is captured into Sentry events, whoever made it active. The SDK does not make its own spans active |
 | `posthog` | `posthog-node` | With `POSTHOG_API_KEY` or `POSTHOG_PROJECT_API_KEY` set (host: `POSTHOG_HOST`, default `https://us.i.posthog.com`), adds a span processor that sends each ended `agent.*`, `llm.*` and `tool.*` span as the PostHog event `loopzero.<span name>` with its scalar attributes. The distinct id is read from an `agent.id` attribute the spans do not have, so it is `anonymous` |
 | `datadog` | `dd-trace` | Calls `init({ logInjection: true })` on `dd-trace` |
 | `langsmith` | `langsmith` | Loads the module. LangSmith instruments itself from its environment variables |
@@ -85,9 +86,9 @@ Register it before the first `Agent.create`, then create agents with `telemetry:
 Do not call `registerTelemetry` as well: it rejects with `telemetry_provider_registered`.
 
 Where `agent.send` lands in a trace depends on the context manager. `registerTelemetry` registers
-none, so `agent.send` is a root span. With a context manager registered, such as
-`AsyncLocalStorageContextManager` from `@opentelemetry/context-async-hooks`, `agent.send` becomes a
-child of the span active in your code when you call `send()`. In a run inside a span named
+none, so `agent.send` is a root span. With a context manager registered (for example one from the
+`@opentelemetry/context-async-hooks` package, which you install yourself; the SDK does not ship it),
+`agent.send` becomes a child of the span active in your code when you call `send()`. In a run inside a span named
 `http.request`, the trace was `http.request` > `agent.send` > `llm.call`. `agent.create` follows the
 same rule.
 
@@ -154,16 +155,17 @@ Run event sinks, diagnostics sinks, the agent's span and metric calls and export
 failing the run. What can throw:
 
 - `registerTelemetry` rejects with a `ConfigurationError` from `loopzero-sdk/errors` for the three
-  codes below, and with a plain `Error` from the OpenTelemetry metrics SDK for an invalid interval or
-  timeout.
+  codes below, and with a plain `Error` from OpenTelemetry for an invalid interval or timeout. With
+  the default OTLP exporters, a bad `exportTimeoutMs` is rejected by the exporter before the metrics
+  SDK sees it. With your own `spanExporter` and `metricExporter`, the metric reader rejects it.
 - `prometheusEndpoint` rejects with the Node.js listen error, such as `EADDRINUSE`, while
   `registerTelemetry` itself resolves.
-- A failed `completionCheck` judge call never throws. `wait()` resolves, and an HTTP error
-  (also 401, 403 and 404) gives `complete: false` with reason `judge response malformed: ""`. If the
-  connection drops mid-reply, the partial text is parsed as the verdict, so a cut-off `DONE: yes`
-  counts as complete. `completionCheck.parseFailed` on the `wait()` result is `true` when the judge
-  gave no usable verdict. `JudgeCredentialError` (code `judge_credential`) is exported but not raised
-  for these today.
+- A `completionCheck` judge call that throws an error with status 401, 403 or 404 makes `wait()` reject with `JudgeCredentialError` (code `judge_credential`).
+  The SDK reads `status`, or `statusCode` when `status` is missing. A numeric value decides. Otherwise
+  the message is searched for `401`, `403` or `404` as a word. A non-numeric `status` such as
+  `"error"` hides a numeric `statusCode`, so a status 500 error whose message says `401` still rejects. Any other thrown error gives a verdict with reason `judge call failed: <message>`, and
+  `completionCheck.parseFailed` on the `wait()` result is `true`, as it is when the judge answered
+  without a usable verdict.
 - `Task.submit` rejects with `InvalidTaskIdError` for a bad id, and with your tracer's own error when
   its `startSpan` throws for `task.submit`.
 
@@ -174,7 +176,8 @@ failing the run. What can throw:
 | `telemetry_provider_registered` | `registerTelemetry: a tracer or meter provider is already registered in this process` | A second call, or a provider registered by other code. Only what this call built is torn down |
 | none (plain `Error`) | `exportIntervalMillis must be greater than or equal to exportTimeoutMillis` | `metricIntervalMs` is below `exportTimeoutMs`, for example `1000` with the default `5000` |
 | none (plain `Error`) | `exportIntervalMillis must be greater than 0` | `metricIntervalMs` is `0` or negative |
-| none (plain `Error`) | `exportTimeoutMillis must be greater than 0` | `exportTimeoutMs` is `0` or negative |
+| none (plain `Error`) | `Configuration: timeoutMillis is invalid, expected number greater than 0 (actual: '0')` | `exportTimeoutMs` is `0` or negative, with the default OTLP exporters. The exporter checks it first |
+| none (plain `Error`) | `exportTimeoutMillis must be greater than 0` | `exportTimeoutMs` is `0` or negative when you pass both `spanExporter` and `metricExporter`, so no default exporter checks it and the metric reader does |
 | `EADDRINUSE` (on `prometheusEndpoint`) | `listen EADDRINUSE: address already in use 127.0.0.1:<port>` | `prometheusPort` is taken |
 | `invalid_task_id` (`InvalidTaskIdError`) | `invalid task id: <id>` | A `Task.submit` id that does not match `^[a-z0-9][a-z0-9_-]*$` or starts with `wf-`, `b-` or `cron-` |
 
