@@ -11,6 +11,7 @@ When a processor calls `abort()`, the run ends with a **tripwire**. A tripwire i
 ## Tell a block from other outcomes
 
 ```ts
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
 import { Agent, type RunResult } from "loopzero-sdk";
 
 function describe(result: RunResult): string {
@@ -87,20 +88,26 @@ This result comes from a real run of an output processor that aborts when the re
 
 `result` is removed. Count `usage` and `cost` in your billing as for any other run.
 
-The `Run` handle does not learn of an output block. Only `wait()` runs the output processors, so
-`run.status` stays `"finished"` while `wait()` returns `status: "cancelled"` with the tripwire. Decide
-whether a reply passed its checks from the result of `wait()`, never from `run.status`.
+The output processors run inside the run, as each round ends, whether or not you call `wait()`. On a
+block, `run.status` turns `"cancelled"` too. The tools the model called in the blocked round do not
+run. Two cases differ. A block on the result of a tool with `endsRun: true` comes after that tool
+ran. Its result has already gone out on `run.stream()` and `run.events()`, and it still lands in
+`run.conversation()` and the transcript on disk when the run ends. A block on the partial text of a round whose
+stream failed ends the run in `"error"` with no `tripwire`, though the `tripwire` event fires.
 
-In the same process, the next turn's history keeps the user message and leaves out the blocked reply.
-The transcript on disk still holds the reply as the model wrote it, and today an agent reopened with
-`Agent.resume` sends that reply back to the model. If the reply must never be seen again, start a new
-conversation after an output block.
+Blocked text that the model wrote reaches no surface: not `run.stream()`, `run.events()`, `onDelta`,
+`run.conversation()`, the history of the next turn or the transcript on disk. Text of earlier rounds
+of the same run that passed the processors stays in `run.conversation()` and the transcript. The
+next turn in the same process keeps only the user message: the earlier assistant text and tool
+steps of the cancelled run are left out of its history. A blocked `endsRun` tool result is the
+exception: it streams before the check and still lands in `run.conversation()` and the transcript, but not in the next turn's history.
 
 ## The `tripwire` run event
 
 Pass `onRunEvent` to `send()` to hear about a block as it happens:
 
 ```ts
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({
@@ -129,20 +136,54 @@ await agent.dispose();
 It prints the event line first, then `send() resolved, run.status: cancelled`.
 
 The event is `{ type: "tripwire", reason, processorId }`. For an input block it fires before `send()`
-resolves. For an output block it fires while `wait()` runs the output processors.
+resolves. For an output block it fires inside the run, as soon as the round is blocked, before you
+call `wait()` if you have not called it yet.
 
 ## Streaming
 
-Output processors run on the result of `wait()`. They do not change `run.stream()`, `run.events()`
-or `run.conversation()`: those carry the model's text as it was generated, even when an output
-processor redacts it or blocks the run. If you render the stream, the user sees the original reply.
+With output processors on the agent, a round's text is held back until the round ends. The
+processors run on the whole text, and then one piece with the processed text goes to `onDelta`
+(none when they return an empty string),
+`run.stream()` and `run.events()`. A redacted round shows only the redacted text. A blocked round
+shows nothing. So the user never sees model text that a processor rewrote or blocked, at the cost of
+seeing each round at once instead of token by token. Without output processors, text deltas stream
+as the model writes them. The result of a tool with `endsRun: true` streams as a tool step before
+the processors check it.
 
-Pick one of these when the reply may hold something the user must not see:
+```ts
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
+import { Agent, Security } from "loopzero-sdk";
 
-- **Wait for the result.** Show a spinner, call `wait()`, and render `result.result`. The output
-  processors have run by then.
-- **Mask the stream yourself.** `Security.createMask(values)` replaces secrets your app knows, such
-  as its own API keys, and its `stream()` masker holds back a value split across two chunks:
+const key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  systemPrompt: "When asked to repeat text, repeat it exactly.",
+  outputProcessors: [{ id: "redact-secrets", processOutput: (ctx) => Security.redact(ctx.text) }],
+});
+
+const pieces: string[] = [];
+const run = await agent.send(`Repeat this line: debug key ${key}`, {
+  onDelta: (delta) => {
+    if (delta.update.type === "text-delta") pieces.push(delta.update.text);
+  },
+});
+const result = await run.wait();
+
+console.log("text deltas:", pieces.length);
+console.log("key in a delta:", pieces.some((piece) => piece.includes(key)));
+console.log("delta equals the result:", pieces.join("") === result.result);
+await agent.dispose();
+```
+
+It prints `text deltas: 1`, `key in a delta: false` and `delta equals the result: true`.
+
+Two things still stream live:
+
+- **Reasoning.** Reasoning deltas are not held, and processors do not see them. Do not show a
+  model's reasoning to users when it may repeat something a processor must remove.
+- **Text that never passes through a run**, such as your own logs. Mask secrets your app knows with
+  `Security.createMask(values)`, whose `stream()` masker holds back a value split across two chunks:
 
 ```ts
 import { Security } from "loopzero-sdk";
@@ -150,7 +191,7 @@ import { Security } from "loopzero-sdk";
 const mask = Security.createMask([process.env.BILLING_API_KEY ?? "tok_live_12345"]);
 const chunks = mask.stream();
 
-// Stands in for the text deltas of a streamed reply.
+// Stands in for pieces of text that arrive one after another.
 async function* deltas() {
   yield "your token is tok_li";
   yield "ve_12345 ok";
@@ -174,14 +215,12 @@ With the value `tok_live_12345`, pushing `"your token is tok_li"` and then `"ve_
 
 Duplicate values are removed, and when one value contains another, the longest one wins.
 
-The same rule holds for a run that is blocked on output: the stream has already shown the text by the
-time `wait()` reports the tripwire.
-
 ## What to tell the user
 
 The SDK writes nothing to the user on a block. Show a message of your own, and log the tripwire:
 
 ```ts
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
 import { Agent, TokenLimiter, type RunResult } from "loopzero-sdk";
 
 function replyFor(result: RunResult): string {

@@ -9,8 +9,10 @@ A guardrail is a check your code runs on the text going into the model and on th
 back. In LoopZero a guardrail is a **processor**: a plain object with an `id` and one or more
 functions. You give the agent two ordered lists of them:
 
-- `inputProcessors` run on the user message of each `send()`, before anything else happens.
-- `outputProcessors` run on the model's final reply, before `run.wait()` returns it.
+- `inputProcessors` run on the user message of each `send()`, before hooks, memory and the model see
+  it.
+- `outputProcessors` run on the text of each model round, before that text reaches the stream, the
+  result of `run.wait()`, the conversation or the history.
 
 Each processor can do one of three things with the text it gets:
 
@@ -23,6 +25,7 @@ Each processor can do one of three things with the text it gets:
 Returning nothing leaves the text as it was.
 
 ```ts
+// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
 import { Agent, UnicodeNormalizer, type Processor } from "loopzero-sdk";
 
 const noPasswords: Processor = {
@@ -54,12 +57,12 @@ check. Pick by what you want to check:
 
 | You want to check | Use | Why |
 | --- | --- | --- |
-| The user message, or the final reply | `inputProcessors` / `outputProcessors` | They see the text of the turn and can rewrite or block it |
+| The user message, or the text the model writes | `inputProcessors` / `outputProcessors` | They see the text of the turn and can rewrite or block it |
 | What each model call sends, tool rounds included | `processRequest` on an input processor ([Shape the request](/loopzero/guardrails/shape-the-request)) | It sees the whole message list, on every call |
 | Whether a tool may run with these arguments | [Permissions](/loopzero/permissions) | A processor sees a tool call only in the next request, after the tool ran |
 | Tool results that may carry injected instructions, emails or phone numbers | The `toolResultGuard` send option ([Guard tool results](/loopzero/tools/control-tool-calls#guard-tool-results)) | `{ delimit: true }` frames each result as untrusted data, `{ redactPii: true }` masks emails and phone numbers, with no code of yours |
 | Lifecycle events: tool calls, session start and end | [Hooks](/loopzero/hooks) | They observe or veto steps inside the run |
-| Secrets in your own logs or in a stream you show | `Security.redact` / `Security.createMask` ([Security](/loopzero/concepts/security)) | Output processors do not touch `run.stream()` |
+| Secrets in your own logs, or in text that never passes through a run | `Security.redact` / `Security.createMask` ([Security](/loopzero/concepts/security)) | They are plain functions you call on any string |
 
 A processor and a permission rule often work together: the processor refuses a request before the
 model plans anything, and the permission rule still stops the tool call if a request gets through.
@@ -77,29 +80,40 @@ model plans anything, and the permission rule still stops the tool call if a req
    so it cannot read the message.
 5. Before each model call of the run, the `processRequest` functions of the input processors can
    change the messages of that one request.
-6. The model answers, calls tools, and answers again, as many rounds as it needs.
-7. When the run finishes with text, the SDK runs `outputProcessors` in order on that final text. The
-   result of `wait()` carries what they return, or a `tripwire` if one of them aborts. They run once
-   per run, however many times you call `wait()`.
+6. The model answers, or writes some text and calls tools, round after round, until it finishes or a
+   limit stops it, such as `maxIterations` (8 by default, plus one grace call when that runs out, so
+   up to 9 rounds of the main loop). A `processRequest` that calls `ctx.complete()` makes model
+   requests of its own on top of those.
+7. After each round that has text, the SDK runs `outputProcessors` in order on that round's text,
+   the text written before a tool call included. Only what they return goes on: to `run.stream()`,
+   `run.events()`, `onDelta`, `run.conversation()`, the result of `wait()` and the history. If one
+   of them aborts, the text goes nowhere, the tools of that round do not run, and the run ends
+   `cancelled` with a `tripwire`. The SDK does this inside the run, whether or not you call
+   `wait()`. Two exceptions: a tool with `endsRun: true` has already run when its result is checked,
+   that result is already on the stream and the events, and it lands in `run.conversation()` and
+   the transcript when the run ends;
+   and a block on the partial text of a failed stream ends the run in `error` with no `tripwire` in
+   the result ([Advanced](/loopzero/guardrails/advanced)).
 
 ## What processors do not see
 
-- **The stream.** `run.stream()` yields the model's text as it was generated. Only `wait()` returns
-  the processed reply. See [Streaming](/loopzero/guardrails/blocked-runs#streaming).
+- **Reasoning.** Output processors get the text of a round, not the model's reasoning. Reasoning
+  deltas still stream live. See [Streaming](/loopzero/guardrails/blocked-runs#streaming).
 - **A tool call before it runs.** `processInput` and `processOutput` get text only. `processRequest`
   sees `tool_use` and `tool_result` parts in the messages of the next model call, after the tool
   ran. To allow or deny a call, use [permissions](/loopzero/permissions).
-- **The history after a turn with tool calls.** Today, when a turn made tool calls, the next turn's
-  history holds the reply as the model wrote it, so a reply an output processor redacted reaches the
-  model again on the next send. See
-  [The conversation and the transcript](/loopzero/guardrails/advanced#the-conversation-and-the-transcript).
-- **Subagents.** A subagent's task and its reply skip the parent's processors. Only the parent's final
-  reply goes through its `outputProcessors`.
+- **Tool results.** A tool result goes back to the model as the tool returned it. `processRequest`
+  can change it in the next request. Output processors see it only as the reply of a tool with
+  `endsRun: true`, after the tool ran and its result was streamed.
+- **Subagents.** A subagent's task and its reply skip the parent's processors. The parent's
+  `outputProcessors` see only the text the parent model writes, in each of its rounds.
 - **A steered message.** Today a message sent with `queueMode: "steer"` while a turn is running joins
-  that turn without passing through `inputProcessors`.
-- **The transcript file.** Today the transcript on disk keeps each user message as it was sent,
-  blocked ones included, and each reply as the model wrote it. An agent reopened with
-  `Agent.resume` sends that text to the model. See
+  that turn without passing through `processInput`. `processRequest` still sees it in the next
+  request.
+- **The user message in the transcript file.** Today the transcript on disk keeps each user message
+  as it was sent, before the input processors, blocked ones included. An agent reopened with
+  `Agent.resume` sends those messages to the model. Replies are stored as the output processors
+  left them. See
   [The conversation and the transcript](/loopzero/guardrails/advanced#the-conversation-and-the-transcript).
 - **Cloud agents.** `Agent.create` rejects processors on a cloud agent, because functions cannot be
   sent to the platform. Guardrails are a local-runtime feature.
@@ -118,8 +132,8 @@ model plans anything, and the permission rule still stops the tool call if a req
   `processRequest`.
 - [Classifiers and redaction](/loopzero/guardrails/classifiers): call a moderation model or a PII
   library from a processor.
-- [Test guardrails](/loopzero/guardrails/test-guardrails): test processors with no key and no
-  network.
+- [Test guardrails](/loopzero/guardrails/test-guardrails): test processors with no model key, against
+  a local scripted server.
 - [Advanced](/loopzero/guardrails/advanced): the full types, order against hooks and memory, the
   transcript, and every error.
 

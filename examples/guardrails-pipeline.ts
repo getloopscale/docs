@@ -20,7 +20,7 @@ const noPasswords: Processor = {
   onViolation: (v) => console.log(`  onViolation     ${v.processorId}: ${v.message}`),
 };
 
-// Mask credentials and email addresses in the final reply.
+// Mask credentials and email addresses in the text the model writes.
 const redactReply: Processor = {
   id: "redact-reply",
   processOutput: (ctx) => Security.redact(ctx.text).replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]"),
@@ -38,11 +38,14 @@ const agent = await Agent.create({
 });
 
 console.log("1. A normal message");
-const first = await (await agent.send("  Where is   my order 1042?\u0007  ")).wait();
+const firstRun = await agent.send("  Where is   my order 1042?\u0007  ");
+const first = await firstRun.wait();
+const conversation = JSON.stringify(await firstRun.conversation());
 // Test server only: model.requests shows what the model received.
 console.log(`  model received  ${JSON.stringify(model.requests[0]?.messages.at(-1)?.content)}`);
 console.log(`  status          ${first.status}`);
 console.log(`  reply           ${first.result}`);
+console.log(`  key in conversation  ${conversation.includes("sk-proj-")}`);
 
 console.log("2. A message the policy blocks");
 const second = await (
@@ -60,6 +63,7 @@ console.log(`  model calls     ${model.requests.length}`);
 // The assertions a test suite would make.
 assert.equal(model.requests[0]?.messages.at(-1)?.content, "Where is my order 1042?");
 assert.ok(!first.result?.includes("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
+assert.ok(!conversation.includes("sk-proj-abcdefghijklmnopqrstuvwxyz123456"));
 assert.equal(second.tripwire?.processorId, "no-passwords");
 model.assertConsumed();
 console.log("all assertions passed");
