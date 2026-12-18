@@ -1,111 +1,405 @@
 ---
-title: "loopzero-plugin-voice"
-description: Voice plugin for LoopZero — speech-to-text and text-to-speech with a browser MediaRecorder helper and UI components.
+title: "Voice"
+description: Speech to text and text to speech for a LoopZero app with loopzero-plugin-voice. Configure the keys, serve the two endpoints, call the provider from your own code, and handle every error code.
 ---
 
-`loopzero-plugin-voice` bridges speech-to-text and text-to-speech into a LoopZero app.
-Register it once in `loopzero.config.ts`, then wire the STT/TTS endpoints yourself. It ships
-a browser `MediaRecorder` helper that throws typed errors (instead of raw `DOMException`)
-so a `<VoiceRecorderBar>` can render an actionable alert when the user denies the mic,
-plus a `useTts` hook and UI components.
+# Voice
 
-STT is provider-agnostic (OpenAI Whisper or Groq Whisper, selected by `stt.provider`); config is
-validated synchronously at boot, so a missing API key throws at startup — not on the
-first user click.
+`loopzero-plugin-voice` turns recorded audio into text and text into speech. The server half wraps
+two provider APIs: OpenAI or Groq Whisper for speech to text, and OpenAI speech for text to speech.
+The browser half records the microphone, posts the clip and plays audio back. It is covered on
+[Voice in the browser](/loopzero/plugins/voice-browser).
+
+The plugin registers no route. It gives you handlers that take parsed input and return a Web
+`Response`, and you mount them where your app keeps its routes. The browser components post to
+`/api/voice/stt` and `/api/voice/tts` unless you tell them otherwise.
+
+Use it when users talk to your app or your app reads answers aloud, one clip at a time. It is not a
+streaming voice channel: a clip is recorded in full, sent, and transcribed in one request.
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-voice@^0.2.1
+pnpm add loopzero-plugin-voice loopzero zod
 ```
 
-Use 0.2.1 or later: in 0.1.0, `VoiceRecorderBar`, `TalkOptions` and `VoiceAlert` throw `ReferenceError: React is not defined` when they render.
+| Peer | Range | Needed for |
+| --- | --- | --- |
+| `loopzero` | `>=0.1.0 <1.0.0` | `voicePlugin()` in `loopzero.config.ts` |
+| `zod` | `^4.0.0` | always: the options are a zod schema |
+| `react` | `^18.0.0 \|\| ^19.0.0` | only `loopzero-plugin-voice/ui` (optional peer) |
+| `loopzero-http` | `>=0.1.0 <1.0.0` | only `loopzero-plugin-voice/server`, which imports its decorators (optional peer) |
 
-Peers: `loopzero >=0.1.0 <1.0.0`, `zod ^4` and, only for the `./ui` subpath, `react ^18 || ^19`.
+The package has three entry points:
 
-## Usage
+| Import | Runs in | What it has |
+| --- | --- | --- |
+| `loopzero-plugin-voice` | server (the wake-word and recorder exports run in the browser) | `voicePlugin` (default export), `resolveVoiceConfig`, `handleSttRequest`, `handleTtsRequest`, `transcribe`, `synthesize`, the error classes, `createRecorder`, the wake-word functions |
+| `loopzero-plugin-voice/server` | server | `VoiceControllerBase`, `ttsInputSchema` |
+| `loopzero-plugin-voice/ui` | browser | `VoiceRecorderBar`, `useTts`, `TalkOptions`, `VoiceAlert`, `createRecorder` |
 
-### Configure the plugin
+## Serve the two endpoints
+
+This server answers the two paths the browser components call. `VoiceControllerBase` reads the
+multipart upload for speech to text, caps its size and rejects a request with no audio, so the
+program only converts Node's request into a Web `Request`:
+
+```ts title="voice-server.ts"
+// Needs: an OpenAI account, with its key in OPENAI_API_KEY
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
+import { resolveVoiceConfig } from "loopzero-plugin-voice";
+import { VoiceControllerBase, ttsInputSchema } from "loopzero-plugin-voice/server";
+
+// Reads OPENAI_API_KEY now. Without it, this line throws VoicePluginConfigError.
+const config = resolveVoiceConfig({ tts: { voice: "nova" } });
+
+class Voice extends VoiceControllerBase {
+  protected readonly config = config;
+}
+const voice = new Voice();
+
+async function route(request: Request): Promise<Response> {
+  const { pathname } = new URL(request.url);
+  if (request.method === "POST" && pathname === "/api/voice/stt") return voice.stt(request);
+  if (request.method === "POST" && pathname === "/api/voice/tts") {
+    const body = ttsInputSchema.safeParse(await request.json().catch(() => null));
+    if (!body.success) {
+      return Response.json({ code: "INVALID_BODY", message: body.error.issues[0]?.message }, { status: 400 });
+    }
+    return voice.tts(body.data);
+  }
+  return new Response("not found", { status: 404 });
+}
+
+createServer(async (req, res) => {
+  // Node's request as a Web Request, the shape the plugin's handlers take.
+  const headers = Object.entries(req.headers).flatMap(([name, value]) =>
+    value === undefined ? [] : [[name, String(value)] as [string, string]],
+  );
+  const request = new Request(new URL(req.url ?? "/", "http://localhost:3000"), {
+    method: req.method,
+    headers,
+    body: req.method === "POST" ? (Readable.toWeb(req) as ReadableStream<Uint8Array>) : undefined,
+    duplex: "half",
+  } as RequestInit);
+  const response = await route(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  if (response.body) Readable.fromWeb(response.body as NodeReadableStream).pipe(res);
+  else res.end();
+}).listen(3000, () => console.log("Voice endpoints on http://localhost:3000/api/voice/{stt,tts}"));
+```
+
+Try it from another terminal, with any short recording:
+
+```bash
+curl -F audio=@note.webm http://localhost:3000/api/voice/stt
+# {"transcript":"...","durationMs":812}
+
+curl -H 'content-type: application/json' -d '{"text":"Your table is booked."}' \
+  -o /tmp/booked.mp3 http://localhost:3000/api/voice/tts
+```
+
+The provider calls in this program were checked against a stand-in for the OpenAI API, not the live
+service. The responses have this shape:
+
+| Endpoint | Request | Success |
+| --- | --- | --- |
+| `POST /api/voice/stt` | `multipart/form-data`: `audio` (file, required), `language`, `prompt` (text, optional) | `200`, JSON `{ transcript, durationMs, language? }` |
+| `POST /api/voice/tts` | JSON `{ text, voice?, speed? }` | `200`, `audio/mpeg` streamed from the provider, `Cache-Control: no-store` |
+
+Both successes carry `X-Voice-Provider` and `X-Voice-Model` headers. Text to speech adds
+`X-Voice-Voice`, and `X-Voice-Speed` when the request set a speed. `durationMs` is how long the
+request to the provider took, measured on your server. It is not the length of the audio.
+`language` is there only when the provider's reply has a `language` field.
+
+### The same endpoints, with no key
+
+The example below runs the controller against a stand-in for the provider, passed through the
+`fetchImpl` option. It shows what the plugin sends upstream and what each endpoint answers,
+including the errors:
+
+<include cwd lang="ts" meta='title="voice-endpoints.ts"'>examples/plugins-voice.ts</include>
+
+It prints:
+
+<include cwd lang="text">components/example-outputs/plugins-voice.txt</include>
+
+Two error shapes appear: the controller's own checks answer `{ code, message }`, while the
+handlers answer `{ error: { code, message } }`. Read both if a client branches on the code.
+
+### In a LoopZero route
+
+In a LoopZero app the handlers go in route files under `server/routes/`. Text to speech is a JSON
+route that passes `body` to `handleTtsRequest(body, voice.tts)` and returns its `Response`.
+`ttsInputSchema` from `loopzero-plugin-voice/server` is the body schema the controller uses. For
+speech to text, the handler needs the audio as a `Blob` or `{ buffer, mimeType?, filename? }`;
+`VoiceControllerBase.stt(request)` does that parsing when it gets a `Request` whose body has not
+been read yet.
+
+## Configure the providers
+
+`resolveVoiceConfig(options)` validates the options, applies the defaults and reads the keys. It
+returns a `VoiceConfig` whose `stt` and `tts` halves you pass to the handlers. `voicePlugin(options)`
+runs the same validation and returns a LoopZero plugin named `loopzero-plugin-voice` that does
+nothing else, so a missing key stops the app when `loopzero.config.ts` loads:
 
 ```ts title="loopzero.config.ts"
-import { config } from 'loopzero'
-import voicePlugin from 'loopzero-plugin-voice'
+// Needs: an OpenAI account and a Groq account, with their keys in OPENAI_API_KEY and GROQ_API_KEY
+import { config } from "loopzero";
+import voicePlugin from "loopzero-plugin-voice";
 
 export default config()
   .set({
-    plugins: [
-      voicePlugin({
-        stt: { provider: 'openai' }, // reads OPENAI_API_KEY from env
-        tts: { provider: 'openai', voice: 'alloy' },
-      }),
-    ],
+    plugins: [voicePlugin({ stt: { provider: "groq" }, tts: { voice: "nova" } })],
   })
-  .build()
+  .build();
 ```
 
-### Wire the endpoints
+The plugin does not hand the config to your routes. Call `resolveVoiceConfig` with the same options
+where you build the handlers.
 
-The plugin validates the config when the server starts. It does not register routes, so add
-one per endpoint:
+### `stt` options
 
-```ts title="server/routes/voice/tts.ts"
-import { route } from 'loopzero/server/define'
-import { handleTtsRequest, resolveVoiceConfig } from 'loopzero-plugin-voice'
-import { z } from 'zod'
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provider` | `"openai" \| "groq"` | `"openai"` | Which Whisper API transcribes. OpenAI calls `https://api.openai.com/v1/audio/transcriptions`, Groq calls `https://api.groq.com/openai/v1/audio/transcriptions` |
+| `apiKey` | `string` | from `envVar` | The provider key. An empty string fails the schema (`ZodError`) |
+| `envVar` | `string` | `OPENAI_API_KEY`, or `GROQ_API_KEY` for Groq | The environment variable read when `apiKey` is not set |
+| `model` | `string` | `whisper-1` for OpenAI, `whisper-large-v3` for Groq | Sent as the `model` field |
+| `endpoint` | `string` | `/api/voice/stt` | Must start with `/`. Kept in the resolved config for your own routing; nothing in the plugin reads it |
 
-const voice = resolveVoiceConfig({ tts: { provider: 'openai', voice: 'alloy' } })
+### `tts` options
 
-export const POST = route()
-  .policy('public') // replace with your own access rule
-  .body(z.object({ text: z.string().min(1), voice: z.string().optional(), speed: z.number().optional() }))
-  .handler(({ body }) => handleTtsRequest(body, voice.tts))
-  .build()
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `provider` | `"openai"` | `"openai"` | The only text-to-speech provider. Calls `https://api.openai.com/v1/audio/speech` |
+| `apiKey` | `string` | from `envVar` | The provider key |
+| `envVar` | `string` | `OPENAI_API_KEY` | The environment variable read when `apiKey` is not set |
+| `model` | `string` | `tts-1` | Sent as the `model` field |
+| `voice` | `"alloy" \| "echo" \| "fable" \| "onyx" \| "nova" \| "shimmer"` | `"alloy"` | The voice used when a request names none. Any other value fails the schema |
+| `endpoint` | `string` | `/api/voice/tts` | Must start with `/`. Kept in the resolved config; nothing in the plugin reads it |
+
+Both halves are always resolved, even if you only use one. `voicePlugin({ stt: { provider: "groq" } })`
+still needs `OPENAI_API_KEY`, for text to speech. Without it the call throws:
+
+```text
+VoicePluginConfigError: Missing OPENAI_API_KEY for loopzero-plugin-voice TTS (provider=openai). Set the env var or pass tts.apiKey explicitly. See loopzero-plugin-voice README → Configuration.
 ```
 
-The speech-to-text route works the same way: pass the uploaded audio to
-`handleSttRequest({ audio }, voice.stt)`. The browser components call `/api/voice/stt`
-(`multipart/form-data`, field `audio`) and `/api/voice/tts` (JSON, `{ text, voice?, speed? }`) by
-default. Change the paths with the `sttEndpoint` prop of `<VoiceRecorderBar>` and the `endpoint` option of `useTts`.
+If you only need speech to text, pass the same key or a placeholder as `tts.apiKey`. A wrong key
+is only found when the provider answers `401`.
 
-### Browser recorder
+## Limits
 
-```tsx title="app/chat.tsx"
-'use client'
-import { useState } from 'react'
-import { VoiceRecorderBar } from 'loopzero-plugin-voice/ui'
-import { ChatComposer } from 'loopzero-ui'
+The handlers check these before any request leaves your server:
 
-export function ChatPage() {
-  const [value, setValue] = useState('')
-  return (
-    <ChatComposer
-      value={value}
-      onValueChange={setValue}
-      leadingActions={<VoiceRecorderBar onTranscript={(t) => setValue((v) => v + ' ' + t)} />}
-    />
-  )
+| Check | Limit | Answer |
+| --- | --- | --- |
+| Audio size | 25 MB (26,214,400 bytes), the Whisper limit | `400 INVALID_AUDIO` |
+| Empty audio | 0 bytes | `400 INVALID_AUDIO` |
+| Text length | 4096 characters | `400 INPUT_TOO_LONG` |
+| Empty text | `""` | `400 INVALID_BODY` |
+| Voice | one of the six voices above | `400 INVALID_VOICE` |
+| Speed | a finite number from `0.25` to `4.0` | `400 INVALID_SPEED` |
+| Provider time | `timeoutMs`, default 30,000 ms | `504 UPSTREAM_TIMEOUT` |
+
+`VoiceControllerBase.stt` also refuses a body larger than 25 MB plus 64 KB of multipart overhead
+with `413 PAYLOAD_TOO_LARGE`, before reading it all.
+
+A speed of exactly `1` is not sent to the provider, which uses `1` by default. The file name sent
+to Whisper depends on the path. `transcribe` takes it from the upload, or from the media type
+(`audio/ogg` becomes `audio.ogg`), with `audio.webm` as the fallback. `handleSttRequest` takes it
+from the upload's own name and otherwise always uses `audio.webm`, even for an `audio/ogg` Blob,
+so give an unnamed upload a filename with the right extension when you call the handler.
+
+## Handlers
+
+```text
+handleSttRequest(input: SttInput, config: VoiceConfig["stt"], opts?: SttHandlerOptions): Promise<Response>
+handleTtsRequest(input: TtsInput, config: VoiceConfig["tts"], opts?: TtsHandlerOptions): Promise<Response>
+
+SttInput = { audio: Blob | { buffer: Buffer | Uint8Array | ArrayBuffer; mimeType?: string; filename?: string }; language?: string; prompt?: string }
+TtsInput = { text: string; voice?: string; speed?: number }
+```
+
+| Option (both handlers) | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `timeoutMs` | `number` | `30000` | Aborts the provider request and answers `504 UPSTREAM_TIMEOUT` |
+| `signal` | `AbortSignal` | none | Aborting it aborts the provider request too. Pass the client request's signal so a user who leaves does not leave a request running |
+| `fetchImpl` | `(url, init) => Promise<Response>` | `globalThis.fetch` | Replaces the HTTP call, for tests or a proxy |
+
+`language` skips language detection, and `prompt` gives Whisper the names and terms it should
+expect. For a buffer without `mimeType`, the handler assumes `audio/webm`.
+
+The handlers answer input and provider failures with a status and `{ error: { code, message } }`
+instead of throwing. Check `response.ok`. Two provider answers escape that today:
+
+- A successful speech-to-text answer whose JSON is `null` makes `handleSttRequest` and
+  `transcribe` throw `TypeError: Cannot read properties of null (reading 'text')`. Wrap the call
+  in `try`.
+- `UPSTREAM_EMPTY` covers only a text-to-speech answer with no body at all. A body that is present
+  but has zero bytes passes through as `200` with an empty `audio/mpeg` body, so check the size of
+  what you play.
+
+<Callout type="warn" title="Missing audio throws today">
+  `handleSttRequest({ audio: undefined }, config.stt)` throws `TypeError: Cannot read properties of
+  undefined (reading 'filename')` instead of answering `400 INVALID_AUDIO`. Check that the upload
+  has an audio part before you call it, or use `VoiceControllerBase.stt`, which answers
+  `400 MISSING_AUDIO`.
+</Callout>
+
+When the provider answers with an error, the handler logs the provider's body to `console.error`
+with a reference ID (`[voice:tts] upstream openai returned 401 [ref <id>]: ...`) and puts only the
+reference in the response, so the provider's message never reaches the browser.
+
+## Call the provider from your code
+
+`transcribe` and `synthesize` do the same work as the handlers and return values instead of a
+`Response`. Use them where there is no HTTP request: a background job, a chat gateway that receives
+voice notes, a script.
+
+```ts title="voice-note.ts"
+// Needs: an OpenAI account, with its key in OPENAI_API_KEY
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { resolveVoiceConfig, synthesize, transcribe } from "loopzero-plugin-voice";
+
+const config = resolveVoiceConfig();
+const dir = mkdtempSync(join(tmpdir(), "voice-note-"));
+
+// Text to speech, as Ogg Opus bytes.
+const speech = await synthesize("Your report is ready.", config.tts, { format: "opus", voice: "nova" });
+const file = join(dir, "report.ogg");
+writeFileSync(file, speech.data);
+console.log(speech.mediaType, speech.data.byteLength, "bytes in", file);
+
+// And back to text.
+const text = await transcribe({ data: speech.data, mediaType: speech.mediaType }, config.stt, { language: "en" });
+console.log("transcript:", text);
+```
+
+This prints `audio/ogg`, the size of the clip and its path, then a transcript close to "Your report
+is ready." It was checked in the code and against a stand-in provider, not against the live API.
+
+| `transcribe` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `language` | `string` | none | Language hint, for example `en` |
+| `prompt` | `string` | none | Words to expect |
+| `timeoutMs` | `number` | `30000` | Provider timeout |
+| `signal` | `AbortSignal` | none | Aborts the provider request |
+| `fetchImpl` | `(url, init) => Promise<Response>` | `globalThis.fetch` | Replaces the HTTP call |
+
+`transcribe(audio, config.stt, opts)` takes `{ data: Uint8Array | ArrayBuffer | Blob, mediaType,
+filename? }` and resolves with the transcript text only.
+
+| `synthesize` option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `voice` | `string` | `config.voice` | One of the six voices |
+| `speed` | `number` | provider default (1) | From `0.25` to `4.0` |
+| `format` | `"mp3" \| "opus" \| "aac" \| "flac" \| "wav"` | `"mp3"` | Output format. `mediaType` is `audio/mpeg`, `audio/ogg`, `audio/aac`, `audio/flac` or `audio/wav` |
+| `timeoutMs` | `number` | `30000` | Provider timeout |
+| `signal` | `AbortSignal` | none | Aborts the provider request |
+| `fetchImpl` | `(url, init) => Promise<Response>` | `globalThis.fetch` | Replaces the HTTP call |
+
+`synthesize` reads the whole audio into memory and resolves with `{ data: Uint8Array, mediaType }`.
+`handleTtsRequest` streams instead, and always asks for mp3.
+
+These two functions throw where the handlers answer with a status. A stand-in provider shows the
+errors without a key:
+
+```ts title="voice-errors.ts"
+import { resolveVoiceConfig, synthesize, transcribe, VoiceInputError, VoiceProviderError } from "loopzero-plugin-voice";
+
+const config = resolveVoiceConfig({ stt: { apiKey: "sk-example" }, tts: { apiKey: "sk-example" } });
+
+// A stand-in provider that is over its quota.
+const overQuota = async () => new Response('{"error":"rate limit"}', { status: 429 });
+
+try {
+  await synthesize("x".repeat(5000), config.tts);
+} catch (err) {
+  if (!(err instanceof VoiceInputError)) throw err;
+  console.log(err.name, err.code);
 }
+
+try {
+  await transcribe({ data: new Uint8Array(1024), mediaType: "audio/webm" }, config.stt, { fetchImpl: overQuota });
+} catch (err) {
+  if (!(err instanceof VoiceProviderError)) throw err;
+  console.log(err.name, err.code, err.status, err.provider);
+  console.log("provider said:", err.upstreamBody);
+}
+// VoiceInputError INPUT_TOO_LONG
+// VoiceProviderError UPSTREAM_ERROR 429 openai
+// provider said: {"error":"rate limit"}
 ```
 
-## Environment variables
+`upstreamBody` holds the first 500 characters of the provider's error body, for your logs. It is
+never part of `message`.
 
-| Variable         | Required                                | Notes                                      |
-| ---------------- | --------------------------------------- | ------------------------------------------ |
-| `OPENAI_API_KEY` | yes (default STT + TTS provider)        | Used for `stt`/`tts` provider `"openai"`   |
-| `GROQ_API_KEY`   | only if `stt.provider: "groq"`          | Groq Whisper (no TTS — fall back to OpenAI) |
+## Extend the controller
 
-Override the env var name with `stt.envVar` / `tts.envVar`, or pass `stt.apiKey` /
-`tts.apiKey` explicitly.
+`VoiceControllerBase` from `loopzero-plugin-voice/server` is an abstract class with one required
+member, `config: VoiceConfig`. It never reads the environment itself.
 
-## Notes
+| Member | What it does |
+| --- | --- |
+| `stt(request: Request)` | Reads the multipart body (up to 25 MB plus 64 KB), takes the `audio` file and the optional `language` and `prompt` fields, and calls `transcribe` |
+| `tts(body: TtsInput)` | Calls `synthesise` |
+| `protected transcribe(input: SttInput)` | Calls `handleSttRequest(input, this.config.stt)`. Override it to pick a provider per tenant, count usage or pass handler options |
+| `protected synthesise(input: TtsInput)` | Calls `handleTtsRequest(input, this.config.tts)`. Same purpose |
 
-- **Secure context required.** `MediaRecorder` + `getUserMedia` only work over HTTPS or
-  `localhost`. On plain `http://`, `recorder.start()` throws `VoicePluginConfigError` because
-  `navigator.mediaDevices` is undefined. Use `mkcert` or run on `localhost` in dev.
-- **Typed error hierarchy.** The plugin's error classes extend `VoicePluginError`; an invalid option value
-  (for example `stt: { apiKey: '' }`) throws a `ZodError` instead. Catch the specific
-  subclass for targeted UX: `VoicePermissionDeniedError` / `VoiceNoDeviceError` (browser,
-  `recorder.start()`), `VoicePluginConfigError` (server, at construction, or browser,
-  outside a secure context), and `VoiceProviderError` (the provider call failed, thrown by
-  `synthesize` and `transcribe`). `handleTtsRequest` and `handleSttRequest` do not throw it: they
-  return a JSON error response (502 or 504, or the provider's 4xx status), so check `response.ok`.
+The methods carry `loopzero-http` decorators: `stt` is `@Post("stt")` with `@Req()`, and `tts` is
+`@Post("tts")` with `@Body(ttsInputSchema)`. The class has no `@Controller` prefix and no access
+rule: add both on your subclass, for example `@Controller("api/voice")` and a guard. The example
+above overrides `transcribe` and `synthesise` to pass `fetchImpl`.
+
+`ttsInputSchema` is `z.object({ text: z.string().min(1), voice: z.string().min(1).optional(), speed:
+z.number().min(0.25).max(4).optional() })`, exported so you can extend it.
+
+## Errors
+
+The plugin's own classes extend `VoicePluginError`, which extends `Error`, and are exported from
+`loopzero-plugin-voice`. Option validation is the exception: it throws Zod's `ZodError`, which is
+not a `VoicePluginError` and is not exported by the plugin. Import it from `zod`, or check
+`error.name === "ZodError"`, and catch both around `voicePlugin` and `resolveVoiceConfig`.
+
+| Class | Thrown by | When |
+| --- | --- | --- |
+| `VoicePluginConfigError` | `resolveVoiceConfig`, `voicePlugin` | A key is missing: `Missing <ENV_VAR> for loopzero-plugin-voice STT (provider=<p>)` or `... TTS ...`. Also thrown in the browser outside a secure context |
+| `ZodError` (from `zod`, outside the `VoicePluginError` hierarchy) | `resolveVoiceConfig`, `voicePlugin` | An option has the wrong type or value: an empty `apiKey`, an unknown `voice` or `provider`, an `endpoint` without a leading `/` |
+| `VoiceInputError` | `transcribe`, `synthesize` | Input refused before any request. `code` is one of the input codes below |
+| `VoiceProviderError` | `transcribe`, `synthesize` | The provider failed. Has `code`, `status` (`0` when no response arrived), `provider` and `upstreamBody` |
+| `VoicePermissionDeniedError`, `VoiceNoDeviceError` | the browser recorder | See [Voice in the browser](/loopzero/plugins/voice-browser#errors) |
+
+The codes, as the handlers answer them:
+
+| Code | Status | Message |
+| --- | --- | --- |
+| `INVALID_AUDIO` | 400 | `Audio payload is empty.`, `Missing audio input.` or `Audio payload (<n> bytes) exceeds the 25 MB Whisper limit. Chunk the recording client-side.` |
+| `INVALID_BODY` | 400 | `"text" is required and must be a non-empty string.` (`synthesize` also: `"format" <f> is not supported.`) |
+| `INPUT_TOO_LONG` | 400 | `"text" exceeds the 4096-character limit imposed by OpenAI tts-1. Split the input client-side.` |
+| `INVALID_VOICE` | 400 | `"<voice>" is not an OpenAI tts-1 voice. Allowed: alloy, echo, fable, nova, onyx, shimmer.` |
+| `INVALID_SPEED` | 400 | `"speed" <n> is outside the OpenAI tts-1 range [0.25, 4.0].` or `"speed" must be a finite number.` |
+| `UPSTREAM_ERROR` | the provider's 4xx, or 502 for a 5xx | `Upstream <provider> returned an error (status <n>). Reference: <id>` |
+| `UPSTREAM_TIMEOUT` | 504 | `Upstream <provider> <Whisper\|TTS> did not respond within the timeout.` |
+| `UPSTREAM_NETWORK` | 502 | `Network failure calling <provider> <Whisper\|TTS>: <cause>` |
+| `UPSTREAM_PARSE` | 502 | `Upstream <provider> returned invalid JSON: <cause>` (speech to text) |
+| `UPSTREAM_EMPTY` | 502 | `<provider> returned an empty audio body.` (text to speech, when the answer has no body; a zero-byte body is not caught) |
+| `MISSING_AUDIO` | 400 | `multipart field "audio" is required` (`VoiceControllerBase.stt` only) |
+| `INVALID_MULTIPART` | 400 | `expected a multipart/form-data body` (`VoiceControllerBase.stt` only) |
+| `PAYLOAD_TOO_LARGE` | 413 | `request body exceeds the upload limit` (`VoiceControllerBase.stt` only) |
+
+A `401` from the provider (wrong key) or `429` (quota) passes through with its own status, so the
+browser can tell them apart from an outage.
+
+## Next
+
+- [Voice in the browser](/loopzero/plugins/voice-browser): the record button, playback, the voice
+  picker and wake words.
+- [Getting started](/loopzero/plugins/getting-started): how plugins are installed and registered.
+- [Plugins overview](/loopzero/plugins)

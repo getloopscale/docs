@@ -1,160 +1,401 @@
 ---
-title: "loopzero-plugin-forms"
-description: Declarative form binding for LoopZero. Zod, react-hook-form and useAction behind a single <LoopZeroForm> component.
+title: Forms
+description: Bind a React form to a LoopZero server action with one component. The action's Zod schema validates in the browser, server field errors land on their fields, and submit state is one hook away.
 ---
 
-`loopzero-plugin-forms` connects `zod`, `react-hook-form` and `useAction` (from
-`loopzero/client`) through one `<LoopZeroForm action={actions.X}>` component. Field errors
-from `ActionInputError.fields` land on the matching form field, and pending state is
-available to any component inside the form.
+# Forms
 
-There are two ways to render a field: `<LoopZeroField>`, styled with `loopzero-ui`, and the
-`useLoopZeroField` hook, which lets you render your own markup.
+`loopzero-plugin-forms` connects three things you already have in a LoopZero app: a server action,
+its Zod schema, and a React form. `<LoopZeroForm action={...}>` runs `react-hook-form` with the
+action's schema, calls the action on submit through `useAction` from `loopzero/client`, and puts
+each field error the server returns next to the field that caused it.
+
+Use it for forms that submit to a LoopZero action. For a single button that calls an action, use
+`useAction(actions.x)` from `loopzero/client` directly. Neither one talks to a plain `route()`:
+`useAction` only calls the function you give it and reads back `{ data, error }` or a bare value.
+For a route, write that function yourself, for example
+`async (input) => { const res = await fetch("/api/notes", { method: "POST", body: JSON.stringify(input) }); if (!res.ok) throw new Error(await res.text()); return res.json(); }`,
+and pass it to `useAction` or to `<LoopZeroForm action={...}>`. A thrown error has no `fields`, so
+field errors from a route do not reach the fields unless your function returns
+`{ data: undefined, error: { code, message, fields } }`.
+
+| You want | Use |
+| --- | --- |
+| A form whose fields map to an action's input | `<LoopZeroForm>` with `<LoopZeroField>` (styled with `loopzero-ui`) or `useLoopZeroField` (your own markup) |
+| To call an action from a button, with pending and error state | `useAction(actions.x)` from `loopzero/client` |
+| To submit to a plain `route()` | Your own `fetch` function, passed to `useAction` or `<LoopZeroForm>` |
+| Server field errors in a form you built with `react-hook-form` yourself | `applyActionErrorsToForm(form.setError, fields)` |
+| To send files or arrays to an action as `multipart/form-data` | `encType="multipart/form-data"`, or `valuesToFormData` by hand |
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-forms react-hook-form loopzero-ui zod@^4
+pnpm add loopzero-plugin-forms react-hook-form loopzero-ui zod loopzero react
 ```
 
-Peers: `react >= 19`, `react-hook-form ^7.50`, `zod ^4`, `loopzero >= 0.1.0` and
-`loopzero-ui >= 0.3.0`.
+| Peer | Range |
+| --- | --- |
+| `react` | `>=19.0.0` |
+| `react-hook-form` | `^7.50.0` |
+| `zod` | `^4.0.0` |
+| `loopzero` | `>=0.1.0 <1.0.0` |
+| `loopzero-ui` | `>=0.3.0 <1.0.0` |
 
-<Callout type="warn">
-  `loopzero-ui` is required even when you only use the hook. The package has one entry
-  point and it imports `loopzero-ui` when it loads.
-</Callout>
+`@hookform/resolvers` is a dependency of the package and installs with it. All five peers are
+required: the package has one entry point, and loading it imports `react-hook-form`, `loopzero/client`
+and `loopzero-ui`, even when you use only the headless hook or one of the two plain functions. It is
+ESM only and needs Node 22.19 or later.
 
-## Usage
+## How it works
 
-### Share the schema
+1. You put the action's input schema in `server/actions/schemas/<file>.ts`, exported as `schema`.
+2. The LoopZero Vite plugin generates `@loopzero/actions`. For an action file at the top of
+   `server/actions/` with a schema file of the same name, the generated callable carries that
+   schema as `__zodSchema`.
+3. `<LoopZeroForm action={actions.x}>` reads `action.__zodSchema` (or the `schema` prop) and gives
+   it to `react-hook-form` through `zodResolver`. Invalid input never leaves the browser.
+4. On submit it calls the action through `useAction(action).mutateAsync(values)`.
+5. If the action fails with field errors (`ActionInputError.fields`), each one goes to
+   `setError(path, { type: "server", message })` and shows on its field. On success it calls
+   `onSuccess(data)`.
 
-Put each action's input schema in its own file, so the handler and the form read the same
-definition:
+The form needs JavaScript. It renders `<form method="post">` with no `action` attribute, so without
+JavaScript the browser posts to the page URL, not to the action.
 
-```ts title="server/actions/schemas/save-memory.ts"
-import { z } from 'zod'
+## Build a form for an action
+
+### 1. The schema
+
+```ts title="server/actions/schemas/save-note.ts"
+import { z } from "zod";
 
 export const schema = z.object({
-  conversationId: z.string().min(1),
-  content: z.string().min(1),
-})
+  title: z.string().min(1, "Give the note a title"),
+  body: z.string().max(280, "Keep it under 280 characters"),
+  tags: z.array(z.string()),
+});
+
+// The same checks run in the browser, through the form, and on the server.
+const result = schema.safeParse({ title: "", body: "x".repeat(300), tags: ["work"] });
+if (!result.success) {
+  for (const issue of result.error.issues) console.log(issue.path.join("."), "->", issue.message);
+}
+// title -> Give the note a title
+// body -> Keep it under 280 characters
 ```
 
-```ts title="server/actions/save-memory.ts"
-import { action } from 'loopzero/server/define'
-import { schema } from './schemas/save-memory.js'
+The file name must match the action file (`save-note.ts` here) and the export must be named
+`schema`. Only action files directly in `server/actions/` get a schema attached; an action in a
+subfolder such as `server/actions/notes/save.ts` gets none. Without a schema the form still submits
+and still shows server field errors, but validates nothing in the browser. Pass the `schema` prop to
+add one.
 
-export const saveMemory = action()
+### 2. The action
+
+The top half of this program is the action file, `server/actions/save-note.ts`. The bottom half
+serves it the way LoopZero's Node server does, with `executeAction` from `loopzero/server/http`,
+and posts a valid note and an invalid one to it:
+
+```ts title="save-note.ts"
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { action } from "loopzero/server/define";
+import { executeAction } from "loopzero/server/http";
+import { z } from "zod";
+
+// ---- server/actions/save-note.ts ----
+// In the app, import this from "./schemas/save-note.js", the file above, so the form gets it too.
+const schema = z.object({
+  title: z.string().min(1, "Give the note a title"),
+  body: z.string().max(280, "Keep it under 280 characters"),
+  tags: z.array(z.string()),
+});
+
+export const saveNote = action()
   .input(schema)
   .handler(async ({ input }) => {
-    // persist input.content under input.conversationId
-    return { id: `mem_${input.conversationId}` }
+    // Store the note here. What you return is the `data` the form's onSuccess receives.
+    return { id: "note-1", title: input.title };
   })
-  .build()
+  .build();
+
+// ---- what the Node server does with that file ----
+const server = createServer((req, res) => {
+  // csrfMode "off" because this script's fetch sends no CSRF token; the app's server enforces it.
+  void executeAction("save-note.ts", "saveNote", req, res, async () => ({ saveNote }), undefined, "req-1", undefined, "off");
+});
+await new Promise<void>((resolve) => server.listen(0, resolve));
+const url = `http://localhost:${(server.address() as AddressInfo).port}/`;
+
+for (const note of [{ title: "Groceries", body: "Milk, eggs", tags: [] }, { title: "", body: "x".repeat(300), tags: [] }]) {
+  const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(note) });
+  const body = await res.text();
+  console.log(res.status, res.ok ? "saved" : JSON.stringify(JSON.parse(body).fields));
+}
+server.close();
 ```
 
-The LoopZero Vite plugin exposes the schema at runtime as `actions.saveMemory.__zodSchema`.
-`<LoopZeroForm>` reads it to validate in the browser, so you do not declare it twice.
+```text
+200 saved
+422 {"title":["Give the note a title"],"body":["Keep it under 280 characters"]}
+```
 
-### Styled fields
+The server validates with the same schema, so a request that skips the browser checks still fails
+with field errors. The 422 body is the `ActionInputError` envelope (`code: "VALIDATION_ERROR"`), and
+its `fields` map is what `<LoopZeroForm>` puts on the fields.
 
-```text title="app/memory.tsx"
-'use client'
-import { actions } from '@loopzero/actions'
+### 3. The form
+
+```tsx title="app/note-form.tsx"
 import {
-  LoopZeroForm,
   LoopZeroField,
+  LoopZeroForm,
   useLoopZeroFieldRegister,
   useLoopZeroFieldScope,
-} from 'loopzero-plugin-forms'
-import { FormField, Input, Button } from 'loopzero-ui'
+  useLoopZeroFormState,
+  type LoopZeroFormAction,
+} from "loopzero-plugin-forms";
+import { Button, FormField, Input } from "loopzero-ui";
 
-// FormField.Control passes id and aria attributes to its direct child,
-// so that child has to be the real <Input>.
-function ContentControl() {
-  const register = useLoopZeroFieldRegister()
+type NoteInput = { title: string; body: string; tags: string[] };
+
+// FormField.Control gives id and aria attributes to its only child, so the child is the <Input>.
+function TextInput({ placeholder }: { placeholder: string }) {
+  const register = useLoopZeroFieldRegister();
   return (
     <FormField.Control>
-      <Input {...register} placeholder="Type something..." />
+      <Input {...register} placeholder={placeholder} />
     </FormField.Control>
-  )
+  );
 }
 
-// FormField.Error renders its children, so pass the message in.
-function ContentError() {
-  const { error } = useLoopZeroFieldScope()
-  return <FormField.Error>{error?.message}</FormField.Error>
+// FormField.Error shows only when the field is invalid, and shows its children.
+function FieldError() {
+  const { error } = useLoopZeroFieldScope();
+  return <FormField.Error>{error?.message}</FormField.Error>;
 }
 
-export default function MemoryPage() {
+function SubmitButton() {
+  const { isPending, isSuccess, error } = useLoopZeroFormState();
+  return (
+    <>
+      <Button type="submit" disabled={isPending}>
+        {isPending ? "Saving..." : "Save"}
+      </Button>
+      {isSuccess && <p role="status">Saved.</p>}
+      {error && !error.fields && <p role="alert">{error.message}</p>}
+    </>
+  );
+}
+
+// The generated callable types its data as unknown, so the prop does too. Check the shape before use.
+export function NoteForm({ action }: { action: LoopZeroFormAction<NoteInput, unknown> }) {
   return (
     <LoopZeroForm
-      action={actions.saveMemory}
-      defaultValues={{ conversationId: 'default', content: '' }}
-      onSuccess={(data) => console.log('Saved:', data)}
+      action={action}
+      defaultValues={{ title: "", body: "", tags: [] }}
+      onSuccess={(data) => {
+        if (typeof data === "object" && data !== null && "id" in data) console.log("saved", data.id);
+      }}
     >
-      <input type="hidden" name="conversationId" value="default" readOnly />
-      <LoopZeroField name="content">
-        <FormField.Label required>Memory</FormField.Label>
-        <ContentControl />
-        <ContentError />
+      <LoopZeroField name="title">
+        <FormField.Label required>Title</FormField.Label>
+        <TextInput placeholder="Groceries" />
+        <FieldError />
       </LoopZeroField>
-      <Button type="submit">Save</Button>
+      <LoopZeroForm.Field name="body">
+        <FormField.Label>Note</FormField.Label>
+        <TextInput placeholder="Milk, eggs" />
+        <FormField.Hint>Up to 280 characters.</FormField.Hint>
+        <FieldError />
+      </LoopZeroForm.Field>
+      <SubmitButton />
     </LoopZeroForm>
-  )
+  );
 }
 ```
 
-`@loopzero/actions` is a virtual module that the LoopZero Vite plugin creates from your
-`server/actions/` directory. It is not a package you install.
+In a page of the app, pass the generated callable:
+`<NoteForm action={actions.saveNote} />`, with `actions` imported from `@loopzero/actions`. That
+module is generated by the LoopZero Vite plugin from `server/actions/`; it is not a package. Its
+declaration types every action as `(input: unknown) => Promise<{ data: unknown; error: undefined } | ...>`,
+with `__zodSchema` added when a schema file exists. The input type comes from the schema, but the
+success `data` is always `unknown`. So type the prop as `LoopZeroFormAction<NoteInput, unknown>`, as
+above: `LoopZeroFormAction<NoteInput, { id: string; title: string }>` does not accept the generated
+callable (`Type 'unknown' is not assignable to type ...`). The
+components here are checked for types only; they were not rendered in a browser for this page.
+
+`LoopZeroForm.Field` and `LoopZeroField` are the same component. `FormField.Hint` hides itself while
+the field has an error.
+
+## `<LoopZeroForm>` props
+
+| Prop | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `action` | `LoopZeroFormAction<TInput, TData>` | Required | The action to call, usually `actions.x` from `@loopzero/actions` |
+| `children` | `ReactNode` | Required | Fields and buttons |
+| `defaultValues` | `Partial<TInput>` | none | Initial values. Without them `react-hook-form` starts with empty fields |
+| `schema` | an object with `parse` and/or `safeParse` | `action.__zodSchema` | Client-side schema when the action carries none. Validation in the browser runs only when the schema has a `parse` method, as every Zod schema does |
+| `encType` | `'application/x-www-form-urlencoded' \| 'multipart/form-data'` | `'application/x-www-form-urlencoded'` | With `multipart/form-data` the values are converted to `FormData` before the call (see [Files and arrays](#files-and-arrays)) |
+| `onSuccess` | `(data: TData) => void` | none | Called with the action's data after a successful submit |
+| `className` | `string` | none | Class names of the `<form>` element |
+| `ref` | `Ref<HTMLFormElement>` | none | Forwarded to the `<form>` element |
+
+## Reading state
+
+| Hook | Use it in | Returns |
+| --- | --- | --- |
+| `useLoopZeroFormState()` | Any descendant of `<LoopZeroForm>` | `{ isPending, isSuccess, isError, error, data, reset }` |
+| `useLoopZeroField(name)` | Any descendant of `<LoopZeroForm>` | `{ value, error, isInvalid, register, setValue }` for the field at `name` |
+| `useLoopZeroFieldRegister()` | A descendant of `<LoopZeroField>` | The field's `register` props, to spread on an `<input>` |
+| `useLoopZeroFieldScope()` | A descendant of `<LoopZeroField>` | The same object `useLoopZeroField` returns, for the enclosing field |
+
+Details from the code:
+
+- `isPending`, `isSuccess`, `isError`, `error` and `data` come from `useAction`. `error` is the
+  action's error: `{ code, message, status?, fields?, issues?, type? }`.
+- `reset()` sets the action back to idle and the form back to `defaultValues`.
+- `name` is a dot path such as `"user.address.zip"`, the same path the server uses in `fields`.
+- `setValue(v)` marks the field dirty and touched.
+- `useLoopZeroField` watches the field's value, so the component re-renders on every keystroke in it.
+- Called outside their parent, the hooks throw. For example
+  `useLoopZeroFormState() must be called from a descendant of <LoopZeroForm>. Wrap your component tree with <LoopZeroForm action={...}> first.`
 
 ### Your own markup
 
-```text title="app/my-form.tsx"
-'use client'
-import { actions } from '@loopzero/actions'
-import { LoopZeroForm, useLoopZeroField } from 'loopzero-plugin-forms'
+`useLoopZeroField` needs no `loopzero-ui` component, so any input works:
 
-function MyField({ name, label }: { name: string; label: string }) {
-  const field = useLoopZeroField(name)
+```tsx title="app/headless-field.tsx"
+import { useLoopZeroField } from "loopzero-plugin-forms";
+
+export function PlainField({ name, label }: { name: string; label: string }) {
+  const field = useLoopZeroField(name);
   return (
     <label>
       {label}
-      <input {...field.register} />
+      <input {...field.register} aria-invalid={field.isInvalid || undefined} />
       {field.error && <span role="alert">{field.error.message}</span>}
     </label>
-  )
-}
-
-export default function MyForm() {
-  return (
-    <LoopZeroForm
-      action={actions.saveMemory}
-      defaultValues={{ conversationId: 'default', content: '' }}
-    >
-      <input type="hidden" name="conversationId" value="default" readOnly />
-      <MyField name="content" label="Memory content" />
-      <button type="submit">Save</button>
-    </LoopZeroForm>
-  )
+  );
 }
 ```
 
-## What you get
+Put it inside `<LoopZeroForm>` as `<PlainField name="title" label="Title" />`.
 
-- **`<LoopZeroForm>`**: runs the action, validates with the shared schema and provides the
-  form context.
-- **`<LoopZeroField>` and `useLoopZeroField(name)`**: the styled field and the hook for your
-  own markup.
-- **`useLoopZeroFieldRegister()` and `useLoopZeroFieldScope()`**: the input props and the
-  full field state, for components inside a `<LoopZeroField>`.
-- **`useLoopZeroFormState()`**: `isPending`, `isError`, `error` and `data` for submit
-  buttons and status messages.
-- **`applyActionErrorsToForm(setError, fields)`**: maps `ActionInputError.fields` to
-  react-hook-form `setError` calls.
+## Server errors
 
-<Callout type="warn">
-  Forms need JavaScript in the browser; there is no fallback without it. If you write the schema inline in the action instead
-  of in `schemas/`, `__zodSchema` is `undefined` and the form validates on the server only.
-</Callout>
+When the action fails, `<LoopZeroForm>` looks for a `fields` map on the error, the shape
+`ActionInputError` has:
+
+```text
+fields: Record<string, string[]>   // dot path -> messages, "" for errors about the whole form
+```
+
+- Each entry becomes `setError(path, { type: "server", message })` with the first message. Further
+  messages for the same path are not shown.
+- The key `""` becomes `"root"`, which is where `react-hook-form` keeps errors about the whole form.
+- An entry with no messages is skipped.
+- An error without `fields`, such as a network failure or a 500, is rethrown out of the submit
+  handler. Show it from `useLoopZeroFormState().error`, as the `SubmitButton` above does.
+
+`applyActionErrorsToForm(setError, fields)` is that mapping on its own, for a form you built with
+`react-hook-form` directly. Pass it `form.setError` and `error.fields ?? {}`; with `undefined` as
+`fields` it throws.
+
+```ts title="apply-errors.ts"
+// Needs: react-hook-form installed, a peer of loopzero-plugin-forms
+import { applyActionErrorsToForm } from "loopzero-plugin-forms";
+
+// Any function with the shape of react-hook-form's setError works, here one that prints.
+applyActionErrorsToForm((name, error) => console.log(name, JSON.stringify(error)), {
+  "": ["This note was changed by someone else"],
+  "user.address.zip": ["Too short", "Must be digits"],
+  title: [],
+});
+// root {"type":"server","message":"This note was changed by someone else"}
+// user.address.zip {"type":"server","message":"Too short"}
+```
+
+## Files and arrays
+
+With `encType="multipart/form-data"`, the form converts its values with
+`valuesToFormData(values, schema)` before calling the action, and the generated callable sends a
+`FormData` body. The action must accept it: add `.accept("form")` to the action builder. The form
+needs a schema for this; with none it throws when it renders:
+`LoopZeroForm: encType="multipart/form-data" needs a schema to convert with.`
+
+`valuesToFormData` walks the schema, not the values, and writes the shape LoopZero's server reads
+back:
+
+```ts title="form-data.ts"
+// Needs: react-hook-form installed, a peer of loopzero-plugin-forms
+import { valuesToFormData } from "loopzero-plugin-forms";
+import { z } from "zod";
+
+const schema = z.object({
+  title: z.string(),
+  tags: z.array(z.string()),
+  published: z.boolean(),
+  note: z.string().nullable(),
+  user: z.object({ address: z.object({ zip: z.string() }) }),
+  attachments: z.array(z.instanceof(File)),
+});
+
+const form = valuesToFormData(
+  {
+    title: "Trip",
+    tags: ["travel", "2026"],
+    published: false,
+    note: null,
+    user: { address: { zip: "1000" } },
+    attachments: [new File(["hello"], "notes.txt")],
+  },
+  schema,
+);
+
+for (const [key, value] of form.entries()) {
+  console.log(key, typeof value === "string" ? JSON.stringify(value) : `File(${value.name})`);
+}
+// title "Trip"
+// tags "travel"
+// tags "2026"
+// published "false"
+// user.address.zip "1000"
+// attachments File(notes.txt)
+```
+
+- Nested objects use dot keys (`user.address.zip`).
+- Arrays repeat the key, because the server reads them with `formData.getAll(key)`. A hand-written
+  `tags[0]` key would arrive as an empty array.
+- `null` and `undefined` are left out. Booleans become `"true"` and `"false"`. A `File`, a `Blob`
+  or a `FileList` is appended as files.
+- Any other value becomes `String(value)`. A `Date` arrives as text such as
+  `Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)`, and the server coerces only numbers
+  and booleans, so declare dates as `z.coerce.date()`.
+- `.optional()`, `.nullable()` and `.default()` are looked through. Other wrappers are not: a nested
+  object declared with `.transform()` or `.pipe()` is sent as the string `[object Object]`.
+- A schema that is not an object throws an `Error` that starts with
+  `valuesToFormData: the schema has no object shape to walk.`
+
+The two blocks above need `react-hook-form` to load the package, and it is not installed in this
+environment. Their output was produced by running the same two functions from the published
+`dist/index.js`.
+
+## Errors
+
+| Thrown by | Message |
+| --- | --- |
+| `useLoopZeroFormState` outside a form | `useLoopZeroFormState() must be called from a descendant of <LoopZeroForm>. Wrap your component tree with <LoopZeroForm action={...}> first.` |
+| `useLoopZeroField` outside a form | `useLoopZeroField() must be called from a descendant of <LoopZeroForm>. Wrap your component tree with <LoopZeroForm action={...}> first (<LoopZeroForm> provides the RHF FormProvider internally).` |
+| `useLoopZeroFieldRegister` outside a field | `useLoopZeroFieldRegister() must be called from a descendant of <LoopZeroField>. Wrap your input scope with <LoopZeroField name="..."> first.` |
+| `useLoopZeroFieldScope` outside a field | The same message, naming `useLoopZeroFieldScope()` |
+| `<LoopZeroForm encType="multipart/form-data">` without a schema | Starts with `LoopZeroForm: encType="multipart/form-data" needs a schema to convert with.` |
+| `valuesToFormData` with a non-object schema | Starts with `valuesToFormData: the schema has no object shape to walk.` |
+
+All are plain `Error`s.
+
+## Next
+
+- [Plugins overview](/loopzero/plugins): the other plugins.
+- [Email](/loopzero/plugins/email): send mail from the action a form calls.
+- [Advanced](/loopzero/plugins/advanced): errors of every plugin in one table.

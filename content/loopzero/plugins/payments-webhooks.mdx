@@ -1,0 +1,355 @@
+---
+title: Payments webhooks
+description: How loopzero-plugin-payments verifies a gateway webhook, deduplicates it, runs your handlers and reports the outcome, which idempotency store to use in production, and Stripe's typed event path.
+---
+
+# Webhooks and idempotency
+
+A gateway tells you a payment succeeded by calling your webhook. It delivers at least once: the
+same event can arrive twice, two deliveries can overlap, and an event your endpoint failed is sent
+again later. `handleWebhook` handles all three, in this order:
+
+1. **Verify.** The provider checks that the request came from the gateway and turns the body into a
+   `PaymentEvent`. A failed check returns `signature_invalid`.
+2. **Claim.** The idempotency store records `<routing key>:<event id>`. If the id was already
+   recorded, the delivery returns `ok` with `duplicate: true` and nothing runs. If the store's
+   `markProcessed` throws (a database that is down), the error leaves `handleWebhook` unchanged.
+3. **Dispatch.** Every handler registered for the event's type runs.
+4. **Release on failure.** If a handler throws, the plugin calls the store's `release`, logs the
+   error, and the delivery returns `handler_error`. When `release` succeeds, the gateway's retry
+   claims the id again and runs the handlers again. When `release` throws, the plugin only logs that
+   error and nothing tells you whether the claim is gone: a store that deleted it and then failed
+   lets the retry run the handlers again with `duplicate: false`; a store that failed before
+   deleting makes the retry return `ok` with `duplicate: true` and no handler runs.
+
+## The request a provider needs
+
+```text
+interface WebhookRequest {
+  rawBody: string                                    // the exact bytes received
+  headers: Record<string, string | undefined>        // lowercase names, as Object.fromEntries(request.headers) gives
+  url?: string                                       // the full request URL
+}
+```
+
+| Provider | What authenticates the request | Fields it reads |
+| --- | --- | --- |
+| Stripe | `stripe.webhooks.constructEvent`: an HMAC-SHA256 of the raw body and a timestamp, under the `whsec_...` endpoint secret, with Stripe's replay tolerance | `rawBody`, `headers['stripe-signature']` |
+| AbacatePay | The per-merchant secret you set on the webhook, compared in constant time. It arrives in the `x-webhook-secret` header and in the `?webhookSecret=` query parameter; the header wins when both are present | `headers['x-webhook-secret']` or `url`, then `rawBody` |
+
+Read the body once, with `await request.text()`, before anything else touches it. A body that was
+parsed and serialised again has different bytes, and the Stripe signature no longer matches.
+
+## Event types
+
+Handlers subscribe to six normalised types. The gateway's own event name stays in
+`event.providerEventType`, and its untouched payload in `event.raw`:
+
+| `event.type` | Stripe events | AbacatePay events |
+| --- | --- | --- |
+| `checkout.completed` | `checkout.session.completed`, `checkout.session.async_payment_succeeded` | `checkout.completed`, `transparent.completed` |
+| `checkout.expired` | `checkout.session.expired` | none |
+| `payment.failed` | `checkout.session.async_payment_failed`, `payment_intent.payment_failed` | none |
+| `payment.refunded` | `charge.refunded` | `checkout.refunded`, `transparent.refunded` |
+| `payment.disputed` | `charge.dispute.created` | `checkout.disputed`, `transparent.disputed` |
+| `unknown` | any other, for example `invoice.payment_succeeded` | any other, for example `subscription.completed` |
+
+To act on an `unknown` event, register a handler for `unknown` and branch on
+`event.providerEventType`. Subscription renewals arrive this way on both gateways.
+
+## What a delivery returns
+
+| `result.status` | Other fields | Meaning | Answer the gateway with |
+| --- | --- | --- | --- |
+| `ok` | `eventId`, `duplicate: false` | Every handler succeeded, or none was registered for the type | 200 |
+| `ok` | `eventId`, `duplicate: true` | The id is already claimed, so no handler ran. The claim may belong to an event that succeeded, to a delivery whose handlers are still running, or to a failed delivery whose `release` threw without removing it. It is not proof of success | 200 |
+| `signature_invalid` | `provider`, `message` | Verification failed | 400 or 401 |
+| `handler_error` | `eventId`, `error: { code: 'handler_error', message: 'One or more webhook handlers failed.' }` | A handler threw. The plugin tried to release the claim; if `release` threw, that error was only logged and the claim may or may not still be there | 500, so the gateway retries |
+
+`handleWebhook` throws instead of returning when: the routing key is unknown (`TypeError`), the
+provider has no `webhookSecret` (`PaymentProviderError` `missing_webhook_secret`), the body passed
+verification but cannot be used (`malformed_webhook_body`, `invalid_event_id`), or the store's
+`markProcessed` throws (its own error, unchanged). An error from `release` never leaves
+`handleWebhook`. Let the route answer 500 for these, so the
+gateway retries.
+
+A retry can be acknowledged with `duplicate: true` without any handler having completed: when the
+store's `release` threw before it removed the claim, or when the retry arrived while the first
+delivery was still running its handlers (and that run may still fail). After a `release` that
+threw, the next delivery may be suppressed or may run every handler again, and nothing in the
+result or the log says which, so check the order's state in your own data. Make `release` as reliable as `markProcessed` (same database, no extra
+network hop), and alert on the logged line `failed to release idempotency claim after handler
+error`.
+
+The error in a `handler_error` result is always the same fixed text. The handler's own error is
+written to `console.error` with the event id, after `whsec_`, `sk_live_`, `sk_test_`, `pk_*` and
+`rk_*` keys and URL credentials are masked, so a key in an exception message does not reach the
+response or the log in clear.
+
+## Handlers
+
+`definePaymentWebhook(type, handle)` declares a handler, and `plugin.registry.register(handler)`
+adds it. This program shows the order handlers run in, a failure and its retry:
+
+```ts
+import { definePaymentWebhook, payments } from "loopzero-plugin-payments";
+import { AbacatePayProvider } from "loopzero-plugin-payments/abacatepay";
+
+const plugin = payments({
+  providers: { abacatepay: AbacatePayProvider({ apiKey: "abc_dev_key", webhookSecret: "my-webhook-secret" }) },
+});
+
+let databaseUp = false;
+plugin.registry.register(
+  definePaymentWebhook("checkout.completed", async (event) => {
+    console.log("  send receipt for", event.id);
+  }),
+);
+plugin.registry.register(
+  definePaymentWebhook("checkout.completed", async (event) => {
+    console.log("  mark order paid for", event.id);
+    if (!databaseUp) throw new Error("database unavailable");
+  }),
+);
+
+const delivery = {
+  rawBody: JSON.stringify({ id: "log_1", event: "transparent.completed" }),
+  headers: { "x-webhook-secret": "my-webhook-secret" },
+};
+
+console.log("delivery 1:");
+console.log(JSON.stringify(await plugin.handleWebhook("abacatepay", delivery)));
+
+databaseUp = true;
+console.log("delivery 2 (the gateway's retry):");
+console.log(JSON.stringify(await plugin.handleWebhook("abacatepay", delivery)));
+
+console.log("a new event, delivered twice at the same moment:");
+const next = { ...delivery, rawBody: JSON.stringify({ id: "log_2", event: "transparent.completed" }) };
+const both = await Promise.all([plugin.handleWebhook("abacatepay", next), plugin.handleWebhook("abacatepay", next)]);
+console.log(JSON.stringify(both));
+```
+
+It prints this on stdout (the logged error goes to stderr):
+
+```text
+delivery 1:
+  mark order paid for log_1
+  send receipt for log_1
+{"status":"handler_error","eventId":"abacatepay:log_1","error":{"code":"handler_error","message":"One or more webhook handlers failed."}}
+delivery 2 (the gateway's retry):
+  mark order paid for log_1
+  send receipt for log_1
+{"status":"ok","eventId":"abacatepay:log_1","duplicate":false}
+a new event, delivered twice at the same moment:
+  mark order paid for log_2
+  send receipt for log_2
+[{"status":"ok","eventId":"abacatepay:log_2","duplicate":false},{"status":"ok","eventId":"abacatepay:log_2","duplicate":true}]
+```
+
+- **Last registered runs first.** Handlers for one type run one after the other, most recent first.
+- **One failure does not stop the others.** Every handler runs; the errors are collected into one
+  `AggregateError`, which is what gets logged.
+- **Handlers must be idempotent.** After a failure the plugin releases the whole event (when the
+  store's `release` succeeds), so the retry runs the handlers that had succeeded too. Above, the receipt handler ran twice. Write an upsert, not a
+  blind insert, or check your own records first.
+- **Overlapping deliveries run once.** The memory store answers the second claim of an id that is
+  being claimed with "seen", so the second delivery returns `duplicate: true` at once, before the
+  first delivery's handlers finish. If those handlers then fail, the first delivery returns
+  `handler_error` and the gateway retries it; the acknowledged duplicate says nothing about the
+  outcome. Record your own processing state if you need to know an event succeeded.
+- **A type with no handler is acknowledged.** The delivery returns `ok` and nothing runs.
+- `plugin.registry.hasHandlersFor(type)` tells you whether a type has a handler.
+
+## Routing keys and namespacing
+
+The idempotency key is `<routing key>:<event id>`, where the routing key is the name the provider
+has in `payments({ providers })`. Two Stripe accounts registered as `stripe-eu` and `stripe-us`
+therefore never share a key, and one store can serve every provider. The flip side: the same event
+sent to two routing keys runs twice.
+
+`processPaymentWebhook({ provider, request, registry, store, namespace? })` is the function behind
+`handleWebhook`, for code that does not use the plugin object. `handleWebhook` passes the routing
+key as `namespace`. Without `namespace`, the key is the verified event's `provider` field
+(`event.provider`), not `provider.name`: a custom provider named `gateway` whose events carry
+`provider: "event-source"` stores `event-source:<id>`. Pass `namespace` explicitly when you call it.
+
+## Idempotency stores
+
+```text
+interface IdempotencyStore {
+  markProcessed(eventId: string): Promise<boolean>  // true: new, run it. false: seen, skip it
+  release(eventId: string): Promise<void>           // forget a claim after a failure
+}
+```
+
+| Store | Use | Limits |
+| --- | --- | --- |
+| `createMemoryStore()` | Development, tests, one process | Lost on restart. Each process has its own, so two replicas can both run an event. The default of `payments()`, which prints a warning when `NODE_ENV` is `production` and you did not pass a store |
+| `createOrmStore(repo)` | Production | As strong as your `repo.insertNew`: it must be one atomic insert against a unique column |
+| Your own object | Redis, a lock service | Must make `markProcessed` atomic across processes |
+
+Pass the store as `payments({ providers, idempotencyStore })`.
+
+`createOrmStore` takes a repository with two methods. `insertNew(eventId)` inserts a row and
+returns `true`, or returns `false` when the id exists. `delete(eventId)` removes the row. Here it
+runs over SQLite with Drizzle; with Postgres, the same insert with `onConflictDoNothing()` works the
+same way:
+
+```ts
+import Database from "better-sqlite3";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { createOrmStore } from "loopzero-plugin-payments";
+
+const sqlite = new Database(":memory:");
+sqlite.exec("CREATE TABLE webhook_events (event_id TEXT PRIMARY KEY, processed_at INTEGER NOT NULL)");
+const webhookEvents = sqliteTable("webhook_events", {
+  eventId: text("event_id").primaryKey(),
+  processedAt: integer("processed_at").notNull(),
+});
+const db = drizzle(sqlite);
+
+const store = createOrmStore({
+  async insertNew(eventId) {
+    const result = db.insert(webhookEvents).values({ eventId, processedAt: Date.now() }).onConflictDoNothing().run();
+    return result.changes === 1;
+  },
+  async delete(eventId) {
+    db.delete(webhookEvents).where(eq(webhookEvents.eventId, eventId)).run();
+  },
+});
+
+console.log(await store.markProcessed("stripe:evt_1")); // true
+console.log(await store.markProcessed("stripe:evt_1")); // false
+await store.release("stripe:evt_1");
+console.log(await store.markProcessed("stripe:evt_1")); // true
+```
+
+An `IdempotencyStore` decides only whether an event is new. It never expires a row, so delete old
+rows yourself if the table grows.
+
+## Stripe only: typed events
+
+`loopzero-plugin-payments/stripe` keeps Stripe's own event union for apps that take Stripe alone.
+`defineStripeWebhook(type, handle)` narrows `event` to the Stripe type for that name, so
+`event.data.object` is a `Stripe.Checkout.Session` in the handler below:
+
+```ts
+// Needs: a Stripe account (STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET) and npm install stripe@14
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { createMemoryStore } from "loopzero-plugin-payments";
+import { defineStripeWebhook, processWebhook, stripePayments, WebhookRegistry } from "loopzero-plugin-payments/stripe";
+
+const plugin = stripePayments(); // reads STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET
+const registry = new WebhookRegistry();
+const store = createMemoryStore();
+
+registry.register(
+  defineStripeWebhook("checkout.session.completed", async (event) => {
+    console.log("paid session", event.data.object.id, "customer", event.data.object.customer);
+  }),
+);
+
+createServer(async (req, res) => {
+  // Join the bytes first and decode once: decoding each chunk alone breaks a character split across two chunks.
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const rawBody = Buffer.concat(chunks).toString("utf8");
+  const result = await processWebhook({
+    stripe: plugin.getStripeClient(),
+    rawBody,
+    signatureHeader: req.headers["stripe-signature"] as string | undefined,
+    webhookSecret: plugin.options.webhookSecret!,
+    registry,
+    store,
+  });
+  res.statusCode = result.status === "ok" ? 200 : result.status === "signature_invalid" ? 400 : 500;
+  res.end(JSON.stringify(result));
+}).listen(4242, () => console.log("POST Stripe webhooks to http://localhost:4242, Ctrl+C to stop"));
+```
+
+The Stripe-typed path differs from `handleWebhook` in three ways:
+
+- It stores the bare Stripe event id (`evt_...`), not `stripe:evt_...`. Do not move an app between
+  the two paths while Stripe is still retrying, or a retried event is seen as new.
+- `signature_invalid` has `message` and no `provider`.
+- Handlers are keyed by Stripe's event names, so `invoice.payment_succeeded` gets its own handler
+  instead of arriving as `unknown`.
+
+`verifyAndParseWebhook(stripe, rawBody, signatureHeader, webhookSecret)` does only the first step.
+It returns the `Stripe.Event` or throws `StripeSignatureError` with `Missing stripe-signature
+header. Webhook MUST include the signature in the request headers.` or `Webhook signature
+verification failed: <reason>`.
+
+### `stripePayments()` options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `secretKey` | `string` | `process.env.STRIPE_SECRET_KEY` | The Stripe API key |
+| `webhookSecret` | `string` | `process.env.STRIPE_WEBHOOK_SECRET` | The endpoint signing secret, exposed as `plugin.options.webhookSecret` |
+| `apiVersion` | `string` | `'2023-10-16'` | The only accepted value is `'2023-10-16'`. Any other throws `StripeApiVersionError` (`Unsupported Stripe apiVersion "<v>". Accepted: 2023-10-16.`) when the client is built |
+| `idempotencyStore` | `IdempotencyStore` | a memory store | Exposed as `plugin.options.idempotencyStore` |
+
+`stripePayments()` returns a config plugin with the same `name` as `payments()`,
+`loopzero-plugin-payments`. Put only one of the two in `plugins`: the plugin runner refuses two
+plugins with one name with `DuplicatePluginError` (`Plugin "loopzero-plugin-payments" is already
+registered.`).
+
+`getStripeClient()` builds the Stripe client on first call and reuses it. It throws
+`StripeSecretKeyMissingError` (`Stripe secret key is missing. Pass it to payments({secretKey}) or
+set process.env.STRIPE_SECRET_KEY.`) when there is no key. Registering the plugin in
+`loopzero.config.ts` calls it at once to publish the client on `ctx.stripe`
+(`STRIPE_DECORATION_KEY`), so an app with `stripePayments()` in its config and no key fails at
+startup.
+
+### A webhook controller for `loopzero-http`
+
+`loopzero-plugin-payments/server` has `StripeWebhookControllerBase`, an abstract class whose
+`handle(request)` method is a `@Post()` endpoint. It reads the body once as text, runs
+`processWebhook`, and maps the result:
+
+| Result | Status | Body |
+| --- | --- | --- |
+| `ok` | 200 | `{ "received": true, "eventId": "...", "duplicate": false }` |
+| `signature_invalid` | 400 | `{ "error": "SIGNATURE_INVALID", "message": "..." }` |
+| `handler_error` | 500 | `{ "error": "HANDLER_ERROR", "eventId": "..." }` |
+
+You subclass it and supply four fields. The class binds no URL and no access rule; the endpoint
+must be public and exempt from CSRF, which your `@Controller` declaration decides. Calling `handle`
+directly shows the mapping:
+
+```ts
+// Needs: a Stripe account (STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET) and npm install stripe@14
+import { createMemoryStore } from "loopzero-plugin-payments";
+import { StripeWebhookControllerBase } from "loopzero-plugin-payments/server";
+import { stripePayments, WebhookRegistry } from "loopzero-plugin-payments/stripe";
+
+const plugin = stripePayments();
+
+class StripeWebhookController extends StripeWebhookControllerBase {
+  protected readonly stripe = plugin.getStripeClient();
+  protected readonly webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
+  protected readonly registry = new WebhookRegistry();
+  protected readonly store = createMemoryStore();
+}
+
+// A request with no stripe-signature header is refused with 400.
+const response = await new StripeWebhookController().handle(
+  new Request("http://localhost/api/stripe/webhook", { method: "POST", body: "{}" }),
+);
+console.log(response.status, await response.text());
+// 400 {"error":"SIGNATURE_INVALID","message":"Missing stripe-signature header. Webhook MUST include the signature in the request headers."}
+```
+
+Override `process(rawBody, signature)` to verify differently, for example against two endpoint
+secrets during a rotation, and keep the body handling and the status mapping.
+
+## Next
+
+- [Payments](/loopzero/plugins/payments): checkout, status, refunds and the route file.
+- [Providers](/loopzero/plugins/payments-providers): what each gateway sends and how to write a
+  provider of your own.
+- [Advanced](/loopzero/plugins/advanced): errors across all plugins.

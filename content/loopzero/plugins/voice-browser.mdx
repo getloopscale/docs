@@ -1,0 +1,308 @@
+---
+title: "Voice in the browser"
+description: The browser half of loopzero-plugin-voice. A record button that posts to your speech-to-text endpoint, a hook that speaks text, a voice picker, the raw recorder, on-device wake words and the errors each one reports.
+---
+
+# Voice in the browser
+
+`loopzero-plugin-voice/ui` holds the React pieces that talk to the two endpoints from
+[Voice](/loopzero/plugins/voice): `<VoiceRecorderBar>` records and posts to `/api/voice/stt`, and
+`useTts` posts to `/api/voice/tts` and plays the result. Both need the server half running first.
+
+They need `react` 18 or 19. Recording needs `navigator.mediaDevices.getUserMedia` and
+`MediaRecorder`, which browsers only expose in a secure context: a page served over HTTPS or from
+`localhost`. Nothing on this page was run in a real browser for these docs; the behaviour described
+comes from the package code and its tests.
+
+## Add a record button and a speaker
+
+```tsx title="app/voice-chat.tsx"
+"use client";
+import { useState } from "react";
+import { TalkOptions, VoiceRecorderBar, useTts, type TalkOptionsValue } from "loopzero-plugin-voice/ui";
+
+export function VoiceChat() {
+  const [text, setText] = useState("");
+  const [talk, setTalk] = useState<TalkOptionsValue>({ voice: "nova", speed: 1 });
+  const tts = useTts({ voice: talk.voice, speed: talk.speed });
+
+  return (
+    <div>
+      <textarea value={text} onChange={(event) => setText(event.target.value)} />
+      <VoiceRecorderBar
+        language="en"
+        onTranscript={(transcript) => setText((current) => `${current} ${transcript}`.trim())}
+        onError={(error) => console.warn(error.name, error.message)}
+      />
+      <button type="button" disabled={tts.phase === "requesting"} onClick={() => void tts.speak(text)}>
+        {tts.phase === "playing" ? "Speaking" : "Read aloud"}
+      </button>
+      {tts.phase === "playing" && <button type="button" onClick={tts.stop}>Stop</button>}
+      {tts.error && <p role="alert">{tts.error.message}</p>}
+      <TalkOptions value={talk} onChange={setTalk} />
+    </div>
+  );
+}
+```
+
+The record button walks through its phases on its own: a first click asks for the microphone and
+starts recording, a second click stops, posts the clip and calls `onTranscript`. While it waits,
+the button is disabled and reads `Requesting mic…` or `Transcribing…`. On a failure it shows an
+alert and a `Retry` button.
+
+## `<VoiceRecorderBar>`
+
+| Prop | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `onTranscript` | `(transcript: string, meta: { language?: string; durationMs: number }) => void` | required | Called with the `transcript` field of the response. `durationMs` is `0` when the response has none |
+| `onError` | `(err: VoicePluginError \| Error) => void` | none | Called with the error from the recorder, the upload or the server |
+| `sttEndpoint` | `string` | `/api/voice/stt` | Where the clip is posted |
+| `fieldName` | `string` | `audio` | Multipart field of the clip. The file is always named `voice.webm` |
+| `language` | `string` | none | Sent as the `language` field |
+| `renderError` | `(err, retry: () => void) => ReactNode` | the built-in `<VoiceAlert>` | Draw your own error. Call `retry` to return to idle |
+| `className` | `string` | none | Added to the wrapper `div` |
+| `csrfHeader` | `{ name: string; value: string }` | `{ name: "X-LoopZero-Action", value: "1" }` | Header sent with the upload, the pair LoopZero's CSRF check expects |
+| `recorderFactory` | `(opts?: CreateRecorderOptions) => Recorder` | `createRecorder` | Replace the recorder, for tests |
+| `fetchImpl` | `typeof fetch` | `globalThis.fetch` | Replace `fetch`, for tests |
+
+It sends no `prompt` field. A response that is not `2xx` becomes a `VoicePluginError` with the
+message `STT endpoint returned <status>: <first 200 characters of the body>`. When the component
+unmounts it releases the microphone.
+
+The built-in alert picks its text from the error class:
+
+| Error | Alert kind | Title |
+| --- | --- | --- |
+| `VoicePermissionDeniedError` | `auth` | Microphone access denied |
+| `VoiceNoDeviceError` | `device` | No microphone detected |
+| any other `VoicePluginError` | `upstream` | Voice service error |
+| any other `Error` | `generic` | Unexpected voice error |
+
+`VoicePluginConfigError` is a `VoicePluginError`, so a page outside a secure context shows "Voice
+service error" with the message about HTTPS, not a permission prompt.
+
+## `useTts`
+
+```text
+useTts(options?: UseTtsOptions): { speak(text, { voice?, speed? }?): Promise<void>; stop(): void; phase: "idle" | "requesting" | "playing" | "error"; error: VoicePluginError | Error | null }
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `endpoint` | `string` | `/api/voice/tts` | Where the text is posted as `{ text, voice?, speed? }` |
+| `voice` | `string` | none (the server's `tts.voice`) | Default voice; `speak(text, { voice })` overrides it |
+| `speed` | `number` | none (the provider's 1.0) | Default speed, from `0.25` to `4.0` |
+| `csrfHeader` | `{ name; value } \| null` | `{ name: "X-LoopZero-Action", value: "1" }` | `null` sends no CSRF header |
+| `onEnded` | `() => void` | none | Called when the clip finishes |
+| `onError` | `(err) => void` | none | Called when `phase` turns to `error` |
+| `fetchImpl` | `typeof fetch` | `globalThis.fetch` | Replace `fetch`, for tests |
+| `audioFactory` | `() => HTMLAudioElement` | `() => new Audio()` | Replace the audio element, for tests |
+
+- `speak` resolves once playback has started, with `phase` at `playing`. The type's comment says it
+  resolves when playback ends; it does not. Use `onEnded` to wait for the end of a clip.
+- `speak` never rejects. A failed request or a blocked `play()` sets `phase` to `error` and `error`
+  to a `VoicePluginError`, or a `VoiceProviderError` with the HTTP status when the endpoint
+  answered with an error.
+- A new `speak` stops the clip that is playing, and an empty string does nothing.
+- `stop()` aborts a request in flight, stops playback and frees the clip's memory. The hook calls it
+  when the component unmounts.
+
+## `<TalkOptions>`
+
+A controlled pair of `<select>` elements for the voice and the speed.
+
+| Prop | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `value` | `{ voice: TtsVoice; speed: TtsSpeed }` | required | The current choice |
+| `onChange` | `(next) => void` | required | Called with the new pair |
+| `hideSpeed` | `boolean` | `false` | Shows the voice picker only |
+| `className` | `string` | none | Added to the wrapper |
+
+The voices are `TALK_OPTION_VOICES`: `alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`. The speeds
+are `TALK_OPTION_SPEEDS`: `0.75`, `1`, `1.25`, `1.5`. Both lists are exported for a picker of your own.
+
+`<VoiceAlert kind title>` is the alert the record button uses, exported for your own errors. It
+renders with `role="alert"` and `aria-live="polite"`.
+
+## Record without the component
+
+`createRecorder` gives you the microphone without any UI, for a push-to-talk key or your own
+button. It is exported from both `loopzero-plugin-voice` and `loopzero-plugin-voice/ui`.
+
+```tsx title="app/push-to-talk.tsx"
+"use client";
+import { useEffect, useRef } from "react";
+import { createRecorder, type Recorder } from "loopzero-plugin-voice/ui";
+
+export function PushToTalk({ onText }: { onText: (text: string) => void }) {
+  const recorder = useRef<Recorder | null>(null);
+  // The start() in flight. The browser may still be asking for the microphone when the user lets go.
+  const starting = useRef<Promise<void> | null>(null);
+
+  // On unmount, wait for a pending permission prompt to settle, then free the microphone.
+  useEffect(() => () => {
+    const pending = starting.current ?? Promise.resolve();
+    void pending.catch(() => undefined).finally(() => recorder.current?.release());
+  }, []);
+
+  function down() {
+    recorder.current ??= createRecorder();
+    starting.current = recorder.current.start();
+    starting.current.catch(() => undefined); // reported in up()
+  }
+
+  async function up() {
+    const pending = starting.current;
+    if (pending === null || recorder.current === null) return;
+    try {
+      // A short press can end before permission is granted: stop() is only valid once start() resolved.
+      await pending;
+    } catch (err) {
+      console.error("no recording:", err); // VoicePermissionDeniedError, VoiceNoDeviceError, ...
+      return;
+    }
+    if (recorder.current.state() !== "recording") return; // already stopped by an earlier pointer up
+    const clip = await recorder.current.stop();
+    const form = new FormData();
+    form.append("audio", clip, "clip.webm");
+    const response = await fetch("/api/voice/stt", { method: "POST", headers: { "X-LoopZero-Action": "1" }, body: form });
+    const { transcript } = (await response.json()) as { transcript: string };
+    onText(transcript);
+  }
+
+  return <button type="button" onPointerDown={down} onPointerUp={() => void up()}>Hold to talk</button>;
+}
+```
+
+`start()` asks for the microphone, and the browser may show a prompt that takes seconds. Two
+things go wrong if you do not wait for it. `stop()` while the recorder is still `requesting` rejects
+with `stop() called in state "requesting"; recorder must be "recording" first.` And `release()`
+while `requesting` does not cancel the request: when permission arrives, recording starts anyway
+and the microphone stays on. So await the pending `start()` before `stop()` or `release()`, as the
+component does on pointer up and on unmount. It was checked for types only, not run in a browser.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `mimeType` | `string` | `audio/webm;codecs=opus` | Asked of `MediaRecorder`. A browser that cannot record it makes `start()` reject |
+| `audioBitsPerSecond` | `number` | `96000` | Bitrate hint |
+| `audioConstraints` | `MediaTrackConstraints` | `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }` | Passed to `getUserMedia` |
+| `onError` | `(err: VoicePluginError) => void` | none | A recorder error while recording with no `stop()` pending. Without it that error is dropped |
+
+| Method | What it does |
+| --- | --- |
+| `start()` | Asks for the microphone and starts recording. A second call while the first is pending returns the same promise; a call while recording resolves at once |
+| `stop()` | Resolves with the clip as one `Blob` and releases the microphone. Rejects with `VoicePluginError` unless the state is `recording`, including while `start()` waits for permission (`requesting`) |
+| `state()` | `"idle"`, `"requesting"`, `"recording"`, `"processing"` or `"stopped"` |
+| `release()` | Stops the microphone tracks and returns to `idle`. Safe to call more than once. While `requesting` it stops nothing: the pending `start()` still opens the microphone and records when permission arrives |
+
+The clip's `type` is the `mimeType` you asked for, whatever the browser produced.
+
+## Wake words
+
+A wake word starts a recording when someone says a word you chose. Matching runs in the page,
+against templates built from the user's own recordings, so no audio leaves the device until your
+code posts the recording. It is tuned to the voice that enrolled it, so each user enrolls their own.
+
+`enrollWakeWord(word, clips)` builds a profile from two or more short recordings (three
+recommended), each a mono `{ samples: Float32Array, sampleRate }` clip of about one second.
+`createWakeWordDetector` checks a stream of samples against it. Both are plain functions, so this
+runs in Node with generated audio standing in for a voice:
+
+```ts title="wake-word.ts"
+import { createWakeWordDetector, enrollWakeWord, type AudioClip } from "loopzero-plugin-voice";
+
+// A stand-in for a recorded word: silence, three rising and falling tones, silence.
+function clip(tones: number[], seed: number): AudioClip {
+  const sampleRate = 16000;
+  const samples = new Float32Array(sampleRate * 1.4);
+  let noise = seed;
+  for (let i = 0; i < samples.length; i++) {
+    noise = (noise * 16807) % 2147483647;
+    const t = i / sampleRate;
+    const speaking = t > 0.3 && t < 0.9;
+    const tone = tones[Math.min(tones.length - 1, Math.floor(((t - 0.3) / 0.6) * tones.length))];
+    samples[i] = (noise / 2147483647 - 0.5) * 0.002
+      + (speaking ? 0.4 * Math.sin(2 * Math.PI * tone * t) + 0.2 * Math.sin(4 * Math.PI * tone * t) : 0);
+  }
+  return { samples, sampleRate };
+}
+
+const word = [300, 500, 400];
+const profile = enrollWakeWord("computer", [clip(word, 1), clip(word, 2), clip(word, 3)]);
+console.log(`enrolled "${profile.wakeWord}" from ${profile.templates.length} clips, threshold ${profile.threshold}`);
+
+const detector = createWakeWordDetector({
+  profile,
+  onWake: (event) => console.log(`heard "${event.wakeWord}" (score below threshold: ${event.score <= profile.threshold})`),
+});
+
+for (const [label, audio] of [["another sound", clip([900, 1200, 700], 9)], ["the word", clip(word, 7)]] as const) {
+  console.log(`feeding ${label}`);
+  for (let i = 0; i < audio.samples.length; i += 4096) detector.feed(audio.samples.subarray(i, i + 4096), audio.sampleRate);
+  detector.feed(new Float32Array(8000), audio.sampleRate); // half a second of silence ends the utterance
+}
+// enrolled "computer" from 3 clips, threshold 3
+// feeding another sound
+// feeding the word
+// heard "computer" (score below threshold: true)
+```
+
+- The profile is plain JSON (`wakeWord`, `templates`, `threshold`). Store it and load it on the next
+  visit instead of enrolling again.
+- `threshold` is the largest distance between the enrolled clips times 1.35, and at least 3.
+- Audio at any sample rate is resampled to 16 kHz. A detection needs a pause after the word.
+- `createWakeWordDetector` options: `profile`, `onWake(event)` and `cooldownMs` (default `2000`),
+  during which further matches are ignored. `reset()` clears what the detector has heard.
+
+In the browser, `startWakeWordListener` opens the microphone, feeds it to a detector and starts a
+recorder when the word is heard:
+
+```tsx title="app/wake.tsx"
+"use client";
+import { useEffect } from "react";
+import { startWakeWordListener, type WakeWordProfile } from "loopzero-plugin-voice";
+
+export function Wake({ profile, onClip }: { profile: WakeWordProfile; onClip: (clip: Blob) => void }) {
+  useEffect(() => {
+    let stop = () => {};
+    void startWakeWordListener({
+      profile,
+      onWake: (event) => console.log("wake", event.wakeWord),
+      onRecording: (recorder) => {
+        // Record three seconds after the word, then hand the clip over.
+        setTimeout(() => void recorder.stop().then(onClip), 3000);
+      },
+      onError: (error) => console.warn(error.message),
+    }).then((listener) => {
+      stop = () => listener.stop();
+    });
+    return () => stop();
+  }, [profile, onClip]);
+  return null;
+}
+```
+
+`startWakeWordListener` takes `profile`, `onWake`, `onRecording(recorder)`, `onError`, `recorder`
+(options for `createRecorder`) and `cooldownMs`. It resolves with `{ listening(), stop() }`; `stop()`
+releases the microphone and can be called more than once. A wake while a recording is running
+starts nothing new.
+
+## Errors
+
+| Error | When |
+| --- | --- |
+| `VoicePermissionDeniedError` | `getUserMedia` failed with `NotAllowedError` or `SecurityError`: `Microphone permission denied (<name>). Ask the user to allow microphone access in the browser's site settings.` |
+| `VoiceNoDeviceError` | `NotFoundError` or `OverconstrainedError`: `No usable microphone device (<name>). Plug in a mic or change the input device in the OS settings.` |
+| `VoicePluginError` | `NotReadableError` (`Microphone is in use by another application (NotReadableError).`), any other media error, `stop()` in the wrong state, a failed upload or playback |
+| `VoicePluginConfigError` | No `navigator.mediaDevices` (not a secure context), no `getUserMedia`, or no `MediaRecorder`. From the wake-word functions: an empty word, fewer than 2 clips, or a profile with no templates |
+| `VoicePluginError` from `enrollWakeWord` | A clip with no speech (`Wake-word enrollment clip contains no usable speech. ...`) or one that is too long (`... clip is too long. Enroll the word alone, about one second each.`) |
+
+`startWakeWordListener` reports a refused microphone as a plain `VoicePluginError`
+(`Microphone unavailable for wake-word listening (<name>).`), not as
+`VoicePermissionDeniedError`.
+
+## Next
+
+- [Voice](/loopzero/plugins/voice): the endpoints these components call, their options and error codes.
+- [Getting started](/loopzero/plugins/getting-started): installing and registering plugins.
+- [Plugins overview](/loopzero/plugins)

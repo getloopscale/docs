@@ -1,0 +1,151 @@
+---
+title: "Canvas artifacts"
+description: The artifact protocol of loopzero-plugin-canvas. The envelope, the 12 kinds with their fields and size limits, validation, and the security checks with their reasons.
+---
+
+# Canvas artifacts
+
+An artifact is one object with an envelope (`id`, `title`, `version`, ...) and a `kind` that decides
+the rest of its fields. The tool, the stores, the REST handlers and `useCanvas` all check artifacts
+against the same Zod schema, `artifactSchema`, so an artifact that passes one passes them all.
+
+## Check an artifact
+
+`validateArtifact` returns a result instead of throwing, `isArtifact` is a type guard, and
+`enforceArtifactSecurity` runs the security checks on an artifact that already passed the schema.
+The tool and the `create` handler run both; call them yourself when artifacts reach you another way.
+
+```ts title="check.ts"
+import { enforceArtifactSecurity, isArtifact, validateArtifact } from "loopzero-plugin-canvas";
+
+const candidates: unknown[] = [
+  { id: "users", title: "Active users", kind: "metric", label: "Weekly active", value: "1,240", delta: "+4%" },
+  { id: "logo", title: "Logo", kind: "image", source: "url", alt: "Logo", url: "http://example.com/logo.png" },
+  { id: "page", title: "Page", kind: "html", srcdoc: "<p>Hi</p><script>alert(1)</script>" },
+];
+
+for (const candidate of candidates) {
+  const result = validateArtifact(candidate);
+  if (!result.ok) {
+    console.log("invalid:", result.error.issues.map((i) => `${i.path}: ${i.message}`).join("; "));
+    continue;
+  }
+  try {
+    enforceArtifactSecurity(result.artifact);
+    console.log("ok:", result.artifact.kind, "version", result.artifact.version);
+  } catch (err) {
+    console.log("refused:", (err as { reason?: string }).reason);
+  }
+}
+console.log("isArtifact({}):", isArtifact({}));
+// ok: metric version 1
+// invalid: url: image URL must use https:// (http, data, javascript, blob are rejected).
+// refused: html-meta-refresh
+// isArtifact({}): false
+```
+
+`validateArtifact(input, { throwOnError: true })` throws the `CanvasArtifactValidationError`
+instead of returning it. The error's `message` is `Artifact rejected by schema: ` followed by the
+first three issues, and `issues` holds all of them as `{ path, message }`.
+
+A value with an unknown `kind` fails with one issue whose path is empty and whose message is
+`Invalid input`. The schema is a plain union, so it cannot say which kind you meant.
+
+## The envelope
+
+Every kind has these fields:
+
+| Field | Type | Default | Rule |
+| --- | --- | --- | --- |
+| `id` | `string` | required | 1 to 128 characters. Keep it stable across versions of the same artifact |
+| `title` | `string` | required | 1 to 200 characters |
+| `version` | `number` | `1` | A positive integer. `id` and `version` together identify a stored artifact |
+| `createdAt` | `string \| number` | the current time, ISO | An ISO date-time string or a non-negative integer of epoch milliseconds |
+| `sessionId` | `string` | none | 1 to 128 characters. The conversation the artifact belongs to; `list` filters on it |
+| `kind` | one of the 12 kinds | required | Selects the fields below |
+
+Unknown fields are dropped when an artifact is parsed. `ARTIFACT_KINDS` holds the 12 kind names
+for menus and checks.
+
+## The kinds
+
+Sizes are counted in UTF-8 bytes unless the row says characters.
+
+| `kind` | Fields | Limits |
+| --- | --- | --- |
+| `markdown` | `content: string` | 1 MB |
+| `code` | `language: string`, `content: string`, `terminal?: boolean` | `language` 1 to 32 characters, `content` 1 MB. `terminal: true` shows it as terminal output |
+| `diff` | `path: string`, `hunks: { id, header?, collapsed?, lines: { kind, oldNumber?, newNumber?, content }[] }[]`, `stats?: { added, removed }` | `path` 1 to 1024 characters. A line `kind` is `added`, `removed`, `unchanged` or `meta`. `oldNumber`, `newNumber`, `stats.added` and `stats.removed` must be integers of 0 or more |
+| `svg` | `content: string` | 256 KB, and it must start with an `<svg` element |
+| `whiteboard-scene` | `scene: Record<string, unknown>` | Any object. The `loopzero-ui` whiteboard checks the scene when it renders |
+| `slide-deck` | `source: string \| Record<string, unknown>[]` | Markdown up to 1 MB, or at most 200 parsed slides |
+| `mermaid` | `content: string` | 64 KB of Mermaid source |
+| `html` | `srcdoc: string`, `sandbox?: "minimal" \| "scripts" \| "forms"` | 256 KB. `sandbox` defaults to `"minimal"` |
+| `image` with `source: "url"` | `alt: string`, `url: string`, `width?`, `height?` | `url` must start with `https://`. `alt` 1 to 500 characters. `width` and `height` must be positive integers |
+| `image` with `source: "data"` | `alt: string`, `dataUrl: string`, `width?`, `height?` | `dataUrl` must start with `data:image/png`, `jpeg`, `webp`, `gif` or `svg+xml`, then `;base64,`. At most 5,242,880 characters. `width` and `height` must be positive integers |
+| `list` | `items: string[]`, `ordered?: boolean` | 1 to 200 items of at most 500 characters |
+| `table` | `columns: string[]`, `rows: string[][]` | 1 to 20 columns, at most 200 rows, cells of at most 500 characters, one cell per column in every row |
+| `metric` | `label: string`, `value: string`, `unit?: string`, `delta?: string` | `label` and `value` at most 500 characters, `unit` and `delta` at most 32 |
+
+`list`, `table` and `metric` hold plain text: the renderers print it as text, never as HTML or
+markdown. A table row with the wrong number of cells fails with
+`every table row needs one cell per column` at path `rows`.
+
+## Security checks
+
+`enforceArtifactSecurity` looks inside the kinds that can carry script. Each refusal throws
+`CanvasArtifactSecurityError` with a `reason`, which the `create` handler also uses as the error
+`code` of its 400 response.
+
+| Kind | Refused when | `reason` | Message |
+| --- | --- | --- | --- |
+| `svg` | it contains a `<script>` | `svg-script-tag` | `SVG contains <script>. Strip it client-side before publishing.` |
+| `svg` | a link uses `javascript:` | `svg-javascript-href` | `SVG contains a javascript: xlink:href. Strip it client-side before publishing.` |
+| `html` | the sanitizer removes anything that can run or navigate: `<script>`, `<meta>`, `<iframe>`, `<object>`, `<embed>`, an `on...` attribute, a `javascript:` URL or a `data:text/html` URL | `html-meta-refresh` | `HTML srcdoc contains a meta refresh. Strip it before publishing.` |
+| `image` (data, SVG) | the decoded SVG contains a `<script>` | `image-svg-script` | `SVG image data URL contains <script>. Strip it before publishing.` |
+| `image` (data, SVG) | the decoded SVG has a `javascript:` link | `image-svg-javascript-href` | `SVG image data URL contains a javascript: href. Strip it before publishing.` |
+| `image` (data, SVG) | the base64 does not decode | `image-data-malformed` | `image data URL is not valid base64.` |
+| `mermaid` | the source has `<script`, `javascript:` or a `click ... call` / `click ... href` line | `mermaid-script-vector` | `Mermaid source contains a <script>, javascript: URL, or click-callback. Strip it before publishing.` |
+| `slide-deck` | the markdown source has `<script` | `slide-deck-script` | `Slide-deck markdown contains <script>. Strip it before publishing.` |
+| any | the tool's `allowedKinds` does not include it | `kind-not-allowed` | `Kind "<kind>" is not in the tool's allowed set.` |
+
+<Callout type="warn" title="HTML artifacts cannot run scripts today">
+  The `html` check refuses any script, event handler or `javascript:` link, and reports it with the
+  meta refresh message above whatever it found. The renderer also strips scripts from `srcdoc`
+  before it fills the iframe. So `sandbox: "scripts"` and `"forms"` only change the iframe's
+  `sandbox` attribute; the page inside has no script left to run. Publish static HTML, or a `code`
+  artifact for the user to run themselves.
+</Callout>
+
+Other things are not refused at publish time and are handled when the artifact is shown:
+
+- An SVG with an `on...` attribute, `<foreignObject>` or a `<use>` pointing outside the document
+  passes `enforceArtifactSecurity`. `SvgArtifact` removes those parts with DOMPurify before it puts
+  the SVG in the page.
+- A `markdown` artifact is never checked for HTML. The markdown renderer of `loopzero-ui` does not
+  render raw HTML and allows only `http`, `https` and `mailto` links.
+- A `mermaid` diagram renders with Mermaid's `securityLevel: "strict"`, and the SVG it produces goes
+  through the same SVG sanitizer.
+
+`sanitizeSvg(input)` and `sanitizeHtmlSrcdoc(input)` from `loopzero-plugin-canvas/ui` are the
+sanitizers the renderers use. Each returns `{ output, report }`, where `report` has one boolean per
+thing removed: `removedScript`, `removedIframe`, `removedObject`, `removedEmbed`,
+`removedOnHandler`, `removedJsUrl` and `removedDataUrl`.
+
+## Errors
+
+All four classes come from `loopzero-plugin-canvas` and extend `CanvasPluginError`, which extends
+`Error`.
+
+| Class | Extra field | Thrown when |
+| --- | --- | --- |
+| `CanvasArtifactValidationError` | `issues: { path, message }[]` | An artifact fails the schema |
+| `CanvasArtifactSecurityError` | `reason: string` | A security check above refuses it |
+| `CanvasArtifactNotFoundError` | `artifactId: string` | `store.delete` matched nothing. Message `Artifact "<id>" not found.`, with `<id>@v<n>` for one version |
+| `CanvasPluginError` | none | A duplicate version, an empty `allowedKinds`, a stored row that no longer parses, or a failed publish in `useCanvas` |
+
+## Next
+
+- [Canvas](/loopzero/plugins/canvas): publish artifacts from an agent and stream them to the browser.
+- [Canvas UI](/loopzero/plugins/canvas-ui): how each kind is rendered, and how to replace a renderer.
+- [Advanced](/loopzero/plugins/advanced): errors of every plugin.

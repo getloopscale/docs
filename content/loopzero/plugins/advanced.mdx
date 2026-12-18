@@ -1,0 +1,425 @@
+---
+title: Advanced
+description: Write your own sign-in provider, run the OAuth steps without Auth.create, write a config plugin and see what the plugin runner does with it, and every error class of the plugins in one table.
+---
+
+# Advanced
+
+## Write your own sign-in provider
+
+`Auth.create` accepts any object that matches `AuthProvider` from `loopzero-sdk/server/auth`. The
+GitHub and Google packages are such objects. Write one when you need another OAuth server, such as a
+self-hosted Git forge or your company's identity provider.
+
+```text
+interface AuthProvider<TProfile, TName extends string = string> {
+  name: TName;
+  createAuthorizationURL(tx: OAuthTransaction): URL | Promise<URL>;
+  handleCallback(req: Request | IncomingMessage, tx: OAuthTransaction): Promise<AuthResult<TProfile, TName>>;
+}
+
+interface OAuthTransaction { state: string; pkceVerifier?: string; returnTo?: string; createdAt: number; expiresAt: number }
+interface AuthResult<TProfile, TName> {
+  profile: TProfile;
+  providerName: TName;
+  rawTokens?: { accessToken: string; refreshToken?: string; idToken?: string; expiresAt?: number };
+}
+```
+
+What `Auth.create` does for you, and what is left to the provider:
+
+| Step | Who |
+| --- | --- |
+| Make `state` and a PKCE verifier, keep them in the encrypted cookie | `Auth.create` |
+| Put `state` and the PKCE challenge on the authorization URL | the provider, in `createAuthorizationURL` |
+| Turn `?error=` on the callback into `AuthCancelledError` or `AuthCallbackError` | `Auth.create` |
+| Compare the callback's `state` with the cookie's | `Auth.create` |
+| Exchange the code, with the verifier, and read the user | the provider, in `handleCallback` |
+| Map the profile to a session and write the cookie | `Auth.create` with your `onSignIn` |
+
+`name` must match `/^[a-z0-9-]{1,32}$/`. `handleCallback` may receive a Web `Request` or a Node
+`IncomingMessage`, depending on whether `finishSignInWeb` or `finishSignIn` called it, so handle both.
+This provider runs against a local stand-in for the OAuth server:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createSessionManager, createSessionManagerWeb, pkceChallengeFromVerifier, verifyOAuthState } from "loopzero/server/auth";
+import { Auth, type AuthProvider } from "loopzero-sdk/server/auth";
+
+let refuseProfile = false;
+// A stand-in for the OAuth server you want to support, for example a self-hosted Git forge.
+const forge = createServer((req, res) => {
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/oauth/token") return res.end(JSON.stringify({ access_token: "forge-token" }));
+  // The forge refuses the profile lookup for the second sign-in below.
+  if (refuseProfile) { res.statusCode = 403; return res.end(JSON.stringify({ error: "refused" })); }
+  res.end(JSON.stringify({ uid: 7, username: "ada" }));
+});
+await new Promise<void>((resolve) => forge.listen(0, resolve));
+const forgeUrl = `http://localhost:${(forge.address() as AddressInfo).port}`;
+
+type ForgeProfile = { uid: number; username: string };
+class ForgeAuthError extends Error {
+  constructor(readonly code: string, message: string) { super(message); this.name = "ForgeAuthError"; }
+}
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+
+function forgeProvider(opts: { baseUrl: string; clientId: string; clientSecret: string; redirectUri: string }): AuthProvider<ForgeProfile, "forge"> {
+  return {
+    name: "forge",
+    async createAuthorizationURL(tx) {
+      const url = new URL("/oauth/authorize", opts.baseUrl);
+      url.searchParams.set("client_id", opts.clientId);
+      url.searchParams.set("redirect_uri", opts.redirectUri);
+      url.searchParams.set("response_type", "code");
+      url.searchParams.set("state", tx.state);
+      if (tx.pkceVerifier) {
+        url.searchParams.set("code_challenge", await pkceChallengeFromVerifier(tx.pkceVerifier));
+        url.searchParams.set("code_challenge_method", "S256");
+      }
+      return url;
+    },
+    async handleCallback(req, tx) {
+      const url = req instanceof Request ? new URL(req.url) : new URL(req.url ?? "/", `http://${req.headers.host}`);
+      const code = url.searchParams.get("code");
+      // Auth.create has compared the state already. Checking again keeps the provider safe when called directly.
+      if (!code || !verifyOAuthState(url.searchParams.get("state") ?? "", tx.state)) throw new ForgeAuthError("bad_callback", "callback has no code or a wrong state");
+      const tokenRes = await fetch(new URL("/oauth/token", opts.baseUrl), {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: opts.redirectUri, client_id: opts.clientId, client_secret: opts.clientSecret, code_verifier: tx.pkceVerifier ?? "" }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!tokenRes.ok) throw new ForgeAuthError("token_exchange_failed", `token endpoint answered HTTP ${tokenRes.status}`);
+      const token: unknown = await tokenRes.json();
+      if (!isRecord(token) || typeof token.access_token !== "string" || token.access_token === "") throw new ForgeAuthError("missing_access_token", "token response has no access_token");
+      const userRes = await fetch(new URL("/api/user", opts.baseUrl), {
+        headers: { authorization: `Bearer ${token.access_token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!userRes.ok) throw new ForgeAuthError("userinfo_fetch_failed", `user endpoint answered HTTP ${userRes.status}`);
+      const user: unknown = await userRes.json();
+      // Never build a session from a profile you have not checked: a missing id would become "forge:undefined".
+      if (!isRecord(user) || typeof user.uid !== "number" || typeof user.username !== "string") throw new ForgeAuthError("invalid_profile", "user response has no numeric uid and string username");
+      const profile: ForgeProfile = { uid: user.uid, username: user.username };
+      return { profile, providerName: "forge", rawTokens: { accessToken: token.access_token } };
+    },
+  };
+}
+
+process.env.LOOPZERO_OAUTH_TX_SECRET ??= randomBytes(32).toString("base64url");
+const sessionConfig = { secret: randomBytes(32).toString("base64url") };
+const web = createSessionManagerWeb<{ userId: string }>(sessionConfig);
+const auth = Auth.create<{ userId: string }>({
+  session: { ...createSessionManager<{ userId: string }>(sessionConfig), createSessionWeb: (headers, data) => web.createSession(headers, data) },
+  providers: [forgeProvider({ baseUrl: forgeUrl, clientId: "app", clientSecret: "secret", redirectUri: "http://localhost:3000/cb" })],
+  onSignIn: async ({ profile }) => ({ userId: `forge:${(profile as ForgeProfile).uid}` }),
+});
+
+async function signIn() {
+  const start = await auth.startSignInWeb("forge", new Request("http://localhost:3000/login"));
+  const authorize = new URL(start.headers.get("location")!);
+  // The forge sends the browser back with a code and the same state, and the browser sends the cookie.
+  const callback = new Request(`http://localhost:3000/cb?code=c1&state=${authorize.searchParams.get("state")}`, {
+    headers: { cookie: start.headers.getSetCookie()[0].split(";")[0] },
+  });
+  const headers = new Headers();
+  const { session } = await auth.finishSignInWeb("forge", callback, headers);
+  return { authorize, session, headers };
+}
+
+const ok = await signIn();
+console.log("authorize:", ok.authorize.pathname, [...ok.authorize.searchParams.keys()].join(","));
+console.log("session:", ok.session);
+console.log("cookies:", ok.headers.getSetCookie().map((line) => line.split("=")[0]).join(", "));
+
+refuseProfile = true;
+try {
+  await signIn();
+} catch (err) {
+  console.log("refused:", err instanceof ForgeAuthError ? `${err.code}: ${err.message}` : err);
+}
+forge.close();
+```
+
+```text
+authorize: /oauth/authorize client_id,redirect_uri,response_type,state,code_challenge,code_challenge_method
+session: { userId: 'forge:7' }
+cookies: loopzero_session, __Host-loopzero_oauth_tx
+refused: userinfo_fetch_failed: user endpoint answered HTTP 403
+```
+
+The second cookie in the third line is the transaction cookie being deleted (`Max-Age=0`).
+`Auth.create` trusts whatever profile `handleCallback` returns and passes it to `onSignIn`, so the
+provider must check every HTTP status and the shape of every response. Without those checks, a
+refused profile lookup (HTTP 403) still signs the user in, as `forge:undefined`. Give your provider
+an error class with a `code`, as the GitHub and Google packages do, so callers can branch on the
+step that failed; errors thrown by `handleCallback` reach the caller of `finishSignIn` unchanged,
+and no session cookie is written.
+
+## Run the OAuth steps yourself
+
+`Auth.create` is built from functions you can call on your own, for a flow it does not cover, such
+as linking a second provider to a user who is already signed in.
+
+| Function | From | What it does |
+| --- | --- | --- |
+| `generateOAuthState({ bytes? })` | `loopzero/server/auth` | A random base64url `state`, 32 bytes by default |
+| `verifyOAuthState(provided, stored)` | `loopzero/server/auth` | Constant-time comparison. `false` for an empty value |
+| `generatePkceChallenge()` | `loopzero/server/auth` | `{ codeVerifier, codeChallenge, codeChallengeMethod: 'S256' }`, with a 43-character verifier |
+| `pkceChallengeFromVerifier(verifier)` | `loopzero/server/auth` | The S256 challenge for a verifier |
+| `discoverOidcProvider(issuer)` | `loopzero/server/auth` | Fetches and caches `/.well-known/openid-configuration`; refuses `http` except loopback |
+| `writeTransactionCookie(headers, tx, secret)` | `loopzero-sdk/server/auth` | Encrypts `tx` into `__Host-loopzero_oauth_tx` on `headers`, replacing an earlier one |
+| `readTransactionCookie(request, secret)` | `loopzero-sdk/server/auth` | The transaction, or `null` when missing, expired or not decryptable |
+| `clearTransactionCookie(headers)` | `loopzero-sdk/server/auth` | Adds the line that deletes the cookie |
+
+```ts
+import { randomBytes } from "node:crypto";
+import { github } from "loopzero-auth-github";
+import { generateOAuthState, generatePkceChallenge } from "loopzero/server/auth";
+import { clearTransactionCookie, readTransactionCookie, writeTransactionCookie } from "loopzero-sdk/server/auth";
+
+const secret = randomBytes(32).toString("base64url");
+const provider = github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "http://localhost:3000/link/github/callback" });
+
+// Start: keep state and verifier in the encrypted cookie, then redirect.
+const pkce = await generatePkceChallenge();
+const now = Date.now();
+const tx = { state: generateOAuthState(), pkceVerifier: pkce.codeVerifier, returnTo: "/settings", createdAt: now, expiresAt: now + 600_000 };
+const startHeaders = new Headers({ location: (await provider.createAuthorizationURL(tx)).href });
+await writeTransactionCookie(startHeaders, tx, secret);
+console.log("redirect to:", new URL(startHeaders.get("location")!).host);
+
+// Callback: read the cookie back. The provider checks the state against it.
+const cookie = startHeaders.getSetCookie()[0].split(";")[0];
+const back = await readTransactionCookie(new Request("http://localhost:3000/link/github/callback", { headers: { cookie } }), secret);
+console.log("read back:", back?.returnTo, back?.state === tx.state);
+console.log("with another secret:", await readTransactionCookie(new Request("http://localhost:3000/", { headers: { cookie } }), randomBytes(32).toString("base64url")));
+
+const done = new Headers();
+clearTransactionCookie(done);
+console.log(done.getSetCookie()[0].split(";").slice(0, 1).join(), "| Max-Age=0:", done.getSetCookie()[0].includes("Max-Age=0"));
+```
+
+```text
+redirect to: github.com
+read back: /settings true
+with another secret: null
+__Host-loopzero_oauth_tx= | Max-Age=0: true
+```
+
+These functions do not check `NODE_ENV` or look for `LOOPZERO_OAUTH_TX_SECRET`: you pass the
+secret, and a secret under 32 bytes throws `AuthSecretTooShortError`.
+
+## Write a config plugin
+
+A plugin in `loopzero.config.ts` is an object with a `name` and a `register(app)` function. When the
+server starts, it registers each plugin once. `app` has two methods:
+
+| Method | What it does |
+| --- | --- |
+| `app.addHook(name, fn)` | Runs `fn` on every request. `name` is `onRequest`, `preHandler` (both before the handler), `onResponse` or `onError` |
+| `app.decorateRequest(key, value)` | Puts `value` on the request context of every handler, as `ctx[key]` |
+
+A hook receives `{ request, response, ctx, requestId }`. `request` is a Web `Request` with an absolute
+URL, so match paths with `new URL(ctx.request.url).pathname`. The body is not on it; handlers read
+the parsed body from their own context.
+
+The server builds a `PluginRunner` from `config.plugins` with `createPluginRunnerFromConfig`, which
+you can call too. This program does what the server does at startup and on one request:
+
+```ts
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { config } from "loopzero";
+import type { LoopZeroPlugin } from "loopzero/server";
+import { createPluginRunnerFromConfig } from "loopzero/server/plugins";
+
+const requestTimer: LoopZeroPlugin = {
+  name: "request-timer",
+  register(app) {
+    app.decorateRequest("startedAt", 0);
+    app.addHook("onRequest", (ctx) => {
+      ctx.ctx.startedAt = Date.now();
+      console.log("onRequest", new URL(ctx.request.url).pathname);
+    });
+  },
+};
+
+const appConfig = config().set({ plugins: [requestTimer] }).build();
+
+// At startup: register every plugin.
+const runner = await createPluginRunnerFromConfig(appConfig.plugins);
+
+// On a request: decorations first, then the hooks.
+const ctx: Record<string, unknown> = {};
+runner!.applyDecorations(ctx);
+console.log("decorated:", ctx);
+const response = new ServerResponse(new IncomingMessage(new Socket()));
+await runner!.runOnRequest({ request: new Request("http://localhost:3000/api/hello"), response, ctx, requestId: "r1" });
+console.log("startedAt was set:", (ctx.startedAt as number) > 0);
+
+for (const plugins of [[requestTimer, requestTimer], [{ name: "half-a-plugin" }]]) {
+  try {
+    await createPluginRunnerFromConfig(plugins);
+  } catch (err) {
+    console.log(`${(err as Error).constructor.name}: ${(err as Error).message}`);
+  }
+}
+```
+
+```text
+decorated: { startedAt: 0 }
+onRequest /api/hello
+startedAt was set: true
+DuplicatePluginError: Plugin "request-timer" is already registered.
+InvalidPluginShapeError: plugins[0] is not a valid LoopZeroPlugin: missing "register" function
+```
+
+Two plugins may decorate the same key; the one registered last wins. A plugin cannot add a route:
+an endpoint a plugin package ships is a handler you export from a file in `server/routes/`.
+The full server was not booted for this page (it needs `vite`), so the hook order above comes from
+the runner, not from a live request.
+
+## Copilot building blocks
+
+`loopzero-plugin-copilot` exports the pieces `CopilotRuntime` is built from, for a custom room
+client or for your own accounting:
+
+| Export | What it does |
+| --- | --- |
+| `settleCost(usage, model)` | Prices one finished call. `usage` is `{ inputTokens?, outputTokens?, costUsd? }` as the agent reported it. Never throws |
+| `splitModelId(model)` | Splits at the first `/` into `{ provider, model }`, as the SDK's price table expects |
+| `BudgetBridge` | The per-copilot, per-room budget: `reserve`, `reconcile`, `release`, `preflightCheck`, `getUsage` |
+| `TriggerEvaluator` | `evaluate(triggers, frame, roomId)` returns a `TriggerMatch[]`, one `{ trigger, frame }` per matching trigger, so read `match.trigger.action`; `scheduleIdleCheck` and `clearRoom` run `presence:idle` |
+| `AgentRoomMember`, `COPILOT_CONNECTION_PREFIX` | How a copilot joins a room, and the `copilot:` prefix its connection id carries |
+| `ensureVoicePeer(config)`, `ensureCanvasPeer(config)` | Load the optional peers the way `activate()` does |
+
+`settleCost` returns a `SettledCost`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `amountUsd` | `number \| undefined` | The cost in dollars. `undefined` when the model has no price or no usage was reported; the runtime then charges its estimate |
+| `status` | `string` | `reported` (the agent gave `costUsd`), the SDK's `computeCost` status such as `estimated` or `unknown`, `no_usage`, or `pricing_error` |
+| `source` | `string \| undefined` | Where the number came from: `agent`, or the price table, such as `litellm_snapshot` |
+| `pricingVersion` | `string \| undefined` | The price table snapshot used, when one was |
+
+```ts
+import { BudgetBridge, settleCost, splitModelId, TriggerEvaluator } from "loopzero-plugin-copilot";
+
+// Price a finished call the way the runtime does, before charging it. No model is called:
+// the id is only looked up in the SDK's price table.
+const model = ["openai", "gpt-4o-mini"].join("/");
+const cases = [
+  ["agent reported a cost", settleCost({ costUsd: 0.004 }, model)],
+  ["tokens, priced model", settleCost({ inputTokens: 1000, outputTokens: 500 }, model)],
+  ["tokens, unpriced model", settleCost({ inputTokens: 1000, outputTokens: 500 }, "acme/house-model")],
+  ["no usage", settleCost(undefined, model)],
+] as const;
+for (const [label, c] of cases) console.log(`${label}: amountUsd=${c.amountUsd} status=${c.status} source=${c.source} pricingVersion=${c.pricingVersion}`);
+console.log(splitModelId(`openrouter/${model}`));
+
+// Hold estimates, then charge what each call really cost.
+const budget = new BudgetBridge({ perRoom: { dailyUsd: 0.01, perRequestUsd: 0.005 } });
+const refused = (label: string, fn: () => unknown) => {
+  try {
+    fn();
+    console.log(`${label}: allowed`);
+  } catch (err) {
+    const e = err as Error & { code?: string };
+    console.log(`${label}: ${e.constructor.name} ${e.code}: ${e.message}`);
+  }
+};
+const first = budget.reserve("helper", "doc-1", 0.004);
+const second = budget.reserve("helper", "doc-1", 0.004); // holds do not block while they fit
+console.log("two calls in flight:", budget.getUsage("helper", "doc-1"));
+refused("a third $0.004 call", () => budget.reserve("helper", "doc-1", 0.004));
+await budget.reconcile(first, 0.003);
+budget.release(second);
+console.log("after settling both:", budget.getUsage("helper", "doc-1"));
+refused("a $0.006 call", () => budget.preflightCheck("helper", "doc-1", 0.006));
+await budget.reconcile(budget.reserve("helper", "doc-1", 0.004), 0.008);
+refused("after spending past the daily limit", () => budget.preflightCheck("helper", "doc-1", 0.001));
+
+// Which triggers a frame matches. Frames from copilot: connections match nothing.
+const evaluator = new TriggerEvaluator();
+const triggers = [{ on: "broadcast:question", action: "respond" }] as const;
+const frame = { type: "broadcast", connectionId: "alice", event: "question", payload: { text: "Hi" } } as const;
+const [match] = evaluator.evaluate(triggers, frame, "doc-1");
+console.log("from alice:", match?.trigger.action, "on", match?.frame.type);
+console.log("from a copilot:", evaluator.evaluate(triggers, { ...frame, connectionId: "copilot:other" }, "doc-1").length);
+```
+
+```text
+agent reported a cost: amountUsd=0.004 status=reported source=agent pricingVersion=undefined
+tokens, priced model: amountUsd=0.00045 status=estimated source=litellm_snapshot pricingVersion=litellm-2026-05-snapshot
+tokens, unpriced model: amountUsd=undefined status=unknown source=unknown pricingVersion=undefined
+no usage: amountUsd=undefined status=no_usage source=undefined pricingVersion=undefined
+{ provider: 'openrouter', model: 'openai/gpt-4o-mini' }
+two calls in flight: { dailyUsedUsd: 0, monthlyUsedUsd: 0, inFlightUsd: 0.008 }
+a third $0.004 call: CopilotError budget_in_flight_exceeded: Budget 1d limit 0.01 would be exceeded by estimate 0.0040 with 0.0080 already in flight
+after settling both: { dailyUsedUsd: 0.003, monthlyUsedUsd: 0.003, inFlightUsd: 0 }
+a $0.006 call: CopilotError budget_per_request_exceeded: Budget perRequestUsd 0.005 exceeded by estimate 0.0060
+after spending past the daily limit: BudgetExceededError budget_exceeded: Budget "helper-doc-1-13yb1rn" exceeded for window 1d: spent $0.0120 > limit $0.0100
+from alice: respond on broadcast
+from a copilot: 0
+```
+
+Holds do not serialise calls: a reservation is allowed while the window's remaining budget minus
+everything already held still covers the new estimate, so two calls above ran at once. Every
+reservation must end in `reconcile` (charge the real cost) or `release` (charge nothing). A hold
+that is never settled keeps its amount out of the remaining budget until the process restarts, so
+later calls are refused sooner. `reconcile` charges the real cost even when it is above
+`perRequestUsd`; the cap only applies to the estimate. The three refusals are a `CopilotError`
+(`budget_per_request_exceeded`, `budget_in_flight_exceeded`) or the SDK's `BudgetExceededError`
+(`budget_exceeded`), whose "spent" figure already includes the estimate being checked. The package marks these classes
+`@internal` in its comments, so their shape may change between minor versions.
+
+## Errors
+
+Every error class the plugins throw, by package. The page in the last column has each code with
+its exact message (for the payments, sign-in and copilot packages) or the condition that throws it.
+Network timeouts are the exception everywhere: a response body that is still arriving when
+`timeoutMs` runs out rejects with the platform's `DOMException` `TimeoutError`, not with the
+package's `upstream_timeout`.
+
+| Package | Class | Codes or causes | Details |
+| --- | --- | --- | --- |
+| `loopzero-sdk/server/auth` | `AuthConfigError` | `missing_session`, `invalid_provider_name`, `duplicate_provider_name`, `missing_tx_secret`, `session_web_unsupported` | [Auth.create](/loopzero/plugins/auth-create#errors) |
+| `loopzero-sdk/server/auth` | `AuthSecretTooShortError` | `auth_secret_too_short` | [Auth.create](/loopzero/plugins/auth-create#errors) |
+| `loopzero-sdk/server/auth` | `AuthProviderNotFoundError` | `auth_provider_not_found` | [Auth.create](/loopzero/plugins/auth-create#errors) |
+| `loopzero-sdk/server/auth` | `AuthCallbackError` | `oauth_transaction_expired`, `oauth_state_mismatch`, `oauth_provider_error` | [Auth.create](/loopzero/plugins/auth-create#errors) |
+| `loopzero-sdk/server/auth` | `AuthCancelledError` | `user_declined_consent` | [Auth.create](/loopzero/plugins/auth-create#errors) |
+| `loopzero-auth-github` | `GitHubAuthError` | `missing_code`, `state_mismatch`, `token_exchange_failed`, `missing_access_token`, `userinfo_fetch_failed`, `missing_id`, `missing_login`, `emails_fetch_failed`, `upstream_timeout` | [GitHub](/loopzero/plugins/auth-github#errors) |
+| `loopzero-auth-google` | `GoogleAuthError` | `missing_pkce_verifier`, `insecure_oidc_url`, `ssrf_env_override_non_loopback`, `missing_code`, `state_mismatch`, `token_exchange_failed`, `missing_access_token`, `no_userinfo_endpoint`, `userinfo_fetch_failed`, `missing_sub`, `missing_email`, `upstream_timeout` | [Google](/loopzero/plugins/auth-google#errors) |
+| `loopzero/server/auth` | `OidcInsecureEndpointError` | `oidc_insecure_endpoint`, from Google discovery | [Google](/loopzero/plugins/auth-google#errors) |
+| `loopzero-auth-magic-link` | `MagicLinkConfigError` | `invalid_callback_base_url`, `use_start_sign_in` | [Magic links](/loopzero/plugins/auth-magic-link#errors) |
+| `loopzero-auth-magic-link` | `MagicLinkAuthError` | `invalid_email`, `missing_token`, `invalid_or_expired_token` | [Magic links](/loopzero/plugins/auth-magic-link#errors) |
+| `loopzero/server/plugins` | `DuplicatePluginError`, `InvalidPluginShapeError` | two plugins with one name; a plugin without `name` or `register` | [above](#write-a-config-plugin) |
+| `loopzero-plugin-canvas` | `CanvasArtifactValidationError` | an artifact that fails the schema (`issues`); HTTP 400 `INVALID_ARTIFACT` | [Artifacts](/loopzero/plugins/canvas-artifacts) |
+| `loopzero-plugin-canvas` | `CanvasArtifactSecurityError` | `reason`: `svg-script-tag`, `svg-javascript-href`, `html-meta-refresh`, `image-svg-script`, `image-svg-javascript-href`, `image-data-malformed`, `mermaid-script-vector`, `slide-deck-script`, `kind-not-allowed` | [Artifacts](/loopzero/plugins/canvas-artifacts) |
+| `loopzero-plugin-canvas` | `CanvasArtifactNotFoundError`, `CanvasPluginError` | an unknown artifact (HTTP 404 `NOT_FOUND`); store and tool failures (HTTP 500 `CANVAS_PLUGIN_ERROR`) | [Canvas](/loopzero/plugins/canvas) |
+| `loopzero-plugin-realtime` | `RealtimeRoomNotFoundError`, `RealtimeAuthorizationError`, `RealtimePresenceError`, `RealtimeBroadcastError` (base `RealtimeError`) | `room_not_found`, `authorization_rejected`, `presence_invalid`, `broadcast_invalid` | [Realtime](/loopzero/plugins/realtime) |
+| `loopzero-plugin-realtime` | `RealtimeError` | `yjs_storage_not_declared`, `yjs_provider_unsupported`, `yjs_bytes_undecodable`, `yjs_update_oversized`, `y_awareness_oversized`, `yjs_peer_missing`, `y_protocols_peer_missing` | [Realtime](/loopzero/plugins/realtime) |
+| `loopzero-plugin-copilot` | `CopilotConfigError` | `copilot_id_invalid`, `copilot_room_invalid`, `copilot_agent_invalid`, `copilot_agent_model_missing`, `copilot_identity_invalid`, `copilot_triggers_empty`, `copilot_trigger_filter_missing`, `copilot_trigger_tool_missing`, `copilot_trigger_idle_invalid`, `plugin-voice_missing`, `plugin-canvas_missing` | [Copilot](/loopzero/plugins/copilot) |
+| `loopzero-plugin-copilot` | `CopilotError` (base of `CopilotConfigError` and `CopilotTriggerError`), and `BudgetExceededError` from `loopzero-sdk` | `budget_per_request_exceeded`, `budget_in_flight_exceeded`; `budget_exceeded`. Thrown by `BudgetBridge` when you call it; inside `CopilotRuntime` they become `budget-exceeded` frames | [Copilot](/loopzero/plugins/copilot#errors) |
+| `loopzero-plugin-copilot` | `CopilotTriggerError`; room frames `budget-exceeded` and `agent-error` | `copilot_trigger_failed`; `budget_per_request_exceeded`, `budget_in_flight_exceeded`, `budget_exceeded`; `copilot_tool_not_registered`, `copilot_speech_failed`, `copilot_artifact_rejected` | [Copilot](/loopzero/plugins/copilot) |
+| `loopzero-plugin-voice` | `VoicePluginConfigError`, `VoiceInputError`, `VoiceProviderError` (base `VoicePluginError`) | `INVALID_AUDIO`, `INVALID_BODY`, `INPUT_TOO_LONG`, `INVALID_VOICE`, `INVALID_SPEED`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `UPSTREAM_NETWORK`, `UPSTREAM_PARSE`, `UPSTREAM_EMPTY`, `MISSING_AUDIO`, `INVALID_MULTIPART`, `PAYLOAD_TOO_LARGE` | [Voice](/loopzero/plugins/voice) |
+| `loopzero-plugin-voice/ui` | `VoicePermissionDeniedError`, `VoiceNoDeviceError` | the browser refused the microphone, or has none | [Voice in the browser](/loopzero/plugins/voice-browser) |
+| `loopzero-plugin-payments` | `PaymentProviderError` | `provider`, `code`: `checkout_failed`, `missing_checkout_url`, `missing_client_secret`, `embedded_not_implemented`, `unsupported_currency`, `empty_checkout`, `subscription_requires_single_item`, `retrieve_failed`, `unknown_reference`, `refund_failed`, `nothing_to_refund`, `invalid_amount`, `pix_charge_failed`, `missing_br_code`, `no_subscription`, `cancel_failed`, `missing_webhook_secret`, `malformed_webhook_body`, `invalid_event_id`, `network_error`, `upstream_timeout` | [Payments](/loopzero/plugins/payments#errors) |
+| `loopzero-plugin-payments` | `WebhookSignatureError` | a webhook that fails verification; `handleWebhook` returns `signature_invalid`. An error from the store's `markProcessed` passes through `handleWebhook` unchanged; an error from its `release` is only logged | [Webhooks](/loopzero/plugins/payments-webhooks) |
+| `loopzero-plugin-payments/stripe` | `StripeSignatureError`, `StripeSecretKeyMissingError`, `StripeApiVersionError` (not exported; match `error.name`), `CheckoutSessionMisconfigError` | a missing or bad `stripe-signature`; no secret key; an `apiVersion` other than `2023-10-16`; a session without URL or client secret | [Payments](/loopzero/plugins/payments#errors) |
+| `loopzero-plugin-email` | `EmailSendError` | Resend answered with an error; has `provider` and `raw` | [Email](/loopzero/plugins/email) |
+| `loopzero-plugin-db-drizzle` | `Error` | a config without `driver` or `url`; `seed` or `reset` without a script | [DB (Drizzle)](/loopzero/plugins/db-drizzle) |
+| `loopzero-plugin-forms` | `Error` | a hook outside `<LoopZeroForm>` or `<LoopZeroField>`; multipart without a schema | [Forms](/loopzero/plugins/forms) |
+
+The auth errors from `loopzero-sdk` extend `LoopZeroAgentError` and carry `isRetryable: false`. The
+provider and plugin errors extend `Error`. Several plugins also throw a plain `TypeError` or `Error`
+for a wrong option; those messages are on each page.
+
+## Next
+
+- [Add sign-in to an app](/loopzero/plugins/add-sign-in): the common case, end to end.
+- [`Auth.create`](/loopzero/plugins/auth-create): what the orchestrator does with your provider.
+- [Plugins overview](/loopzero/plugins): every plugin and when to use it.

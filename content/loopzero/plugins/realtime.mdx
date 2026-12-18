@@ -1,117 +1,463 @@
 ---
-title: "loopzero-plugin-realtime"
-description: Multiplayer realtime plugin for LoopZero — presence, broadcast, and opt-in Yjs CRDT rooms.
+title: "Realtime"
+description: Shared rooms for a LoopZero app with loopzero-plugin-realtime. Presence, broadcasts and Yjs documents, validated by a schema on the server and served as a subscription.
 ---
 
-`loopzero-plugin-realtime` adds multiplayer to a LoopZero app: presence, broadcast, and
-opt-in Yjs CRDT rooms. It ships primitives for cursors, typing indicators, live counters,
-and collaborative documents, and consumes `loopzero-sdk/subscription` for the WebSocket
-transport. React hooks live on the `/react` sub-path.
+# Realtime
 
-The provider is swappable — a Memory provider for single-node dev, a Yjs provider for
-CRDT documents, and `defineRealtimeProvider` for Liveblocks / PartyKit / Redis / CF
-Durable Objects.
+`loopzero-plugin-realtime` gives your app rooms that several people share. Each connection in a
+room has a presence (a small JSON object such as a name and a cursor position), can broadcast
+events to everyone in the room, and, in a room that asks for it, edits a shared Yjs document.
+The server checks every presence patch and every broadcast against the room's schema before
+anyone else sees it.
+
+Use it for cursors, "who is here" lists, typing indicators, reactions and collaborative text.
+It is also the room a [copilot](/loopzero/plugins/copilot) joins. Keep durable data in your
+database: a room lives in the memory of one server process and is gone when the last
+connection leaves.
+
+| You want | Use |
+| --- | --- |
+| Presence and broadcasts on one server | `createMemoryRealtimeProvider()` |
+| A shared Yjs document as well | `createYjsRealtimeProvider()` and `storage: "yjs"` on the room |
+| Rooms shared by several server processes | Your own provider, written with `defineRealtimeProvider` |
+| An agent that takes part in the room | [`loopzero-plugin-copilot`](/loopzero/plugins/copilot) on the same provider |
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-realtime@^0.2.1 loopzero-sdk@^0.9.0 loopzero zod
-# Optional CRDT peers (only for Yjs rooms):
+pnpm add loopzero-plugin-realtime loopzero zod
+# To serve rooms as subscriptions (mountRealtime, subscribe):
+pnpm add loopzero-sdk
+# Only for Yjs rooms:
 pnpm add yjs y-protocols
-# Optional React peer (only for the /react sub-path):
-pnpm add react react-dom
-# Optional WebSocket peer (only to serve WebSocket subscriptions from Node):
+# Only for the React hooks on loopzero-plugin-realtime/react:
+pnpm add react
+# Only to serve subscriptions over WebSocket from Node (SSE needs nothing more):
 pnpm add ws
 ```
 
-## Usage
+Peers of version 0.2.1: `loopzero >=0.1.0 <1.0.0` and `zod ^3.25.0 || ^4.0.0` are required.
+`loopzero-sdk >=0.1.0 <1.0.0`, `yjs ^13`, `y-protocols ^1`, `react >=18 || >=19` and
+`@types/react` are optional.
 
-### Define a room and mount the runtime
+## How it works
 
-```ts title="app/rooms/cursor.ts"
-import { defineRoom } from 'loopzero-plugin-realtime'
-import { z } from 'zod'
+1. `defineRoom({ id, presence, broadcast })` describes a room: its id and two Zod schemas.
+2. A provider holds the state of every room: who is in it, their presence, and the listeners to
+   notify. `createMemoryRealtimeProvider()` keeps it in a `Map`.
+3. `new RealtimeRuntime({ provider, rooms })` registers the rooms. `runtime.handleConnection(...)`
+   runs the room's `authorize` hook, checks the initial presence when one is given, and joins the
+   room. Without `initialPresence` nothing is checked and the connection joins with `{}`, even when
+   the presence schema requires a field.
+   `runtime.dispatchFrame(...)` checks a frame a client sent and hands it to the provider.
+4. The provider sends every change to every connection in the room as a frame, the sender
+   included: `joined`, `left`, `presence-changed`, `broadcast`, `yjs-update`, `yjs-awareness`.
+5. `mountRealtime({ runtime, rooms })` turns each room into a subscription named
+   `realtime:<roomId>`, which `loopzero-sdk/subscription/server` serves over SSE or WebSocket.
+   Frames that clients send go the other way through a route you write, which calls
+   `dispatchFrame`. The plugin registers no route of its own.
 
-export default defineRoom({
-  id: 'cursor',
-  presence: z.object({
-    cursor: z.tuple([z.number(), z.number()]).optional(),
-    name: z.string().optional(),
-  }),
-  broadcast: z.object({ kind: z.literal('ping'), ts: z.number() }),
-})
-```
+## Try it in one process
 
-```ts title="server/bootstrap.ts"
-import { RealtimeRuntime, createMemoryRealtimeProvider, mountRealtime } from 'loopzero-plugin-realtime'
-import { Subscription } from 'loopzero-sdk/subscription'
-import { z } from 'zod'
-import cursorRoom from '../app/rooms/cursor.js'
+This example drives a room directly through the runtime, with no network, so you can see each
+frame and each refusal:
 
-const provider = createMemoryRealtimeProvider()
-const runtime = new RealtimeRuntime({ provider, rooms: [cursorRoom] })
-const mounted = mountRealtime({ runtime, rooms: [cursorRoom] })
+<include cwd lang="ts" meta='title="realtime.ts"'>examples/plugins-realtime.ts</include>
 
-for (const [, sub] of mounted.subscriptions) {
-  Subscription.create({ name: sub.name, input: sub.input, output: z.any(), handler: sub.handler })
+It prints:
+
+<include cwd lang="text">components/example-outputs/plugins-realtime.txt</include>
+
+- Each connection receives its own frames back: Alice sees her own `presence-changed`.
+- A presence patch is merged over the current presence, and the merged result is what the schema
+  checks. That is why a patch of `{ cursor }` passes a schema whose `name` is required.
+- Bob receives no `joined` frame for Alice, who was in the room before him. See
+  [Limits](#limits-and-known-issues).
+- After `release()`, a connection is out of the room and the others get `left`. When the last one
+  leaves, the memory provider forgets the room.
+
+## Serve a room over HTTP
+
+`mountRealtime` returns one subscription per room. Hand them to `mountSubscriptions` and attach its
+handlers to a Node server. Frames from clients come back through a POST route of your own:
+
+```ts title="server.ts"
+import { createServer } from "node:http";
+import {
+  RealtimeRuntime,
+  createMemoryRealtimeProvider,
+  defineRoom,
+  mountRealtime,
+  type InboundWireFrame,
+} from "loopzero-plugin-realtime";
+import { Subscription, subscribe } from "loopzero-sdk/subscription";
+import { mountSubscriptions } from "loopzero-sdk/subscription/server";
+import { z } from "zod";
+
+const board = defineRoom({
+  id: "board",
+  presence: z.object({ name: z.string(), cursor: z.tuple([z.number(), z.number()]).optional() }),
+  broadcast: z.object({ emoji: z.string().max(4) }),
+});
+
+// Server: the runtime, one subscription per room, and a route for the frames clients send.
+const runtime = new RealtimeRuntime({ provider: createMemoryRealtimeProvider(), rooms: [board] });
+const { subscriptions } = mountRealtime({ runtime, rooms: [board] });
+const descriptors = Object.fromEntries(
+  [...subscriptions.values()].map((sub) => [
+    sub.name,
+    Subscription.create({ input: sub.input, output: z.any(), handler: sub.handler }),
+  ]),
+);
+const mounted = await mountSubscriptions({ subscriptions: descriptors });
+console.log("serving:", mounted.loaded.join(", "));
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (req.method === "POST" && url.pathname === "/api/realtime/board") {
+    // Yours to secure: check that the caller owns this connectionId before you trust it.
+    const connectionId = url.searchParams.get("connectionId") ?? "";
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    try {
+      await runtime.dispatchFrame("board", connectionId, JSON.parse(body) as InboundWireFrame);
+      res.writeHead(204).end();
+    } catch (error) {
+      res.writeHead(400).end((error as Error & { code?: string }).code);
+    }
+    return;
+  }
+  await mounted.handleSseRequest(req, res); // GET /api/subscriptions/realtime:board
+});
+server.on("upgrade", mounted.handleWsUpgrade); // WebSocket clients; needs the ws package
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+// Two clients, played by Node. Each learns its connectionId from the first "joined" frame it gets.
+const stop = new AbortController();
+function join(who: string, onFirstJoin?: (self: string) => void) {
+  return (async () => {
+    let self = "";
+    try {
+      for await (const frame of subscribe<unknown, any>(
+        "realtime:board",
+        { initialPresence: { name: who } },
+        { baseUrl, transport: "sse", signal: stop.signal },
+      )) {
+        if (!self && frame.type === "joined") {
+          self = frame.connectionId;
+          onFirstJoin?.(self);
+        }
+        const from = frame.connectionId === self ? "self" : (frame.presence?.name ?? "someone");
+        console.log(`${who} got ${frame.type} from ${from}${frame.presence ? ` ${JSON.stringify(frame.presence)}` : ""}`);
+      }
+    } catch {
+      // subscribe() rejects when the signal aborts it.
+    }
+  })();
 }
+const send = (connectionId: string, frame: InboundWireFrame) =>
+  fetch(`${baseUrl}/api/realtime/board?connectionId=${connectionId}`, { method: "POST", body: JSON.stringify(frame) });
+const pause = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+let aliceId = "";
+const alice = join("Alice", (self) => (aliceId = self));
+await pause();
+const bob = join("Bob");
+await pause();
+console.log("POST presence-update:", (await send(aliceId, { kind: "presence-update", patch: { cursor: [10, 20] } })).status);
+await pause();
+console.log("POST invalid broadcast:", (await send(aliceId, { kind: "broadcast", event: "react", payload: { emoji: "far too long" } })).status);
+
+stop.abort();
+await Promise.all([alice, bob]);
+server.closeAllConnections();
+server.close();
 ```
 
-To serve them, pass the created descriptors, keyed by `sub.name`, to `mountSubscriptions({ subscriptions })` from `loopzero-sdk/subscription/server` (loopzero-sdk 0.9 or later) and attach its `handleSseRequest` and `handleWsUpgrade` handlers to a Node `http.Server` (the WebSocket side needs the `ws` package): the client sends WebSocket subscriptions to `/api/ws` as a JSON `{ kind: 'subscribe', name, input }` message, and SSE subscriptions to `/api/subscriptions/{name}`.
+It prints this (the lines of the two clients can interleave in another order):
 
-### React hooks
+```text
+serving: realtime:board
+Alice got joined from self {"name":"Alice"}
+Bob got joined from self {"name":"Bob"}
+Alice got joined from Bob {"name":"Bob"}
+POST presence-update: 204
+Alice got presence-changed from self {"name":"Alice","cursor":[10,20]}
+Bob got presence-changed from Alice {"name":"Alice","cursor":[10,20]}
+POST invalid broadcast: 400
+```
 
-```tsx title="app/App.tsx"
-import { RoomProvider, useOthers, useRoom } from 'loopzero-plugin-realtime/react'
-import { subscribe } from 'loopzero-sdk/subscription'
+What to know about this wiring:
 
-const client = { subscribe }
+- The subscription takes `{ initialPresence }` as input. The SSE transport reads it from the
+  `input` query parameter as JSON.
+- The `connectionId` of a connection is the id the subscription server gave it: a new UUID for
+  each SSE request, or the id of the socket for WebSocket. The client learns it from its first
+  `joined` frame. The runtime trusts whatever `connectionId` your route passes to
+  `dispatchFrame`, and does not check that it is in the room: a broadcast sent under an id that
+  never joined still reaches everyone. Tie the id to the caller's session in your route.
+- When a client cannot keep up and 1024 frames wait for it, the subscription disconnects it with
+  close code `1013` and the reason `realtime: server frame queue overflow`.
+- `mountRealtime` also registers each room on the runtime you pass, so a room listed only there
+  still works.
 
-function App() {
+## React hooks
+
+`loopzero-plugin-realtime/react` holds the room state in a context. `RoomProvider` subscribes to
+`realtime:<roomId>` with the `client` you give it. It sends nothing unless you also give it a
+`sender`, and a sender needs the connection's id, which only the room knows once the first frame
+arrives:
+
+```tsx title="Board.tsx"
+import { subscribe } from "loopzero-sdk/subscription";
+import {
+  RoomProvider,
+  useOthers,
+  useRoom,
+  type RealtimeSendClient,
+} from "loopzero-plugin-realtime/react";
+
+// The connectionId is known only after the first "joined" frame; <Cursors> fills it in.
+const link: { connectionId: string | null } = { connectionId: null };
+
+// Defined once, outside the component: a new sender on every render re-renders every hook user.
+const sender: RealtimeSendClient = {
+  send: async (frame) => {
+    if (link.connectionId === null) return;
+    await fetch(`/api/realtime/board?connectionId=${link.connectionId}`, {
+      method: "POST",
+      body: JSON.stringify(frame),
+    });
+  },
+};
+const client = { subscribe };
+
+export function Board() {
   return (
-    <RoomProvider roomId="cursor" client={client} initialPresence={{ name: 'Alice' }} baseUrl="http://localhost:3000">
+    <RoomProvider roomId="board" client={client} sender={sender} initialPresence={{ name: "Alice" }}>
       <Cursors />
     </RoomProvider>
-  )
+  );
 }
 
 function Cursors() {
-  const { myPresence, updateMyPresence } = useRoom()
-  const others = useOthers()
+  const { connectionId, myPresence, updateMyPresence, broadcast } = useRoom();
+  link.connectionId = connectionId;
+  const others = useOthers();
   return (
     <div onMouseMove={(e) => updateMyPresence({ cursor: [e.clientX, e.clientY] })}>
       <p>You: {JSON.stringify(myPresence)}</p>
-      {Object.entries(others).map(([id, p]) => (
-        <p key={id}>{id}: {JSON.stringify(p)}</p>
+      {Object.entries(others).map(([id, presence]) => (
+        <p key={id}>
+          {id}: {JSON.stringify(presence)}
+        </p>
       ))}
+      <button onClick={() => broadcast("react", { emoji: "👍" })}>👍</button>
     </div>
-  )
+  );
 }
 ```
 
-## What you get
+| Hook | Returns | Notes |
+| --- | --- | --- |
+| `useRoom()` | `{ roomId, others, myPresence, connectionId, updateMyPresence, broadcast }` | `connectionId` is `null` until the first `joined` frame arrives |
+| `useOthers()` | `Record<connectionId, presence>` | Everyone but you, from the frames received since you joined |
+| `usePresence()` | Your presence | |
+| `useUpdateMyPresence()` | `(patch) => void` | Merges the patch locally at once. With a `sender`, also sends a `presence-update` frame |
+| `useBroadcast()` | `(event, payload) => void` | Does nothing without a `sender`; with one, sends a `broadcast` frame |
+| `useYDoc()` | The `ydoc` you passed | Throws when `RoomProvider` has no `ydoc` |
 
-- **`defineRoom`** — a Zod-validated room with typed `presence` and `broadcast` shapes,
-  optional `authorize` hook, and `storage: 'yjs'` for CRDT documents.
-- **Providers** — `createMemoryRealtimeProvider` (dev), `createYjsRealtimeProvider`
-  (CRDT, with a `maxUpdateBytes` cap), and `defineRealtimeProvider` for custom backends.
-- **Hooks** (`/react`) — `useRoom`, `useOthers`, `usePresence`, `useUpdateMyPresence`,
-  `useBroadcast`, `useYDoc`.
+Outside a `RoomProvider`, every hook throws `useRoom/useOthers/usePresence: must be called inside <RoomProvider>`.
+Inside one without a `ydoc`, `useYDoc` throws a message that names the missing prop.
 
-<Callout type="warn">
-  Without a `sender`, `useUpdateMyPresence` only changes the local presence and `useBroadcast` does nothing.
-  Pass `sender={{ send }}` to `<RoomProvider>` to transmit frames, and on the server hand
-  each one to `runtime.dispatchFrame(roomId, connectionId, frame)`. `useYDoc` needs the
-  `ydoc` prop, and throws when it is missing.
+`RoomProvider` props:
+
+| Prop | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `roomId` | `string` | required | The room to join |
+| `client` | `RealtimeSubscribeClient` | required | Anything with `subscribe(name, input, { baseUrl, transport })` returning an async generator. `subscribe` from `loopzero-sdk/subscription` fits |
+| `sender` | `RealtimeSendClient` | none | `send(frame)` for frames to the server. May return a promise; the hooks do not await it or catch its rejection |
+| `initialPresence` | `Presence` | `{}` | Sent as the subscription input and shown as your presence until the server's echo replaces it |
+| `ydoc` | `RealtimeYDoc` | none | A Yjs document to keep in sync with the room. Pass a stable one: `useState(() => new Y.Doc())` |
+| `baseUrl` | `string` | `""` | Base URL of the subscription server |
+| `subscriptionName` | `string` | `` `realtime:${roomId}` `` | Override the subscription name |
+
+The provider always subscribes with `transport: "auto"`. In a browser that has `WebSocket`, `auto`
+picks WebSocket and keeps retrying WebSocket on failure; it never falls back to SSE. If your server
+only serves SSE (`handleSseRequest`), the room stays disconnected. Either serve WebSocket too, or
+force SSE by wrapping the client you pass:
+`client={{ subscribe: (name, input, opts) => subscribe(name, input, { ...opts, transport: "sse" }) }}`.
+
+<Callout type="warn" title="Broadcasts are not delivered to components">
+  `RoomProvider` receives `broadcast` frames and drops them. No hook returns them, so a component
+  cannot react to another person's broadcast. Subscribe to `realtime:<roomId>` yourself with the
+  client to read them.
 </Callout>
 
-## Notes
+## Rooms
 
-- The Yjs provider requires `yjs ^13` + `y-protocols ^1`; a dynamic `import('yjs')`
-  keeps the server-only path zero-cost when CRDT isn't used.
-- `RealtimeRuntime` does not check that a connection joined the room it sends to, so pass
-  `dispatchFrame` only a `roomId` that connection joined.
-  The Zod schema at the `defineRoom` boundary validates presence fields; keep presence to
-  non-sensitive, opt-in data to avoid PII leakage.
-- **Runtime support:** Node 22.19+ is canonical. Yjs rooms use `Buffer` on the server, so
-  other runtimes must provide it; a custom provider does not replace it.
+`defineRoom(options)` returns the descriptor the runtime and `mountRealtime` take.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `id` | `string` | required | The room id. Must be a non-empty string |
+| `presence` | Zod schema (anything with `safeParse` and `parse`) | required | Checks the initial presence, when one is given, and every merged presence. A connection that joins without `initialPresence` is not checked and gets `{}`, so do not rely on required fields being present |
+| `broadcast` | Zod schema | required | Checks the payload of every broadcast. The event name is not checked |
+| `storage` | `"yjs"` | none | Accept Yjs frames in this room |
+| `authorize` | `(ctx: { roomId, connection }) => boolean \| Promise<boolean>` | none | Runs when a connection joins. `false` rejects it with `RealtimeAuthorizationError` |
+
+`defineRoom` throws a `TypeError` for a missing or empty `id`, a `presence` or `broadcast` without
+`safeParse`, a `storage` other than `"yjs"`, or an `authorize` that is not a function.
+
+What the schemas do to a frame:
+
+- Presence: the runtime merges the patch over the connection's current presence and checks the
+  result, then stores the patch as sent. Keys the schema does not declare are kept.
+- Broadcast: the runtime checks the payload and fans out the parsed value, so with a plain
+  `z.object` keys the schema does not declare are dropped.
+
+## Frames
+
+A client sends `InboundWireFrame`s, through your route, to `runtime.dispatchFrame(roomId, connectionId, frame)`:
+
+| `kind` | Fields | Accepted when |
+| --- | --- | --- |
+| `presence-update` | `patch` | The merged presence passes `presence` |
+| `broadcast` | `event`, `payload` | `payload` passes `broadcast` |
+| `yjs-update` | `bytes` (`Uint8Array` or base64 string) | The room has `storage: "yjs"` and the provider applies Yjs updates |
+| `yjs-awareness` | `bytes` | The same, for Yjs awareness updates |
+
+Every connection in the room, the sender included, receives `OutboundWireFrame`s:
+
+| `type` | Fields |
+| --- | --- |
+| `joined` | `connectionId`, `presence` |
+| `left` | `connectionId` |
+| `presence-changed` | `connectionId`, `presence` (the full presence after the merge) |
+| `broadcast` | `connectionId`, `event`, `payload` |
+| `yjs-update`, `yjs-awareness` | `connectionId`, `bytes` (base64 when it comes through `mountRealtime`) |
+
+## The runtime
+
+| Member | What it does |
+| --- | --- |
+| `new RealtimeRuntime({ provider, rooms? })` | Throws `TypeError` without `provider` |
+| `registerRoom(room)` | Adds a room, or replaces the one with the same id |
+| `unregisterRoom(id)` | Removes a room; `true` if it was there |
+| `getRoom(id)` | The descriptor, or `undefined` |
+| `handleConnection(roomId, connection, initialPresence, onFrame)` | Runs `authorize`, checks the initial presence, subscribes `onFrame` and joins. Returns a handle |
+| `handle.release()` | Leaves the room and stops `onFrame`. Calling it twice is harmless. When the same `connectionId` has joined again since, it does nothing, so a reconnecting tab is not removed by its old connection |
+| `dispatchFrame(roomId, connectionId, frame)` | Checks a client frame and applies it. Rejects with the errors below; catch them, or a malformed message becomes an unhandled rejection |
+| `getPresence(roomId)` | A snapshot: `{ [connectionId]: presence }` |
+
+`connection` is a `ConnectionInfo`: `{ connectionId, clientId?, metadata? }`. `authorize` receives it.
+
+## Providers
+
+### Memory
+
+`createMemoryRealtimeProvider()` keeps rooms in a `Map` in the process. Each call makes an
+independent provider. A listener that throws is logged as `[plugin-realtime] listener error in fanout:`
+and the other listeners still get the frame.
+
+### Yjs
+
+```text
+createYjsRealtimeProvider(options?: { maxUpdateBytes?: number }): RealtimeProvider
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `maxUpdateBytes` | `number` | `1048576` (1 MB) | Largest Yjs update or awareness update accepted |
+
+Presence and broadcasts work as in the memory provider. In a room with `storage: "yjs"`, the
+provider keeps one `Y.Doc` and one awareness instance, applies each `yjs-update` to the document and
+forwards it to the room. A connection that subscribes to a room whose document already has
+content also receives one `yjs-update` frame with the whole document, from the connection id
+`loopzero-plugin-realtime#server`. That frame is sent once the provider has loaded `yjs`, which is
+asynchronous, while the runtime joins the room at once: the `joined` frame and other frames can
+arrive before it. Do not treat the first frame as the document's initial state; apply every
+`yjs-update` whenever it arrives, which Yjs allows in any order. The provider imports `yjs` and `y-protocols/awareness` the first
+time a room needs them, and rejects with `yjs_peer_missing` or `y_protocols_peer_missing` when
+they are not installed.
+
+On the client, pass the document to `RoomProvider` and read it with `useYDoc()`. Local edits go out
+through the `sender` as base64 `yjs-update` frames; without a `sender` the document only receives.
+The Yjs path is read from the package code and its tests; the examples on this page do not run it,
+because they do not install `yjs`.
+
+### Your own
+
+`defineRealtimeProvider(impl)` checks that `impl` has a non-empty `name` and the six required
+methods, throws a `TypeError` naming the first one missing, and returns `impl`.
+
+```text
+interface RealtimeProvider {
+  readonly name: string;
+  joinRoom(roomId, connection: ConnectionInfo, initialPresence?): Promise<void>;
+  leaveRoom(roomId, connectionId): Promise<void>;
+  broadcast(roomId, connectionId, event, payload): Promise<void>;
+  updatePresence(roomId, connectionId, patch): Promise<void>;
+  getPresence(roomId): Promise<Record<string, Presence>>;
+  subscribeRoom(roomId, listener: (frame: RealtimeFrame) => void): () => void;
+  applyYjsUpdate?(roomId, connectionId, bytes: Uint8Array): Promise<void>;
+  applyYjsAwareness?(roomId, connectionId, bytes: Uint8Array): Promise<void>;
+}
+```
+
+The provider is the place to share rooms between server processes, for example through Redis
+pub/sub: both built-in providers see only their own process.
+
+## `mountRealtime`
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `runtime` | `RealtimeRuntime` | required | Throws `TypeError` when it is not a `RealtimeRuntime` |
+| `rooms` | `RoomDescriptor[]` | required | One subscription per room, named `realtime:<id>`. Each is also registered on the runtime |
+| `inputSchema` | Zod-like schema | accepts any object | The subscription's input schema. Only `initialPresence` is read from the input |
+
+It returns `{ runtime, subscriptions }`, where `subscriptions` maps a room id to
+`{ name, input, handler }`, the fields `Subscription.create` takes along with an `output` schema.
+
+## Limits and known issues
+
+- **A late joiner does not see who is already there.** Joining sends `joined` only for the new
+  connection. Through `mountRealtime` and `RoomProvider`, `useOthers()` lists only people who joined
+  or changed their presence after you. Read `runtime.getPresence(roomId)` on the server, for
+  example in a route, to fill the gap.
+- **`authorize` sees no identity through `mountRealtime`.** The connection it receives holds only
+  the `connectionId`, never a `clientId` or `metadata`, so a hook that checks the user rejects every
+  connection. Check the user before the request reaches `handleSseRequest` or `handleWsUpgrade`
+  instead.
+- **One process.** Both providers keep rooms in memory. Several server instances each have their
+  own rooms unless you write a shared provider.
+- Presence is visible to everyone in the room. Put only what every participant may see in it.
+
+## Errors
+
+All extend `RealtimeError` (`code` is set, `name` is the class name). It extends `Error`, not the
+SDK's error base.
+
+| Class | `code` | Message | When |
+| --- | --- | --- | --- |
+| `RealtimeRoomNotFoundError` | `room_not_found` | `Realtime room not found: <roomId>` | `handleConnection` or `dispatchFrame` for a room the runtime does not have |
+| `RealtimeAuthorizationError` | `authorization_rejected` | `Realtime authorization rejected for room: <roomId>` | `authorize` returned `false` |
+| `RealtimePresenceError` | `presence_invalid` | `Invalid initial presence for room <roomId>`, or `Invalid presence for room <roomId>: the patch does not merge into a valid presence` | A presence fails the schema. `issues` holds the Zod error |
+| `RealtimeBroadcastError` | `broadcast_invalid` | `Invalid broadcast payload for room <roomId>` | A payload fails the schema. `issues` holds the Zod error |
+| `RealtimeError` | `yjs_storage_not_declared` | `Room "<roomId>" received a <kind> frame but its descriptor does not declare storage:"yjs". ...` | A Yjs frame to a room without `storage: "yjs"` |
+| `RealtimeError` | `yjs_provider_unsupported` | `Room "<roomId>" declares storage:"yjs" but provider "<name>" does not implement applyYjsUpdate. ...` | A Yjs frame with a provider that has no Yjs methods |
+| `RealtimeError` | `yjs_bytes_undecodable` | `A <kind> frame carried bytes that are not valid base64.` | `bytes` is a string that is not base64 |
+| `RealtimeError` | `yjs_update_oversized`, `y_awareness_oversized` | `Y.Doc update size <n>B exceeds maxUpdateBytes <max>B` (or `Y.Awareness update ...`) | An update over `maxUpdateBytes` |
+| `RealtimeError` | `yjs_peer_missing`, `y_protocols_peer_missing` | ``` `yjs` peer dependency not installed. ...``` | The Yjs provider without its peers |
+
+Through `mountRealtime`, an error in `handleConnection` ends the subscription: an SSE client's
+`subscribe()` rejects with `SubscriptionError` (`sse_server_error`) whose message carries the
+original one.
+
+## Next
+
+- [Copilot](/loopzero/plugins/copilot): an agent that joins a room and answers in it.
+- [Plugins overview](/loopzero/plugins): the other first-party plugins.
+- [Advanced](/loopzero/plugins/advanced): building blocks and the errors of every plugin.

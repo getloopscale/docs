@@ -1,126 +1,214 @@
 ---
-title: "loopzero-plugin-canvas"
-description: Canvas plugin for LoopZero. An artifact protocol, a side panel and a publish_artifact agent tool.
+title: "Canvas"
+description: Let an agent publish documents, code, diagrams and tables into a side panel. The publish_artifact tool, a versioned artifact store, REST handlers, an in-process bus and the React panel.
 ---
 
-`loopzero-plugin-canvas` gives your agent a canvas: a side panel that renders 12 kinds of
-artifact (`markdown`, `code`, `svg`, `diff`, `whiteboard-scene`, `slide-deck`, `mermaid`,
-`html`, `image`, `list`, `table` and `metric`). The agent publishes through the
-`publish_artifact` tool, and your app streams each artifact to the panel.
+# Canvas
 
-Text kinds have a size limit. SVG is sanitized, and HTML renders inside a sandboxed
-`<iframe>`.
+`loopzero-plugin-canvas` lets an agent show its work next to the chat. The agent calls a
+`publish_artifact` tool with an **artifact**: a titled, versioned piece of content of one of 12
+kinds (markdown, code, a diff, a table, an SVG, a diagram and more). Your server stores it and
+pushes it to the browser, where `<CanvasPanel>` renders it.
+
+Use it when the answer is a thing the user will read, copy or revise: a plan, a file, a chart, a
+slide deck. Keep plain replies in the chat. If you only want the model to return structured data
+to your own code, use [structured output](/loopzero/structured-output) instead; the canvas is for
+content a person looks at.
 
 ## Install
 
 ```bash
-pnpm add loopzero-plugin-canvas loopzero-ui zod
-# Markdown rendering in loopzero-ui:
+pnpm add loopzero-plugin-canvas loopzero loopzero-ui zod react
+# The agent tool wrapper (Tool.create):
+pnpm add loopzero-sdk
+# Markdown artifacts, rendered by loopzero-ui:
 pnpm add mdast-util-from-markdown mdast-util-gfm micromark-extension-gfm \
   mdast-util-to-hast hast-util-sanitize hast-util-to-jsx-runtime
-# Whiteboard scenes:
+# Whiteboard artifacts:
 pnpm add roughjs perfect-freehand
 ```
 
-Peers: `loopzero >= 0.1.0`, `loopzero-ui >= 0.3.0`, `react ^18 || ^19` and `zod ^4`.
+Version 0.4.0 declares these peers: `loopzero >=0.1.0 <1.0.0`, `loopzero-ui >=0.3.0 <1.0.0`,
+`zod ^4.0.0`, `react ^18.0.0 || ^19.0.0`, the six markdown packages above, `roughjs ^4.6.0` and
+`perfect-freehand ^1.2.0`. Three are optional: `react` (only the `/ui` entry needs it),
+`mermaid ^11.0.0` (without it a `mermaid` artifact shows its source as code) and
+`loopzero-http >=0.1.0 <1.0.0`. Despite being optional, `loopzero-http` is needed by anything
+imported from `loopzero-plugin-canvas/server`: that entry point imports it at load time for
+`ArtifactsControllerBase`, so even `createArtifactBus` fails to load without it. The package depends on
+`isomorphic-dompurify` itself.
 
-<Callout type="info">
-  `mermaid ^11` is an optional peer. If it fails to load at runtime, a `mermaid`
-  artifact shows its source in a code block.
+The package has three entry points:
+
+| Import | What it has | Runs in |
+| --- | --- | --- |
+| `loopzero-plugin-canvas` | `defineArtifactTool`, the artifact schema and checks, the stores, `createArtifactRouteHandlers`, the error classes | Server |
+| `loopzero-plugin-canvas/server` | `createArtifactBus`, `ArtifactsControllerBase` | Server |
+| `loopzero-plugin-canvas/ui` | `CanvasPanel`, `useCanvas`, `ArtifactRenderer`, one renderer per kind, `OpenInCanvasButton` and helpers | Browser (React) |
+
+## How it works
+
+1. The agent calls `publish_artifact` with `{ artifact: { id, title, kind, ... } }`.
+2. The tool's handler checks the artifact against the schema and the security rules. A bad
+   artifact throws, and the agent sees a tool error it can correct.
+3. Your `onPublish` callback saves it, usually with `store.insert`, and returns the stored copy.
+   With `store` passed to the tool, publishing an `id` that exists stores the next version.
+4. `onPublish` also emits the artifact on the bus for the conversation.
+5. Your stream route forwards the bus to the browser as server-sent events.
+6. In the browser, `useCanvas().show(artifact)` adds it to the history and opens the panel.
+
+The plugin registers no route and no agent tool by itself. It hands you the pieces, and you decide
+the URLs, who may call them, and which agent gets the tool.
+
+## Publish from an agent tool
+
+This program builds the tool, wraps it with `Tool.create` from `loopzero-sdk` so it can go in
+`Agent.create({ tools: [...] })`, and then calls it the way a model would: three calls it accepts and three it refuses. It calls no
+model, so it prints the same thing on every run.
+
+<include cwd lang="ts" meta='title="canvas.ts"'>examples/plugins-canvas.ts</include>
+
+<include cwd lang="text">components/example-outputs/plugins-canvas.txt</include>
+
+What it shows:
+
+- The second call reuses the id `release-plan` with no `version`, and is stored as version 2,
+  because the tool got `store`. Without `store`, the version is whatever the agent sent (1 when it
+  sent none), and the second insert would throw `CanvasPluginError`
+  (`Artifact "release-plan" already has a version 1.`).
+- A table row with the wrong number of cells throws `CanvasArtifactValidationError`; its `issues`
+  list each failing path. An SVG with a `<script>` throws `CanvasArtifactSecurityError` with
+  `reason` `svg-script-tag`. When the tool runs inside an agent, the SDK turns either throw into a
+  tool error the model reads.
+- A valid artifact that names `sessionId: "chosen"` and arrives without a run context is refused
+  by `onPublish` and stored nowhere. The example takes the conversation only from the run
+  (`ctx.threadId`, passed on as `sessionId`), and when that is missing it throws instead of using
+  the input's `sessionId`.
+- The REST handlers read the same store, so the browser can list and reload what the agent made.
+
+To give the tool to an agent, pass `publishArtifact` in `tools` on `Agent.create`. See
+[Tools](/loopzero/tools) for how the model calls it.
+
+## Stream artifacts to the browser
+
+The bus is the bridge between the tool and the open browser tabs. This server keeps one store and
+one bus, mounts the REST handlers, and streams the bus as server-sent events. A `POST` to
+`/api/canvas/artifacts` goes through `onAfterInsert` onto the bus, so you can watch it work with
+`curl` before you connect an agent.
+
+```ts title="server.ts"
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { createArtifactRouteHandlers, createInMemoryArtifactStore } from "loopzero-plugin-canvas";
+import { createArtifactBus } from "loopzero-plugin-canvas/server";
+
+const store = createInMemoryArtifactStore();
+const bus = createArtifactBus();
+const routes = createArtifactRouteHandlers({
+  store,
+  // Published through REST: push it to whoever watches its session.
+  onAfterInsert: (artifact) => bus.emit(artifact.sessionId ?? "default", artifact),
+});
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+
+  if (url.pathname === "/api/canvas/stream") {
+    const conversationId = url.searchParams.get("conversationId") ?? "default";
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    const unsubscribe = bus.subscribe(conversationId, (artifact) => {
+      res.write(`data: ${JSON.stringify(artifact)}\n\n`);
+    });
+    req.on("close", unsubscribe); // the tab closed: drop the subscription
+    return;
+  }
+
+  if (url.pathname === "/api/canvas/artifacts") {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const request = new Request(url, {
+      method: req.method,
+      headers: { "content-type": "application/json" },
+      body: req.method === "POST" ? Buffer.concat(chunks) : undefined,
+    });
+    const response = req.method === "POST" ? await routes.create(request) : await routes.list(request);
+    res.writeHead(response.status, { "content-type": "application/json" });
+    res.end(await response.text());
+    return;
+  }
+
+  res.writeHead(404).end();
+});
+
+// PORT, or 4580 by default. When it is taken, take any free port and print it.
+const wantedPort = Number(process.env.PORT ?? 4580);
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code !== "EADDRINUSE") throw error;
+  console.log(`port ${wantedPort} is in use, picking a free port`);
+  server.listen(0);
+});
+server.on("listening", () => {
+  const { port } = server.address() as { port: number };
+  console.log(`canvas server on http://localhost:${port}`);
+});
+server.listen(wantedPort);
+```
+
+Then, in two terminals, using the port the server printed:
+
+```bash
+curl -N "http://localhost:4580/api/canvas/stream?conversationId=default"
+curl -X POST localhost:4580/api/canvas/artifacts \
+  -d '{"id":"hello","title":"Hello","kind":"markdown","content":"# Hi"}'
+```
+
+The first terminal prints a `data:` line with the stored artifact, version 1. Post the same body
+again and it prints version 2.
+
+In your agent's `onPublish`, call `bus.emit(conversationId, stored)` the same way, with the id of
+the conversation the run belongs to.
+
+<Callout type="warn" title="The bus is per process">
+  `createArtifactBus()` keeps its subscribers in memory. Create it once at module scope: a bus
+  created per request is empty, so nothing emitted on it reaches a subscriber. With several server
+  instances, a subscriber on one never sees an artifact emitted on another, and the in-memory store
+  is not shared either. Run one instance, or pass the artifacts through your own shared channel.
 </Callout>
 
-## Usage
+The bus calls each subscriber synchronously, in the order they subscribed. A subscriber that throws
+is logged with `console.error` (`[plugin-canvas/artifact-bus] handler for conversation "<id>" threw:`)
+and the others still run.
 
-### 1. Give the agent a publish tool
+| `ArtifactBus` method | What it does |
+| --- | --- |
+| `emit(conversationId, artifact)` | Calls every subscriber of that conversation. Does nothing when there are none |
+| `subscribe(conversationId, handler)` | Adds a subscriber and returns the function that removes it |
+| `listConversations()` | The conversation ids that have at least one subscriber |
+| `dispose()` | Removes every subscriber |
 
-Create the store and the bus once per process, then build the tool from them:
+## Show the panel
 
-```ts title="server/canvas.ts"
-import { createInMemoryArtifactStore, defineArtifactTool } from 'loopzero-plugin-canvas'
-import { createArtifactBus } from 'loopzero-plugin-canvas/server'
-import { tool } from 'loopzero/server/define'
+In the browser, `useCanvas` holds the artifacts and `CanvasPanel` renders the selected one. This
+page subscribes to the stream above:
 
-// One per process: a bus created per request never reaches its subscribers.
-export const store = createInMemoryArtifactStore()
-export const bus = createArtifactBus()
+```tsx title="app/canvas-page.tsx"
+import { CanvasPanel, useCanvas, type Artifact } from "loopzero-plugin-canvas/ui";
+import { useEffect } from "react";
 
-export function publishArtifact(conversationId: string) {
-  const artifactTool = defineArtifactTool({
-    onPublish: async (artifact) => {
-      const version = await store.nextVersion(artifact.id)
-      const stored = await store.insert({ ...artifact, version })
-      bus.emit(conversationId, stored)
-      return stored
-    },
-  })
-  return tool(artifactTool.name)
-    .describe(artifactTool.description)
-    .input(artifactTool.inputSchema)
-    .execute(async (input) => JSON.stringify(await artifactTool.handler(input)))
-    .build()
-}
-```
-
-The input is validated before `onPublish` runs, so a malformed artifact comes back to the
-model as a tool error. Use `createSqliteArtifactStore({ db })` to keep artifacts across
-restarts.
-
-### 2. Stream artifacts to the browser
-
-The plugin does not register routes. Add one that forwards the bus as server-sent events:
-
-```ts title="server/routes/canvas/stream.ts"
-import { route } from 'loopzero/server/define'
-import { z } from 'zod'
-import { bus } from '../../canvas.js'
-
-export const GET = route()
-  .policy('public') // replace with your own access rule
-  .query(z.object({ conversationId: z.string() }))
-  .handler(({ query, request }) => {
-    const encoder = new TextEncoder()
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const unsubscribe = bus.subscribe(query.conversationId, (artifact) => {
-          controller.enqueue(encoder.encode(`data: ${JSON.stringify(artifact)}\n\n`))
-        })
-        request.signal.addEventListener('abort', () => {
-          unsubscribe()
-          controller.close()
-        })
-      },
-    })
-    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
-  })
-  .build()
-```
-
-Today `request.signal` does not abort when the browser disconnects, so this subscription stays active after the page closes.
-
-`createArtifactRouteHandlers({ store })` returns `list`, `create`, `getOne`, `getVersions`
-and `remove` handlers for the endpoint that `useCanvas` publishes to.
-
-### 3. Mount the panel
-
-```tsx title="app/page.tsx"
-import { CanvasPanel, useCanvas, type Artifact } from 'loopzero-plugin-canvas/ui'
-import { useEffect } from 'react'
-
-export default function Page() {
-  const canvas = useCanvas({ endpoint: '/api/canvas/artifacts' })
-  const { show } = canvas
+export default function CanvasPage() {
+  const canvas = useCanvas({ endpoint: "/api/canvas/artifacts" });
+  const { show } = canvas;
 
   useEffect(() => {
-    const source = new EventSource('/api/canvas/stream?conversationId=default')
-    source.onmessage = (event) => show(JSON.parse(event.data) as Artifact)
-    return () => source.close()
-  }, [show])
+    const source = new EventSource("/api/canvas/stream?conversationId=default");
+    source.onmessage = (event) => show(JSON.parse(event.data) as Artifact);
+    return () => source.close();
+  }, [show]);
 
   return (
-    <>
-      {/* your chat UI */}
+    <div className="flex h-screen">
+      <main className="flex-1">{/* your chat */}</main>
       {canvas.open && (
-        <div className="fixed inset-y-0 right-0 w-[40vw]">
+        <aside className="w-[40vw]">
           <CanvasPanel
             open={canvas.open}
             onOpenChange={canvas.setOpen}
@@ -128,23 +216,201 @@ export default function Page() {
             versions={canvas.versions}
             onVersionSelect={(a) => canvas.selectVersion(a.id, a.version)}
           />
-        </div>
+        </aside>
       )}
-    </>
-  )
+    </div>
+  );
 }
 ```
 
-## What you get
+The panel opens itself when the first artifact arrives. [Canvas UI](/loopzero/plugins/canvas-ui)
+covers every option of `useCanvas`, the panel's props and toolbar, custom renderers and the "Open in
+canvas" button.
 
-- **`defineArtifactTool`**: the name, description, schema and handler of the
-  `publish_artifact` tool.
-- **`createArtifactBus()`** (`/server`): publish and subscribe inside one process.
-- **`createInMemoryArtifactStore` and `createSqliteArtifactStore`**: storage with version
-  history.
-- **`CanvasPanel` and `useCanvas`** (`/ui`): the side panel and its state.
+## The tool: `defineArtifactTool`
 
-<Callout type="info">
-  The bus works inside one process. With several instances, a subscriber on one does not see
-  artifacts published on another.
-</Callout>
+```text
+defineArtifactTool(options: DefineArtifactToolOptions): {
+  name: string;
+  description: string;
+  inputSchema: z.ZodTypeAny;   // z.object({ artifact: artifactSchema })
+  handler: (input: unknown, ctx?: { sessionId?: string; ctx?: unknown }) => Promise<ArtifactToolResult>;
+}
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `onPublish` | `(artifact, ctx) => Promise<Artifact>` | required | Saves the artifact and returns the stored copy. Throw on failure, so the agent sees a tool error |
+| `store` | `Pick<ArtifactStore, "get" \| "nextVersion">` | none | When set, an artifact whose `version` is not above the latest stored one gets `nextVersion(id)` before `onPublish` |
+| `allowedKinds` | `readonly ArtifactKind[]` | all 12 kinds | Kinds the tool accepts. Another kind throws `CanvasArtifactSecurityError` with reason `kind-not-allowed`. An empty list throws `CanvasPluginError` when the tool is built |
+| `name` | `string` | `"publish_artifact"` | The tool name the model sees |
+| `description` | `string` | generated | The tool description. The default names the allowed kinds and how to revise an artifact |
+
+The handler:
+
+- accepts `{ artifact: {...} }` and also a bare artifact, because models send both. The input
+  schema the model sees is the wrapped form.
+- fills `version` (1) and `createdAt` (the current time as an ISO string) when the agent leaves them
+  out.
+- copies `ctx.sessionId` onto the artifact only when the artifact has no `sessionId`. A
+  `sessionId` in the tool input wins: a model that writes `sessionId: "other"` gets an artifact
+  stored for, and emitted to, conversation `other`. Treat the input's `sessionId` as untrusted and
+  overwrite it in `onPublish`, which receives `ctx` as its second argument, as the example does.
+  Both the SDK tool context and its `threadId` are optional, so `onPublish` must also refuse when
+  `ctx.sessionId` is missing; falling back to `artifact.sessionId` would trust the model again. A
+  `Tool.create` handler receives the SDK's tool context, whose `threadId` is the conversation the
+  run belongs to; the example passes it on as `sessionId`.
+- returns `{ ok: true, artifactId, version, artifact }`, where `artifact` is what `onPublish`
+  returned.
+
+When you narrow `allowedKinds`, say so in the agent's prompt as well. The default description lists
+the allowed kinds, but a model told elsewhere about other kinds keeps trying them.
+
+## Store artifacts
+
+Both stores implement `ArtifactStore`. Each `insert` adds a version; nothing is overwritten.
+
+| Method | What it does |
+| --- | --- |
+| `insert(artifact)` | Validates and stores the artifact at its `version`. Throws `CanvasArtifactValidationError` on a bad artifact and `CanvasPluginError` when that version exists |
+| `get(id, version?)` | The given version, or the latest. `null` when missing |
+| `getVersions(id)` | Every version, oldest first. `[]` when missing |
+| `list(filter?)` | Artifacts, newest `createdAt` first |
+| `nextVersion(id)` | Highest stored version plus 1, or 1 |
+| `delete(id, version?)` | Removes one version, or all of them. Throws `CanvasArtifactNotFoundError` when nothing matched |
+
+`list` takes these filters:
+
+| Filter | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `sessionId` | `string` | none | Only artifacts of this session. With `mode: "latest"`, the two stores differ when one id has versions in several sessions, below |
+| `kind` | `ArtifactKind` | none | Only this kind |
+| `mode` | `"latest" \| "all"` | `"latest"` | The latest version of each id, or every version |
+| `offset` | `number` | `0` | Rows to skip |
+| `limit` | `number` | `200` | Maximum rows |
+
+`createInMemoryArtifactStore()` keeps everything in a `Map`: it is lost on restart and not shared
+between processes. Deleting an id that does not exist, with no version, does nothing there.
+
+Versions are not separated by session: an id has one version history, whatever `sessionId` each
+version carries. When one id has versions in two sessions, `list({ sessionId, mode: "latest" })`
+answers differently in the two stores. With `plan` v1 in session `s1` and `plan` v2 in `s2`, the
+memory store picks the latest version first and then filters, so `s1` lists nothing; SQLite filters
+first and then picks the latest, so `s1` lists `plan` v1. Give each conversation its own ids (for
+example, prefix them with the session) and both stores agree.
+
+`createSqliteArtifactStore({ db })` keeps artifacts in a SQLite table. It takes any driver with
+`prepare(sql).run/get/all`, such as `better-sqlite3` or `node:sqlite`:
+
+```ts title="sqlite-store.ts"
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { createSqliteArtifactStore } from "loopzero-plugin-canvas";
+
+const file = join(mkdtempSync(join(tmpdir(), "canvas-")), "app.db");
+const store = createSqliteArtifactStore({ db: new Database(file) });
+
+await store.insert({ id: "plan", title: "Plan", kind: "markdown", content: "# v1", version: 1, createdAt: 1767225600000 });
+await store.insert({ id: "plan", title: "Plan", kind: "markdown", content: "# v2", version: 2, createdAt: 1767225660000 });
+
+const latest = await store.get("plan");
+console.log("latest:", latest?.version, latest?.kind === "markdown" ? latest.content : "");
+console.log("next version:", await store.nextVersion("plan"));
+console.log("createdAt comes back as:", latest?.createdAt);
+
+// A second store on the same file sees the same rows.
+const reopened = createSqliteArtifactStore({ db: new Database(file) });
+console.log("versions after reopening:", (await reopened.getVersions("plan")).map((a) => a.version));
+// latest: 2 # v2
+// next version: 3
+// createdAt comes back as: 2026-01-01T00:01:00.000Z
+// versions after reopening: [ 1, 2 ]
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `db` | `SqliteDb` | required | An open database. Only `prepare(sql).run/get/all` and, when present, `exec` are used |
+| `table` | `string` | `"canvas_artifacts"` | Table name. It must match `/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/`, or the factory throws `TypeError` (`Invalid table name: "<name>". Must match ...`) |
+| `autoMigrate` | `boolean` | `true` | Creates the table and two indexes when missing. Set `false` when you manage the schema yourself |
+
+The table has the columns `id`, `version` (primary key together), `session_id`, `kind`, `title`,
+`payload` (the kind's fields as JSON) and `created_at`. A numeric `createdAt` is stored and returned
+as an ISO string. A row that no longer matches the schema throws `CanvasPluginError`
+(`Stored artifact "<id>@v<n>" failed schema validation. The table was modified out-of-band.`) when
+read. A duplicate `(id, version)` throws `CanvasPluginError` (`Insert failed for artifact "<id>@v<n>".`)
+with the driver's error as `cause`.
+
+## REST handlers
+
+`createArtifactRouteHandlers({ store, onAfterInsert? })` returns five functions that take a Web
+`Request` and return a `Response`. They do not route: you map URLs to them.
+
+| Handler | Suggested route | Success |
+| --- | --- | --- |
+| `list(request)` | `GET /artifacts?session=&kind=&mode=&offset=&limit=` | `200 { artifacts }` |
+| `create(request)` | `POST /artifacts` with an artifact or `{ artifact }` | `201 { artifact }` |
+| `getOne(request, { id, version? })` | `GET /artifacts/:id` and `/artifacts/:id/versions/:v` | `200 { artifact }` |
+| `getVersions(request, { id })` | `GET /artifacts/:id/versions` | `200 { versions }` |
+| `remove(request, { id, version? })` | `DELETE /artifacts/:id` and `/artifacts/:id/versions/:v` | `204` |
+
+- `create` versions like the tool with `store`: an existing id gets the next version.
+- `onAfterInsert(artifact)` runs after a successful insert. If it throws, the error is logged
+  (`[plugin-canvas] onAfterInsert side-effect failed:`) and the response is still `201`.
+- `list` ignores an `offset` below 0 and a `limit` outside 1 to 1000, and uses the defaults.
+
+Errors come back as `{ error: { code, message } }`:
+
+| Status | `code` | When |
+| --- | --- | --- |
+| 400 | `INVALID_BODY` | `create` got a body that is not JSON (`Body is not valid JSON.`). A body that is the JSON value `null` gets no response: `create` rejects with `TypeError: Cannot read properties of null (reading 'artifact')`, so catch errors around the handlers |
+| 400 | `INVALID_ARTIFACT` | The artifact failed the schema. The message starts `Artifact rejected by schema:` |
+| 400 | the security `reason`, such as `svg-script-tag` | The artifact failed a [security check](/loopzero/plugins/canvas-artifacts#security-checks) |
+| 400 | `INVALID_KIND` | `list` got an unknown `kind` |
+| 404 | `NOT_FOUND` | No artifact, or no such version (`Artifact "<id>" not found.`) |
+| 500 | `CANVAS_PLUGIN_ERROR` | Another canvas error, such as a duplicate version. The message is `Internal Server Error` |
+| 500 | `INTERNAL` | Any other error |
+
+The handlers check nothing about the caller. Put your own authentication in front of them, and scope
+`list` to the user's sessions: by default it returns every artifact in the store.
+
+### As a `loopzero-http` controller
+
+`ArtifactsControllerBase` from `loopzero-plugin-canvas/server` declares `list` (`@Get()`) and
+`create` (`@Post()`, with the body validated against the artifact schema) over your handlers. It
+carries no `@Controller` path and no access rule: your subclass adds both. It needs
+`loopzero-http` and `reflect-metadata`.
+
+```ts title="artifacts-controller.ts"
+import "reflect-metadata";
+import { createArtifactRouteHandlers, createInMemoryArtifactStore } from "loopzero-plugin-canvas";
+import { ArtifactsControllerBase } from "loopzero-plugin-canvas/server";
+
+class ArtifactsController extends ArtifactsControllerBase {
+  protected readonly handlers = createArtifactRouteHandlers({ store: createInMemoryArtifactStore() });
+}
+
+const controller = new ArtifactsController();
+const artifact = { id: "note", title: "Note", kind: "markdown" as const, content: "# Hi", version: 1, createdAt: "2026-01-01T00:00:00.000Z" };
+const created = await controller.create(new Request("http://localhost/api/artifacts", { method: "POST" }), artifact);
+console.log("create:", created.status);
+const listed = await controller.list(new Request("http://localhost/api/artifacts"));
+const body = (await listed.json()) as { artifacts: { id: string }[] };
+console.log("list:", listed.status, body.artifacts.map((a) => a.id));
+// create: 201
+// list: 200 [ 'note' ]
+```
+
+`create` takes the parsed body as its second argument and rebuilds the request from it, because the
+framework has already read the original request's body.
+
+## Next
+
+- [Artifacts](/loopzero/plugins/canvas-artifacts): the 12 kinds, their fields and size limits, and
+  the security checks.
+- [Canvas UI](/loopzero/plugins/canvas-ui): `useCanvas`, `CanvasPanel`, renderers and the "Open in
+  canvas" button.
+- [Copilot](/loopzero/plugins/copilot): an agent that takes part in a shared room.
+- [Plugins overview](/loopzero/plugins) and [Advanced](/loopzero/plugins/advanced), with the errors
+  of every plugin.

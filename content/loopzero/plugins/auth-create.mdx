@@ -1,0 +1,438 @@
+---
+title: Auth.create
+description: The sign-in orchestrator in loopzero-sdk/server/auth. Its options and methods, the session manager it needs, the encrypted transaction cookie and its secret, safe return URLs, sign-in without a redirect, sign-out and the errors.
+---
+
+# `Auth.create`
+
+`Auth.create` from `loopzero-sdk/server/auth` runs the redirect sign-in flow for the providers you
+give it. It creates the `state` and PKCE verifier, keeps them in an encrypted cookie across the trip
+to the provider, checks them on the way back, hands the profile to your `onSignIn`, and writes the
+session cookie with your session manager.
+
+```ts
+import { randomBytes } from "node:crypto";
+import { github } from "loopzero-auth-github";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth } from "loopzero-sdk/server/auth";
+
+const auth = Auth.create<{ userId: string }>({
+  session: createSessionManager({ secret: randomBytes(32).toString("base64url") }),
+  providers: [github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "http://localhost:3000/api/auth/github/callback" })],
+  onSignIn: async ({ profile }) => ({ userId: String((profile as { id: number }).id) }),
+});
+
+console.log(Object.keys(auth).join(", "));
+// startSignIn, startSignInWeb, finishSignIn, finishSignInWeb, signIn, signOut, getSession
+```
+
+[Add sign-in to an app](/loopzero/plugins/add-sign-in) runs the whole flow. This page is the detail.
+
+## Options
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `session` | `SessionManager<TSession>` | required | Reads and writes the session cookie. Missing: `AuthConfigError` `missing_session` |
+| `providers` | `AuthProvider[]` | `[]` | The providers `startSignIn` and `finishSignIn` can name. Each `name` must match `/^[a-z0-9-]{1,32}$/` and be unique |
+| `onSignIn` | `({ profile, provider }) => Promise<TSession>` | the profile is the session | Turns a provider's profile into what you store in the session: look up or create your user here |
+| `onSignOut` | `(session) => void \| Promise<void>` | none | Called by `signOut` after the cookie is deleted. Today it always receives `null` |
+
+`onSignIn` is generic over the profile type, so TypeScript cannot know which provider's profile it
+gets. Narrow it with the `provider` argument and a cast to `GitHubProfile`, `GoogleProfile` or
+`MagicLinkProfile`.
+
+Whatever `onSignIn` returns is stored in the session cookie, encrypted. Keep it small, an ID and
+little else: cookies are limited to about 4 KB.
+
+## Methods
+
+| Method | Takes | Returns | What it does |
+| --- | --- | --- | --- |
+| `startSignIn(name, req, { returnTo? })` | Node `IncomingMessage` | `Promise<Response>` (302) | Creates the transaction, sets the transaction cookie and redirects to the provider. Copy the status, `Location` and `Set-Cookie` onto your Node response |
+| `startSignInWeb(name, request, { returnTo? })` | Web `Request` | `Promise<Response>` (302) | The same for a Web handler, such as a LoopZero route |
+| `finishSignIn(name, req, res)` | Node request and response | `Promise<{ session, returnTo? }>` | Checks the callback, runs the provider, calls `onSignIn`, calls `session.rotateSession(req, res)`, writes the new session cookie and clears the transaction cookie on `res`. An error from `rotateSession` is caught and ignored, so rotation is attempted, not guaranteed |
+| `finishSignInWeb(name, request, headers)` | Web `Request` and the `Headers` of your response | `Promise<{ session, returnTo? }>` | The same for a Web handler: the cookies go into `headers`. Needs `session.createSessionWeb`. It does not call `rotateSession`; it writes the new cookie with `createSessionWeb` only |
+| `signIn(profile, providerName, req, res)` | any profile | `Promise<TSession>` | Skips the redirect: runs `onSignIn`, tries `rotateSession` (errors ignored) and writes the session cookie |
+| `signOut(res)` | Node response | `void \| Promise<void>` in the type; the implementation returns a promise | Deletes the session cookie, then calls `onSignOut`. Always `await` it |
+| `getSession(req)` | Node request | `Promise<TSession \| null>` | Calls `session.getSession(req)` |
+
+A provider name that is not registered throws `AuthProviderNotFoundError` from `startSignIn*` and
+`finishSignIn*`. `signIn` does not check the name against `providers`.
+
+## The session manager
+
+`Auth.create` calls these methods of `session`:
+
+```text
+interface SessionManager<TSession> {
+  getSession(req: IncomingMessage): Promise<TSession | null>;
+  createSession(res: ServerResponse, data: TSession): Promise<void>;
+  destroySession(res: ServerResponse): void;
+  rotateSession(req: IncomingMessage, res: ServerResponse): Promise<TSession | null>;
+  createSessionWeb?(headers: Headers, data: TSession): Promise<void>;
+  getCookieSecret?(): string | string[] | undefined;
+}
+```
+
+`createSessionManager(config)` from `loopzero/server/auth` has the four required methods, plus
+`getSessionWithMeta(req)`. It writes an encrypted, `HttpOnly`, `SameSite=Lax` cookie named
+`loopzero_session`. It has neither optional method. For
+`finishSignInWeb`, add `createSessionWeb` from a `createSessionManagerWeb` with the same config:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { createSessionManager, createSessionManagerWeb } from "loopzero/server/auth";
+import { Auth } from "loopzero-sdk/server/auth";
+
+type Session = { userId: string };
+const config = { secret: randomBytes(32).toString("base64url") };
+const web = createSessionManagerWeb<Session>(config);
+
+const auth = Auth.create<Session>({
+  session: { ...createSessionManager<Session>(config), createSessionWeb: (headers, data) => web.createSession(headers, data) },
+});
+
+// Both managers use the same secret and cookie name, so either one reads what the other wrote.
+const headers = new Headers();
+await web.createSession(headers, { userId: "u_42" });
+const request = new Request("http://localhost:3000/", { headers: { cookie: headers.getSetCookie()[0].split(";")[0] } });
+console.log(await web.getSession(request));
+console.log("finishSignInWeb can write a session:", typeof auth.finishSignInWeb === "function");
+// { userId: 'u_42' }
+// finishSignInWeb can write a session: true
+```
+
+`createSessionManager` and `createSessionManagerWeb` take the same `SessionConfig`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `secret` | `string \| string[]` | required | The key, or one to five keys with the newest first. Each must be at least 32 characters. New cookies are encrypted with the first; reading tries each in turn |
+| `cookieName` | `string` | `'loopzero_session'` | The cookie's name |
+| `maxAge` | `number` (seconds) | `604800` (7 days) | Lifetime of the cookie and of the session inside it |
+
+The constructor throws a plain `Error` for an empty array, more than five entries, or a short
+secret; the program below prints all three messages. For a single short string the message has no
+`at index <i>`. With `NODE_ENV=production` it also refuses a secret that looks hand-written, such
+as a placeholder, and outside production it only warns.
+
+### Rotate the session secret
+
+Put the new secret first and keep the old one after it. Existing cookies still open, and
+`getSessionWithMeta` tells you which ones were written with an old key (`secretIndex > 0`,
+`needsReencrypt: true`), so you can write them again under the new key. Nothing in `Auth.create`
+does that re-issue for you:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { createSessionManagerWeb } from "loopzero/server/auth";
+
+const oldSecret = randomBytes(32).toString("base64url");
+const newSecret = randomBytes(32).toString("base64url");
+
+// Before the rotation: one secret. A user signs in.
+const before = createSessionManagerWeb<{ userId: string }>({ secret: oldSecret });
+const issued = new Headers();
+await before.createSession(issued, { userId: "u_42" });
+const request = new Request("http://localhost:3000/", { headers: { cookie: issued.getSetCookie()[0].split(";")[0] } });
+
+// After: the new secret first, the old one kept so existing cookies still open.
+const after = createSessionManagerWeb<{ userId: string }>({ secret: [newSecret, oldSecret] });
+const { data, meta } = await after.getSessionWithMeta(request);
+console.log("old cookie, read after rotation:", data, meta);
+
+// Re-issue it under the new secret, so the old one can be dropped later.
+const reissued = new Headers();
+if (data && meta.needsReencrypt) await after.createSession(reissued, data);
+const fresh = new Request("http://localhost:3000/", { headers: { cookie: reissued.getSetCookie()[0].split(";")[0] } });
+console.log("re-issued cookie:", (await after.getSessionWithMeta(fresh)).meta);
+
+// Once the old secret is gone, a cookie nobody re-issued reads as signed out.
+const only = createSessionManagerWeb<{ userId: string }>({ secret: newSecret });
+console.log("old cookie, old secret dropped:", await only.getSession(request));
+
+for (const secret of [[], Array.from({ length: 6 }, () => newSecret), [newSecret, "short"]]) {
+  try {
+    createSessionManagerWeb({ secret });
+  } catch (err) {
+    console.log("refused:", (err as Error).message);
+  }
+}
+```
+
+```text
+old cookie, read after rotation: { userId: 'u_42' } { secretIndex: 1, needsReencrypt: true }
+re-issued cookie: { secretIndex: 0, needsReencrypt: false }
+old cookie, old secret dropped: null
+refused: Session secret must be non-empty (received an empty array)
+refused: Session secret array exceeds maximum of 5 entries — drop the oldest before adding a new one (received 6)
+refused: Session secret at index 1 must be at least 32 characters for secure encryption
+```
+
+Drop the old secret once its cookies have expired (`maxAge`) or been re-issued; a cookie still
+encrypted with it then reads as signed out. This is the session cookie. The transaction cookie
+below has no such fallback.
+
+Without `createSessionWeb`, `finishSignInWeb` throws `AuthConfigError` `session_web_unsupported`. It
+finds out only after the provider has exchanged the code, so the user's sign-in attempt is spent.
+
+To read the session in a LoopZero route, call `web.getSession(request)`; `auth.getSession` takes a
+Node request.
+
+## The transaction cookie
+
+Between `startSignIn` and `finishSignIn`, the flow keeps a transaction in a cookie:
+
+| Property | Value |
+| --- | --- |
+| Name | `__Host-loopzero_oauth_tx` |
+| Attributes | `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600` |
+| Content | `state` (24 random bytes), `pkceVerifier` (32 random bytes), `returnTo`, `createdAt`, `expiresAt` |
+| Lifetime | 10 minutes. An older transaction reads as missing |
+| Encryption | AES-256-GCM, with a key derived by HKDF-SHA-256 from the secret below. `LOOPZERO_OAUTH_TX_SALT` sets the HKDF salt (default empty) |
+
+`finishSignIn` clears it whether the provider was GitHub or Google. A callback opened a second time
+therefore fails with `oauth_transaction_expired`.
+
+The cookie is `Secure`. Browsers accept it on `https` and on `http://localhost`; on a plain-`http`
+host other than localhost, the browser drops it and every callback fails with
+`oauth_transaction_expired`.
+
+### The secret
+
+`Auth.create` picks the secret once, when it is called, in this order:
+
+1. `session.getCookieSecret()`, when your manager has it. From an array, only the first entry is
+   used.
+2. The `LOOPZERO_OAUTH_TX_SECRET` environment variable.
+3. With `NODE_ENV=production`: none. `Auth.create` throws `AuthConfigError` `missing_tx_secret`.
+4. Otherwise a development secret that is written in the package, so it protects nothing.
+
+The secret must be at least 32 bytes. That is checked on first use, at `startSignIn`, not by
+`Auth.create`. Generate one with `openssl rand -base64 33`.
+
+```ts
+import { randomBytes } from "node:crypto";
+import { github } from "loopzero-auth-github";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth, AuthConfigError, AuthSecretTooShortError } from "loopzero-sdk/server/auth";
+
+const session = createSessionManager({ secret: randomBytes(32).toString("base64url") });
+const providers = [github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "http://localhost:3000/cb" })];
+
+process.env.NODE_ENV = "production";
+delete process.env.LOOPZERO_OAUTH_TX_SECRET;
+try {
+  Auth.create({ session, providers });
+} catch (err) {
+  if (!(err instanceof AuthConfigError)) throw err;
+  console.log("no secret in production:", err.code);
+}
+
+process.env.LOOPZERO_OAUTH_TX_SECRET = "too-short";
+const auth = Auth.create({ session, providers });
+try {
+  await auth.startSignInWeb("github", new Request("http://localhost:3000/login"));
+} catch (err) {
+  if (!(err instanceof AuthSecretTooShortError)) throw err;
+  console.log("short secret, at the first sign-in:", err.message);
+}
+// no secret in production: missing_tx_secret
+// short secret, at the first sign-in: OAuth transaction secret must be at least 32 bytes (got 9). Generate a fresh value with: openssl rand -base64 33
+```
+
+Changing the secret invalidates the transactions in flight, which is at most 10 minutes of sign-ins.
+The `SessionManager` type says the other entries of a `getCookieSecret()` array still decrypt
+cookies written before a rotation; in version 0.10.1 they do not, and such a callback fails with
+`oauth_transaction_expired`.
+
+## Where the user lands
+
+`startSignIn(name, req, { returnTo })` saves `returnTo` in the transaction, and `finishSignIn`
+returns it, so you can send the user back to the page that asked them to sign in. It passes through
+`validateReturnTo` first, which keeps only same-origin destinations. A rejected value, or `/`, comes
+back as `undefined`.
+
+`validateReturnTo` is exported, for your own redirects:
+
+```ts
+import { validateReturnTo } from "loopzero-sdk/server/auth";
+
+const app = new URL("https://app.example.com");
+for (const value of ["/dashboard?tab=2", "https://app.example.com/billing#plan", "https://evil.example/steal", "//evil.example", "javascript:alert(1)", "/../admin"]) {
+  console.log(value.padEnd(38), "->", validateReturnTo(value, app));
+}
+```
+
+```text
+/dashboard?tab=2                       -> /dashboard?tab=2
+https://app.example.com/billing#plan   -> /billing#plan
+https://evil.example/steal             -> /
+//evil.example                         -> /
+javascript:alert(1)                    -> /
+/../admin                              -> /../admin
+```
+
+It compares origins only. A same-origin path comes back unchanged, `..` included, and nothing checks
+that the user may open it.
+
+The origin it compares with depends on the method. `startSignInWeb` uses `request.url`.
+`startSignIn` (Node) builds it as `http://` plus the `Host` header, because a Node request carries no
+scheme. Behind a proxy that ends HTTPS, an absolute `https://` destination on your own host
+therefore has a different origin and is dropped:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
+import { github } from "loopzero-auth-github";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth, readTransactionCookie } from "loopzero-sdk/server/auth";
+
+const secret = randomBytes(32).toString("base64url");
+process.env.LOOPZERO_OAUTH_TX_SECRET = secret;
+const auth = Auth.create({
+  session: createSessionManager({ secret: randomBytes(32).toString("base64url") }),
+  providers: [github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "https://app.example.com/cb" })],
+});
+
+// What a Node server behind an HTTPS proxy receives: the Host header, and no scheme.
+function nodeRequest(): IncomingMessage {
+  const req = new IncomingMessage(new Socket());
+  req.url = "/login";
+  req.headers.host = "app.example.com";
+  return req;
+}
+
+for (const returnTo of ["/billing", "https://app.example.com/billing"]) {
+  const node = await auth.startSignIn("github", nodeRequest(), { returnTo });
+  const web = await auth.startSignInWeb("github", new Request("https://app.example.com/login"), { returnTo });
+  const saved = async (res: Response) => {
+    const cookie = res.headers.getSetCookie()[0].split(";")[0];
+    return (await readTransactionCookie(new Request("https://app.example.com/cb", { headers: { cookie } }), secret))?.returnTo;
+  };
+  console.log(returnTo.padEnd(32), "| Node keeps:", await saved(node), "| Web keeps:", await saved(web));
+}
+```
+
+```text
+/billing                         | Node keeps: /billing | Web keeps: /billing
+https://app.example.com/billing  | Node keeps: undefined | Web keeps: /billing
+```
+
+Pass `returnTo` as a path (`/billing`), which works with both methods.
+
+## Sign in without a redirect
+
+`signIn(profile, providerName, req, res)` skips the provider round trip. Use it after a check your
+own code did: a magic link, a SAML assertion you verified, an account you just created. It runs
+`onSignIn` with that profile and name, tries to rotate any existing session (a failed rotation is
+ignored) and writes the new session cookie.
+
+```ts
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth } from "loopzero-sdk/server/auth";
+
+type Session = { userId: string; via: string };
+const auth = Auth.create<Session>({
+  session: createSessionManager<Session>({ secret: randomBytes(32).toString("base64url") }),
+  onSignIn: async ({ profile, provider }) => ({ userId: (profile as { id: string }).id, via: provider }),
+  onSignOut: async (session) => console.log("onSignOut received:", session),
+});
+
+const server = createServer(async (req, res) => {
+  if (req.url === "/sso") {
+    // A profile your code already trusts, for example from an assertion you verified.
+    res.end(JSON.stringify(await auth.signIn({ id: "u_42" }, "acme-sso", req, res)));
+  } else if (req.url === "/me") {
+    res.end(JSON.stringify(await auth.getSession(req)));
+  } else {
+    await auth.signOut(res);
+    res.end("bye");
+  }
+});
+await new Promise<void>((resolve) => server.listen(0, resolve));
+const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+
+const signedIn = await fetch(`${base}/sso`);
+const cookie = signedIn.headers.getSetCookie()[0].split(";")[0];
+console.log("signIn returned:", await signedIn.text());
+console.log("me:", await (await fetch(`${base}/me`, { headers: { cookie } })).text());
+const out = await fetch(`${base}/logout`, { headers: { cookie } });
+console.log("logout set-cookie:", out.headers.getSetCookie()[0]);
+server.close();
+```
+
+```text
+signIn returned: {"userId":"u_42","via":"acme-sso"}
+me: {"userId":"u_42","via":"acme-sso"}
+onSignOut received: null
+logout set-cookie: loopzero_session=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/
+```
+
+`signOut` takes only the response, so it never reads the session, and `onSignOut` receives `null`.
+To act on the user who signs out, read the session yourself with `auth.getSession(req)` before you
+call `signOut`.
+
+`signIn`, `signOut` and `getSession` take Node objects. In a Web handler, use the
+`createSessionManagerWeb` methods directly: `createSession(headers, data)`, `destroySession(headers)`
+and `getSession(request)`.
+
+## Errors
+
+All are exported from `loopzero-sdk/server/auth` and extend `LoopZeroAgentError`, with `code` and
+`isRetryable: false`. Where a message contains an em dash (U+2014, with a space on each side), the
+table shows the parts before and after it.
+
+| Class | `code` | When | Message |
+| --- | --- | --- | --- |
+| `AuthConfigError` | `missing_session` | No `session` option | `[missing_session] defineAuth({ session }) is required` |
+| `AuthConfigError` | `invalid_provider_name` | A provider name does not match `/^[a-z0-9-]{1,32}$/` | `[invalid_provider_name] Provider name must match /^[a-z0-9-]{1,32}$/ (got: '<name>')` |
+| `AuthConfigError` | `duplicate_provider_name` | Two providers share a name | `[duplicate_provider_name] Duplicate provider name: '<name>'` |
+| `AuthConfigError` | `missing_tx_secret` | `NODE_ENV=production` and no transaction secret | `[missing_tx_secret] No OAuth transaction secret is configured. Set LOOPZERO_OAUTH_TX_SECRET to a 32+ character random value`, then an em dash, then `` e.g. `openssl rand -hex 32`. Refusing to encrypt the transaction cookie with the development fallback, which ships inside this package and protects nothing. `` |
+| `AuthConfigError` | `session_web_unsupported` | `finishSignInWeb` with a session manager that has no `createSessionWeb` | `[session_web_unsupported] finishSignInWeb needs SessionManager.createSessionWeb(headers, data); this manager has none.` |
+| `AuthSecretTooShortError` | `auth_secret_too_short` | The transaction secret is under 32 bytes, at the first `startSignIn` | `OAuth transaction secret must be at least 32 bytes (got <n>). Generate a fresh value with: openssl rand -base64 33` |
+| `AuthProviderNotFoundError` | `auth_provider_not_found` | `startSignIn*` or `finishSignIn*` names an unregistered provider. Also has `providerName` | `Auth provider not found: '<name>'. Register it in defineAuth({ providers: [...] }).` |
+| `AuthCallbackError` | `oauth_transaction_expired` | The transaction cookie is missing, older than 10 minutes, or does not decrypt | `OAuth transaction cookie missing or expired (>10min). Please retry sign-in.` |
+| `AuthCallbackError` | `oauth_state_mismatch` | The callback's `state` differs from the cookie's | `OAuth state mismatch. Possible CSRF attempt or stale callback.` |
+| `AuthCallbackError` | `oauth_provider_error` | The callback has `?error=` other than `access_denied` | `Provider returned error: <error> (<error_description>)` |
+| `AuthCancelledError` | `user_declined_consent` | The callback has `?error=access_denied`: the user said no. Subclass of `AuthCallbackError`, with `errorDescription` | the provider's `error_description`, or `User declined consent at provider` |
+
+The `AuthCallbackError` type comment also lists `oauth_token_exchange_failed`,
+`oauth_userinfo_failed` and `oauth_missing_code_or_state`; nothing in 0.10.1 throws them. Failures
+inside the provider come out as the provider's own error, such as `GitHubAuthError`
+`token_exchange_failed`. Catch `AuthCancelledError` first to show "sign-in cancelled" rather than an
+error page:
+
+```ts
+import { randomBytes } from "node:crypto";
+import { github } from "loopzero-auth-github";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth, AuthCallbackError, AuthCancelledError } from "loopzero-sdk/server/auth";
+
+const auth = Auth.create({
+  session: createSessionManager({ secret: randomBytes(32).toString("base64url") }),
+  providers: [github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "http://localhost:3000/cb" })],
+});
+
+for (const query of ["error=access_denied&error_description=The+user+has+denied+your+application+access.", "error=server_error", "code=c1&state=s1"]) {
+  try {
+    await auth.finishSignInWeb("github", new Request(`http://localhost:3000/cb?${query}`), new Headers());
+  } catch (err) {
+    if (err instanceof AuthCancelledError) console.log("cancelled:", err.errorDescription);
+    else if (err instanceof AuthCallbackError) console.log("failed:", err.code);
+    else throw err;
+  }
+}
+// cancelled: The user has denied your application access.
+// failed: oauth_provider_error
+// failed: oauth_transaction_expired
+```
+
+## Next
+
+- [Add sign-in to an app](/loopzero/plugins/add-sign-in): the flow end to end, on Node and in LoopZero routes.
+- [Advanced](/loopzero/plugins/advanced): write your own provider.
+- Providers: [GitHub](/loopzero/plugins/auth-github), [Google](/loopzero/plugins/auth-google), [magic links](/loopzero/plugins/auth-magic-link).

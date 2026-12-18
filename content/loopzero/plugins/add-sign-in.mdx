@@ -1,0 +1,226 @@
+---
+title: Add sign-in to an app
+description: GitHub sign-in end to end with loopzero-auth-github and Auth.create. A program you can run with no account, the same server against the real GitHub, the LoopZero route version and a checklist for production.
+---
+
+# Add sign-in to an app
+
+This page adds "Sign in with GitHub" to a Node app. The user clicks a link, signs in on GitHub,
+comes back, and has a session cookie that your routes can read. Google works the same way with
+[`google(...)`](/loopzero/plugins/auth-google) in place of `github(...)`, with one more change:
+`onSignIn` must read Google's profile, not GitHub's. A `GoogleProfile` has `sub` (the stable user
+id) and `email`, and no `id` or `login`, so code that reads `profile.id` would give every Google
+user the same `undefined` id. Key your users on `sub`:
+`const { sub, email } = profile as GoogleProfile; return { userId: "google:" + sub, login: email };`.
+
+You need three things:
+
+- `github(...)` from `loopzero-auth-github`, which knows GitHub's endpoints.
+- `Auth.create(...)` from `loopzero-sdk/server/auth`, which runs the flow and its security checks.
+- A session manager from `loopzero/server/auth`, which writes the session cookie.
+
+## Install
+
+```bash
+pnpm add loopzero-auth-github loopzero-sdk loopzero
+```
+
+## Run the whole flow on your machine
+
+The program below is the complete flow, runnable with no GitHub account. A small local server plays
+GitHub, and the end of the program plays the browser: it follows each redirect and keeps the
+cookies. The four `...Endpoint` options are the only thing that points the provider at the stand-in.
+
+<include cwd lang="ts" meta='title="github-sign-in.ts"'>examples/plugins-github-sign-in.ts</include>
+
+It prints:
+
+<include cwd lang="text">components/example-outputs/plugins-github-sign-in.txt</include>
+
+What each step did:
+
+1. `/login` called `auth.startSignIn`. It made a random `state` and a PKCE verifier, encrypted them
+   with `returnTo` into the `__Host-loopzero_oauth_tx` cookie, and redirected to GitHub with
+   `scope=read:user user:email` and an S256 code challenge.
+2. GitHub, here the stand-in, sent the browser back to `redirectUri` with a `code` and the same
+   `state`.
+3. `/callback` called `auth.finishSignIn`. It decrypted the cookie, compared the states, and the
+   provider exchanged the code (with the verifier) for a token and read `/user`. The user had no
+   public email, so it also read `/user/emails`. `onSignIn` turned the profile into the session,
+   which went into the `loopzero_session` cookie. The transaction cookie was deleted, and the
+   response redirected to the saved `returnTo`.
+4. `/me` read the session from the cookie.
+5. Opening the same callback again failed: the transaction cookie is gone, so a callback URL works
+   once.
+
+## Against the real GitHub
+
+Register an OAuth App in GitHub under **Settings**, **Developer settings**, **OAuth Apps**, with the
+callback URL `http://localhost:3000/callback`. Then put its credentials in the environment with two
+secrets of your own:
+
+```bash
+export GITHUB_CLIENT_ID=...
+export GITHUB_CLIENT_SECRET=...
+export SESSION_SECRET="$(openssl rand -base64 33)"
+export LOOPZERO_OAUTH_TX_SECRET="$(openssl rand -base64 33)"
+```
+
+This is the same server without the stand-in and without the scripted browser. Open
+`http://localhost:3000/login` in a browser:
+
+```ts
+// Needs: a GitHub OAuth App, and GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET and LOOPZERO_OAUTH_TX_SECRET in the environment
+// Runs until you stop it.
+import { createServer } from "node:http";
+import { github, type GitHubProfile } from "loopzero-auth-github";
+import { createSessionManager } from "loopzero/server/auth";
+import { Auth, AuthCancelledError } from "loopzero-sdk/server/auth";
+
+type Session = { userId: string; login: string };
+
+const auth = Auth.create<Session>({
+  session: createSessionManager<Session>({ secret: process.env.SESSION_SECRET! }),
+  providers: [
+    github({
+      clientId: process.env.GITHUB_CLIENT_ID!,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+      redirectUri: "http://localhost:3000/callback",
+    }),
+  ],
+  onSignIn: async ({ profile }) => {
+    // Find or create your user here. Key it on the numeric GitHub id, which never changes.
+    const { id, login } = profile as GitHubProfile;
+    return { userId: String(id), login };
+  },
+});
+
+createServer(async (req, res) => {
+  const path = new URL(req.url ?? "/", "http://localhost").pathname;
+  try {
+    if (path === "/login") {
+      const redirect = await auth.startSignIn("github", req);
+      res.writeHead(redirect.status, { location: redirect.headers.get("location")!, "set-cookie": redirect.headers.getSetCookie() }).end();
+    } else if (path === "/callback") {
+      const { returnTo } = await auth.finishSignIn("github", req, res);
+      res.writeHead(302, { location: returnTo ?? "/" }).end();
+    } else {
+      const session = await auth.getSession(req);
+      res.end(session ? `Hello, ${session.login}` : "Not signed in. Open /login");
+    }
+  } catch (err) {
+    if (err instanceof AuthCancelledError) res.writeHead(302, { location: "/" }).end();
+    else res.writeHead(400).end(`Sign-in failed: ${(err as Error).message}`);
+  }
+}).listen(3000, () => console.log("Open http://localhost:3000/login"));
+```
+
+The `__Host-` transaction cookie is `Secure`. Browsers accept it on `http://localhost` and on
+`https`; anywhere else serve the app over `https`.
+
+## In LoopZero routes
+
+A LoopZero route handler receives a Web `Request`. Use `startSignInWeb` and `finishSignInWeb`, which
+take the `Request` and write their cookies into `Headers`. `finishSignInWeb` writes the session with
+the session manager's `createSessionWeb`, which `createSessionManager` does not have, so add it from
+a `createSessionManagerWeb` with the same config.
+
+The program below defines both routes and calls their handlers directly, as the LoopZero server
+would, so it runs with no network. In your app, each route is its own file and exports `GET`.
+
+```ts
+import { randomBytes } from "node:crypto";
+import { github, type GitHubProfile } from "loopzero-auth-github";
+import { createSessionManager, createSessionManagerWeb } from "loopzero/server/auth";
+import { route } from "loopzero/server/define";
+import { Auth } from "loopzero-sdk/server/auth";
+
+// In your app these come from the environment.
+process.env.GITHUB_CLIENT_ID ??= "Iv1.example";
+process.env.GITHUB_CLIENT_SECRET ??= "example-secret";
+process.env.SESSION_SECRET ??= randomBytes(32).toString("base64url");
+process.env.LOOPZERO_OAUTH_TX_SECRET ??= randomBytes(32).toString("base64url");
+
+type Session = { userId: string; login: string };
+const sessionConfig = { secret: process.env.SESSION_SECRET };
+export const sessions = createSessionManagerWeb<Session>(sessionConfig);
+
+const auth = Auth.create<Session>({
+  session: { ...createSessionManager<Session>(sessionConfig), createSessionWeb: (headers, data) => sessions.createSession(headers, data) },
+  providers: [
+    github({
+      clientId: process.env.GITHUB_CLIENT_ID,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET,
+      redirectUri: "http://localhost:3000/api/auth/github/callback",
+    }),
+  ],
+  onSignIn: async ({ profile }) => {
+    const { id, login } = profile as GitHubProfile;
+    return { userId: String(id), login };
+  },
+});
+
+// server/routes/auth/github/start.ts exports this as GET
+export const start = route()
+  .policy("public") // the visitor has no session yet
+  .handler(({ request }) => auth.startSignInWeb("github", request, { returnTo: "/dashboard" }))
+  .build();
+
+// server/routes/auth/github/callback.ts exports this as GET
+export const callback = route()
+  .policy("public")
+  .handler(async ({ request }) => {
+    const headers = new Headers();
+    try {
+      const { returnTo } = await auth.finishSignInWeb("github", request, headers);
+      headers.set("location", returnTo ?? "/");
+      return new Response(null, { status: 302, headers });
+    } catch (err) {
+      return new Response(`Sign-in failed: ${(err as Error).message}`, { status: 400 });
+    }
+  })
+  .build();
+
+// Call the two handlers the way the server does.
+const call = (built: typeof start | typeof callback, url: string) =>
+  built.handler({ request: new Request(url), query: undefined, body: undefined, params: undefined, ctx: {} as never });
+
+const res = await call(start, "http://localhost:3000/api/auth/github/start");
+const location = new URL(res.headers.get("location")!);
+console.log("start:", res.status, location.origin + location.pathname);
+console.log("cookie:", res.headers.getSetCookie()[0].split("=")[0]);
+
+const failed = await call(callback, "http://localhost:3000/api/auth/github/callback?code=x&state=y");
+console.log("callback without the cookie:", failed.status, await failed.text());
+```
+
+```text
+start: 302 https://github.com/login/oauth/authorize
+cookie: __Host-loopzero_oauth_tx
+callback without the cookie: 400 Sign-in failed: OAuth transaction cookie missing or expired (>10min). Please retry sign-in.
+```
+
+Other routes read the session with `sessions.getSession(request)`. LoopZero's route scanner maps a
+file under `server/routes/` to a URL by its path; set `redirectUri` and the callback URL in GitHub
+to the URL your callback route answers at.
+
+## Before production
+
+- Set `NODE_ENV=production`, `LOOPZERO_OAUTH_TX_SECRET` and `SESSION_SECRET`, each at least 32
+  random bytes. Without the transaction secret, `Auth.create` throws `missing_tx_secret` in
+  production and uses a public development secret elsewhere. In production, `createSessionManager`
+  refuses a session secret that looks written by hand.
+- Serve over `https`. The transaction cookie is `Secure`.
+- Make `onSignIn` find or create your user, keyed on the provider's stable ID: `id` for GitHub,
+  `sub` for Google. Store that ID with the provider name, since IDs from two providers can collide.
+- Handle a `null` email from GitHub, and check `email_verified` from Google before you link an
+  account to an existing user with the same address.
+- Answer `AuthCancelledError` (the user said no on GitHub) with your sign-in page, not an error.
+- The session cookie is encrypted but not stored on the server, so you cannot revoke one session
+  from the server side. Keep `maxAge` as short as your app allows.
+
+## Next
+
+- [`Auth.create`](/loopzero/plugins/auth-create): every option, method and error of the flow.
+- [GitHub sign-in](/loopzero/plugins/auth-github): scopes, email lookup, Enterprise Server.
+- [Magic links](/loopzero/plugins/auth-magic-link): sign-in with only an email address.

@@ -1,125 +1,256 @@
 ---
-title: "loopzero-auth-magic-link"
-description: Email magic-link (passwordless) provider for the loopzero-sdk Auth.create orchestrator.
+title: Magic links
+description: loopzero-auth-magic-link, passwordless sign-in by email. The two routes, every option, how the address is read, token stores in memory and in a database, the security model and every error code.
 ---
 
-`loopzero-auth-magic-link` is the passwordless email magic-link provider for the
-`loopzero-sdk` auth orchestrator (`Auth.create`). It has two swappable pieces: a
-pluggable token store (`MagicLinkStore` — in-memory for dev, ORM-backed for production)
-and a consumer-supplied `sendEmail` callback, so you can use any email transport.
+# Magic links
 
-Zero runtime dependencies.
+`loopzero-auth-magic-link` signs a user in with a link sent to their email address. The user types an
+address, your app mails them a link with a one-time token, and opening the link proves they read
+that mailbox. There is no password and no third-party account.
+
+Use it when your users have no GitHub or Google account, or when you want sign-in to need nothing
+but an inbox. It proves control of an address and nothing more: the profile is the address and the
+time it was proven.
+
+Unlike [GitHub](/loopzero/plugins/auth-github) and [Google](/loopzero/plugins/auth-google), it does
+not run through `Auth.create`'s redirect flow. You call the provider's two methods from your own
+routes and create the session yourself.
 
 ## Install
 
 ```bash
-pnpm add loopzero-auth-magic-link loopzero-sdk loopzero zod
+pnpm add loopzero-auth-magic-link loopzero-sdk loopzero
 ```
 
-Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`.
+Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`. No runtime
+dependencies. This page describes version 0.2.0.
 
-## Quick start (dev)
+## The flow, end to end
 
-```ts title="server/auth/index.ts"
-import { Auth } from 'loopzero-sdk/server/auth'
-import { magicLink, createMemoryStore, type MagicLinkProfile } from 'loopzero-auth-magic-link'
-import { sessionManager } from './session.js'
+1. Your start route calls `provider.startSignIn(request)`. The provider reads and checks the address,
+   creates a token, stores it, calls your `sendEmail` with the link, and returns the URL of your
+   "check your email" page.
+2. The user opens the link. Your callback route calls `provider.handleCallback(request, tx)`. The
+   provider consumes the token, which works once, and returns the profile.
+3. You create the session.
 
-export const auth = Auth.create({
-  session: sessionManager,
-  providers: [
-    magicLink({
-      store: createMemoryStore(), // dev only — see Notes
-      callbackBaseUrl: 'https://myapp.com',
-      sendEmail: async ({ to, magicLinkUrl, expiresAt }) => {
-        console.log(`Magic link for ${to}: ${magicLinkUrl} (expires ${expiresAt.toISOString()})`)
-      },
-    }),
-  ],
-  onSignIn: async ({ profile }) => {
-    // onSignIn is generic over the profile, so name the provider's type here.
-    const { email } = profile as MagicLinkProfile
-    return { userId: email, email }
-  },
+This example runs all three steps in one process. `sendEmail` keeps the message in an array instead
+of sending it, and the requests are built by hand:
+
+<include cwd lang="ts" meta='title="magic-link.ts"'>examples/plugins-magic-link.ts</include>
+
+It prints:
+
+<include cwd lang="text">components/example-outputs/plugins-magic-link.txt</include>
+
+- The address is lowercased and trimmed before anything else, so `Ada@Example.com` and
+  `ada@example.com` are one user.
+- The link is `callbackBaseUrl` + `callbackPath` + `?token=`, with a 43-character token (32 random
+  bytes, base64url).
+- `handleCallback` never reads its second argument. `AuthProvider` requires it, so pass any
+  transaction object.
+- The second click fails: a token is consumed on first use, even if the session step after it fails.
+
+In a LoopZero app, step 1 is a `POST` route and step 2 a `GET` route, each declared with
+`.policy('public')` because the visitor has no session yet. Both methods take the `Request` the
+route handler receives. LoopZero has already parsed the body by then, so pass it on:
+`provider.startSignIn(request, body)`.
+
+## Options
+
+```text
+magicLink({
+  store: MagicLinkStore,
+  sendEmail: (args: { to: string; magicLinkUrl: string; expiresAt: Date; token: string }) => Promise<void>,
+  callbackBaseUrl: string,
+  callbackPath?: string,
+  tokenLifetimeMs?: number,
+  checkEmailPage?: string,
+  resolveEmail?: (req: IncomingMessage | Request, parsedBody?: unknown) => Promise<string | null>,
 })
 ```
 
-## Wiring
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `store` | `MagicLinkStore` | required | Where tokens are kept. See [Token stores](#token-stores) |
+| `sendEmail` | `SendMagicLinkFn` | required | Delivers the link. Any transport: an email API, SMTP, a log line in development. An error it throws reaches the caller of `startSignIn` unchanged |
+| `callbackBaseUrl` | `string` | required | The origin of your app, for example `https://app.example.com`. Must be an absolute `http` or `https` URL, checked when `magicLink()` is called |
+| `callbackPath` | `string` | `'/api/auth/magic-link/callback'` | The path of your callback route |
+| `tokenLifetimeMs` | `number` | `900000` (15 minutes) | How long a link works |
+| `checkEmailPage` | `string` | `'/auth/check-email'` | The URL `startSignIn` returns, for your "check your email" page |
+| `resolveEmail` | `(req, parsedBody?) => Promise<string \| null>` | reads the query, then the body | Replaces how the address is read. See below |
 
-Magic link has no redirect to a third party, so it does not use the OAuth `startSignIn`
-flow. Call `startSignIn(request, body)` and `handleCallback` on the provider itself:
+`callbackPath` and `checkEmailPage` are resolved against `callbackBaseUrl` with `new URL(path, base)`.
+A path that starts with `/` replaces any path in the base, so with `callbackBaseUrl:
+"https://example.com/app"` the link still points at `https://example.com/api/auth/magic-link/callback`.
+If your app lives under a sub-path, include it in `callbackPath` and `checkEmailPage`.
 
-```ts title="server/routes/auth/magic-link/start.ts"
-import { route } from 'loopzero/server/define'
-import { z } from 'zod'
-import { magicLinkProvider } from '../../../auth/providers.js' // your magicLink() instance
+`sendEmail` receives `to`, `magicLinkUrl`, `expiresAt` and the raw `token`. The token is already in the
+URL; it is passed separately for transports that build their own link. To send through an
+`EmailProvider`, `sendMagicLink(provider, { from, appName })` from `loopzero-plugin-email` returns a
+ready `sendEmail` with a default subject and body; see [Email](/loopzero/plugins/email).
 
-export const POST = route()
-  .policy('public') // the visitor has no session yet
-  .body(z.object({ email: z.string() }))
-  .handler(async ({ request, body }) => {
-    // LoopZero has already read the request body, so pass it along.
-    const redirect = await magicLinkProvider.startSignIn(request, body)
-    return new Response(null, { status: 303, headers: { location: redirect.href } })
-  })
-  .build()
-```
+## How the address is read
 
-```ts title="server/routes/auth/magic-link/callback.ts"
-import { route } from 'loopzero/server/define'
-import { magicLinkProvider, sessions } from '../../../auth/providers.js'
+Without `resolveEmail`, `startSignIn(request, parsedBody?)` reads the address from one place:
 
-// The provider interface asks for a transaction. Magic link ignores it, because the
-// visitor may open the email on another device.
-const IGNORED_TX = { state: '', createdAt: 0, expiresAt: 0 }
+1. The `email` query parameter, as in `POST /start?email=ada@example.com`, when present. It wins
+   over any body.
+2. Otherwise, when you pass a `parsedBody` (anything but `undefined`), only `parsedBody.email`.
+   The request body is then not read at all, so a `parsedBody` of `{}` gives `invalid_email` even
+   when the request's own JSON body has an `email`. Pass `parsedBody` only when it is the parsed
+   body.
+3. Otherwise, for a `POST` or `PUT`, the request body: JSON (`content-type: application/json`) or a
+   form (`application/x-www-form-urlencoded`). Any other content type, invalid JSON, or a body over
+   16 KB reads as no address.
 
-export const GET = route()
-  .policy('public')
-  .handler(async ({ request }) => {
-    const { profile } = await magicLinkProvider.handleCallback(request, IGNORED_TX)
-    const headers = new Headers({ location: '/' })
-    await sessions.createSession(headers, { userId: profile.email, email: profile.email })
-    return new Response(null, { status: 302, headers })
-  })
-  .build()
-```
+Then the address is lowercased, trimmed and checked against a basic shape (`something@something.tld`,
+no spaces). A missing or malformed address throws `invalid_email` before a token is created or an
+email sent.
 
-`sessions` is a `createSessionManagerWeb(...)` from `loopzero/server/auth`.
+With `resolveEmail`, your function returns the address or `null`, and the same check runs on what it
+returns.
 
-The default `resolveEmail` reads `?email=` from the URL or the `email` field of a JSON /
-form-encoded body; override via `opts.resolveEmail` for custom shapes.
+## Token stores
 
-<Callout type="warn">
-  `createMemoryStore()` is **dev-only** — its state lives in one process and is lost on
-  restart. In production, pass an ORM-backed store (`createOrmStore(...)`) or a custom
-  `MagicLinkStore`. The store contract requires **atomic single-use** semantics: under
-  concurrent reads of the same token, exactly one `consumeToken` call wins and the rest
-  return `null`.
-</Callout>
+A store implements four methods:
 
-## Production stores
+| Method | Called by | Must do |
+| --- | --- | --- |
+| `createToken({ email, token, expiresAt })` | `startSignIn` | Save the token |
+| `consumeToken({ token })` | `handleCallback` | Return `{ email, expiresAt }` once, then `null` for that token forever. Return `null` for an unknown or expired token |
+| `revokeToken({ token })` | you | Remove a token, for example when the user asks for a new link |
+| `cleanupExpired()` | you | Delete expired tokens and return how many. Nothing calls it for you, so run it from a [schedule](/loopzero/schedules) |
 
-Implement the repository's atomic `consumeAtomically` (e.g. Postgres `UPDATE … WHERE
-token = $1 AND consumed_at IS NULL RETURNING …`) and pass it via `createOrmStore(...)`. Pair the provider with
-[`loopzero-plugin-email`](/loopzero/plugins/email) — its `sendMagicLink(provider, opts)`
-helper returns a callback that satisfies the `sendEmail` contract directly. Resend,
-SendGrid, and Nodemailer/SMTP transports all fit the same callback shape.
+The token is created and stored before `sendEmail` runs. If sending fails, the stored token stays
+until it expires or you clean up.
 
-## Profile shape
+### `createMemoryStore()`
 
-```ts
-interface MagicLinkProfile {
-  email: string // verified by token possession
-  verifiedAt: Date // when the callback completed
+Keeps tokens in a `Map` in the process. Tokens are lost on restart and not shared between processes:
+with two instances behind a load balancer, a link issued by one fails on the other. Use it in
+development and tests.
+
+### `createOrmStore(repository)`
+
+Keeps tokens in your database through a repository you write. Both built-in stores hash each token
+with SHA-256 before storing it, so a leaked table holds digests, not working links.
+
+```text
+interface MagicLinkRepository {
+  insert(row: { token: string; email: string; expiresAt: Date; consumedAt: Date | null }): Promise<void>;
+  consumeAtomically(token: string, now: Date): Promise<{ email: string; expiresAt: Date } | null>;
+  delete(token: string): Promise<void>;
+  deleteExpired(now: Date): Promise<number>;
 }
 ```
 
-## Notes
+`token` is already the digest when your repository sees it. `consumeAtomically` is where single use
+is enforced: it must mark the row consumed and return it in one statement, so that two clicks at the
+same moment cannot both succeed. `UPDATE ... WHERE consumed_at IS NULL RETURNING` does that in
+Postgres and in SQLite 3.35 or later. On a database without `RETURNING`, use a transaction that locks the row. The store itself rejects a returned row whose `expiresAt` has passed.
 
-- **Email validated at the boundary** — a malformed email throws
-  `MagicLinkAuthError(code: 'invalid_email')` *before* any token is created or stored.
-- **Token lifecycle** — 32 random bytes (43 base64url chars), 15-minute default lifetime
-  (`opts.tokenLifetimeMs`), single-use. A second callback with the same token throws
-  `invalid_or_expired_token`.
-- **Cleanup** — expired tokens reject at consume time and can be batch-deleted via
-  `store.cleanupExpired()`; run it periodically as a cron.
+A complete repository over SQLite with `better-sqlite3`:
+
+```ts
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { createOrmStore, magicLink, type MagicLinkRepository } from "loopzero-auth-magic-link";
+
+const db = new Database(join(mkdtempSync(join(tmpdir(), "magic-link-")), "auth.db"));
+db.exec(`create table magic_link_tokens (
+  token text primary key,
+  email text not null,
+  expires_at integer not null,
+  consumed_at integer
+)`);
+
+const repository: MagicLinkRepository = {
+  async insert(row) {
+    db.prepare("insert into magic_link_tokens values (?, ?, ?, ?)")
+      .run(row.token, row.email, row.expiresAt.getTime(), row.consumedAt?.getTime() ?? null);
+  },
+  async consumeAtomically(token, now) {
+    // One statement: only the first caller sees consumed_at still null.
+    const row = db.prepare(
+      "update magic_link_tokens set consumed_at = ? where token = ? and consumed_at is null returning email, expires_at",
+    ).get(now.getTime(), token) as { email: string; expires_at: number } | undefined;
+    return row ? { email: row.email, expiresAt: new Date(row.expires_at) } : null;
+  },
+  async delete(token) {
+    db.prepare("delete from magic_link_tokens where token = ?").run(token);
+  },
+  async deleteExpired(now) {
+    return db.prepare("delete from magic_link_tokens where expires_at <= ?").run(now.getTime()).changes;
+  },
+};
+
+let link = "";
+const provider = magicLink({
+  store: createOrmStore(repository),
+  callbackBaseUrl: "https://app.example.com",
+  sendEmail: async ({ magicLinkUrl }) => { link = magicLinkUrl; },
+});
+
+await provider.startSignIn(new Request("https://app.example.com/start?email=ada@example.com"));
+const stored = db.prepare("select token, email from magic_link_tokens").get() as { token: string; email: string };
+console.log("stored:", stored.email, "| token column is the SHA-256 hex digest:", /^[0-9a-f]{64}$/.test(stored.token));
+console.log("the raw token is not stored:", stored.token !== new URL(link).searchParams.get("token"));
+
+// Two clicks at once: exactly one wins.
+const tx = { state: "", createdAt: 0, expiresAt: 0 };
+const clicks = await Promise.allSettled([provider.handleCallback(new Request(link), tx), provider.handleCallback(new Request(link), tx)]);
+console.log(clicks.map((click) => click.status).join(", "));
+```
+
+```text
+stored: ada@example.com | token column is the SHA-256 hex digest: true
+the raw token is not stored: true
+fulfilled, rejected
+```
+
+## Use it with `Auth.create`
+
+You may list `magicLink(...)` in `Auth.create`'s `providers`, but its redirect methods do not apply:
+`auth.startSignIn("magic-link", ...)` fails with `use_start_sign_in`, and `auth.finishSignIn` fails
+with `oauth_transaction_expired`, because no transaction cookie was ever set. What `Auth.create` can
+add is its `onSignIn` mapping and the session write: after `handleCallback`, call
+`auth.signIn(profile, "magic-link", req, res)` on a Node server. It runs `onSignIn`, tries to rotate any
+existing session cookie (a rotation that throws is ignored), and writes the new one. See [`Auth.create`](/loopzero/plugins/auth-create#sign-in-without-a-redirect).
+
+## Security model
+
+A magic link is a bearer credential: whoever holds the URL signs in as that user, on any device. That
+is what lets a user request a link on a laptop and open it on a phone. The provider does not tie the
+link to the browser that asked for it. What protects it:
+
+- 32 random bytes per token.
+- A 15-minute lifetime by default.
+- Single use, enforced by the store.
+- Only the SHA-256 digest is stored.
+
+The package does not limit how often an address or a client may ask for links. Each request costs
+one email, so put a rate limit in front of your start route.
+
+## Errors
+
+| Class | `code` | When | Message |
+| --- | --- | --- | --- |
+| `MagicLinkConfigError` | `invalid_callback_base_url` | `callbackBaseUrl` is not an absolute URL, or not `http`/`https`. Thrown by `magicLink()` | `callbackBaseUrl "<value>" is not an absolute URL`, or `callbackBaseUrl must use http(s), got "<protocol>"` |
+| `MagicLinkConfigError` | `use_start_sign_in` | `createAuthorizationURL` was called, for example by `auth.startSignIn` | `magic-link does not use OAuth authorization flow`, an em dash and `call provider.startSignIn(req) directly` |
+| `MagicLinkAuthError` | `invalid_email` | No address found, or it fails the shape check | `Magic-link sign-in requires an email field in the request`, or `Email "<address>" failed basic shape validation` |
+| `MagicLinkAuthError` | `missing_token` | The callback URL has no `token` | `Magic-link callback URL missing token query param` |
+| `MagicLinkAuthError` | `invalid_or_expired_token` | The token is unknown, expired or already used | `Magic-link token is missing, expired, or already used` |
+
+Both classes are exported from the package and extend `Error`. `MagicLinkAuthError` is what a user
+causes by clicking an old link: answer it with a page that offers a new link. `MagicLinkConfigError`
+means the wiring is wrong. Errors from `sendEmail` and from your store pass through unchanged.
+
+## Next
+
+- [Add sign-in to an app](/loopzero/plugins/add-sign-in): sessions and cookies, with GitHub.
+- [`Auth.create`](/loopzero/plugins/auth-create): `signIn`, `onSignIn` and sign-out.
+- [Email](/loopzero/plugins/email): a transport for `sendEmail`.

@@ -1,0 +1,365 @@
+---
+title: Payment providers
+description: The Stripe and AbacatePay providers of loopzero-plugin-payments, their options and what each call sends to the gateway, PIX charges, and how to write a provider for another gateway.
+---
+
+# Payment providers
+
+A provider is an object that implements the `PaymentProvider` contract for one gateway. The package
+ships two, and `definePaymentProvider` lets you add your own:
+
+```text
+interface PaymentProvider {
+  readonly name: string
+  createCheckout(input: CheckoutInput): Promise<CheckoutResult>
+  verifyWebhook(req: WebhookRequest): Promise<PaymentEvent>   // throws WebhookSignatureError on a bad request
+  retrieveCheckout(reference: string): Promise<CheckoutStatus>
+  refund(input: RefundInput): Promise<RefundResult>
+}
+// Optional capabilities, found by supportsPix / supportsPartialRefund / supportsSubscriptions:
+//   createPixCharge(input), refundPartial(input), cancelSubscription(reference)
+```
+
+## Stripe
+
+```ts
+// Needs: a Stripe account (STRIPE_SECRET_KEY in test mode, a recurring price id in STRIPE_PRICE_ID) and npm install stripe@14
+import { supportsSubscriptions } from "loopzero-plugin-payments";
+import { StripeProvider, stripePayments } from "loopzero-plugin-payments/stripe";
+
+const stripe = StripeProvider({
+  client: stripePayments().getStripeClient(),
+  webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+});
+
+// An embedded checkout: Stripe returns a client secret for its client-side SDK instead of a URL.
+const embedded = await stripe.createCheckout({
+  mode: "subscription",
+  uiMode: "embedded",
+  items: [{ ref: process.env.STRIPE_PRICE_ID!, quantity: 1 }],
+  returnUrl: "https://shop.example/return?session_id={CHECKOUT_SESSION_ID}",
+});
+if (embedded.uiMode === "embedded") console.log("mount the form with", embedded.clientSecret.slice(0, 12));
+
+const status = await stripe.retrieveCheckout(embedded.id);
+console.log("status:", status.status); // pending until the customer pays
+
+if (supportsSubscriptions(stripe) && status.status === "paid") {
+  console.log(await stripe.cancelSubscription(embedded.id));
+}
+```
+
+`StripeProvider` options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `client` | `Stripe` | required | A Stripe client you built. The provider never builds one; `TypeError` without it |
+| `webhookSecret` | `string` | none | The `whsec_...` endpoint secret. Needed only by `verifyWebhook`, which throws `missing_webhook_secret` without it |
+
+Build the client with `stripePayments().getStripeClient()`, which reads `STRIPE_SECRET_KEY`, or with
+`new Stripe(key, options)` from the `stripe` package when you need other client options. The
+`Stripe` name that `loopzero-plugin-payments/stripe` declares in its types is not exported at
+runtime, so import it from `stripe` itself.
+
+What each call does on Stripe:
+
+| Call | Stripe request | Notes |
+| --- | --- | --- |
+| `createCheckout` | `checkout.sessions.create` | `items` become `line_items` of `{ price: ref, quantity }`. `idempotencyKey` is sent as Stripe's request idempotency key. A hosted session with no URL throws `missing_checkout_url` |
+| `retrieveCheckout(cs_...)` | `checkout.sessions.retrieve` with `payment_intent.latest_charge` expanded | Takes a checkout session id |
+| `refund` | `refunds.create` | Resolves a `cs_...` to its payment intent first. Any other reference is sent as `payment_intent`, so pass a `pi_...` (a `ch_...` charge id goes into that field too). `reason` goes to `metadata.reason` |
+| `refundPartial` | `refunds.create` with `amount` | `amountInCents` must be a positive integer, at most what is left to refund |
+| `cancelSubscription` | `subscriptions.cancel` | Takes a `sub_...`, or a `cs_...` that it resolves to its subscription (`no_subscription` if there is none). Immediate and irreversible |
+
+`retrieveCheckout` status on Stripe, first match wins:
+
+| Condition | `status` |
+| --- | --- |
+| The charge has any amount refunded, partial included | `refunded` |
+| Session `status` is `expired` | `expired` |
+| `payment_status` is `paid` or `no_payment_required` | `paid` |
+| Session `status` is `open` or `complete` | `pending` |
+| Anything else | `unknown` |
+
+Stripe's `failed` and `cancelled` are never reported by this mapping. `amountRefundedInCents` is the
+charge's `amount_refunded`, so a partial refund shows `refunded` with the refunded amount below
+`amountInCents`.
+
+### `createCheckoutSession` for full control
+
+When you need a session parameter the contract does not model, build the params yourself.
+`createCheckoutSession(client, params)` passes them to `checkout.sessions.create` unchanged and
+returns `{ uiMode: 'hosted', url, sessionId }` or `{ uiMode: 'embedded', clientSecret, sessionId }`,
+or throws `CheckoutSessionMisconfigError` when the field for that mode is missing:
+
+```ts
+// Needs: a Stripe account (STRIPE_SECRET_KEY in test mode) and npm install stripe@14
+import { createCheckoutSession, stripePayments } from "loopzero-plugin-payments/stripe";
+
+const session = await createCheckoutSession(stripePayments().getStripeClient(), {
+  mode: "payment",
+  line_items: [{ price_data: { currency: "usd", unit_amount: 1999, product_data: { name: "Coffee" } }, quantity: 1 }],
+  success_url: "https://shop.example/thanks",
+  cancel_url: "https://shop.example/cart",
+});
+if (session.uiMode === "hosted") console.log(session.sessionId, session.url);
+```
+
+## AbacatePay
+
+AbacatePay is a Brazilian gateway that settles in reais and serves PIX, Brazil's instant payment
+scheme. The provider calls its v2 REST API with `fetch`.
+
+```ts
+// Needs: an AbacatePay account (ABACATEPAY_API_KEY) with a product id in ABACATEPAY_PRODUCT_ID
+import { supportsPix } from "loopzero-plugin-payments";
+import { AbacatePayProvider } from "loopzero-plugin-payments/abacatepay";
+
+const abacatepay = AbacatePayProvider({
+  apiKey: process.env.ABACATEPAY_API_KEY!,
+  webhookSecret: process.env.ABACATEPAY_WEBHOOK_SECRET,
+  methods: ["PIX"],
+});
+
+const checkout = await abacatepay.createCheckout({
+  items: [{ ref: process.env.ABACATEPAY_PRODUCT_ID!, quantity: 1 }],
+  successUrl: "https://shop.example/thanks",
+});
+if (checkout.uiMode === "hosted") console.log("checkout", checkout.id, checkout.url);
+
+// A PIX code to show in your own page, with no redirect.
+if (supportsPix(abacatepay)) {
+  const pix = await abacatepay.createPixCharge({ amountInCents: 4990, description: "Coffee", expiresInSeconds: 900 });
+  console.log("copy and paste:", pix.brCode);
+  console.log("QR as base64 PNG:", pix.brCodeBase64.length, "characters");
+  console.log("status:", (await abacatepay.retrieveCheckout(pix.id)).status);
+}
+```
+
+`AbacatePayProvider` options:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `apiKey` | `string` | required | Sent as `Authorization: Bearer <apiKey>`. `TypeError` when empty |
+| `webhookSecret` | `string` | none | The per-merchant secret set on the webhook. Needed by `verifyWebhook` (`missing_webhook_secret` without it) |
+| `signatureKey` | `string` | none | Also check the `X-Webhook-Signature` header, a base64 HMAC-SHA256 of the raw body. Off when unset |
+| `methods` | `string[]` | none, the API decides | Payment methods sent with every checkout, such as `['PIX']`. A store without card payments needs it: by the package's notes, the API default then refuses the checkout with `CARD is not available for this store` |
+| `baseUrl` | `string` | `'https://api.abacatepay.com/v2'` | Another host, such as a sandbox. Trailing slashes are removed |
+| `timeoutMs` | `number` | `10000` | Limit on each API call, body included. Past it, while the provider waits for the response headers, the call throws `upstream_timeout`. Once headers have arrived the timer still runs while the body is read, and a body that is still arriving when it fires rejects with the platform's `DOMException` `TimeoutError` (`code` 23), not a `PaymentProviderError`. A value that is not a positive number falls back to the default |
+| `fetchImpl` | `(url, init) => Promise<Response>` | global `fetch` | Replace `fetch`, for tests |
+
+What each call does on AbacatePay:
+
+| Call | Request | Notes |
+| --- | --- | --- |
+| `createCheckout` | `POST /checkouts/create`, or `POST /subscriptions/create` with `mode: 'subscription'` | `items` become `{ id: ref, quantity }`. `successUrl` is sent as `completionUrl`, `cancelUrl` as `returnUrl`, `customerRef` as `customerId`. `idempotencyKey` is ignored |
+| `createPixCharge` | `POST /transparents/create` with `method: 'PIX'` | `amountInCents` must be a positive integer of centavos. Returns `brCode` (copy and paste) and `brCodeBase64` (a PNG of the QR code) |
+| `retrieveCheckout` | `GET /checkouts/get?id=` for `bill_...`; `GET /transparents/check?id=` for `pix_char_...`, `char_...`, `card_...` | Any other prefix throws `unknown_reference` before a request |
+| `refund` | `POST /checkouts/refund` for `bill_...`; `POST /transparents/refund` for the charge prefixes | Always the full amount |
+| `cancelSubscription` | `POST /subscriptions/cancel` | Takes a `subs_...` id only, which exists after the customer pays; take it from the subscription webhook |
+
+`retrieveCheckout` maps `PENDING`, `PAID`, `EXPIRED`, `CANCELLED` and `REFUNDED` to the lowercase
+status and anything else to `unknown`. `currency` is always `BRL`. `amountRefundedInCents` is the
+whole amount for a refunded charge and `0` otherwise.
+
+A failed call throws `PaymentProviderError`. A refusal carries the API's error text, for example
+`AbacatePay refused the request (HTTP 400): No products found` with code `checkout_failed`. A body
+that is not JSON, an unreachable host (`network_error`) and a timeout before the headers
+(`upstream_timeout`) are reported the same way. A timeout while the body is still arriving is the
+exception: it rejects with a `DOMException` named `TimeoutError`, so catch that too.
+
+The API wraps every answer as `{ data, error, success }`. The provider returns `data` only: in a
+`CheckoutResult` or `PixChargeResult`, `raw` is the unwrapped `data` object, not the whole
+response, and `id` is an empty string `""` when the API sent no `id`. Check `id` before you store it.
+
+### PIX charges
+
+`createPixCharge(input)` takes:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `amountInCents` | `number` | required | Centavos, a positive integer. `invalid_amount` otherwise |
+| `description` | `string` | none | Sent as `description` |
+| `expiresInSeconds` | `number` | none, the API decides | Sent to AbacatePay as `expiresIn` |
+| `customer` | `{ name?, email?, taxId?, cellphone? }`, all `string` | none | Copied unchanged into the request's `customer` |
+| `metadata` | `Record<string, string>` | none | Copied into the request's `metadata` |
+
+It returns:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | The charge id (`pix_char_...`), for `retrieveCheckout` and `refund`. `""` when the API sent none |
+| `brCode` | `string` | The copy-and-paste PIX code. A response without one throws `missing_br_code` |
+| `brCodeBase64` | `string` | The same code as a base64 PNG of the QR code. `""` when the API sent none |
+| `provider` | `string` | `"abacatepay"` |
+| `raw` | `unknown` | The unwrapped `data` object of the response |
+
+### Subscriptions
+
+`cancelSubscription(reference)` on either provider returns a `SubscriptionStatus`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `id` | `string` | The subscription id |
+| `status` | `'active' \| 'cancelled' \| 'unknown'` | The type allows three values, but neither shipped `cancelSubscription` returns `active`. Stripe gives `cancelled` only when the subscription's status is `canceled`, AbacatePay only when it is `CANCELLED` (any case); every other status is `unknown`. The gateway's own status is in `raw` |
+| `provider` | `string` | `"stripe"` or `"abacatepay"` |
+| `raw` | `unknown` | The gateway's answer |
+
+The package's notes record that subscriptions could not be created on a test account
+(`PIX Automático is not available for this store`), so the subscription path is shipped but was not
+confirmed against the live API.
+
+### AbacatePay webhooks
+
+AbacatePay sends the per-merchant secret with every delivery, in the `x-webhook-secret` header and
+as `?webhookSecret=` in the URL. The provider compares it in constant time and refuses the delivery
+when neither carries it. Pass both `headers` and `url` so either works; a `url` that is not
+absolute is refused as `signature_invalid`.
+
+The `X-Webhook-Signature` header is an HMAC of the body under a key AbacatePay publishes in its own
+documentation, which the package exports as `ABACATEPAY_DOCUMENTED_PUBLIC_KEY`. Anyone can compute
+it, including someone who changes the body and then recomputes it for the new body. It catches a
+body damaged by accident, and proves neither who sent the request nor that nobody altered it on
+purpose. The per-merchant secret proves the sender knows the secret, but it is not bound to the
+body: anyone who has seen one delivery's secret can send any body with it. Keep the secret out of
+logs (it is in the URL), and confirm a payment with `retrieveCheckout` before you ship. The
+signature is checked only when you set `signatureKey`:
+
+```ts
+import { createHmac } from "node:crypto";
+import { ABACATEPAY_DOCUMENTED_PUBLIC_KEY, AbacatePayProvider } from "loopzero-plugin-payments/abacatepay";
+
+const abacatepay = AbacatePayProvider({
+  apiKey: "abc_dev_key",
+  webhookSecret: "my-webhook-secret",
+  signatureKey: ABACATEPAY_DOCUMENTED_PUBLIC_KEY,
+});
+
+const rawBody = JSON.stringify({ id: "log_1", event: "transparent.completed", data: { id: "pix_char_1" } });
+const signature = createHmac("sha256", ABACATEPAY_DOCUMENTED_PUBLIC_KEY).update(rawBody).digest("base64");
+
+// The secret in the query string, as AbacatePay appends it.
+const event = await abacatepay.verifyWebhook({
+  rawBody,
+  url: "https://shop.example/api/payments/webhook/abacatepay?webhookSecret=my-webhook-secret",
+  headers: { "x-webhook-signature": signature },
+});
+console.log(event.type, event.providerEventType, event.id);
+
+// The same body, changed after signing.
+try {
+  await abacatepay.verifyWebhook({
+    rawBody: rawBody.replace("log_1", "log_2"),
+    headers: { "x-webhook-secret": "my-webhook-secret", "x-webhook-signature": signature },
+  });
+} catch (error) {
+  console.log((error as Error).name, (error as Error).message);
+}
+// checkout.completed transparent.completed log_1
+// WebhookSignatureError X-Webhook-Signature does not match an HMAC-SHA256 of the raw body under the configured signatureKey.
+```
+
+After verification, a body that is not JSON, or has no `id`, throws `PaymentProviderError`
+`malformed_webhook_body`.
+
+## Write your own provider
+
+Any object with the four methods is a provider. `definePaymentProvider(impl)` checks the shape when
+your app starts, so a broken provider fails at boot rather than on a customer's checkout. It returns
+the same object.
+
+This provider keeps charges in memory, a stand-in for a gateway with no package of its own. Its
+webhook is authenticated by an HMAC header, in the same way a real one would be:
+
+```ts
+import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+  definePaymentProvider,
+  definePaymentWebhook,
+  payments,
+  supportsPix,
+  WebhookSignatureError,
+  type CheckoutStatus,
+} from "loopzero-plugin-payments";
+
+const SECRET = "ledger-webhook-secret";
+const charges = new Map<string, CheckoutStatus["status"]>();
+
+const ledger = definePaymentProvider({
+  name: "ledger",
+  async createCheckout(input) {
+    const id = `led_${charges.size + 1}`;
+    charges.set(id, "pending");
+    return { id, uiMode: "hosted" as const, url: `https://pay.ledger.example/${id}`, provider: "ledger", raw: input };
+  },
+  async verifyWebhook(req) {
+    const expected = createHmac("sha256", SECRET).update(req.rawBody).digest("hex");
+    const received = req.headers["x-ledger-signature"] ?? "";
+    if (received.length !== expected.length || !timingSafeEqual(Buffer.from(received), Buffer.from(expected))) {
+      throw new WebhookSignatureError("ledger", "bad x-ledger-signature");
+    }
+    const body = JSON.parse(req.rawBody) as { id: string; kind: string; charge: string };
+    if (body.kind === "paid") charges.set(body.charge, "paid");
+    return {
+      type: body.kind === "paid" ? "checkout.completed" : "unknown",
+      id: body.id,
+      providerEventType: body.kind,
+      provider: "ledger",
+      raw: body,
+    };
+  },
+  async retrieveCheckout(reference) {
+    return { id: reference, status: charges.get(reference) ?? "unknown", provider: "ledger", raw: null };
+  },
+  async refund(input) {
+    charges.set(input.reference, "refunded");
+    return { id: `ref_${input.reference}`, provider: "ledger", raw: null };
+  },
+});
+
+const plugin = payments({ providers: { ledger } });
+plugin.registry.register(definePaymentWebhook("checkout.completed", async (e) => console.log("paid event", e.id)));
+
+const checkout = await ledger.createCheckout({ items: [{ ref: "coffee", quantity: 1 }] });
+console.log(checkout.id, checkout.uiMode === "hosted" ? checkout.url : "");
+console.log("supports PIX:", supportsPix(ledger));
+
+const rawBody = JSON.stringify({ id: "wh_1", kind: "paid", charge: checkout.id });
+const sign = (body: string) => createHmac("sha256", SECRET).update(body).digest("hex");
+console.log(JSON.stringify(await plugin.handleWebhook("ledger", { rawBody, headers: { "x-ledger-signature": sign(rawBody) } })));
+console.log(JSON.stringify(await plugin.handleWebhook("ledger", { rawBody, headers: { "x-ledger-signature": "0".repeat(64) } })));
+console.log("status:", (await ledger.retrieveCheckout(checkout.id)).status);
+
+try {
+  definePaymentProvider({ name: "broken" } as never);
+} catch (error) {
+  console.log((error as Error).message);
+}
+// led_1 https://pay.ledger.example/led_1
+// supports PIX: false
+// paid event wh_1
+// {"status":"ok","eventId":"ledger:wh_1","duplicate":false}
+// {"status":"signature_invalid","provider":"ledger","message":"bad x-ledger-signature"}
+// status: paid
+// definePaymentProvider: impl.createCheckout must be a function
+```
+
+What a provider must do for the plugin to work:
+
+- **Throw `WebhookSignatureError` for a request that fails authentication.** `handleWebhook` turns
+  that class, and only that class, into `signature_invalid`. Any other error propagates.
+- **Return a non-empty event `id`.** It is the idempotency key; an empty id throws
+  `invalid_event_id`.
+- **Add a capability by adding the method.** The guards only check that `createPixCharge`,
+  `refundPartial` or `cancelSubscription` is a function. `definePaymentProvider` throws `TypeError`
+  when `name` is empty, a base method is missing, or `createPixCharge` or `refundPartial` is present
+  and not a function.
+- **Throw `PaymentProviderError(provider, code, message, cause?)`** for refusals, so callers can
+  branch on `code` the same way for every gateway.
+
+## Next
+
+- [Payments](/loopzero/plugins/payments): the checkout input, statuses, refunds and errors.
+- [Webhooks and idempotency](/loopzero/plugins/payments-webhooks): what happens after
+  `verifyWebhook` returns.
+- [Plugins overview](/loopzero/plugins)

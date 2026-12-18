@@ -1,13 +1,18 @@
 ---
 icon: google
-title: "loopzero-auth-google"
-description: Google OAuth (OIDC) provider for the loopzero-sdk Auth.create orchestrator.
+title: Google sign-in
+description: loopzero-auth-google, the Google OpenID Connect provider. Options, discovery, mandatory PKCE, the profile and tokens, testing against a local stand-in, and every error code.
 ---
 
-`loopzero-auth-google` is the Google OAuth (OIDC) provider for the `loopzero-sdk` auth
-orchestrator (`Auth.create`). It composes OIDC discovery, PKCE (S256), the
-authorization-code flow, and the userinfo fetch on top of the `loopzero/server/auth`
-primitives, with zero runtime dependencies.
+# Google sign-in
+
+`loopzero-auth-google` exports `google(options)`, a provider for [`Auth.create`](/loopzero/plugins/auth-create).
+It signs users in with Google's OpenID Connect endpoints: it finds them by discovery, sends the user
+to Google with PKCE, exchanges the code and reads the user from the userinfo endpoint.
+
+Use it when your users have Google accounts, including Google Workspace. For GitHub accounts use
+[GitHub sign-in](/loopzero/plugins/auth-github); for people with only an email address use
+[magic links](/loopzero/plugins/auth-magic-link).
 
 ## Install
 
@@ -15,119 +20,193 @@ primitives, with zero runtime dependencies.
 pnpm add loopzero-auth-google loopzero-sdk loopzero
 ```
 
-Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`.
+Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`. No runtime
+dependencies. This page describes version 0.2.0.
 
-## Usage
+## Create a Google OAuth client
 
-```ts title="server/auth/index.ts"
-import { Auth } from 'loopzero-sdk/server/auth'
-import { google, type GoogleProfile } from 'loopzero-auth-google'
-import { sessionManager } from './session.js'
+1. In the Google Cloud Console, open **APIs & Services**, **Credentials**, **Create credentials**,
+   **OAuth client ID**, and choose **Web application**.
+2. Add the URL of your callback route under **Authorized redirect URIs**, for example
+   `http://localhost:3000/api/auth/google/callback`. It must equal `redirectUri` below.
+3. Put the client ID and secret in your environment as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
 
-export const auth = Auth.create({
-  session: sessionManager,
-  providers: [
-    google({
-      clientId: process.env.GOOGLE_CLIENT_ID!,
-      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
-      redirectUri: 'https://myapp.com/api/auth/google/callback',
-    }),
-  ],
-  onSignIn: async ({ profile }) => {
-    // onSignIn is generic over the profile, so name the provider's type here.
-    const { sub, email } = profile as GoogleProfile
-    return { userId: sub, email }
-  },
+To wire it into routes, follow [Add sign-in to an app](/loopzero/plugins/add-sign-in) with
+`google(...)` in place of `github(...)` and `"google"` as the provider name.
+
+## Options
+
+```text
+google({
+  clientId: string,
+  clientSecret: string,
+  redirectUri: string,
+  oidcBaseUrl?: string,
+  timeoutMs?: number,
 })
 ```
 
-### Use it in LoopZero routes
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `clientId` | `string` | required | The OAuth client ID |
+| `clientSecret` | `string` | required | Sent in the body of the token request |
+| `redirectUri` | `string` | required | Sent as `redirect_uri` on both requests. Google rejects a value that is not registered |
+| `oidcBaseUrl` | `string` | `https://accounts.google.com` | The issuer to run discovery against. Must be `https`, or `http` on a loopback host (`localhost`, `127.x.x.x`, `::1`) |
+| `timeoutMs` | `number` | `10000` | Limit for each call to the token and userinfo endpoints. Discovery has no limit. The limit covers the wait for the response headers. The timer keeps running while the body is read, and a body still arriving when it fires rejects with the platform's `DOMException` named `TimeoutError` (`code` 23), not with `upstream_timeout` |
 
-`Auth.create` works with Node's `IncomingMessage` and `ServerResponse`, so it fits a Node
-HTTP server. A LoopZero route receives a Web `Request`. There, call the provider directly
-and keep the session with `createSessionManagerWeb`:
+There is no `scopes` option. The provider always asks for `openid profile email` and nothing else,
+so it cannot request Drive, Calendar or offline access.
 
-```ts title="server/routes/auth/google/start.ts"
-import { generateOAuthState, generatePkceChallenge } from 'loopzero/server/auth'
-import { route } from 'loopzero/server/define'
-import { provider, transactions } from '../../../auth/google.js'
+## How a sign-in runs
 
-export const GET = route()
-  .policy('public') // the visitor has no session yet
-  .handler(async () => {
-    const pkce = await generatePkceChallenge()
-    const tx = {
-      state: generateOAuthState(),
-      pkceVerifier: pkce.codeVerifier,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 600_000,
-    }
-    const headers = new Headers()
-    await transactions.createSession(headers, tx)
-    headers.set('location', (await provider.createAuthorizationURL(tx)).href)
-    return new Response(null, { status: 302, headers })
-  })
-  .build()
-```
+1. **Discovery.** On the first call, the provider fetches
+   `<oidcBaseUrl>/.well-known/openid-configuration` and keeps the result for the life of the
+   process. A failed fetch is not kept, so the next call tries again. Every endpoint it returns
+   must be `https` or loopback.
+2. **Authorization URL.** `createAuthorizationURL(tx)` needs `tx.pkceVerifier`; without one it
+   throws `missing_pkce_verifier`. `Auth.create` always provides one. The URL carries
+   `response_type=code`, `client_id`, `redirect_uri`, `scope=openid profile email`, `state`,
+   `code_challenge` and `code_challenge_method=S256`.
+3. **Callback.** `handleCallback(request, tx)` checks `code` and `state`, posts the code with the
+   verifier to the token endpoint, then calls the userinfo endpoint with the access token. It
+   accepts a Web `Request` or a Node `IncomingMessage`.
 
-```ts title="server/routes/auth/google/callback.ts"
-import { route } from 'loopzero/server/define'
-import { provider, sessions, transactions } from '../../../auth/google.js'
+The ID token is returned in `rawTokens.idToken` as Google sent it. The provider does not verify its
+signature or read its claims: the profile comes from the userinfo endpoint, over the TLS connection.
 
-export const GET = route()
-  .policy('public')
-  .handler(async ({ request }) => {
-    const tx = await transactions.getSession(request)
-    if (!tx || tx.expiresAt < Date.now()) return new Response('sign-in expired', { status: 400 })
-
-    const { profile } = await provider.handleCallback(request, tx)
-    const headers = new Headers({ location: '/' })
-    await sessions.createSession(headers, { userId: profile.sub, email: profile.email })
-    return new Response(null, { status: 302, headers })
-  })
-  .build()
-```
-
-`provider` is your `google()` instance. `sessions` and `transactions` are two
-`createSessionManagerWeb(...)` cookies: the user's session, and the OAuth state that has to
-survive the redirect. [Getting started](/loopzero/plugins/getting-started) shows that file
-for GitHub. `handleCallback` rejects a callback whose `state` does not match.
-
-<Callout type="warn">
-  In production, unless your session manager returns a secret from `getCookieSecret()`,
-  `Auth.create` needs `LOOPZERO_OAUTH_TX_SECRET` set to at least 32 random characters.
-  It encrypts the transaction cookie, and `Auth.create` throws without one of them.
-</Callout>
-
-Create an OAuth 2.0 Client ID (type **Web application**) in the Google Cloud Console,
-add your callback URI, and set `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` in `.env`.
-The `openid`, `profile`, and `email` scopes are added automatically.
-
-## Profile shape
+This program runs the whole flow against a local stand-in for Google, so it needs no account:
 
 ```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { google } from "loopzero-auth-google";
+
+// A stand-in for accounts.google.com, on a loopback address the provider accepts over http.
+const issuer = createServer((req, res) => {
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/.well-known/openid-configuration") {
+    res.end(JSON.stringify({
+      issuer: base,
+      authorization_endpoint: `${base}/o/oauth2/v2/auth`,
+      token_endpoint: `${base}/token`,
+      userinfo_endpoint: `${base}/userinfo`,
+    }));
+  } else if (req.url === "/token") {
+    res.end(JSON.stringify({ access_token: "ya29.example", id_token: "eyJ.example", expires_in: 3599 }));
+  } else {
+    res.end(JSON.stringify({ sub: "10769150350006150715113082367", email: "ada@example.com", email_verified: true, name: "Ada" }));
+  }
+});
+await new Promise<void>((resolve) => issuer.listen(0, "127.0.0.1", resolve));
+const base = `http://127.0.0.1:${(issuer.address() as AddressInfo).port}`;
+
+const provider = google({
+  clientId: "1234.apps.googleusercontent.com",
+  clientSecret: "example-secret",
+  redirectUri: "http://localhost:3000/api/auth/google/callback",
+  oidcBaseUrl: base,
+});
+
+const tx = { state: "s1", pkceVerifier: "a-verifier-of-at-least-43-characters-xxxxxxxx", createdAt: Date.now(), expiresAt: Date.now() + 600_000 };
+const url = await provider.createAuthorizationURL(tx);
+console.log("authorize at:", url.pathname, "| scope:", url.searchParams.get("scope"), "| method:", url.searchParams.get("code_challenge_method"));
+
+const result = await provider.handleCallback(new Request("http://localhost:3000/api/auth/google/callback?code=c1&state=s1"), tx);
+console.log("profile:", result.profile);
+console.log("tokens:", Object.keys(result.rawTokens ?? {}).join(", "));
+issuer.close();
+```
+
+```text
+authorize at: /o/oauth2/v2/auth | scope: openid profile email | method: S256
+profile: {
+  sub: '10769150350006150715113082367',
+  email: 'ada@example.com',
+  email_verified: true,
+  name: 'Ada',
+  picture: undefined,
+  locale: undefined
+}
+tokens: accessToken, refreshToken, idToken, expiresAt
+```
+
+`refreshToken` is listed because the key is always set; its value is `undefined` unless Google sent
+one. The provider does not ask for offline access, so in practice it is `undefined`.
+
+## The profile
+
+```text
 interface GoogleProfile {
-  sub: string // OIDC subject — case-sensitive, never lowercased
-  email: string
-  email_verified: boolean
-  name?: string
-  picture?: string
-  locale?: string
+  sub: string;
+  email: string;
+  email_verified: boolean;
+  name?: string;
+  picture?: string;
+  locale?: string;
 }
 ```
 
-<Callout type="warn">
-  `sub` is the canonical Google user identifier and is preserved verbatim. **Never
-  lowercase, normalize, or trim it** — different casings refer to different accounts.
-  The `email_verified` boolean is surfaced as-is; you decide whether to gate user
-  creation on `email_verified === true`.
-</Callout>
+| Field | What it holds |
+| --- | --- |
+| `sub` | Google's ID for the account. Stable and case-sensitive: store it as it comes, without lowercasing or trimming, and key your users on it |
+| `email` | The address. Required: a userinfo answer without one fails with `missing_email`. An address can change owner over time, so do not key users on it |
+| `email_verified` | `true` when Google has verified the address. When Google leaves the field out, the provider sets `false`. Check it before you link the account to an existing user with the same address |
+| `name`, `picture`, `locale` | Copied from the userinfo answer when present |
 
-## Notes
+`rawTokens` holds `accessToken`, `refreshToken`, `idToken` and `expiresAt` (milliseconds since the
+epoch, computed from `expires_in`, or `undefined`).
 
-- **Custom scopes** (Drive, Gmail, Calendar) are not yet first-class via `opts.scopes`.
-  Wrap the provider and post-process the URL in `createAuthorizationURL` to add them.
-- **Testing** — set `NODE_ENV=test` and `MOCK_GOOGLE_OIDC_BASE_URL=http://localhost:9999`
-  to route OIDC discovery to a local sidecar. Production builds ignore this env var.
-- Common error codes: `missing_pkce_verifier`, `state_mismatch`, `token_exchange_failed`,
-  `missing_sub` / `missing_email`, and OIDC discovery `403` / `404` (wrong base URL).
+## Test against a local server
+
+`oidcBaseUrl` is the plain way to point the provider at a stand-in, as above. There is a second way
+for test suites that cannot change the options: when `NODE_ENV` is `test` and
+`MOCK_GOOGLE_OIDC_BASE_URL` is set, that variable wins over `oidcBaseUrl`. It must name a loopback
+host, or the provider throws `ssrf_env_override_non_loopback`. With any other `NODE_ENV` the
+variable is ignored.
+
+```ts
+import { google, GoogleAuthError } from "loopzero-auth-google";
+
+process.env.NODE_ENV = "test";
+process.env.MOCK_GOOGLE_OIDC_BASE_URL = "http://oidc.internal.example";
+
+const provider = google({ clientId: "id", clientSecret: "secret", redirectUri: "http://localhost:3000/cb" });
+try {
+  await provider.createAuthorizationURL({ state: "s1", pkceVerifier: "v".repeat(43), createdAt: Date.now(), expiresAt: Date.now() + 600_000 });
+} catch (err) {
+  if (!(err instanceof GoogleAuthError)) throw err;
+  console.log(err.code);
+}
+// ssrf_env_override_non_loopback
+```
+
+## Errors
+
+The provider throws `GoogleAuthError`, exported from the package, with a `code`:
+
+| `code` | When | Message |
+| --- | --- | --- |
+| `missing_pkce_verifier` | The transaction has no `pkceVerifier`, in either method | `OAuthTransaction must include pkceVerifier for Google (PKCE is mandatory per RFC 7636).`, or `Transaction missing pkceVerifier`, an em dash and `Google requires PKCE` on the callback |
+| `insecure_oidc_url` | `oidcBaseUrl`, or a discovered endpoint, is not `https` and not loopback `http`, or is not a URL | `<what> must use https (got "<protocol>//<host>"); only loopback hosts may use http.`, for example `oidcBaseUrl must use https (got "http://example.com"); only loopback hosts may use http.`; or `<what> "<url>" is not a valid absolute URL` |
+| `ssrf_env_override_non_loopback` | `MOCK_GOOGLE_OIDC_BASE_URL` is used and is not a loopback URL | `MOCK_GOOGLE_OIDC_BASE_URL must target a loopback host (got "<host>"); the test override cannot point at an external host (SSRF guard, #192).`, or `MOCK_GOOGLE_OIDC_BASE_URL "<value>" is not a valid URL` |
+| `missing_code` | The callback URL has no `code` | `OAuth callback URL missing code query param` |
+| `state_mismatch` | `state` is missing or differs from `tx.state` | `OAuth state query param does not match transaction state (CSRF guard)` |
+| `token_exchange_failed` | The token endpoint answered with a non-2xx status | `Google token exchange failed: HTTP <status>` |
+| `missing_access_token` | The token answer has no `access_token` | `Google token response did not include access_token` |
+| `no_userinfo_endpoint` | Discovery returned no `userinfo_endpoint` | `OIDC discovery metadata lacks userinfo_endpoint`, an em dash and `cannot fetch profile` |
+| `userinfo_fetch_failed` | The userinfo endpoint answered with a non-2xx status | `Google userinfo fetch failed: HTTP <status>` |
+| `missing_sub` | The userinfo answer has no `sub` | `Google userinfo response missing required sub field` |
+| `missing_email` | The userinfo answer has no `email` | `Google userinfo response missing required email field` |
+| `upstream_timeout` | No response headers from the token or userinfo endpoint within `timeoutMs`. A slow body gives a `DOMException` `TimeoutError` instead | `Google <token endpoint or userinfo endpoint> did not answer within <n> ms` |
+
+Two failures come from discovery in `loopzero/server/auth` and are not `GoogleAuthError`: a
+non-2xx discovery answer throws a plain `Error` with the message
+`OIDC discovery failed: <status> <statusText> at <url>`, and an unsafe endpoint in the discovery
+document throws `OidcInsecureEndpointError` (`code: "oidc_insecure_endpoint"`). A network failure is
+not wrapped either.
+
+## Next
+
+- [Add sign-in to an app](/loopzero/plugins/add-sign-in): the routes, the session and the cookie.
+- [`Auth.create`](/loopzero/plugins/auth-create): the options, the methods and the flow's own errors.
+- [GitHub sign-in](/loopzero/plugins/auth-github) and [magic links](/loopzero/plugins/auth-magic-link).
