@@ -34,8 +34,9 @@ What the server does:
 
 - `tools/list` lists every tool with the JSON Schema of its `inputSchema`.
 - `tools/call` runs the handler. A string result is one `text` part. An array of SDK content blocks
-  maps part for part, an image block becoming an MCP `image` part. Anything else is sent as JSON
-  text.
+  maps part for part, an image block becoming an MCP `image` part. Anything else goes through
+  `JSON.stringify` into one `text` part. A handler that returns `undefined` therefore gives a `text`
+  part with no `text` field (`{"type":"text"}`), so return a string or a JSON value.
 - A handler that throws answers `isError: true` with the error's message. An unknown tool answers
   `isError: true` with `Unknown tool: <name>`. Neither is a protocol error, so the client's model
   reads them.
@@ -49,12 +50,14 @@ What the server does:
 - A method other than `POST` gets `405` with `allow: POST`. A body that is not JSON gets `400` with
   JSON-RPC error `-32700`; a batch gets `400` with `-32600`. A notification gets `202`. An unknown
   method gets JSON-RPC error `-32601`.
-- It serves tools only: no resources and no prompts. [App resources](#publish-an-app-resource) are
-  served only for an agent module.
+- It serves tools and no prompts. With the `skills` option it also declares `resources` and lists
+  each skill's files as `skill://` resources to clients on 2026-07-28; a client that negotiated a
+  2025 revision with `initialize` sees `tools` only. [App resources](#publish-an-app-resource) are served
+  only for an agent module.
 
-Today every request on revision 2026-07-28 writes a line to stderr that starts with
+Today most requests on revision 2026-07-28 write a line to stderr that starts with
 `responseMode: 'json' drops mid-call notifications`. It comes from the MCP server library and does
-not affect the answer.
+not affect the answer. A `subscriptions/listen` request and a notification do not write it.
 
 ### Options
 
@@ -147,6 +150,9 @@ const lookupOrder = Tool.create({
 
 export const mcp = true;
 
+// Every agent file says who may run it. "public": anyone who can reach the app.
+export const policy = "public";
+
 export default AgentBuilder.create()
   .model("openai/gpt-4o-mini")
   .system("You answer questions about orders.")
@@ -156,16 +162,19 @@ export default AgentBuilder.create()
 
 - The client gets the agent's tools, `lookup_order` here, not the agent: the model and the system
   prompt are not used. To let a client talk to the agent itself, use [A2A](/loopzero/a2a).
-- Who may call is decided by the agent's `policy` export, as for its other routes. **Without a
-  `policy` export, anyone who can reach the app may call the tools**, as with `policy = "public"`.
-  The file above has none. A function policy receives `{ subject, params }`, where `subject` is the
+- Who may call is decided by the agent's `policy` export, as for its other routes. Every agent file
+  must have one: scanning the app (which `loopzero dev` and `loopzero mcp` do) throws
+  `MissingAgentPolicyError` with the message `Agent policy not declared: every agent says who may
+  run it (ADR 0001).` for a file without it. `policy = "public"`, as above, lets anyone who can
+  reach the app call the tools. A function policy receives `{ subject, params }`, where `subject` is the
   caller your app resolves from the request in `server/context.ts`, or `null`, and `params` is
   `{ agent: "<name>", endpoint: "mcp" }`. It returns `true`, `false` or an `AccessDecision`. A
   refused caller gets `403` with code `FORBIDDEN`.
 - The policy runs before the cross-site check below, so a refused caller gets `403` or `401` even
   without the header.
 - By default the route checks for cross-site requests: each request needs the header
-  `X-LoopZero-Action: 1`, and an `Origin` header, when present, must match the host. Otherwise the
+  `X-LoopZero-Action: 1`, and when both `Origin` and `Host` are present and not empty, the origin's
+  host must match `Host`. A missing or empty `Origin` or `Host` skips that comparison. Otherwise the
   answer is `403` with code `CSRF_FAILED`. A LoopZero client sends it with
   `headers: { "X-LoopZero-Action": "1" }`; other MCP clients need the same setting.
 - A tool that requires human approval is refused with
@@ -287,8 +296,10 @@ open CORS. The card adds `$schema`, `version` (your app's version, else that of 
 | `repository` | `{ url, source, subfolder?, id? }` | Optional |
 | `icons` | `{ src, mimeType?, sizes?, theme? }[]` | Optional. `theme` is `"light"` or `"dark"` |
 
-A card that breaks a rule answers `500` with code `MCP_SERVER_CARD_INVALID` and the rule as message,
-such as `mcpServerCard.description must be a string of 1 to 100 characters`.
+A card whose `name`, `description` or `title` breaks its rule, or that is not an object, answers
+`500` with code `MCP_SERVER_CARD_INVALID` and the rule as message, such as
+`mcpServerCard.description must be a string of 1 to 100 characters`. The other fields are not
+checked at run time: an icon without `src` or with another `theme` is published as written.
 
 `export const mcpOAuth` (`McpOAuthDeclaration`) publishes OAuth protected resource metadata at
 `/.well-known/oauth-protected-resource/api/agents/<name>/mcp`:
@@ -299,7 +310,10 @@ such as `mcpServerCard.description must be a string of 1 to 100 characters`.
 | `scopes` | `string[]` | Optional. Sent as `scopes_supported`, and as `scope` in the challenge |
 | `resourceName` | `string` | Optional. Sent as `resource_name` |
 
-An invalid declaration answers `500` with code `MCP_OAUTH_INVALID`. `mcpOAuth` verifies nothing: it
+A declaration that breaks a rule above (not an object, an empty or non-string entry in
+`authorizationServers` or `scopes`, a non-string `resourceName`) makes the metadata route and the
+challenge answer `500` with code `MCP_OAUTH_INVALID`. The entries are not checked to be URLs: `"abc"`
+is published as is. A caller the policy admits never meets the check. `mcpOAuth` verifies nothing: it
 only changes how a refusal looks. When the `policy` refuses a caller and your app resolved no
 subject, the answer is `401` with code `UNAUTHENTICATED` and
 `WWW-Authenticate: Bearer resource_metadata="<metadata url>"`, so an MCP client can start its
@@ -308,15 +322,36 @@ that refuses anonymous callers, nobody is ever challenged.
 
 ### `loopzero mcp <agent>`
 
+`loopzero mcp <agent>` serves the same tools over stdio, for clients that start servers as
+processes. It scans the app and loads the agent file with Vite, so the app needs these packages, in
+the folder that holds `agents/desk.ts` from above:
+
 ```sh
-npx loopzero mcp desk
+npm install loopzero loopzero-agents loopzero-sdk zod
+npm install --save-dev typescript vite @vitejs/plugin-react@4
 ```
 
-serves the same tools over stdio, for clients that start servers as processes. It finds the agent
-in the app's agents folder and fails with `loopzero mcp: agent 'desk' not found. Available: ...`
-when there is none. Today it ignores messages that arrive while it is still loading the agent, so a
-client that sends `initialize` at once may get no answer; a client that retries, or waits a moment
-after starting the process, gets one. This was checked in the code, not with a desktop client.
+Without `typescript` it stops with `loopzero needs "typescript" to scan your routes, and it is not
+installed.`; without `vite` or `@vitejs/plugin-react` with `Cannot find package '<name>'`. Then a
+client starts `npx loopzero mcp desk` and talks over its stdin and stdout. To try it by hand, send
+it one request after it has loaded:
+
+```sh
+(sleep 5; echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}') | npx loopzero mcp desk
+```
+
+It prints one JSON-RPC line whose `result.tools` lists `lookup_order` with its input schema, and
+exits when its input ends.
+
+- It fails with `loopzero mcp: agent 'desk' not found. Available: ...` when the agents folder has
+  no such agent.
+- Today it ignores messages that arrive while it is still loading the agent (about two seconds in
+  our runs), so a client that sends `initialize` at once may get no answer; a client that retries,
+  or waits a moment after starting the process, gets one.
+- Today, when its input is already closed before the agent has loaded, it never exits. Run it with
+  a client, or with input as above, not with `< /dev/null`.
+
+This was run from a shell as above, not with a desktop client.
 
 ## Ask the user from a served tool
 
@@ -429,7 +464,9 @@ the client's answers and a cancellation. With no question pending it touches the
 seconds, so a cancellation made through another instance can take up to about 10 seconds to stop
 the tool. When
 that instance stops, the tool stops with it: after 45 seconds without a sign of life, a poll marks
-the task `failed` with `The server instance that ran this task stopped`. No tool runs twice. A store
+the task `failed` with `The server instance that ran this task stopped`. That poll does not run the
+tool again in another instance. Nothing deduplicates calls, though: a client that sends the same
+`tools/call` again gets a new task, and the tool runs again. A store
 of your own implements `create`, `get`, `update` and `respond` (`McpTaskStore` in
 `loopzero/server/agent`). The PostgreSQL store was checked in the code, not against a database.
 

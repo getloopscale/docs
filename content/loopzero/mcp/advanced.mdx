@@ -7,8 +7,10 @@ description: Resumed agents and MCP, diagnostics, the OAuth building blocks in l
 
 ## Resumed agents
 
-`Agent.resume()` does not restore `mcpServers`, and today it drops them even when you pass them to
-it again. A resumed agent runs without MCP tools until you pass the servers to `send()`:
+`Agent.resume()` has two paths. When the agent is found in the local registry, which is the usual
+case with the default file session store, it does not restore `mcpServers`, and today it drops them
+even when you pass them to it again. That agent runs without MCP tools until you pass the servers
+to `send()`:
 
 ```ts title="resume.ts"
 // Needs: an OpenRouter API key in OPENROUTER_API_KEY
@@ -66,19 +68,24 @@ resumed, servers passed to resume(): []
 resumed, servers passed to send(): [ 'notes: search_notes' ]
 ```
 
+The other path: when the agent is not registered, and you pass `local.sessionStore` holding its
+records together with `model`, `resume()` calls `Agent.create({ ...options, agentId })`. That keeps
+the `mcpServers` you pass.
+
 Servers from `.loopzero/mcp.json` files are read on every send, so a resumed agent with
-`settingSources` keeps those.
+`settingSources` keeps those on both paths.
 
 ## Diagnostics
 
-The SDK writes no logs of its own unless you install a sink with `setDiagnosticsSink`. Several MCP
-facts reach you only there:
+Without a sink, the SDK drops its ordinary diagnostic lines, and writes only failure lines (such as
+a server that failed to close) to stderr. Install a sink with `setDiagnosticsSink` to get all of
+them. Several MCP facts reach you only there:
 
 ```ts title="diagnostics.ts"
 // Needs: an OpenRouter API key in OPENROUTER_API_KEY
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
-// Diagnostics are dropped unless you install a sink. Keep the MCP lines.
+// Without a sink only failure lines reach stderr. This sink keeps every MCP line.
 setDiagnosticsSink((line) => {
   if (line.toLowerCase().includes("mcp")) process.stdout.write(line);
 });
@@ -173,7 +180,8 @@ ways:
 - `subscriber.watch({ event, ... })` follows one event by push or by polling, from a position you
   can store, so a restart continues where it stopped.
 - `subscriber.subscribe({ onEvent, ... })` takes webhook deliveries. The subscriber starts an HTTP
-  receiver, gives the server a fresh `whsec_` secret per subscription, answers the server's
+  receiver, creates one `whsec_` secret per `subscribe()` call and gives it to the server with every
+  event of that call, answers the server's
   verification challenge, and checks every delivery's signature and timestamp.
 
 ```ts title="events.ts"
@@ -235,23 +243,37 @@ types, not against a live server.
 | `events` | `string[]` | every listed event that offers webhook delivery | The events to subscribe to, one subscription each. Events the server offers only by push or poll are left out of the default; follow those with `watch()` |
 | `arguments` | `Record<string, unknown>` | `{}` | Sent with each subscription |
 | `onEvent` | `(delivery) => void \| Promise<void>` | required | Receives `{ subscriptionId, event }`, with the delivery's JSON body as `event` |
-| `onError` | `(error: Error) => void` | none | A renewal failed. It is retried until the grant runs out |
+| `onError` | `(error: Error) => void` | none | A renewal failed. If `refreshBefore` is still more than 30 seconds away, the subscriber waits 30 seconds and then schedules the next attempt by the renewal rule below, from the time left then. So the retry comes at least 60 seconds after the failure, often later: for a one-hour grant, 327 seconds |
 
 It resolves to `{ subscriptions, unsubscribe() }`. Each entry of `subscriptions` is a grant
 `{ name, id, refreshBefore }`: the event name, the id the server derived for the subscription, and
-the time (a string, as the server sent it) before which the subscriber renews it, or `undefined`
-for no expiry. `subscriptionId` is the `id` of the first grant and is deprecated. Call `close()` on
-the subscriber when done.
+the renewal deadline the server sent (a string), or `undefined` for no expiry. `subscriptionId` is
+the `id` of the first grant and is deprecated. Call `close()` on the subscriber when done.
+
+Renewal timing: the subscriber waits the time left before `refreshBefore` minus a tenth of it, or
+minus 10 minutes if that is less, and never less than 30 seconds. A one-hour grant renews after 54
+minutes; a grant of more than 100 minutes renews 10 minutes before its deadline. The wait is
+capped at 2,147,483,647 ms (about 24.86 days, the largest Node.js timer), so a grant with more than
+that plus 10 minutes left renews after 24.86 days: a 30-day grant renews more than five days before
+its deadline. A grant with
+less than 30 seconds left is therefore renewed after its `refreshBefore`. A `refreshBefore` that is
+not a date is never renewed.
 
 The receiver behaves differently from `watch()`, and the server's own retries are what you rely on:
 
-- A delivery is acknowledged with `200` before `onEvent` runs, so the event is never retried. A
-  rejected promise from `onEvent` is ignored with no error reported. A synchronous throw is not
+- A delivery is acknowledged with `200` before `onEvent` runs, so a failing `onEvent` does not make
+  the server send it again, and the subscriber does not retry it. The server may still redeliver
+  for its own reasons, and the duplicate check below forgets ids, so make `onEvent` safe to run
+  twice for one `eventId`. A rejected promise from `onEvent` is ignored with no error reported. A synchronous throw is not
   caught today: it becomes an uncaught exception, which ends the process unless you handle
   `uncaughtException`. Wrap the body of `onEvent` in `try`/`catch`, or make it `async`.
 - Deliveries are recognised by their `webhook-id`. Each `subscribe()` call remembers its last 1000
-  ids, and a repeat is acknowledged without calling that call's `onEvent` again. Two `subscribe()`
-  calls on one subscriber keep separate lists, so each of their handlers sees a given id once.
+  ids in memory, and a repeat among those is acknowledged without calling that call's `onEvent`
+  again. An older id calls `onEvent` again. Two `subscribe()` calls on one subscriber keep
+  separate lists.
+- Each `subscribe()` call gets a new random callback URL and secret. After a restart the old URL
+  is unknown, so deliveries to it get `404` and never reach `onEvent`. Call `subscribe()` again;
+  the new subscription has a new URL and an empty duplicate list.
 - A body over 1 MiB gets `413`. A bad or missing signature gets `401`, a body that is not a JSON
   object, or an event without `eventId`, `name` or the `x-mcp-subscription-id` header, gets `400`.
   An event for a subscription the receiver does not know yet gets `503` while a subscribe is still
@@ -296,10 +318,16 @@ format that no server following the extension uses.
 
 ## Errors
 
-Every error has a `code`. `NetworkError` and `ConfigurationError` come from `loopzero-sdk` (and
-`loopzero-sdk/errors`); check the class with `instanceof` and branch on `code`. Inside an agent run,
-the errors of a tool call do not throw: they become the tool result, and the failure to start a
-server becomes the `mcp_server_failed` event.
+The SDK's own MCP errors carry a `code`. `NetworkError` and `ConfigurationError` come from
+`loopzero-sdk` (and `loopzero-sdk/errors`); check the class with `instanceof` and branch on `code`.
+A few failures arrive without a code: an HTTP server that cannot be reached at all rejects
+`connectMcpServer` with `TypeError: fetch failed` (with `protocolVersion: "2026-07-28"` it is
+`NetworkError` code `mcp_protocol_unsupported` instead, its message ending
+`Version negotiation probe failed: fetch failed`), and a `type: "sse"` sign-in that times out is a
+plain `Error` ([Authenticate](/loopzero/mcp/authenticate#how-long-the-user-has-to-sign-in)).
+
+Inside an agent run, the errors of a tool call do not throw: they become the tool result, and the
+failure to start a server becomes the `mcp_server_failed` event.
 
 In the messages, `<name>` is the server's configured name.
 
@@ -331,6 +359,9 @@ In the messages, `<name>` is the server's configured name.
 | `mcp_config_unreadable` | `ConfigurationError` | `Cannot read <file>: <cause>` | An `mcp.json` that cannot be read. Thrown by `send()` |
 | `invalid_mcp_tool_filter` | `ConfigurationError` | `MCP server "<name>": tools must be an object`, or `MCP server "<name>": tools.<include or exclude> must be an array of non-empty strings` | A malformed `tools` filter: not an object (or an array), or a list that is not strings. Thrown by `Agent.create` |
 | `mcp_auth_unsupported` | `ConfigurationError` | see [Authenticate](/loopzero/mcp/authenticate#errors) | `auth` without `oauth`, or `auth.oauth` on a cloud agent. Thrown by `Agent.create` |
+| `mcp_init_failed` | the cause's class | `MCP server <name> failed to initialize: <cause's message>` | A server's first connection in an agent run failed. Not thrown: it is the run's `error` (in the result of `wait()`) only when that run ends with status `error`. Its `cause` is the original error when that is a LoopZero error; otherwise (such as the `TypeError` of an unreachable server) `cause` is an `UnknownAgentError` whose own `cause` is the original |
+| `mcp_elicitation_invalid` | `ConfigurationError` | `MCP <name> elicitation answer rejected: <problem>` | An `onMcpElicitation` answer did not match the form. Not thrown: it goes to the diagnostics sink and `cancel` is sent ([Elicitation](/loopzero/mcp/elicitation)) |
+| `cloud_incompatible_mcp_transport` | `ConfigurationError` | `MCP server "<name>" uses transport "<type>", which a cloud agent cannot send. Use type "http" (Streamable HTTP) or run the agent locally.` | A remote server with `type: "sse"` on a cloud agent. Thrown by `Agent.create` |
 | `cloud_stdio_cwd_rejected` | `ConfigurationError` | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` | A stdio `cwd` on a cloud agent |
 | `cloud_incompatible_mcp_stdio_local` | `ConfigurationError` | `MCP server "<name>" uses a local-FS command path (<command>). Cloud agents can't reach local binaries — use a bare command (npx, uvx, node, …) that the PaaS VM image provides, or switch to an HTTP MCP server.` | A stdio command that is a local path, on a cloud agent |
 | `subagent_mcp_unsupported_local` | `ConfigurationError` | `Subagent <file>: per-subagent "mcp" is not yet supported on the local delegation path; declare MCP servers in .loopzero/mcp.json (or the parent) instead` | A subagent file in `.loopzero/agents/` with an `mcp` field; declare the servers on the parent or in `mcp.json` |

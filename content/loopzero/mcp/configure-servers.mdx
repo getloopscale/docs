@@ -5,8 +5,8 @@ description: Every option of a stdio and an HTTP MCP server, how tool names are 
 
 # Configure servers
 
-`mcpServers` maps a name of your choice to a server's configuration. The name appears in the tool
-names the model sees and in every error about that server. An entry with `command` is a stdio
+`mcpServers` maps a name of your choice to a server's configuration. The tool names the model sees
+are built from it ([below](#tool-names-and-filters)), and most errors about a server name it. An entry with `command` is a stdio
 server; an entry with `url` is a remote one.
 
 ## Stdio server options
@@ -15,7 +15,7 @@ server; an entry with `url` is a remote one.
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `command` | `string` | required | The program to run. Looked up on `PATH` like any command |
+| `command` | `string` | required | The program to run. A bare name is looked up on `PATH`; a path, such as `process.execPath`, runs as is |
 | `args` | `string[]` | `[]` | Its arguments |
 | `type` | `"stdio"` | inferred from `command` | Optional marker |
 | `env` | `Record<string, string>` | none | Variables added to the server's environment, after `envPolicy`. They always win |
@@ -38,7 +38,7 @@ larger one is stopped, and the request fails with `NetworkError` code `mcp_buffe
 | --- | --- | --- | --- |
 | `url` | `string` | required | The server's endpoint, such as `https://mcp.example.com/mcp` |
 | `type` | `"http" \| "sse"` | `"http"` | `"http"` is Streamable HTTP. `"sse"` is the older HTTP+SSE transport, where a `GET` on `url` opens the event stream |
-| `headers` | `Record<string, string>` | none | Sent with every request, after the protocol's own headers, so they win. `Authorization` works here |
+| `headers` | `Record<string, string>` | none | Set last on every MCP request, so they replace the SDK's own header of the same name. `Authorization` works here. Exceptions: the notification stream GET of a 2025 or older connection always sends `accept: text/event-stream`, and OAuth discovery requests send none of these headers |
 | `auth` | `McpAuthConfig` | none | An OAuth sign-in, on a local agent ([Authenticate](/loopzero/mcp/authenticate)) |
 | `requestTimeoutMs` | `number` | `30000` | How long one request may wait for an answer |
 | `tools` | `{ include?: string[]; exclude?: string[] }` | all tools | Which of the server's tools the model gets |
@@ -50,7 +50,7 @@ larger one is stopped, and the request fails with `NetworkError` code `mcp_buffe
 
 The model sees each MCP tool as `mcp_<server>_<tool>` when three things hold: the server name has
 only letters, digits and `-`, the tool name has only letters, digits, `-` and `_`, and the result
-is at most 64 characters, the limit providers set on tool names. Any other pair gets
+is at most 64 characters, the SDK's own limit for a model tool name. Any other pair gets
 `mcp__<readable part>_<32 hex characters>`, a name derived from a hash of the server and tool names.
 So prefer server names without `_`.
 
@@ -141,8 +141,8 @@ environment minus every variable whose name looks like a secret.
 
 | `envPolicy` | The server inherits |
 | --- | --- |
-| `"inherit-scrubbed"` (default) | Every variable except those whose name matches, ignoring case, `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `_PWD` or `-PWD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE`, `CONNECTION_STRING`, or a database name followed by `URL`, `URI`, `DSN` or `CONNECTION` (such as `DATABASE_URL`, `REDIS_URL`, `MONGODB_URI`) |
-| `"core"` | Only `PATH`, `HOME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, `TEMP`, `USER` and `LOGNAME` |
+| `"inherit-scrubbed"` (default) | Every variable except those whose name matches, ignoring case, `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `_PWD` or `-PWD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE`, `CONNECTION_STRING`, or one of a fixed list of database and broker names followed by `URL`, `URI`, `DSN` or `CONNECTION`. The list is `DATABASE`, `DB`, `REDIS`, `MONGO`, `MONGODB`, `POSTGRES`, `POSTGRESQL`, `MYSQL`, `MARIADB`, `AMQP`, `RABBITMQ`, `CLICKHOUSE`, `ELASTIC`, `ELASTICSEARCH`, `CASSANDRA`, `COUCHDB`, `MEMCACHED`, `NATS` and `KAFKA`, at the start of the name or after `_` or `-`. So `DATABASE_URL`, `APP_DB_URL` and `MONGODB_URI` are removed, while `SUPABASE_URL` and `NEO4J_URI` pass |
+| `"core"` | `PATH`, `HOME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, `TEMP`, `USER` and `LOGNAME`, plus the defaults the MCP client library adds to every stdio server: `TERM` on Linux and macOS; on Windows `APPDATA`, `COMSPEC`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATHEXT`, `PROCESSOR_ARCHITECTURE`, `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`, `SYSTEMDRIVE`, `SYSTEMROOT`, `USERNAME`, `USERPROFILE` and `WINDIR` |
 | `"all"` | Everything, secrets included |
 
 `env` is added after the policy, so a server gets exactly the secret you hand it. The filter reads
@@ -201,8 +201,11 @@ with `PathTraversalError` (code `path_traversal`). Inside an agent run that fail
 ## Timeouts and restarts
 
 Each request to a server, including a tool call, has `requestTimeoutMs` to get its answer, 30
-seconds by default. The first handshake with the server must also finish within it, so a server
-that takes a few seconds to start needs a larger value. When it runs out:
+seconds by default. The handshake is not held to one such deadline: without `protocolVersion` the
+client first asks whether the server speaks `2026-07-28`, and when that question gets no answer it
+falls back to `initialize` with a deadline of its own, so connecting can take longer than
+`requestTimeoutMs` in total. A server that takes a few seconds to answer its first message still
+needs a larger value. When a request's deadline runs out:
 
 - In an agent run, the model gets the message as the tool result after a `[stderr]` line, such as
   `[stderr]` then `MCP jobs request timed out after 5000ms`, and the run goes on.
@@ -276,7 +279,8 @@ for its own `requestTimeoutMs`.
 
 ## Parallel calls
 
-When the model asks for several tools in one step, the SDK sends the calls at once. For a server
+When the model asks for several tools in one step, the SDK runs up to four calls at a time
+and queues the rest; the published options have no setting for that number. For a server
 whose tools share state, such as a browser where a screenshot must wait for the page to load, set
 `sequential: true`: that server's calls of one step then run one at a time, in the order the model
 listed them. Calls to other servers and to your own tools in the same step still run alongside.
@@ -284,7 +288,8 @@ listed them. Calls to other servers and to your own tools in the same step still
 ## Keep servers across turns
 
 By default every `send()` starts its own servers and stops them when the run ends. That costs a
-process start and a handshake on each turn, and a stateful server forgets everything between turns.
+process start and a handshake on each turn, and a stdio server loses whatever it held in memory
+between turns (what it stored on disk or elsewhere stays).
 `mcpLifecycle: "session"` keeps a stdio server's process up across the turns of one agent:
 
 ```ts title="lifecycle.ts"
@@ -342,8 +347,10 @@ session: 2 calls, same server process in both turns
   every turn, even with `"session"`: the client negotiates again (`server/discover` on
   `2026-07-28`, which has no `initialize`; `initialize` on an older revision), lists the tools
   again and drops its previous connection, so the server sees a new connection each turn.
-- The pool is keyed by agent ID, server name and configuration. Two agents never share a server,
-  and changing a server's configuration starts a new one.
+- The pool is keyed by agent ID, server name and the configuration as JSON. Agents with different
+  IDs do not share a server; two handles on the same agent ID can. Changing a value in the
+  configuration starts a new server, but changing a function in it, such as an OAuth
+  `onAuthorizationUrl`, does not, because JSON leaves functions out.
 - `agent.dispose()` stops the agent's servers. A server left unused for 10 minutes is stopped when
   a `send()` with `mcpLifecycle: "session"` and at least one server starts; there is no timer, and
   runs with the default `"run"` lifecycle do not check. Call `agent.dispose()` when you are done.
@@ -476,24 +483,27 @@ A server that shares no revision with the client fails with `NetworkError` code
 
 ## Cloud agents
 
-A cloud agent does not connect to servers itself: it sends the list to the platform. What crosses
-is limited, and some settings are refused at `Agent.create`. This was checked in the SDK's code and
-payload, not against the live platform.
+A cloud agent does not connect to servers itself: it sends their configuration to the platform.
+`Agent.create` refuses some settings:
 
 | Setting | On a cloud agent |
 | --- | --- |
-| Stdio `command`, `args` | Sent. A command that is a path on your disk (starting with `/`, `~/`, `./` or `../`) throws `ConfigurationError` code `cloud_incompatible_mcp_stdio_local`; use a command such as `npx` or `uvx` |
+| Stdio `command` that is a path on your disk (starting with `/`, `~/`, `./` or `../`) | Throws `ConfigurationError` code `cloud_incompatible_mcp_stdio_local`; use a command such as `npx` or `uvx` |
 | Stdio `cwd` | Throws `ConfigurationError` code `cloud_stdio_cwd_rejected` |
-| Stdio `env`, `envPolicy` | Not sent |
-| HTTP `url` with `type: "http"` | Sent |
-| HTTP `headers` | Not sent, so a token in `Authorization` does not reach the platform |
+| `type: "sse"` | Throws `ConfigurationError` code `cloud_incompatible_mcp_transport` |
 | `auth.oauth` | Throws `ConfigurationError` code `mcp_auth_unsupported` |
-| `tools.include`, `tools.exclude` | Sent |
-| `requestTimeoutMs`, `sequential`, `protocolVersion`, `clientInfo` | Not sent |
+| A remote server with no `type` | Accepted as `type: "http"` |
 
-Today a remote server without an explicit `type: "http"`, and any `type: "sse"` server, is left out
-of the cloud payload without an error. Write `type: "http"` on every remote server of a cloud
-agent.
+The rest is sent in up to three requests, and not all of them trim the configuration:
+
+- With `LOOPZERO_API_BASE_URL` set, `Agent.create` posts the `mcpServers` map to `/v1/agents` as you
+  wrote it, every field included. A token in `headers` and the values in `env` are in that request.
+- Each run sends an `agentConfig` whose servers keep only `type`, `url` (or `command` and `args`)
+  and the `tools` filter.
+- `mcpServers` you pass to `send()` go in the run request as you wrote them.
+
+So treat every value in a cloud agent's server configuration as sent to the platform. This was
+checked in the SDK's code and in requests captured locally, not against the live platform.
 
 ## Next
 
