@@ -10,8 +10,15 @@ yields zero or more `partial` events and ends with one `complete` event, or thro
 `StreamObjectError`.
 
 Read the limits before you build a live view on it. Today `partial` events come only from JSON the
-model writes in its text, never from the `output` tool call. A model that calls `output` and writes
-no JSON object in its text, before or after the call, produces no `partial` event, only `complete`.
+model writes in its text, never from the `output` tool call. The text alone decides whether there are
+`partial` events: when it holds no JSON object that parses and passes `schema.partial()` (or the
+schema itself, when the schema has no `.partial()` method, such as `z.record(...)`), there are
+none. A `partial` event does not have to satisfy the full schema: with
+`z.object({ x: z.number(), y: z.string() })`, the text `{"x":2}` gives `partial` `{ x: 2 }` with
+`y` missing.
+`complete` is a separate matter. It needs an `output` call whose arguments pass the schema. When the
+model never calls `output`, the loop yields no `complete` and throws `StreamObjectError` with code
+`no_tool_call` once the retries run out.
 When its text does hold a JSON object, the `partial` values come from that text and can differ from
 the final object: with a scripted model that called `output` with `{"x":1}` and then replied
 `{"x":2}`, the loop got `partial` `{ x: 2 }` and then `complete` `{ x: 1 }`. For a form or table
@@ -19,8 +26,8 @@ that fills in while the model works, this call does not give you field-by-field 
 
 The example streams one forecast from a real model and counts the events it gets.
 
-```ts title="run.ts"
-// Needs: an OpenRouter API key in OPENROUTER_API_KEY (the SDK does not read it on its own, so the code passes it as apiKey)
+```ts title="run.mts"
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY (the model client reads it, but the Agent.create key check counts only apiKey, providers.apiKeys or LOOPZERO_API_KEY, so the code passes it as apiKey)
 import { Agent } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -55,8 +62,8 @@ console.log("partial events:", seen.filter((t) => t === "partial").length);
 
 ## Output
 
-This is the output of a real run. The model answered with an `output` tool call, so the loop got
-one `complete` event and no `partial` event:
+This is the output of a real run. The model wrote no JSON object in its text, so there was no
+`partial` event. Its `output` tool call passed the schema, which gave the one `complete` event:
 
 ```text
 complete: { city: 'Oslo', celsius: -3, snowing: true }
@@ -72,7 +79,7 @@ Discriminate on `type`:
 
 | `type` | Fields | When |
 | --- | --- | --- |
-| `"partial"` | `partial: DeepPartial<T>`, `attempt: number` | When the text the model has written so far contains a complete JSON object that matches `schema.partial()`, or the schema itself when it has no `.partial()` |
+| `"partial"` | `partial: DeepPartial<T>`, `attempt: number` | When the text the model has written so far, taken from its first `{` to the last `}` that closes it, parses as JSON and passes `schema.partial()`, or the schema itself when it has no `.partial()` |
 | `"complete"` | `object: T`, `raw: unknown`, `usage: { inputTokens; outputTokens }`, `finishReason: "tool_use" \| "error"` | Once, when an `output` call passes validation. The last event |
 
 `DeepPartial<T>` makes every nested field optional in the type. The check at run time is shallower,
@@ -82,8 +89,10 @@ number.
 ### How partial events are produced today
 
 - The SDK reads the text of each finished model turn, not token by token.
-- It looks for the first `{` in all the text so far and the longest balanced JSON object after it.
-  A half-written object is not balanced, so it gives no event.
+- It takes one candidate: from the first `{` in all the text so far to the last `}` that brings the
+  nesting back to zero. A half-written object is not balanced, so it gives no event. Two objects in
+  a row, such as `{"x":1} {"x":2}`, become one candidate that is not valid JSON, so they give no
+  event either, even when each one alone would pass.
 - It validates that object against `schema.partial()` and yields it when it passes. `.partial()`
   makes only the top-level fields optional. A nested object still needs all its required fields:
   with `z.object({ a: z.object({ b: z.number(), c: z.number() }) })`, the text `{"a":{"b":1}}`
@@ -99,7 +108,7 @@ number.
   [Test structured output](/loopzero/structured-output/test-structured-output#test-a-stream) scripts
   a model that writes JSON in its text and shows the repeated events.
 
-So a `partial` is a whole JSON object the model printed, not a growing view of the tool call.
+So a `partial` is the value Zod returns for the one JSON object found in the model's text, with transforms applied. Unknown keys follow your schema: `z.object` drops them, while `z.looseObject` keeps them, so `{"x":2,"extra":3}` against `z.looseObject({ x: z.number().transform((x) => x + 1) })` gives `partial` `{ x: 3, extra: 3 }`. It is never a growing view of the tool call.
 
 ## Options
 
@@ -124,11 +133,12 @@ with the same types and defaults, except two:
 
 ## Stop early
 
-Leaving the loop with `break`, `return` or a thrown error stops the call. The SDK disposes and deletes
-the temporary agent in a `finally` block, so nothing is left running:
+Leaving the loop with `break`, `return` or a thrown error stops the call. In a `finally` block the
+SDK disposes the temporary agent, which aborts its run and releases its session resources, and then
+tries to delete it. A failed deletion is caught and ignored:
 
 ```ts
-// Needs: an OpenRouter API key in OPENROUTER_API_KEY (the SDK does not read it on its own, so the code passes it as apiKey)
+// Needs: an OpenRouter API key in OPENROUTER_API_KEY (the model client reads it, but the Agent.create key check counts only apiKey, providers.apiKeys or LOOPZERO_API_KEY, so the code passes it as apiKey)
 import { Agent } from "loopzero-sdk";
 import { z } from "zod";
 
