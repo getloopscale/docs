@@ -65,9 +65,10 @@ and `createTokenLimiter(options)` return the same processors as `UnicodeNormaliz
    A message such as "Please remember my favorite color is blue" saves nothing and logs a
    `NOTHING WAS STORED` diagnostic. A `skills` or `systemPrompt`
    function receives the rewritten text.
-6. For each model call: `processRequest` of the input processors, in order, then the call.
+6. In each round: `processRequest` of the input processors, in order, then the model call.
 7. After each round that has text: plugin `transform_llm_output` hooks, then `outputProcessors`
-   (`processOutput`), in order. Then the processed text is shown and stored, and the round's tool
+   (`processOutput`), in order. When the round's stream failed, its partial text goes to the output
+   processors without the hooks. Then the processed text is shown and stored, and the round's tool
    calls run, or the run finishes.
 
 Output processors skip a round with no text, such as a round of tool calls only. A round that fails
@@ -117,7 +118,7 @@ the exact request, test against the scripted model server and read its `requests
 | --- | --- | --- | --- |
 | Input rewritten | Holds the rewritten message | Original message | The `user` message of the stream holds the rewritten text |
 | Input blocked | Message left out | Original message | Nothing: the stream is empty, `conversation()` is `[]` |
-| Output rewritten | Holds the processed text of every round | Processed text | Processed text |
+| Output rewritten | Holds the processed final reply. The earlier rounds of the turn are kept too when the turn had tool calls and each one has its result. A final reply rewritten to `""` is not recorded, and what survives depends on the earlier rounds. If an earlier round of the turn had nonempty processed text, `result` keeps the last such text and the next turn keeps the earlier rounds, their tool steps and that text. If every earlier round was silent (tool calls only), the run has no `result` and the next turn keeps only the user message: the tool steps of the turn are dropped too | Processed text | Processed text |
 | Output blocked | Only the user message: the earlier rounds of the cancelled run are left out too | No blocked model text | No blocked model text; earlier rounds of the run stay |
 
 The rows above are about the model's own text. The result of a tool with `endsRun: true` is a tool
@@ -125,8 +126,17 @@ result first: it is on `run.stream()` and `run.events()` before the output proce
 lands in `run.conversation()` and the transcript after the run ends, whether they rewrite it or block
 it.
 
-Output processors cover every place the model's own text goes, the next request included. They do
-not cover tool results, except the reply of a tool with `endsRun: true`, and even then a nonempty rewrite leaves the original result in the history (above). A tool result goes back to the model as the tool returned it. When a tool
+Output processors process the visible text the model writes before it reaches the stream, the
+result, the conversation, the transcript and the next request. Two things see the model's text
+outside them: a plugin's `transform_llm_output` hook runs on the original text first when the round's
+stream completed (it does not run on the partial text of a failed stream), and reasoning
+is delivered on its own path without passing through them. They do not cover tool results, except
+the reply of a tool with `endsRun: true`, and even then a nonempty rewrite leaves the original result
+in the history (above). By default a string tool result goes back to the model with leading and
+trailing whitespace trimmed, and otherwise as the tool returned it. `processRequest` sees it in the
+messages of the next request before the model does. The
+`toolResultGuard` send option, a plugin's `transform_tool_result` hook and the `pruneToolResults`
+option can change it, and none of them is a processor. When a tool
 can return something the model must not read again, rewrite it in every request with
 `processRequest`:
 
@@ -223,9 +233,9 @@ and redact secrets before you call `send()`.
   model unchecked. `processRequest` still sees it, in the messages of the next call. Until this
   changes, do not offer steering to users whose messages need an input check, or check them in your
   own code before you call `send()`.
-- **Subagents.** A subagent runs as its own agent with its own options. The parent's
-  `inputProcessors` do not see the task it delegates, and its `outputProcessors` see only the text
-  the parent model writes, in each round, not the subagent's reply.
+- **Subagents.** A subagent runs as its own agent with its own options. To the parent it is a tool:
+  the parent's `processInput` and `processOutput` do not check the task or the reply, and the
+  parent's `processRequest` sees both in the next request as a tool call and its result.
 - **Tool calls and results.** Use [permissions](/loopzero/permissions) to allow or deny a call.
   `processRequest` sees each call and its result in the next request, and can change or drop them
   before the model reads them. For framing results as untrusted data and masking emails and phone
@@ -316,7 +326,7 @@ console.log(await runInput(noPasswords, "Hello")); // { text: "Hello", warnings:
 To test the processors inside an agent with no model key, run the agent against
 `startScriptedModelServer` from `loopzero-sdk/testing`. It is a local HTTP server on `127.0.0.1` that
 answers with the replies you script, and its `requests` list shows what reached the model.
-[Test guardrails](/loopzero/guardrails/test-guardrails) has four such tests. Against a real model, put an input processor with `processRequest` last in the
+[Test guardrails](/loopzero/guardrails/test-guardrails) shows such tests. Against a real model, put an input processor with `processRequest` last in the
 list: it gets the message list of each call after the processors before it changed it, without the
 system prompt and the tools the SDK adds later.
 
@@ -326,7 +336,6 @@ The SDK reports an `onViolation` that throws through its diagnostics, which prin
 install a sink:
 
 ```ts
-// Needs: a ChatGPT login in LOOPZERO_AUTH_HOME (or ~/.loopzero) for openai-chatgpt/gpt-6-luna.
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
 setDiagnosticsSink((message) => process.stderr.write(message));
@@ -364,9 +373,9 @@ The sink receives every SDK diagnostic, not only those of processors.
 | `cloud_incompatible_function_resolver` | `Agent.create` | Processors on a cloud agent | <code>{"Cloud agents can't run guardrail processors \u2014 a Processor carries function handlers that don't survive serialization to PaaS. Run processors on a local agent, or move the guardrail into a server-side gateway in front of LoopScaleCloud."}</code> |
 | `invalid_redaction_pattern` | `Security.addPattern` | A pattern without the `g` flag | `Security.addPattern: regex must have /g flag for replace-all semantics` |
 | Your error | `agent.send()` rejects | `processInput` threw something other than `abort()` | Your error's message |
-| `agent_loop_failed` | `run.wait()` resolves with `status: "error"`; with `throwOnError: true` it rejects with `UnknownAgentError` | `processOutput` threw something other than `abort()`, `processRequest` threw, or a `complete()` failure was not caught | `result.error.message` is the thrown message |
+| `agent_loop_failed` | `run.wait()` resolves with `status: "error"`; with `throwOnError: true` it rejects with the thrown error when it is an SDK error (a `LoopZeroAgentError` such as `ConfigurationError`), and with `UnknownAgentError` for any other error | `processOutput` threw something other than `abort()`, `processRequest` threw, or a `complete()` failure was not caught | `result.error.message` is the thrown message |
 
-All the coded errors are `ConfigurationError`, from `loopzero-sdk/errors`. A tripwire is not an
+The three validation errors above are `ConfigurationError`, from `loopzero-sdk/errors`. A tripwire is not an
 error; see [Handle a blocked run](/loopzero/guardrails/blocked-runs).
 
 ## Next
