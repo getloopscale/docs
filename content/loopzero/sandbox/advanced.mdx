@@ -87,11 +87,19 @@ What the base class expects from you:
   backend itself cannot run, and use `SandboxNotAvailableError` for that.
 - **Report a timeout as `exitCode: 124` and `timedOut: true`.** Callers read `timedOut` to tell a
   killed command from a failed one.
-- **Call `this.truncateOutput(text)`** on stdout and stderr. It cuts at `maxOutputBytes` and appends
-  `...(truncated)`.
+- **Call `this.truncateOutput(text)`** on stdout and stderr. When the UTF-8 size of the text is over
+  `maxOutputBytes`, it keeps the first `maxOutputBytes` JavaScript characters (UTF-16 code units) and
+  appends `...(truncated)`. So output with non-ASCII characters can keep more bytes than the limit:
+  with `maxOutputBytes: 2`, `"éé"` (4 bytes) comes back as `"éé\n...(truncated)"`.
 - **The derived helpers build POSIX `sh` command lines** (`cat`, `find`, `grep -rn`, `ls -1`). If your
-  `execute` is not a POSIX shell, override `readFile`, `glob`, `grep` and `listDir` too. Otherwise
-  `glob`, `grep` and `listDir` throw `ConfigurationError` with code `sandbox_derived_helper_failed`.
+  `execute` is not a POSIX shell, override `readFile`, `glob`, `grep` and `listDir` too. The helpers
+  only look at the exit code: `readFile` throws `Error` on any nonzero exit, `glob` and `listDir`
+  throw `ConfigurationError` with code `sandbox_derived_helper_failed`, and `grep` throws it for any
+  exit other than `0` and `1`. On `1` `grep` skips that check and still splits `stdout` into lines,
+  so it returns `[]` only when `stdout` is empty. Output cut by `maxOutputBytes` can make `grep` exit
+  `1` and return partial lines ending in `...(truncated)`. `LocalSandbox` reports every failed
+  command as `1`, so its `grep` on a folder that does not exist returns `[]`, while its `glob` and
+  `listDir` throw.
 - **Quote every value** you put on a command line with `shellEscapePosix`.
 
 Optional members:
@@ -99,7 +107,7 @@ Optional members:
 | Member | What it is for |
 | --- | --- |
 | `networkPolicy` | A statement of what the backend's network allows: `{ mode: "none" \| "allowlist" \| "unrestricted", allow? }`. Nothing in the SDK enforces it or reads it back; your backend must make it true. Leaving it `undefined` means the backend makes no claim |
-| `dispose()` | Release what the backend holds. The default does nothing. The owner of the backend calls it; nothing in the SDK does |
+| `dispose()` | Release what the backend holds. The default does nothing. The owner of the backend calls it: the shell tool never does. The [conformance cases](#test-a-hosted-backend) call it on every backend they open |
 | `executeStreaming(command, opts)` | Stream stdout lines while the command runs |
 | `openTerminal(command, { cols, rows, cwd? })` | Run a command under a pseudo-terminal and return a `SandboxTerminal`. [Interactive terminals](/loopzero/sandbox/containers-and-cloud#interactive-terminals) lists its members. The SDK's terminals hold output that arrives before the first `onData` listener and give it to that listener; do the same |
 | `start`, `restart`, `reset`, `sandboxId` | Lifecycle of a remote sandbox. For a provider, write a [`HostedSandbox` driver](/loopzero/sandbox/containers-and-cloud#hostedsandbox-any-provider) instead |
@@ -112,9 +120,10 @@ the workspace.
 ## Choose a backend per request
 
 `createShellTool` accepts a function as well as a backend. (`createRestartSandboxTool` does not: it
-needs the backend object.) The function is
-called on every tool call with the tool context, so one agent can run each user's commands in that
-user's sandbox. Pass the user through `send(..., { context })`:
+needs the backend object.) The function is called once per command that passes the
+[catastrophic-command check](/loopzero/sandbox/sandbox-an-agent#input-and-results), with the tool
+context, so one agent can run each user's commands in that user's sandbox. A refused command never
+reaches it. Pass the user through `send(..., { context })`:
 
 ```ts
 import { mkdtemp, rm } from "node:fs/promises";
@@ -209,7 +218,8 @@ Run with `npx tsx`, `node:test` reports `# pass 9` and `# fail 0`. With vitest o
 `connect` builds a backend the way your host does, and `expire` ends a sandbox behind the backend's
 back, as a provider does when its time is up. The nine cases are:
 
-- runs a command with its directory, environment, output and exit code
+- runs a command with its directory, environment, output and exit code (despite the name, it checks
+  only that an `envs` variable reaches the command, and stdout, stderr and exit code `3`)
 - reports a command that runs out of time
 - writes a file in a directory that does not exist yet
 - reconnects to an existing sandbox by id
@@ -219,10 +229,12 @@ back, as a provider does when its time is up. The nine cases are:
 - reset starts again without the old files
 - dispose is fine with a sandbox already gone
 
-The cases run real shell commands. `createFakeSandboxHost()` is a provider stand-in for unit tests:
-each sandbox is a temporary folder of your machine and commands run in `sh`, with no isolation. The
-driver in [the HostedSandbox example](/loopzero/sandbox/containers-and-cloud#hostedsandbox-any-provider)
-passes all nine against it.
+After each case, every backend it opened is disposed, so your driver's `destroy` runs too. The cases
+run real shell commands. `createFakeSandboxHost()` is a provider stand-in for unit tests: each
+sandbox is a temporary folder of your machine and commands run in `sh`, with no isolation. The driver
+above is the same as the one in
+[`examples/sandbox-hosted-driver.ts`](/loopzero/sandbox/containers-and-cloud#hostedsandbox-any-provider),
+and this program reported `# pass 9` and `# fail 0` with it.
 
 ## Confinement building blocks
 
@@ -233,7 +245,7 @@ else spawns the process, or to show the user what will run.
 | --- | --- |
 | `buildBwrapArgv(mode, options)` | The `bwrap` arguments for a mode, ending in `--`, or `null` for `danger-full-access`. Runs nothing. Options below |
 | `wrapCommandForSandbox(mode, options, command)` | The full command line: `bwrap`, its arguments and `/bin/sh -c '<command>'`, quoted. `null` for `danger-full-access`. Takes `cwd`, `network`, `env` and `denyReadPaths` of `buildBwrapArgv` plus those below. Its type has no `gitDirExists` or `roBinds` |
-| `interactiveWrapCommand({ mode, network?, denyReadPaths?, detect?, warn? })` | Returns `(command, cwd) => string \| null` for a terminal that does its own spawning. Each call asks `detect` (default `detectBwrapMemoized`), so a missing bubblewrap is remembered until `resetBwrapMemo()`. Warns once through `warn` (default `console.warn`) when it is missing. Clears the environment to `allowlistedEnv()` |
+| `interactiveWrapCommand({ mode, network?, denyReadPaths?, detect?, warn? })` | Returns `(command, cwd) => string \| null` for a terminal that does its own spawning. Under `danger-full-access` each call returns `null` without probing, unless `denyReadPaths` is non-empty: then it throws `TypeError` (`denyReadPaths cannot be honoured under danger-full-access: no sandbox is applied`). In the other modes each call asks `detect` (default `detectBwrapMemoized`, whose answer is remembered until `resetBwrapMemo()`). With a non-empty `denyReadPaths` each call probes twice: if the first probe fails it throws `SandboxNotAvailableError`; if the first succeeds and the second fails, it warns and returns `null` like a call without `denyReadPaths`. This can happen with the memoized default too: it checks on every call that the remembered `bwrap` file still exists, and reports failure once it is gone, so a `bwrap` removed between the two probes gives `null` and the command runs unconfined. A failed probe warns once per process through `warn` (default `console.warn`) and the call returns `null`. Clears the environment to `allowlistedEnv()` |
 | `allowlistedEnv(source?)` | The fixed environment of a confined command, as a new object |
 | `detectBwrap(probes?)`, `detectBwrapMemoized()` | The probe: `{ ok: true, bin }` or `{ ok: false, reason }`. Never throws. `reason` is text for a log, not a code |
 | `resetBwrapMemo()` | Forget the memoized probe |
@@ -261,7 +273,7 @@ else spawns the process, or to show the user what will run.
 | --- | --- | --- | --- |
 | `bin` | `string` | `"bwrap"` | The bubblewrap binary. Pass the `bin` from `detectBwrap` |
 | `seccompProgram` | `Uint8Array` | none | The seccomp program, piped to `bwrap` from memory. Must be a positive multiple of 8 bytes |
-| `egress` | `{ socketPath: string }` | none | Routes the command through a proxy from `startEgressProxy`: binds the socket's folder read-only and runs the command under a forwarder on `127.0.0.1:3128`. Keep `network` false. Set the proxy variables in `env` yourself. The socket's folder is the only extra read-only bind: no other bind can be added |
+| `egress` | `{ socketPath: string }` | none | Routes the command through a proxy from `startEgressProxy`: binds the socket's folder read-only and runs the command under a forwarder on `127.0.0.1:3128`. Keep `network` false. Set the proxy variables in `env` yourself. It replaces `roBinds` with the socket's folder, so `roBinds` cannot be combined with it. `seccompPath` and `denyReadPaths` still add their own binds |
 | `seccompPath` | `string` | none | Deprecated. A seccomp file. Ignored when `seccompProgram` is given |
 
 For example, the arguments for `workspace-write` in `/srv/app`, without a `.git` folder and without
@@ -299,11 +311,13 @@ Classes are exported from `loopzero-sdk/sandbox`; `ConfigurationError` comes fro
 | --- | --- | --- | --- |
 | `SandboxNotAvailableError` | `sandbox_not_available` | `DockerSandbox`, `E2BSandbox`, `HostedSandbox`, `createSandboxBackend`, `provisionRepo` (from its backend) | The runtime is missing or the remote sandbox is gone; an allowlist or `denyReadPaths` without bubblewrap |
 | `SandboxNotAvailableError` | `sandbox_not_available` | `buildSeccompFilter` | `seccomp: no syscall table for architecture <arch>; covered architectures: x64, arm64` |
+| `SandboxNotSupportedError` | `sandbox_not_supported` | `HostedSandbox.readFileBytes` | The driver has no `read`: `<provider> sandbox cannot read files as bytes` |
+| `SandboxFileTooLargeError` | `sandbox_file_too_large` | `HostedSandbox.readFileBytes` | The file is over `maxBytes` (default 512 MiB): `<path> (<size> bytes) is larger than <maxBytes> bytes`. Has `path`, `maxBytes`, `sizeBytes` |
 | `SandboxReattachError` | `sandbox_reattach_failed` | `E2BSandbox.connect`, `HostedSandbox.connect` | `sandboxId` is gone and `reattach` is `"required"`. Has `sandboxId` |
 | `SandboxSecurityError` | `sandbox_security` | `DockerSandbox.uploadFile`, your backend | A path or command refused on policy grounds |
 | `SandboxDockerError` | `sandbox_docker_error` | `listSandboxContainers`, `removeSandboxContainers` | A `docker` command failed. Has `subcommand`, `exitCode`, `stderr` |
 | `RepoProvisionError` | `repo_provision_failed` | `provisionRepo` | Bad input, clone or checkout failed. Has `instanceId`. [Messages](/loopzero/sandbox/provision-a-repo#errors) |
-| `ConfigurationError` | `sandbox_derived_helper_failed` | `glob`, `grep`, `listDir` | The command did not run, such as a folder that does not exist. Message below |
+| `ConfigurationError` | `sandbox_derived_helper_failed` | `glob`, `grep`, `listDir` | The helper's command exited nonzero (for `grep`, other than `1`), such as `glob` in a folder that does not exist. Message below |
 | `ConfigurationError` | `invalid_sandbox_mode` | `parseSandboxMode` | A value that is not one of the three modes |
 | `ConfigurationError` | `invalid_docker_label` | `new DockerSandbox` | A bad label key or value, a bad `keepLast.key`, or the label `loopzero.sandbox.keep` together with `keepLast`. [Messages](/loopzero/sandbox/containers-and-cloud#paths-timeouts-and-failures) |
 | `ConfigurationError` | `invalid_docker_label` | `listSandboxContainers`, `removeSandboxContainers` | `At least one label is required to select sandbox containers` |
@@ -312,7 +326,7 @@ Classes are exported from `loopzero-sdk/sandbox`; `ConfigurationError` comes fro
 | `TypeError` | none | `createSandboxBackend`, `buildBwrapArgv` | A `denyReadPaths` entry that cannot be honoured. [Messages](/loopzero/sandbox/confine-commands#hide-paths-from-the-command) |
 | `TypeError` | none | `wrapCommandForSandbox` | `seccompProgram must be a positive multiple of 8 bytes, got <length>` |
 | `TypeError`, `RangeError` | `ERR_INVALID_ARG_VALUE`, `ERR_OUT_OF_RANGE` | `LocalSandbox.execute`, `LinuxSandbox.execute` | Node refused the arguments: a command with a NUL byte, a negative `timeoutMs` |
-| `Error` | `spawn <code>`, for example `E2BIG`, `ENOTDIR`, `ENAMETOOLONG`, `ELOOP` | `LocalSandbox.execute`, `LinuxSandbox.execute` | The process could not start: the command line is longer than the OS allows, `workDir` is a file, the `workDir` path is too long or loops through symlinks. The list is not complete |
+| `Error` | the OS code, for example `E2BIG`, `ENOTDIR`, `ENAMETOOLONG`, `ELOOP`. The message is `spawn <code>` | `LocalSandbox.execute`, `LinuxSandbox.execute` | The process could not start: the command line is longer than the OS allows, `workDir` is a file, the `workDir` path is too long or loops through symlinks. The list is not complete |
 | `Error` | none | `readFile` | `readFile failed: <stderr>` |
 | `Error` | none | `LinuxSandbox.uploadFile` | `uploadFile blocked or failed under confinement (<path>): <stderr>` |
 | `Error` | none | `DockerSandbox.uploadFile` | `uploadFile failed: <stderr>`, or `uploadFile failed: docker error` when Docker printed nothing |
@@ -325,7 +339,7 @@ The `sandbox_derived_helper_failed` message names the helper and quotes `stderr`
 ```
 
 `LocalSandbox.execute` and `LinuxSandbox.execute` fail in two ways, so handle both. Some start
-failures reject with `Error: spawn <code>`, and the codes above are examples, not a full list. Other
+failures reject with an `Error` whose message is `spawn <code>` and whose `code` is the OS code, and the codes above are examples, not a full list. Other
 failures resolve with `exitCode: 1`: a command that is not found, a `workDir` that does not exist, and a
 `workDir` you may not enter (`EACCES`), the last two with an empty `stderr`. `LocalSandbox.uploadFile` rejects with the `node:fs` error, such
 as `EACCES`. `E2BSandbox` and `HostedSandbox` also pass on provider errors they do not recognise, as

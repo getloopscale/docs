@@ -11,7 +11,7 @@ import { RunInSandbox } from '@/components/run-in-sandbox';
 `LinuxSandbox` and `DockerSandbox` run it with `sh -c`. `E2BSandbox` and `HostedSandbox` hand it to
 the provider unchanged, so shell syntax works only if the provider runs it in a shell. This page uses
 `LocalSandbox`, and the same calls work on every backend. The program calls the sandbox directly, so
-it needs no model and no key and prints the same lines on every run. An agent's `shell_exec` calls go
+it needs no model and no key. An agent's `shell_exec` calls go
 through the same `execute`, so they get the same scrubbed environment
 ([Give an agent a sandboxed shell](/loopzero/sandbox/sandbox-an-agent)).
 
@@ -19,7 +19,7 @@ through the same `execute`, so they get the same scrubbed environment
 
 <include cwd lang="ts" meta='title="sandbox-exec.ts"'>examples/sandbox-exec.ts</include>
 
-It prints:
+A run on Linux printed:
 
 <include cwd lang="text">components/example-outputs/sandbox-exec.txt</include>
 
@@ -32,7 +32,7 @@ Every backend takes these four fields, and all of them are optional.
 | `workDir` | `string` | `"/tmp"` | The command's working directory, and the folder a relative `uploadFile` path resolves against. It is not a boundary on `LocalSandbox` |
 | `timeoutMs` | `number` | `30000` | Timeout of each command. `execute(command, { timeoutMs })` overrides it for one call |
 | `maxOutputBytes` | `number` | `5242880` (5 MiB) | The most output kept for stdout and for stderr |
-| `env` | `"inherit-scrubbed" \| "core" \| "all"` | `"inherit-scrubbed"` | Which host environment variables the command gets. Used only by `LocalSandbox` |
+| `env` | `"inherit-scrubbed" \| "core" \| "all"` | `"inherit-scrubbed"` | Which host environment variables the command gets. Used by `LocalSandbox`, and by `LinuxSandbox` in `danger-full-access`, which runs commands as `LocalSandbox` does |
 
 Some backends change a default: `DockerSandbox` mounts a new temporary folder when `workDir` is
 unset, and `E2BSandbox` uses `/home/user`. A confined `LinuxSandbox` without `workDir` is split:
@@ -71,7 +71,8 @@ When `execute` rejects:
 | --- | --- |
 | `LocalSandbox`, `LinuxSandbox` | Node's own error when the arguments are invalid: `TypeError` with code `ERR_INVALID_ARG_VALUE` for a command that contains a NUL byte, `RangeError` with code `ERR_OUT_OF_RANGE` for a negative `timeoutMs`. `Error: spawn <code>` for some processes that cannot start, for example `E2BIG` for a command line longer than the OS allows, such as 160000 characters, `ENOTDIR` for a `workDir` that is a file such as `/dev/null`, `ENAMETOOLONG` for a `workDir` path that is too long, `ELOOP` for a `workDir` that loops through symlinks. The list is not complete. Other start failures resolve instead: a `workDir` that does not exist or that you may not enter (`EACCES`) comes back as `exitCode: 1` with an empty `stderr`. Handle both a rejection and a non-zero `exitCode` |
 | `DockerSandbox` | `SandboxNotAvailableError` when the `docker` command cannot start |
-| `E2BSandbox`, `HostedSandbox` | `SandboxNotAvailableError` when the sandbox is gone or unreachable. Any other provider error is passed on as it is, for example a plain `Error("provider failed")` |
+| `E2BSandbox` | `SandboxNotAvailableError` when the `e2b` package throws `SandboxNotRunningError` or `SandboxUnreachableError`. It does not reject for the `e2b` package's `CommandExitError` or `TimeoutError`: they resolve as the command's exit code and as `exitCode: 124`, `timedOut: true`. Any other error, `NotFoundError` included, is passed on as it is |
+| `HostedSandbox` | `SandboxNotAvailableError` when the driver's promise rejects with an error your `isGone` accepts. A driver method that throws synchronously skips this: the original error comes through. Any other provider error is passed on as it is, for example a plain `Error("provider failed")` |
 
 On `LocalSandbox` and `LinuxSandbox`, a `workDir` that does not exist or that you may not enter makes
 every command come back with `exitCode: 1` and an empty `stderr`. Check the folder before you blame the
@@ -80,7 +81,8 @@ command. Other `workDir` problems, such as a file or a symlink loop, reject inst
 ## Timeouts
 
 When the timeout fires, `execute` returns `exitCode: 124`, `timedOut: true` and the output printed so
-far. Read `timedOut` first: it is the only way to tell a killed command from a failed one.
+far. Read `timedOut` first. It marks a timeout only: a command killed for too much output or by an
+aborted `signal` has `timedOut: false`.
 
 `LocalSandbox.execute` kills only the `sh` process. A program the command started keeps running
 after `execute` returns. In this command, `sh -c 'sleep 1; touch marker'; echo never` with
@@ -92,7 +94,10 @@ still survives, and `executeStreaming` resolves only when the output pipes close
 
 ## The output limit
 
-Each stream is cut at `maxOutputBytes` and ends with the line `...(truncated)`. On `LocalSandbox`,
+On `LocalSandbox` and `LinuxSandbox`, each stream over `maxOutputBytes` is cut and ends with the
+line `...(truncated)`. `DockerSandbox` stops adding output chunks once a stream reaches the limit,
+and adds the marker only when the kept text is over the limit: output that reaches the limit exactly
+at the end of a chunk is cut with no marker. On `LocalSandbox`,
 output past the limit also kills the command, and the result is `exitCode: 1` with
 `timedOut: false`, the same as a command that failed. The `...(truncated)` marker is what tells
 the two apart:
@@ -125,8 +130,9 @@ counts JavaScript characters, so output that is not ASCII can come back longer: 
 
 ## Stream output while it runs
 
-`executeStreaming` is optional on the base class. `LocalSandbox` and `LinuxSandbox` implement it, and
-the other backends leave it undefined, so check before you call it:
+`executeStreaming` is optional on the base class. `LocalSandbox` and `LinuxSandbox` implement it,
+`HostedSandbox` has it when its driver has `runStreaming`, and `DockerSandbox` and `E2BSandbox` leave
+it undefined, so check before you call it:
 
 ```ts
 import { mkdtemp, rm } from "node:fs/promises";
@@ -155,7 +161,7 @@ await rm(workDir, { recursive: true, force: true });
 | --- | --- | --- |
 | `timeoutMs` | `number` | As for `execute` |
 | `onStdoutLine` | `(line: string) => void` | Called once per stdout line, in order, without the `\n` or `\r\n`. Empty lines are kept. A last line with no newline arrives when the command exits. stderr is not streamed. A chunk's lines are delivered before the limit is checked, so a line can be longer than `maxOutputBytes`: with a limit of 3, the callback still got `1234567890` |
-| `signal` | `AbortSignal` | Aborting kills the process group. The result has the output so far, `exitCode: 1` and `timedOut: false` |
+| `signal` | `AbortSignal` | On `LocalSandbox` and `LinuxSandbox`, aborting kills the process group, and the result has the output so far, `exitCode: 1` and `timedOut: false`. `HostedSandbox` passes the signal to the driver's `runStreaming`; an aborted run that reports `0` comes back as `130` |
 
 A signal that is already aborted runs nothing and returns `{ stdout: "", stderr: "aborted", exitCode: 130, timedOut: false }`.
 The resolved result has the full stdout and stderr, as `execute` would.
@@ -180,7 +186,8 @@ This is a list of name patterns, so a secret in a variable with an ordinary name
 `MY_SERVICE=user:pass@host`, still reaches the command. For commands you do not trust, use `"core"`.
 Neither policy stops a command from reading a `.env` file on disk.
 
-The other backends ignore `env`. `LinuxSandbox` clears the environment and passes `PATH`, `HOME`,
+`LinuxSandbox` in `danger-full-access` applies `env` the same way. The other backends ignore it.
+A confined `LinuxSandbox` clears the environment and passes `PATH`, `HOME`,
 `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `USER`, `TMPDIR` and `SHELL`, as set on the host, plus a few
 variables of its own; [Confine commands on Linux](/loopzero/sandbox/confine-commands#what-a-confined-command-gets)
 lists them. `DockerSandbox` passes only `HOME=/tmp`. `E2BSandbox` and `HostedSandbox` pass the `envs` you give
@@ -208,11 +215,13 @@ On `LocalSandbox`, `grep` on a folder that does not exist returns `[]` instead o
 as a search with no match. Check that the folder exists first.
 
 `LocalSandbox.uploadFile` creates missing folders. It does not keep a path inside `workDir`: an
-absolute path, or one with `..`, writes wherever your process can. `LinuxSandbox` and `DockerSandbox`
-do keep writes inside their writable folders.
+absolute path, or one with `..`, writes wherever your process can. A confined `LinuxSandbox` writes
+through `bwrap`, so a path outside its writable folders fails; in `danger-full-access` it writes like
+`LocalSandbox`. `DockerSandbox` refuses any path outside `/workspace`.
 
-On `DockerSandbox`, `glob` without `cwd` searches the host path of `workDir` inside the container,
-where it does not exist (the folder is mounted at `/workspace`). Pass `glob("*.ts", "/workspace")`.
+On `DockerSandbox`, `glob` without `cwd` searches the host path of `workDir` inside the container.
+The workspace is mounted at `/workspace`, so that path is usually missing, or, as with `/tmp` (a
+fresh in-memory folder there), a different folder. Pass `glob("*.ts", "/workspace")`.
 
 `glob` uses `find -name`, so `*.ts` matches file names in every subfolder, and a pattern with a
 `/`, such as `src/*.ts`, matches nothing.

@@ -26,7 +26,7 @@ console.log("timeout: ", JSON.stringify(slow));
 const env = await sandbox.execute('echo "DEMO_API_KEY=[$DEMO_API_KEY]"');
 console.log("env:     ", env.stdout.trim());
 
-// 5. File helpers: writeFile goes through uploadFile, the others run cat, find and ls.
+// 5. File helpers: writeFile goes through uploadFile, readFile runs cat, listDir runs ls and grep runs grep.
 await sandbox.writeFile("notes/todo.txt", "ship the docs\n");
 console.log("readFile:", JSON.stringify(await sandbox.readFile("notes/todo.txt")));
 console.log("listDir: ", await sandbox.listDir("notes"));
