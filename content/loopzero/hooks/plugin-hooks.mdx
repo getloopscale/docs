@@ -35,7 +35,7 @@ and the reply. The [lifecycle example](#see-the-order) below shows every hook fi
 | `kind` | `"general"` | The plugin kind that registers hooks, tools and commands. `"model-provider"` and `"memory"` plugins carry a provider profile or a memory adapter instead. |
 | `name` | `string` | The plugin's name. Two plugins with the same name both register. |
 | `version` | `string` | Free text, kept with the plugin. |
-| `register` | `(ctx: PluginContext) => void \| Promise<void>` | Called once per agent, during `Agent.create`. Attach every hook here; there is no later entry point. |
+| `register` | `(ctx: PluginContext) => void \| Promise<void>` | Called once per agent, during `Agent.create`. Attach every hook here: the public agent type has no method to add a plugin or a hook later. |
 
 `Plugin.create` returns its argument unchanged and only helps TypeScript infer the type.
 
@@ -55,15 +55,18 @@ them apart is what the SDK does with the handler's return value.
 | `post_tool_call` | After each tool call that ran | `PostToolCallContext` | Ignored |
 | `transform_tool_result` | Once per step, after all its tool calls | `(results, ToolResultTransformContext)` | A replacement for the results, or `undefined` to keep them |
 | `on_session_end` | Once per run, at its end, also after an error | `SessionLifecycleContext` | Ignored |
-| `post_assistant_reply` | After the run finished, not awaited by `wait()` | `PostAssistantReplyContext` | Ignored |
+| `post_assistant_reply` | When the run's result is ready; nothing waits for it to finish | `PostAssistantReplyContext` | Ignored |
 
 Return a value from a hook marked "Ignored" and nothing happens. A policy that must change a tool
 result belongs on `transform_tool_result`; on `post_tool_call` it only observes.
 
 <Callout type="warn" title="A session is one run">
-  `on_session_start` and `on_session_end` fire once per `send()`, with that run's `runId`. An
-  application that creates a new agent for every message sees them on every message, and so does
-  one that keeps the agent.
+  `on_session_start` and `on_session_end` fire once per run, with that run's `runId`, so usually
+  once per `send()`, whether the application keeps the agent or creates a new one per message.
+  A `queueMode: "steer"` send folded into the run in progress fires neither. `"collect"` sends made
+  while a run is busy are joined into one follow-up run, which fires one pair of its own. A send
+  stopped by an input guardrail resolves to a `Run` with status `cancelled` and its own `id`
+  (`run.id`), yet fires neither hook, so that id never appears in your session logs.
 </Callout>
 
 ## See the order
@@ -125,7 +128,7 @@ const agent = await Agent.create({
 });
 
 const result = await (await agent.send("What time is it in Oslo? Is today a working day?")).wait();
-await new Promise((resolve) => setTimeout(resolve, 50)); // post_assistant_reply is not awaited by wait()
+await new Promise((resolve) => setTimeout(resolve, 50)); // nothing waits for post_assistant_reply to finish
 
 console.log(order.map((name, i) => `${String(i + 1).padStart(2)}. ${name}`).join("\n"));
 console.log("\nreply:", result.result);
@@ -191,13 +194,15 @@ for a refused call.
 | --- | --- | --- |
 | `name` | `string` | The tool |
 | `args` | `Record<string, unknown>` | The arguments |
-| `result` | `{ stdout: string; stderr: string; exitCode?: number \| null }` | The result as text. `exitCode` is `0` on success and non-zero when the handler threw, the arguments failed the schema, or the tool is unknown (`127`) |
+| `result` | `{ stdout: string; stderr: string; exitCode?: number \| null }` | The result as text. A `Tool.create` tool that returns an object gives its JSON text, such as `{"id":7}`. Content blocks, from `toModelOutput` or from a plain tool object whose handler returns a non-string, give `stdout: ""`; the blocks are not passed here. Read them in `transform_tool_result`; `onToolEnd` gets the handler's own output, not the `toModelOutput` blocks. `exitCode` is `0` on success and non-zero when the handler threw, the arguments failed the schema, or the tool is unknown (`127`) |
 | `agentId`, `runId` | `string` | The agent and the run |
 
 ## `transform_tool_result`
 
-Called once per model step with every tool result of that step, in call order, before the model sees
-them. Return a new array to change what the model reads; return `undefined` to keep it.
+Called after the tool calls of a model step, with every result of that step in call order, before
+the model sees them. A step without tool calls does not call it. When a call of the step was
+deferred, it receives only the answered calls; when a person resumes deferred calls with
+`toolDecisions`, it is called again with the resumed results. Return a new array to change what the model reads; return `undefined` to keep it.
 
 The first argument is typed `unknown`. Each item has this shape:
 
@@ -283,8 +288,13 @@ during the call carry the original text. In the [lifecycle example](#see-the-ord
 same holds for tool results: the `tool-call-completed` update reaches `onDelta` before
 `transform_tool_result` runs. A redaction that must never reach a screen needs the UI to show
 `result.result`, not the stream. Chaining and failures work as
-for `transform_tool_result`. To check only the final answer, [output guardrails](/loopzero/guardrails)
-are the simpler tool.
+for `transform_tool_result`. [Output guardrails](/loopzero/guardrails) check the same text after
+this hook: they run on every model response whose text is still non-empty after it, including one
+that also asks for tools, and on a terminal tool's text reply when the run ends with it. A
+`transform_llm_output` that returns `""` skips them for that response. A terminal tool reply with
+no text blocks (an image only) becomes `""` and is not checked, and one replaced by
+[`Stop` feedback](/loopzero/hooks/add-a-file-based-hook#stop-can-re-prompt) that continues the run
+is not checked either.
 
 ## `pre_llm_call` and `post_llm_call`
 
@@ -351,7 +361,7 @@ wrapped in `<memory-context>` tags before the user's message. A handler that thr
 | `cost` | `CostBreakdown?` | As on `RunResult.cost`. See [The cost field](#the-cost-field) |
 | `memoryContext` | `MemoryContext?` | `AgentOptions.memoryContext` |
 
-It runs after `wait()` resolved, and nothing waits for it.
+It starts when the run's result is ready, and nothing waits for it to finish. The SDK waits for the result itself, so the hook can start before your own `wait()` call returns.
 
 See [Memory](/loopzero/memory) for `MemoryContext`. A memory adapter plugin does not use these two
 hooks by itself.
@@ -375,7 +385,7 @@ because that API takes system text only at the top.
 `ctx.on` returns a function that detaches the handler.
 
 <Callout type="warn" title="Detaching does not work after Agent.create">
-  In loopzero-sdk 0.9.1 the function only detaches a handler when it is called during `register`.
+  The function only detaches a handler when it is called during `register`.
   Called later, for example from inside the handler, it returns without error and the handler keeps
   running on every run. To turn a handler off, check a flag of your own at its start.
 </Callout>
@@ -442,8 +452,8 @@ await agent.dispose();
 
 It prints `diagnostic: [loopzero-sdk] post_tool_call hook failed: audit store is down`, then
 `status: finished`: the failed hook did not stop the run. The sink receives every SDK diagnostic,
-so other lines can follow; in our run a notice that the optional `proper-lockfile` package is not
-installed came last.
+so other lines can follow, such as a notice that the optional `proper-lockfile` package is not
+installed.
 
 ## Next
 
