@@ -9,9 +9,12 @@ import { baseOptions, productTabs } from '@/lib/layout.shared';
  * shows the groups of a section and opens the one the reader is in.
  */
 export function DocsShell({ tree, children }: { tree: PageTree.Root; children: ReactNode }) {
+  // The fallback tree holds every page the sidebar does not list (each API reference symbol, 1224 for
+  // loopzero-sdk alone). Sent with every page, it made each one about 3 MB and the build about 6 GB.
+  const sidebar: PageTree.Root = { ...tree, fallback: undefined };
   return (
     <DocsLayout
-      tree={tree}
+      tree={sidebar}
       {...baseOptions()}
       nav={{ ...baseOptions().nav, mode: 'top' }}
       tabs={productTabs()}

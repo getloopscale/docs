@@ -186,8 +186,9 @@ for (const pkg of PACKAGES) {
   const metaFile = path.join(dir, "meta.json");
   const meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
   meta.description = `The symbols ${pkg.name} exports, generated from its published types.`;
-  meta.pages = meta.pages.filter((p) => p === "index" || p.startsWith("---") || pages.has(p));
-  for (const n of pages) if (!meta.pages.includes(n)) meta.pages.push(n);
+  // The sidebar lists the index page only. Every page of the static export carries the whole sidebar, so one entry
+  // per symbol (1224 in loopzero-sdk) made each page about 3 MB and the build about 6 GB. The index lists them all.
+  meta.pages = ["index"];
   write(metaFile, `${JSON.stringify(meta, null, 2)}\n`);
   console.log(`${pkg.name} ${version}: ${listed.length} pages${missing.length && !add ? `, ${missing.length} exports without a page` : ""}`);
 }
