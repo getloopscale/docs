@@ -7,7 +7,8 @@ description: Which loopzero-sdk-tools factories take a filesystem option, which 
 
 Ten tools of `loopzero-sdk-tools` take a `filesystem` option. Without it they use the local disk
 under `projectRoot`. With it they call the backend, and the backend's boundary decides which paths
-exist. The sensitive-file blocklist of the tools still runs first, whatever the storage.
+exist. The tools' sensitive-file checks still apply whatever the storage, at a point that depends on
+the tool ([The blocklist still applies](#the-blocklist-still-applies)).
 
 ```ts
 import { mkdtemp } from "node:fs/promises";
@@ -71,12 +72,16 @@ the backend yet, so the same error is thrown on the tool call instead, before an
 The model writes paths relative to the project. What the backend receives depends on the tool:
 
 - **`read_file` and `write_file`** pass the path as the model wrote it, after the blocklist. The
-  backend alone decides whether it is inside the boundary. `projectRoot` is not used for these calls.
+  backend alone decides whether it is inside the boundary. `read_file` does not use `projectRoot`
+  for these calls. `write_file` uses it only for its blocklist, which it runs on the path and on the
+  path anchored at `baseDir` (`projectRoot` when `baseDir` is not set).
 - **`list_dir`** does the same for a relative path. It refuses an absolute path with
   `path_traversal` before it calls the backend.
 - **`edit_file`, `glob_files` and `search_text`** first check the path, or `cwd`, against
-  `projectRoot` on the local disk, then pass it to the backend unchanged. `search_text` with
-  `allowAbsolute: true` skips that check for an absolute path and hands it straight to the backend.
+  `projectRoot` on the local disk, then pass it to the backend. `edit_file` passes it unchanged.
+  `glob_files` passes an omitted `cwd` as `""`. `search_text` passes `.`, an empty string or an
+  omitted `path` as `""`, and any other path unchanged. `search_text` with `allowAbsolute: true`
+  skips the `projectRoot` check for an absolute path and hands it straight to the backend.
 - **`apply_patch`, `view_image`, `read_pdf` and `extract_document`** check the path against
   `projectRoot` on the strings alone and pass the backend the path relative to `projectRoot`.
 
@@ -95,9 +100,13 @@ differently. With `baseDir: "sub"` and the path `a.txt`:
 
 | Tool | Checks | Backend receives |
 | --- | --- | --- |
-| `write_file` | The blocklist on `a.txt` and on `sub/a.txt` | `a.txt`, at the backend's root |
-| `edit_file` | The blocklist and `projectRoot` on `sub/a.txt` | `a.txt`, so the file at the root is edited |
+| `write_file` | The blocklist on `a.txt` and on the absolute `<projectRoot>/sub/a.txt` | `a.txt`, at the backend's root |
+| `edit_file` | The blocklist on `a.txt` and on the absolute `<projectRoot>/sub/a.txt`, then that absolute path against `projectRoot` | `a.txt`, so the file at the root is edited |
 | `apply_patch` | `projectRoot` and the blocklist on `sub/a.txt` | `sub/a.txt` |
+
+The blocklist's first-segment rules see the absolute path's first folder, which comes from
+`projectRoot`. So with `projectRoot: "/work"` and `baseDir: ".ssh"`, `write_file` and `edit_file`
+accept `a.txt`.
 
 Leave `baseDir` out when you use a backend, and point the backend's `basePath` at the folder instead.
 
@@ -128,14 +137,16 @@ and `/home/me/.ssh` is listed, because `.ssh` is checked only as the first segme
 The first two checks ignore case and the third does not. `/.ENV.local`, `/a/PACKAGE-LOCK.JSON` and
 `/HOME/ID_RSA` are refused with `forbidden_path`. `/a/.ENV.local` and `/a/.Git/config` pass these
 checks and go on to the disk or backend, which still applies its own rules. A `LocalFilesystem`
-refuses any path outside its `basePath` with `path_traversal`, so those two paths are refused there
-unless the root contains them. Without a backend, the file is read from the disk. On a
-case-insensitive disk, such as the macOS default, `/a/.Git/config` opens `/a/.git/config`.
+throws `FilesystemSecurityError` for any path outside its `basePath`, which `read_file` reports as
+`path_traversal`, so those two paths are refused there unless the root contains them. Without a
+backend, the path goes to the operating system with its spelling unchanged, so on a case-insensitive
+file system `/a/.Git/config` can open `/a/.git/config`.
 
 ## An empty search is not proof
 
 `glob_files` and `search_text` walk the backend with `list` and `stat`, and return `ok: true` with
-what they found. They never report a backend error:
+what they found. They do not report an error from the backend's `list`, `stat` or `readFile` during
+the walk. An error thrown by a per-request function is still thrown.
 
 - A folder whose `list` fails, and an entry whose `stat` fails, are skipped. A `cwd` or `path` that
   does not exist returns `{"ok":true,"files":[],"count":0}` from `glob_files` and an empty `matches`
@@ -174,17 +185,20 @@ that is not a positive integer. What a failed backend read becomes:
 | Larger than `maxBytes` | `image_too_large` | `pdf_too_large` | `document_too_large` |
 | `FilesystemError` | `not_found` | `pdf_unreadable`, with `message` | `document_unreadable`, with `message` |
 | Not a file | `not_found` | `not_a_pdf` | `not_a_document` |
+| Any other error, such as a plain `Error` | Thrown | Thrown | Thrown |
 
-`view_image` reports an unreadable file as `not_found`, so a failing `readFileBytes` looks like a
-missing image. Test your backend's `readFileBytes` with `read_pdf` to see its message.
+`view_image` reports a `FilesystemError` as `not_found`, so a `readFileBytes` that throws
+`FilesystemError` looks like a missing image. `read_pdf` shows that error's message. Throw
+`FilesystemError` from your backend's `readFileBytes` for a read that fails.
 
 ## Test what each call returns
 
-The model sees only the JSON string each tool returns. To test those strings, including the refusals,
-call each tool's `handler` yourself with the input a model would send. No model is involved, so the
-calls and the results are the same on every run. This program makes the calls of
-[Give an agent a filesystem](/loopzero/filesystem/give-an-agent-a-filesystem) plus two mistakes: a
-write before a read, and a read outside the workspace.
+Each file tool returns a JSON string, and the model reads it as the tool result. `view_image` is the
+exception: a successful result reaches the model as an image. To test those strings, including the
+refusals, call each tool's `handler` yourself with the input a model would send. No model is
+involved, so you choose the calls, and on a new temporary folder the program prints the same
+results each time. It lists the folder, reads and writes `notes.md`, and makes two mistakes: a write
+before a read, and a read outside the workspace.
 
 ```ts title="tool-results.ts"
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -249,8 +263,8 @@ returns them as `io_error`.
 | `write_file` | `FilesystemSecurityError` → `path_traversal`; `FilesystemReadOnlyError` → `read_only`; `StaleFileError` → `stale_file`; `FilesystemError` → `write_failed`; plus `read_required` and `stale_file` from [read-before-write](/loopzero/filesystem/read-before-write) | Any other error |
 | `list_dir` | `FileNotFoundError` → `not_found`; `FilesystemSecurityError` → `path_traversal`, both from `list`. Any error from an entry's `stat` is swallowed and the entry is reported as `file` | Any other error from `list`, for example `FilesystemError` when listing a file |
 | `edit_file` | `FileNotFoundError` → `not_found`; no match → `no_match` | `FilesystemReadOnlyError` and every other backend error |
-| `glob_files`, `search_text` | `path_traversal` from the `projectRoot` check; `invalid_regex` with `query` from `search_text` with `regex: true`, before the backend is used | Nothing: backend errors are skipped, as above |
-| `apply_patch` | `parse_error`, `duplicate_target`, `path_traversal`, `forbidden_path`, `file_exists`, `not_found`, `patch_failed` while it plans; `read_only` for a read-only backend; `io_error` with `detail` for any other error | `FilesystemUnsupportedOperationError` from a per-request backend |
+| `glob_files`, `search_text` | `path_traversal` from the `projectRoot` check; `invalid_regex` with `query` from `search_text` with `regex: true`, before the backend is used | An error from a per-request function. Backend errors during the walk are skipped, as above |
+| `apply_patch` | `parse_error`, `duplicate_target`, `path_traversal`, `forbidden_path`, `file_exists`, `not_found`, `patch_failed` while it plans; `read_only` for a read-only backend; `io_error` with `detail` for any other error while it plans or writes | An error from a per-request function, including `FilesystemUnsupportedOperationError` when its backend lacks an operation |
 
 `apply_patch` plans every file first and writes nothing when planning fails. It then runs the writes,
 deletes and renames one by one, with no rollback. If one fails, the files before it stay changed: a
@@ -267,8 +281,10 @@ that has not been written to yet, `list_dir` on `.` returns `{"ok":false,"error"
 
 ## The blocklist still applies
 
-The tools check their lists of sensitive names before they call any backend, whatever the storage:
-`.env` and `.env.*` (except `.env.example`), `.git`, `node_modules`, `.loopscale` and other
+The tools check lists of sensitive names whatever the storage. `read_file`, `write_file`, `edit_file`
+and `list_dir` check the path before they call the backend. `glob_files` and `search_text` call `list`
+first and filter the names it returns. `apply_patch` calls a per-request function before it checks the
+patch paths. The lists cover `.env` and `.env.*` (except `.env.example`), `.git`, `node_modules`, `.loopscale` and other
 credential folders as the first segment, and lock files, private keys and similar names as the last
 segment. Each tool uses its own mix of lists; the table is on
 [Built-in tools](/loopzero/tools/built-in-tools#which-paths-the-file-tools-refuse).
