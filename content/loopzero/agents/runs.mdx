@@ -41,10 +41,10 @@ The two guardrails end a run in different ways:
   `cancel` and `conversation`. `stream()`, `events()` and `conversation()` are empty, and `wait()`
   resolves with `{ id, status: "cancelled", tripwire }`, plus `model` when the send passed one.
 - An **output** guardrail runs on the result after the model answered. The handle is an ordinary
-  run: its ID starts with `run-`, `conversation()` has the run's turns, and `run.status` is
-  `"finished"`. Only `wait()` changes: it resolves with `status: "cancelled"`, `tripwire` and no
-  `result`, and keeps `model`, `durationMs`, `usage` and `cost`. Read the outcome from `wait()`,
-  not from `run.status`.
+  run whose ID starts with `run-`. Both `run.status` and `wait()` report `"cancelled"`; `wait()`
+  has `tripwire` and no `result`, and keeps `model`, `durationMs`, and `usage` and `cost` when
+  they were recorded. `conversation()` does not have the blocked reply. Turns accepted earlier in
+  the run, such as tool rounds, stay.
 
 A local run does not support `listArtifacts` or `downloadArtifact`.
 
@@ -54,7 +54,7 @@ A local run does not support `listArtifacts` or `downloadArtifact`.
 | --- | --- | --- |
 | `finished` | The model answered with text and no tool call; a tool marked `endsRun: true` returned without throwing, and its text is the reply with no further model call; or the repeated-call guard stopped it | `result` |
 | `error` | The provider failed for good, the iteration budget ran out, or setup failed | `error.code`, `error.message`, `error.cause` |
-| `cancelled` | You called `run.cancel()`, the send's `signal` was aborted during tool work, or a guardrail blocked the input or the output | `tripwire` for a guardrail |
+| `cancelled` | You called `run.cancel()`, the send's `signal` was aborted, or a guardrail blocked the input or the output | `tripwire` for a guardrail |
 | `deferred` | A gate held a tool call for a person | `deferredToolCalls`; resume with `toolDecisions` ([Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first)) |
 
 `endsRun` is a field of `CustomTool`. `Tool.create()` does not take it, so add it to the tool it
@@ -204,8 +204,8 @@ cancel      -> cancelled | tool saw abort: true | statuses: running > cancelled
 | `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | always | How the run ended |
 | `result` | `string` | the model replied | The final text. Absent on most errors and cancels |
 | `error` | `{ message, code?, cause? }` | `status` is `"error"` | `code` for branching, `cause` the typed error behind it |
-| `usage` | `TokenUsage` | at least one model call completed | `inputTokens`, `outputTokens`, `totalTokens`, cache and reasoning tokens when the provider reports them, and `requests`, one entry per model call that reported token counts, present only when two or more did. A failed attempt that was retried has no entry, so `requests` does not count HTTP requests |
-| `cost` | `CostBreakdown` | with `usage` | `amountUsd`, and `status`: `actual`, `estimated`, `included` or `unknown` (a model with no known price) |
+| `usage` | `TokenUsage` | at least one model call reported token counts | `inputTokens`, `outputTokens`, `totalTokens`, cache and reasoning tokens when the provider reports them, and `requests`, one entry per model call that reported token counts, present only when two or more did. A failed attempt that was retried has no entry, so `requests` does not count HTTP requests |
+| `cost` | `CostBreakdown` | with `usage`, when the provider reported a cost or the model ID is set and is not `auto` | `amountUsd`, and `status`: `actual`, `estimated`, `included` or `unknown` (a model with no known price) |
 | `model` | `ModelSelection` | a local run that started, or an input-guardrail run whose send passed `model` | The model that ran |
 | `durationMs` | `number` | a run that started and ended | Wall time. Absent on a run an input guardrail cancelled |
 | `stoppedAtIterationLimit` | `boolean` | the budget ran out | `true` while the model still wanted tools |
@@ -213,12 +213,12 @@ cancel      -> cancelled | tool saw abort: true | statuses: running > cancelled
 | `deferredToolCalls` | `DeferredToolCall[]` | `status` is `"deferred"` | The tool calls that wait for a decision |
 | `tripwire` | `ProcessorTripwire` | a guardrail called `abort()` | The processor ID and its reason ([Guardrails](/loopzero/guardrails)) |
 | `completionCheck` | `{ complete, reason, parseFailed }` | you passed `completionCheck` and the run finished | The judge's verdict ([Goals](/loopzero/goals)) |
-| `modelFallbackAttempts` | array | an attempt failed under `modelFallback` | The model and error code of each failed attempt |
+| `modelFallbackAttempts` | `{ model, errorCode?, message? }[]` | at least one attempt failed in a way that falls over to the next model under `modelFallback` | Each such failed attempt. Failures that end the run at once, such as one after output started, a cancel, or a `ConfigurationError`, are not recorded |
 | `servedServiceTier` | `string` | the provider named a tier | The tier it served, which can differ from the one asked for |
-| `origin` | `MessageOrigin` | the send passed `origin` | Who triggered the turn, for your own routing |
+| `origin` | `MessageOrigin` | a local run whose starting send passed `origin`, except a run an input guardrail cancelled or one that ended in `model_fallback_exhausted` | Who triggered the turn, for your own routing. Cloud runs do not set it |
 | `git` | `RunGitInfo` | a cloud run whose service sent branch data | Branches and pull requests |
 
-`usage` is absent when no model call completed, for example when a stream is cut before the
+`usage` is absent when no model call reported token counts, for example when a stream is cut before the
 provider's final frame. A run can then return partial text with no usage to bill against.
 
 ## Errors
@@ -245,9 +245,10 @@ await agent.dispose();
 
 - `error.code` is a short code such as `auth_failed`, `server_error`, `iteration_limit_reached` or
   `build_inputs_failed`. Branch on it.
-- `error.cause` is a `LoopZeroAgentError` subclass, and its `code` varies. A provider
-  failure carries a provider-prefixed code, such as `openrouter_auth_failed` on an
-  `AuthenticationError`. An iteration-limit failure has an `UnknownAgentError` cause with code
+- `error.cause` is a `LoopZeroAgentError` subclass, and its `code` varies. Many provider
+  failures carry a provider-prefixed code, such as `openrouter_auth_failed` on an
+  `AuthenticationError` from an OpenRouter-compatible provider. Others, such as some Bedrock
+  errors, have no code. An iteration-limit failure has an `UnknownAgentError` cause with code
   `iteration_limit_reached`. An invalid `maxIterations` gives `error.code` `build_inputs_failed`
   with a `ConfigurationError` cause whose code is `invalid_max_iterations`. Use `instanceof` on
   `cause` for the class, and `error.code` for the reason.
@@ -256,7 +257,9 @@ await agent.dispose();
 - A model call that fails before any output with a transient error (5xx, 429, network) is retried
   with backoff, up to 3 attempts, honouring `Retry-After`. A failure after output has started is
   not retried, because the text or tool calls would arrive twice.
-- A 401 is not retried. The run ends with code `auth_failed`.
+- With a single key, a 401 is not retried and the run ends with code `auth_failed`. With a key
+  pool, the next key is tried ([Run an agent](/loopzero/agents/run)), and with `modelFallback` the
+  next model can be.
 - A function that throws before the model is called, such as `onBeforeSend` or a `systemPrompt`
   function, makes the call reject with your error rather than resolving with `status: "error"`.
   `onBeforeSend` runs before the message is stored; a `systemPrompt` function runs after, so the
@@ -283,17 +286,19 @@ console.log(result.status); // "cancelled" if it took longer than 2 s
 await agent.dispose();
 ```
 
-`SendOptions.signal` also stops a run: it is combined with the run's own cancellation, so an
-aborted signal stops the model request and the tools. What the run reports depends on when the
-signal fires:
+On a local agent, `SendOptions.signal` also stops a run: it is combined with the run's own
+cancellation, so an aborted signal stops the model request and the tools. A cloud run does not
+listen to `signal`; call `run.cancel()` to stop it. The run ends with
+`status: "cancelled"`, no `result` and no `error`, whether the signal fires while the model
+answers or while tools run. In the second case the status changes once that tool round ends.
+Cancelling stops waiting for a custom tool; it does not stop the tool's code. The handler gets the
+signal as `ctx.signal`, and a handler that ignores it keeps running, side effects included, after the
+run has ended as `cancelled`. Pass `ctx.signal` to `fetch` and other calls, or check `ctx.signal.aborted`.
 
-| Signal aborted | `status` | `result` | `error` |
-| --- | --- | --- | --- |
-| While the model is answering | `"error"` | `"[aborted]"` | absent |
-| While tools run | `"cancelled"`, once that tool round ends | absent | absent |
-
-Use `run.cancel()` when you always want `"cancelled"`. With a signal, treat both rows as your own
-abort.
+Only the send that starts a run sets its `origin` and `signal`. A send with `queueMode: "steer"` that
+joins the running turn, or a `"collect"` send added to a pending batch, contributes only its message and
+returns the same run; its `origin`, `signal` and other options are ignored. Cancel such a run with
+`run.cancel()` or the first send's signal.
 
 ## Long tasks: the iteration budget
 
@@ -357,7 +362,7 @@ The second argument of `send()`. Every field is optional.
 | `maxIterations` | `number` | `8` | The iteration budget of this send |
 | `queueMode` | `"followup" \| "steer" \| "collect"` | `"followup"` | What to do when a run is already going ([Conversations](/loopzero/agents/conversations#send-while-a-run-is-going)) |
 | `model` | `string \| ModelSelection` | the agent's | Use another model from this send on |
-| `systemPrompt` | `string` | the agent's | Replace the system prompt for this send. `""` sends none |
+| `systemPrompt` | `string` | the agent's | Replace the system prompt for this send. `""` sends no base prompt. Additions such as context files, the reasoning preamble, recalled memory or `currentTime` still go in |
 | `tools` | `CustomTool[]` | the agent's | Replace the agent's own `tools` for this send. Subagent, plugin, reasoning (`think`), decision and skill (`skill_search`, `skill_read`) tools are still added, so `[]` does not remove every tool. Local only |
 | `activeTools` | `string[]` | all | Only these tool names may run. It does not change the tool list sent to the model: with `[]`, every tool is still declared, and every call is blocked |
 | `toolChoice` | `"auto" \| "none" \| "required"` | `"auto"` | Force or forbid a tool call. Applies only to OpenAI-compatible providers on a local agent |
@@ -373,12 +378,12 @@ The second argument of `send()`. Every field is optional.
 | `toolDecisions` | `ToolCallDecision[]` | none | Resume the tool calls of a `deferred` run |
 | `permissionMode` | `PermissionMode` | the agent's | Mode for a permission plugin ([Permissions](/loopzero/permissions)) |
 | `conversation` | `ConversationRef` | the agent's | Passed to `pre_tool_call` plugins |
-| `context` | `unknown` | none | Passed to every tool handler as `ctx.context` |
-| `onStep`, `onDelta` | functions | none | Callbacks per step and per token ([Streaming](/loopzero/streaming/advanced)) |
+| `context` | `unknown` | none | Passed to custom tool handlers and memory tools as `ctx.context`. The built-in `shell` tool does not get it |
+| `onStep`, `onDelta` | functions | none | `onStep` gets each step, such as a tool step. `onDelta` gets streamed updates: text and reasoning chunks, which can hold several tokens, and `tool-call-started` / `tool-call-completed` updates for each tool call that runs. A call that a permission rule, a plugin or a file hook denies or defers gets neither update, so these updates do not count every tool call the model asked for. With output processors configured, raw text chunks are held back and the processed text arrives as one update ([Streaming](/loopzero/streaming/advanced)) |
 | `onRunEvent` | function | none | Runtime events: permission denials, tool progress, rate limits, compaction |
-| `origin` | `MessageOrigin` | none | Who triggered this turn; copied to `result.origin` |
+| `origin` | `MessageOrigin` | none | Who triggered this turn; copied to `result.origin` on a local run, except one an input guardrail cancelled or one that ended in `model_fallback_exhausted`. Ignored on a steered or collected send that joins an existing run |
 | `task` | `true \| { id?, meta? }` | none | Register the run as a [task](/loopzero/tasks) you can list and cancel |
-| `signal` | `AbortSignal` | none | Stops the run when aborted. It ends in `error` with `result: "[aborted]"` or in `cancelled`, depending on when ([Cancel a run](#cancel-a-run)). Also passed to memory adapter hooks |
+| `signal` | `AbortSignal` | none | Stops a local run when aborted; a cloud run ignores it, use `run.cancel()`. Ignored on a steered or collected send that joins an existing run. It does not stop a custom tool handler that ignores `ctx.signal`. It ends in `cancelled` with no `result` ([Cancel a run](#cancel-a-run)). Also passed to memory adapter hooks |
 
 The fields, defaults and checks of `doomLoop`, `currentTime`, `promptCache`, `pruneToolResults`
 and `toolResultGuard` are in [Configure an agent](/loopzero/agents/configure#defaults-for-every-send).
