@@ -64,7 +64,7 @@ export function ComponentPreview({
     ? (generatePreviewCode(name) ?? code ?? '')
     : code;
   return (
-    <div className="my-6 overflow-hidden rounded-xl border border-fd-border">
+    <div className="not-prose my-6 overflow-hidden rounded-xl border border-fd-border">
       <Tabs items={['Preview', 'Code']}>
         <Tab value="Preview">
           {/* The error boundary catches per-preview crashes — common when
