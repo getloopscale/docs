@@ -4,7 +4,8 @@ import { startScriptedModelServer } from "loopzero-sdk/testing";
 // With no sink, diag() is dropped and diagFailure() goes to stderr.
 diag("[my-app] nobody sees this\n");
 
-// Install a sink: every SDK diagnostic now comes here, and nothing goes to stderr.
+// Install a sink: every diag() and diagFailure() message now comes here. While the sink returns
+// normally, the channel writes nothing to stderr. Some SDK modules skip the channel (see the page).
 const lines: string[] = [];
 setDiagnosticsSink((message) => lines.push(message.trimEnd()));
 
