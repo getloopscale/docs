@@ -16,5 +16,6 @@ const supervisor = await Agent.create({
 const result = await (await supervisor.send("Translate 'good morning' into French.")).wait();
 console.log("Status:", result.status);
 console.log("Reply: ", result.result);
+if (result.status === "error") console.log("Error: ", result.error?.message);
 
 await supervisor.dispose();
