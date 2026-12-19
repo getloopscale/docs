@@ -20,11 +20,15 @@ options you add to `Agent.create`.
 Each model call is made up to 3 times. The SDK makes it again only when all of these hold:
 
 - No output has arrived yet. Once a token or a tool call has streamed, a failure ends the run.
-- The error is transient: a `NetworkError` (a 5xx, a 408, a refused or dropped connection) or a
-  `RateLimitError` (a 429).
-- It is not a `CredentialPoolExhaustedError` or a `NetworkError` with code `circuit_open`.
+- The error is transient by `isTransientError`: a `NetworkError` (a 5xx, a 408, a refused or
+  dropped connection), a `RateLimitError` (a 429), or another error the SDK marks transient, such
+  as a `CompressionFailedError`. [Which SDK errors are transient](/loopzero/resilience/advanced#which-sdk-errors-are-transient)
+  lists them.
+- It is not a `CredentialPoolExhaustedError`, any SDK error with code `circuit_open` (whatever its
+  class), or a `RateLimitError` with status 402.
 
-Other errors are not retried, and the run ends at once. For the OpenAI-compatible providers the
+Other errors end this retry at once. Provider fallback and model fallback, when you set them, can
+still take over, as the sections below show; without them the run ends. For the OpenAI-compatible providers the
 class comes from the HTTP status, and for a 404 also from the resolved code below: a 404 whose code
 is `model_unavailable` is a `ConfigurationError`, and any other 404 is an `UnknownAgentError`. So a
 404 with the message "no endpoints found" is a `ConfigurationError`, while a 404 whose body code is
@@ -57,9 +61,10 @@ as `result.error.code`.
 Before each retry the SDK waits a random time up to 500 ms for the first retry and up to 1 s for the
 second. When a 429 carries a `Retry-After` header of more than 0 seconds, the SDK waits that long
 instead, kept between 500 ms and 32 s. A fractional value is rounded up to whole seconds, so `0.2`
-waits 1 s. `Retry-After: 0` counts as no header, and the wait is random. Outside a key pool, a
-`Retry-After` on any other status, a 503 included, is ignored; inside one it sets how long a key
-stays exhausted (see [Key pools](#key-pools)). The 3 attempts and these waits are fixed; there is no
+waits 1 s. `Retry-After: 0` counts as no header, and the wait is random. A
+`Retry-After` on any other status, a 503 included, is ignored. Inside a key pool, a `Retry-After` on
+the 429, 401 or 403 that exhausts a key sets how long that key stays exhausted (see
+[Key pools](#key-pools)); on a 503 the pool ignores it too. The 3 attempts and these waits are fixed; there is no
 option to change them.
 
 With a key pool, these 3 attempts are calls to the pool, and the pool sends its own retries inside
@@ -88,7 +93,7 @@ A pool's own retries and key changes write no diagnostic line. Only the 3 outer 
 This program points the model at a local port it has just closed, so each attempt fails to connect:
 
 ```ts
-// Needs: an OpenAI API key in OPENAI_API_KEY.
+// Needs: OPENAI_API_KEY set to a dummy key with no spaces, such as sk-dummy0000000000000000. No request reaches OpenAI.
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
@@ -187,8 +192,8 @@ keys or from the 3 attempts.
 
 An exhausted key is skipped until the `Retry-After` time of the 429, 401 or 403 that exhausted it
 has passed, or, without one, for 5 minutes after a 401 and 1 hour after a 403 or a 429. Today that holds only within one `send()`:
-the SDK builds the pool again for each send, so the next send starts with the first key, exhausted
-or not.
+the SDK builds the pool again for each send, so at the next send every key is available again,
+exhausted or not, and the pool's strategy picks among all of them.
 
 A provider with one key in `apiKeys` has no pool, no rotation and no breaker; the retry above still
 applies.
@@ -204,9 +209,12 @@ Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simp
 
 `Agent.create` checks the shape of one key only: `apiKey`, or else the `LOOPZERO_API_KEY`
 environment variable, or else the first non-empty key in `apiKeys` for the model's provider. When
-`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. For a built-in provider such as `openai` that key must be at
-least 16 characters and start with the provider's prefix (`sk-` for OpenAI, `sk-or-` for
-OpenRouter), or `Agent.create` throws `AuthenticationError` with code `malformed_api_key`. The other
+`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. For a built-in provider that takes an API key, that key
+must be at least 16 characters with no whitespace, and for three providers it must start with their
+prefix: `sk-` for `openai`, `sk-ant-` for `anthropic` and `sk-or-` for `openrouter`. Otherwise
+`Agent.create` throws `AuthenticationError` with code `malformed_api_key`. These checks are skipped
+for a key that starts with `loopzero_test_`, for the key `local`, for a provider added by a plugin,
+and when `LOOPZERO_API_BASE_URL` is set; an empty or whitespace-only key is still refused. The other
 keys of a pool are not checked: a malformed key is accepted and sent to the provider when the pool
 picks it.
 
@@ -223,8 +231,10 @@ The run ends with `result.error.code === "circuit_open"`. The SDK does not retry
 breaker exists to fail fast. A successful call closes the breaker and resets the count. After the
 cooldown, the next call goes through; three more failures open it again.
 
-The breaker is shared by every agent in the process. It counts per provider, per endpoint and per
-set of keys, so two tenants with their own keys do not open each other's breaker. The 3 failures and
+The breaker lives in the loaded SDK module, so the agents in a process that load the same build
+share it; the ESM and CommonJS builds each have their own. It counts per provider, per endpoint and
+per list of keys, so two tenants with their own keys do not open each other's breaker. The keys are
+hashed in the pool's order, so the same keys given in another order can count as another breaker. The 3 failures and
 60 seconds are fixed. To use a breaker with your own settings in your own code, see
 [Circuit breaker](/loopzero/resilience/circuit-breaker).
 
@@ -245,8 +255,10 @@ sent the primary's `url`.
 
 Which providers join the chain: a provider that needs an API key joins when it has one, in
 `apiKeys` or in its environment variable, and is left out otherwise. A local provider that needs no
-key joins with a placeholder. A provider that gets its credentials at request time (Bedrock, Vertex,
-an OAuth login) joins without a key and fails on its first request if it has none.
+key joins with a placeholder. Bedrock and Vertex get their credentials at request time: they join
+without a key and fail on their first request if they have none. A provider that uses an OAuth
+login joins without a key too, but when no `ProviderProfile.transform` supplies the credential, it
+throws a `ConfigurationError` when its client is built, before any request.
 
 Which model id each provider receives: when the id's prefix names that provider, the provider gets
 the id without the prefix; otherwise it gets the full id. With the model `openai/gpt-4o-mini`, a route
@@ -331,7 +343,7 @@ When every model fails, the run ends with code `model_fallback_exhausted`, and `
 `ModelFallbackExhaustedError` whose `attempts` lists every model:
 
 ```ts
-// Needs: an OpenAI API key in OPENAI_API_KEY.
+// Needs: OPENAI_API_KEY set to a dummy key with no spaces, such as sk-dummy0000000000000000. No request reaches OpenAI.
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { Agent, ModelFallbackExhaustedError } from "loopzero-sdk";

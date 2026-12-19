@@ -8,8 +8,10 @@ description: What LoopZero does by itself when a model call fails, what you can 
 Model providers fail in ordinary ways: a 503 during a deploy, a 429 when a key hits its quota, a
 connection reset. Resilience in LoopZero has two parts.
 
-- **What an agent does for you.** Every model call an agent makes is retried when it fails with a
-  transient error before any output. You can add more: a pool of keys per provider, a list of
+- **What an agent does for you.** A model call that fails before any output is retried, up to 3
+  attempts, when the error is transient, such as a 503, a 429 or a dropped connection. An exhausted
+  key pool, an open circuit and a 402 are not retried. You can add
+  more: a pool of keys per provider, a list of
   fallback providers, and a list of fallback models for the turn.
 - **Primitives for your own code.** `loopzero-sdk/retry` and `loopzero-sdk/concurrency` export the
   pieces the SDK is built from: `Retry.run`, `CircuitBreaker`, `Semaphore` and `mapWithConcurrency`.
@@ -40,7 +42,7 @@ shows how to choose which errors to retry.
 | A model call to survive a 503, a 429 or a dropped connection | The agent's own retry | Nothing. On for every model call |
 | Spread load over several keys of one provider, and stop calling it while it is down | A key pool | `providers.apiKeys` with two or more keys |
 | Answer from another model when the first fails | Model fallback | `modelFallback: { models: [...] }` |
-| Send the same model id to another provider, such as a gateway | Provider fallback | `providers.fallback` |
+| Send the request to another provider, such as a gateway | Provider fallback | `providers.fallback` |
 | Retry your own async call: an HTTP request, a database write, a whole run | `Retry.run` | `loopzero-sdk/retry` |
 | Stop calling a remote that keeps timing out | `CircuitBreaker` | `loopzero-sdk/retry` |
 | Cap how many calls run at once | `Semaphore`, `mapWithConcurrency` | `loopzero-sdk/concurrency` |
@@ -53,28 +55,39 @@ retrying it is your decision.
 
 ## What happens when a model call fails
 
-1. The agent sends the request. If the provider answers with an error before the first token, the
-   SDK maps it to a typed error: `NetworkError` for a 5xx, a timeout or a dropped connection,
-   `RateLimitError` for a 429, `AuthenticationError` for a 401, `ConfigurationError` for a 400 or
-   a 404 for a missing model, `UnknownAgentError` for a 402 or any other 404. [Advanced](/loopzero/resilience/advanced#errors)
-   lists the codes.
-2. If the error is a `NetworkError` or a `RateLimitError`, the SDK waits and calls again, up to 3
-   attempts in total. The wait is random up to 500 ms, then up to 1 s. A `Retry-After` header above
+1. The agent sends the request. If it fails before the first token, the SDK maps the failure to a
+   typed error. For an OpenAI-compatible provider: `NetworkError` for a 408, a 5xx or a dropped
+   connection, `RateLimitError` for a 429, `AuthenticationError` for a 401 or 403,
+   `ConfigurationError` for a 400 or a 404 for a missing model, and `UnknownAgentError` for a 402
+   or any other status. Some providers map differently: Bedrock turns a 404 into a
+   `ConfigurationError`, and an Ollama server that is not running gives a `ConfigurationError` with
+   code `ollama_unreachable`. A timeout or cancel from your own `signal` stays a `TimeoutError` or
+   `AbortError`. [Advanced](/loopzero/resilience/advanced#errors) lists the codes.
+2. If the error is transient by `isTransientError` (a `NetworkError` or `RateLimitError` among
+   others), the SDK waits and calls again, up to 3 attempts in total. Three transient errors are
+   not retried: `circuit_open`, an exhausted key pool, and a `RateLimitError` with status 402. The wait is random up to 500 ms, then up to 1 s. A `Retry-After` header above
    0 on a 429 replaces the random wait, rounded up to whole seconds and kept between 500 ms and 32 s;
-   on a 503 it is ignored. Other errors, a 402 among them, end the call at once.
+   on a 503 it is ignored. Other errors, such as a 400, a 401 or an OpenAI-compatible 402, end
+   this retry at once; provider and model fallback below can still take over.
 3. With a key pool, each of those 3 attempts is a call to the pool, and one call can send several
    requests. On a 429 the pool waits up to 500 ms, whatever `Retry-After` says, and picks a key
    again (the same key with the default `fill_first`, often another with `round_robin`); a second
    429 marks the key that got it exhausted and moves on. A 401 moves to the next key at once. A
    `Retry-After` on the 429 or 401 that exhausts a key sets how long the key rests. When every key
    rests, the pool waits up to 30 s for one to come back, so a call has no fixed request count. A 5xx or a lost connection counts
-   toward the pool's circuit breaker: after 3 in a row, calls to that provider fail at once with
-   `circuit_open` for 60 seconds.
+   toward the pool's circuit breaker: after 3 in a row, calls through that pool fail at once with
+   `circuit_open` for 60 seconds. The breaker is keyed by provider, endpoint and keys, so a pool for
+   the same provider with other keys or another endpoint keeps calling.
 4. With `providers.fallback`, a provider that still fails with a network, rate-limit or
-   authentication error hands the request to the next provider in the list.
+   authentication error hands the request to the next provider in the list. Each provider gets the
+   model id in its own form: with `openai/gpt-4o-mini`, OpenRouter receives `openai/gpt-4o-mini`
+   and OpenAI receives `gpt-4o-mini`.
 5. With `modelFallback`, a run that ended in error before any output is sent again on the next
    model, unless the error is a `ConfigurationError` such as a 400. `RunResult.modelFallbackAttempts` lists the models that failed.
-6. If nothing succeeded, the run ends with `status: "error"`, and `result.error.code` says why.
+6. If nothing succeeded, the run ends with `status: "error"`. `result.error`, when set, has the
+   `message` and, when the SDK set one, a `code` that says why. Not every SDK error carries a
+   `code`, and some failures end the run with no `result.error` or with a message only, so check
+   `status` first and guard `result.error?.code`.
 
 [When a model call fails](/loopzero/resilience/model-failures) covers each step, with what you see in
 the run.
@@ -87,7 +100,8 @@ the run.
   decides what to do. Retry inside the tool handler with `Retry.run` if the call is safe to repeat.
 - The model gets that chance only twice in a row. After 3 turns in a row where a tool returned an
   error, the run stops without asking the model again, with `status: "error"` and, today, no
-  `result.error`. A turn whose tools all succeed resets the count. The limit of 3 is fixed.
+  `result.error`. A turn whose tools all succeed resets the count. No public option changes the
+  limit of 3.
 - `modelFallback` and the automatic retry run in a local agent. A cloud agent runs its turns on the
   platform, and the SDK does not read `modelFallback` there.
 

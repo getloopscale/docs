@@ -40,7 +40,7 @@ try {
     return n;
   });
 } catch (err) {
-  console.log(`rejected with "${(err as Error).message}" after starting: ${started.join(", ")}`);
+  console.log(`rejected with "${(err as Error).message}"`);
 }
 await sleep(100);
 console.log(`started by the time the queue drained: ${started.join(", ")}`);
