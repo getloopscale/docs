@@ -33,10 +33,16 @@ the reply carries the result:
 What the server does:
 
 - `tools/list` lists every tool with the JSON Schema of its `inputSchema`.
-- `tools/call` runs the handler. A string result is one `text` part. An array of SDK content blocks
-  maps part for part, an image block becoming an MCP `image` part. Anything else goes through
-  `JSON.stringify` into one `text` part. A handler that returns `undefined` therefore gives a `text`
-  part with no `text` field (`{"type":"text"}`), so return a string or a JSON value.
+- `tools/call` runs the handler. A string result is one `text` part. A `Tool.create` tool turns any
+  other return value into a string with `JSON.stringify` before the server sees it, an array of
+  content blocks included, so the client gets one `text` part holding JSON. To send images, give the
+  tool a `toModelOutput` that returns SDK content blocks (`{ type: "text", text }` or
+  `{ type: "image", source: { type: "base64", media_type, data } }`): such a nonempty array maps part
+  for part, an image block becoming an MCP `image` part.
+- A handler that returns `undefined` gives a client on a 2025 revision a `text` part with no `text`
+  field (`{"type":"text"}`). On 2026-07-28 the server refuses its own result with JSON-RPC error
+  `-32602`, `Invalid tools/call result: ...`, which the LoopZero client hands on as a result with
+  `isError: true`. Return a string or a JSON value.
 - A handler that throws answers `isError: true` with the error's message. An unknown tool answers
   `isError: true` with `Unknown tool: <name>`. Neither is a protocol error, so the client's model
   reads them.
@@ -50,8 +56,9 @@ What the server does:
 - A method other than `POST` gets `405` with `allow: POST`. A body that is not JSON gets `400` with
   JSON-RPC error `-32700`; a batch gets `400` with `-32600`. A notification gets `202`. An unknown
   method gets JSON-RPC error `-32601`.
-- It serves tools and no prompts. With the `skills` option it also declares `resources` and lists
-  each skill's files as `skill://` resources to clients on 2026-07-28; a client that negotiated a
+- It serves tools and no prompts. With the `skills` option it also declares `resources`, lists one
+  `skill://<skill>/SKILL.md` resource per skill to clients on 2026-07-28, and serves the skill's other
+  files to `resources/read` without listing them; a client that negotiated a
   2025 revision with `initialize` sees `tools` only. [App resources](#publish-an-app-resource) are served
   only for an agent module.
 
@@ -208,10 +215,6 @@ export default AgentBuilder.create()
   .build();
 ```
 
-The answers of this route were checked by running the same handler on an agent module, outside an
-app (`serveMcpStdio` and `handleMcpStdioLine` take the module). The route inside a running app,
-with its policy, CSRF and OAuth gates, was checked in the code and not run for this page.
-
 ### Publish an app resource
 
 An agent module can serve HTML resources for clients that display them, with the named export
@@ -328,16 +331,17 @@ the folder that holds `agents/desk.ts` from above:
 
 ```sh
 npm install loopzero loopzero-agents loopzero-sdk zod
-npm install --save-dev typescript vite @vitejs/plugin-react@4
+npm install --save-dev typescript
+npm install --save-dev vite@7 @vitejs/plugin-react@4
 ```
 
 Without `typescript` it stops with `loopzero needs "typescript" to scan your routes, and it is not
 installed.`; without `vite` or `@vitejs/plugin-react` with `Cannot find package '<name>'`. Then a
-client starts `npx loopzero mcp desk` and talks over its stdin and stdout. To try it by hand, send
-it one request after it has loaded:
+client starts `npx loopzero mcp desk` and talks over its stdin and stdout. Messages that arrive
+while it is still loading the agent wait and are answered in order. To try it by hand:
 
 ```sh
-(sleep 5; echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}') | npx loopzero mcp desk
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | npx loopzero mcp desk
 ```
 
 It prints one JSON-RPC line whose `result.tools` lists `lookup_order` with its input schema, and
@@ -345,13 +349,7 @@ exits when its input ends.
 
 - It fails with `loopzero mcp: agent 'desk' not found. Available: ...` when the agents folder has
   no such agent.
-- Today it ignores messages that arrive while it is still loading the agent (about two seconds in
-  our runs), so a client that sends `initialize` at once may get no answer; a client that retries,
-  or waits a moment after starting the process, gets one.
-- Today, when its input is already closed before the agent has loaded, it never exits. Run it with
-  a client, or with input as above, not with `< /dev/null`.
-
-This was run from a shell as above, not with a desktop client.
+- With its input already closed, as with `< /dev/null`, it loads the agent and exits.
 
 ## Ask the user from a served tool
 
@@ -448,7 +446,7 @@ startup, before the first call:
 | --- | --- |
 | `createPostgresMcpTaskStore({ pool, tablePrefix? })` | Tasks in PostgreSQL, through any `pg.Pool`-like `pool` (`query(sql, params)`). The table is `<tablePrefix>_mcp_tasks`, `tablePrefix` defaulting to `loopzero`. `tablePrefix` must match `^[a-z_][a-z0-9_]{0,40}$` (lowercase letters, digits and `_`, at most 41 characters); otherwise the call throws `MCP task store: tablePrefix must be a lowercase SQL identifier of at most 41 characters (letters, digits, _), got "<prefix>"`. It creates the table on first use and deletes expired tasks whenever one is created |
 | `createInMemoryMcpTaskStore()` | A fresh store in this process's memory, the default |
-| `setMcpTaskStore(store)` | Makes `store` the store of every MCP server in the process. `undefined` goes back to memory. A task already started stays in the store it was created in |
+| `setMcpTaskStore(store)` | Makes `store` the store of the MCP servers you run with the functions of `loopzero/server/agent`, such as `handleMcpToolsHttp` and `serveMcpToolsStdio`. `undefined` goes back to memory. A task already started stays in the store it was created in. The `loopzero` CLI (`loopzero mcp`, and the app server it runs) bundles its own copy of this code without a setter, so a store you set does not reach those routes: their tasks stay in memory |
 
 ```text
 import { Pool } from "pg";
@@ -468,7 +466,7 @@ the task `failed` with `The server instance that ran this task stopped`. That po
 tool again in another instance. Nothing deduplicates calls, though: a client that sends the same
 `tools/call` again gets a new task, and the tool runs again. A store
 of your own implements `create`, `get`, `update` and `respond` (`McpTaskStore` in
-`loopzero/server/agent`). The PostgreSQL store was checked in the code, not against a database.
+`loopzero/server/agent`). The PostgreSQL store is untested live against a database.
 
 ## Next
 

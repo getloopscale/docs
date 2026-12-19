@@ -27,8 +27,10 @@ server; an entry with `url` is a remote one.
 | `protocolVersion` | `"2026-07-28" \| "2025-06-18" \| "2025-03-26" \| "2024-11-05"` | negotiated | The revision to ask for first. `"2026-07-28"` is a strict pin; a 2025 or 2024 value is a first offer and still accepts any other 2025 or 2024 revision the server answers with ([below](#protocol-revisions)) |
 | `clientInfo` | `{ name: string; version: string; title?: string }` | `{ name: "loopzero-sdk", version: <SDK version> }` | How the client names itself to the server |
 
-The server's stderr is discarded. One message on stdout may be at most 8 MiB; a server that writes a
-larger one is stopped, and the request fails with `NetworkError` code `mcp_buffer_overflow`.
+The server's stderr is discarded. The client buffers the server's stdout up to 8 MiB of unread
+bytes, counting a newly arrived chunk before it is split into messages. When that limit is crossed
+the server is stopped, and the request fails with `NetworkError` code `mcp_buffer_overflow`. Keep
+single messages well below 8 MiB.
 
 ## HTTP server options
 
@@ -141,7 +143,7 @@ environment minus every variable whose name looks like a secret.
 
 | `envPolicy` | The server inherits |
 | --- | --- |
-| `"inherit-scrubbed"` (default) | Every variable except those whose name matches, ignoring case, `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `_PWD` or `-PWD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE`, `CONNECTION_STRING`, or one of a fixed list of database and broker names followed by `URL`, `URI`, `DSN` or `CONNECTION`. The list is `DATABASE`, `DB`, `REDIS`, `MONGO`, `MONGODB`, `POSTGRES`, `POSTGRESQL`, `MYSQL`, `MARIADB`, `AMQP`, `RABBITMQ`, `CLICKHOUSE`, `ELASTIC`, `ELASTICSEARCH`, `CASSANDRA`, `COUCHDB`, `MEMCACHED`, `NATS` and `KAFKA`, at the start of the name or after `_` or `-`. So `DATABASE_URL`, `APP_DB_URL` and `MONGODB_URI` are removed, while `SUPABASE_URL` and `NEO4J_URI` pass |
+| `"inherit-scrubbed"` (default) | Every variable except those whose name matches, ignoring case, `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `_PWD` or `-PWD`, `CREDENTIAL`, `PRIVATE`, `_AUTH`, `DSN`, `WEBHOOK`, `COOKIE`, `CONNECTION_STRING` (also `CONNECTIONSTRING` and `CONNECTION-STRING`), or one of a fixed list of database and broker names followed by `URL`, `URI`, `DSN` or `CONNECTION`. The list is `DATABASE`, `DB`, `REDIS`, `MONGO`, `MONGODB`, `POSTGRES`, `POSTGRESQL`, `MYSQL`, `MARIADB`, `AMQP`, `RABBITMQ`, `CLICKHOUSE`, `ELASTIC`, `ELASTICSEARCH`, `CASSANDRA`, `COUCHDB`, `MEMCACHED`, `NATS` and `KAFKA`, at the start of the name or after `_` or `-`. So `DATABASE_URL`, `APP_DB_URL` and `MONGODB_URI` are removed, while `SUPABASE_URL` and `NEO4J_URI` pass |
 | `"core"` | `PATH`, `HOME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TMP`, `TEMP`, `USER` and `LOGNAME`, plus the defaults the MCP client library adds to every stdio server: `TERM` on Linux and macOS; on Windows `APPDATA`, `COMSPEC`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATHEXT`, `PROCESSOR_ARCHITECTURE`, `PROGRAMDATA`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `PROGRAMW6432`, `SYSTEMDRIVE`, `SYSTEMROOT`, `USERNAME`, `USERPROFILE` and `WINDIR` |
 | `"all"` | Everything, secrets included |
 
@@ -201,14 +203,18 @@ with `PathTraversalError` (code `path_traversal`). Inside an agent run that fail
 ## Timeouts and restarts
 
 Each request to a server, including a tool call, has `requestTimeoutMs` to get its answer, 30
-seconds by default. The handshake is not held to one such deadline: without `protocolVersion` the
-client first asks whether the server speaks `2026-07-28`, and when that question gets no answer it
-falls back to `initialize` with a deadline of its own, so connecting can take longer than
-`requestTimeoutMs` in total. A server that takes a few seconds to answer its first message still
-needs a larger value. When a request's deadline runs out:
+seconds by default. Without `protocolVersion` the client first asks whether the server speaks
+`2026-07-28`, with a deadline of 10 seconds or `requestTimeoutMs`, if lower. When a stdio server
+gives that question no answer, the client falls back to `initialize` with a deadline of its own, so
+connecting can take longer than `requestTimeoutMs` in total. An HTTP server that gives no answer
+fails the connection with `mcp_timeout` and gets no fallback
+([Protocol revisions](#protocol-revisions)). A server that takes a few seconds to answer its first
+message needs a larger value. When a request's deadline runs out:
 
 - In an agent run, the model gets the message as the tool result after a `[stderr]` line, such as
-  `[stderr]` then `MCP jobs request timed out after 5000ms`, and the run goes on.
+  `[stderr]` then `MCP jobs request timed out after 5000ms`, and the run goes on. Three rounds in a
+  row with a failed tool call stop the run with code `tool_runtime_error`
+  ([details](/loopzero/mcp/connect-an-mcp-server#what-the-model-receives)).
 - From [`connectMcpServer`](/loopzero/mcp/call-a-server-from-code), the call rejects with
   `NetworkError` code `mcp_timeout`.
 
@@ -465,8 +471,10 @@ The client speaks MCP revisions `2026-07-28`, `2025-06-18`, `2025-03-26` and `20
 - Without `protocolVersion`, on `type: "http"` and stdio, it first asks the server whether it speaks
   `2026-07-28`. When the server does not, it opens with the `initialize` handshake of the older
   revisions, offering `2025-06-18`. A stdio server that ignores the question costs up to 10 seconds
-  (or `requestTimeoutMs`, if lower) before the fallback. Once a client has met an older server, its
-  reconnects skip the question.
+  (or `requestTimeoutMs`, if lower) before the fallback. An HTTP server that ignores it gets no
+  fallback: the connection fails with `NetworkError` code `mcp_timeout`; set `protocolVersion` to a
+  2025 revision for such a server. Once a client has met an older server, its reconnects skip the
+  question.
 - Without `protocolVersion`, a `type: "sse"` server never gets the question: the transport predates
   `2026-07-28`, so the client goes straight to `initialize`. With `protocolVersion: "2026-07-28"`
   the pin wins and the client sends `server/discover` over SSE too.
@@ -494,13 +502,14 @@ A cloud agent does not connect to servers itself: it sends their configuration t
 | `auth.oauth` | Throws `ConfigurationError` code `mcp_auth_unsupported` |
 | A remote server with no `type` | Accepted as `type: "http"` |
 
-The rest is sent in up to three requests, and not all of them trim the configuration:
+The rest reaches the platform in two kinds of request, one create and one run request per
+`send()`, and not every place trims the configuration:
 
 - With `LOOPZERO_API_BASE_URL` set, `Agent.create` posts the `mcpServers` map to `/v1/agents` as you
   wrote it, every field included. A token in `headers` and the values in `env` are in that request.
-- Each run sends an `agentConfig` whose servers keep only `type`, `url` (or `command` and `args`)
-  and the `tools` filter.
-- `mcpServers` you pass to `send()` go in the run request as you wrote them.
+- Each run request carries an `agentConfig` whose servers keep only `type`, `url` (or `command` and
+  `args`) and the `tools` filter.
+- The same run request also carries the `mcpServers` you pass to `send()`, as you wrote them.
 
 So treat every value in a cloud agent's server configuration as sent to the platform. This was
 checked in the SDK's code and in requests captured locally, not against the live platform.
