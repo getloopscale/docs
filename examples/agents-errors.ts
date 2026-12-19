@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 // Every call below fails before any model request, so this program calls no model.
 // The ChatGPT login provider takes no API key, so Agent.create succeeds without one.
-const cwd = mkdtempSync(join(tmpdir(), "agents-errors-")); // registry.json goes here
+const cwd = mkdtempSync(join(tmpdir(), "agents-errors-")); // a fresh workspace, so no agent ID is taken yet
 const base = { model: "openai-chatgpt/gpt-6-luna" };
 
 async function show(label: string, call: () => Promise<unknown>) {
