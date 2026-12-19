@@ -1,18 +1,22 @@
-import { Agent, Tool, UnknownAgentError } from "loopzero-sdk";
-import { z } from "zod";
+import { Agent, UnknownAgentError, type CustomTool } from "loopzero-sdk";
 
 // A tool the model must call before it answers. Order B-2002 never finishes syncing,
 // so the model keeps calling the tool and runs out of turns.
-const lookupOrder = Tool.create({
+// A plain CustomTool takes a JSON Schema, so this example needs no zod.
+const lookupOrder: CustomTool = {
   name: "lookup_order",
   description: "Look up an order by its ID and return its status.",
-  inputSchema: z.object({ orderId: z.string() }),
+  inputSchema: {
+    type: "object",
+    properties: { orderId: { type: "string" } },
+    required: ["orderId"],
+  },
   async handler({ orderId }) {
     return orderId === "A-1001"
       ? `Order ${orderId}: shipped on 2026-12-14, 2 items.`
       : `Order ${orderId}: still syncing. Call lookup_order again for the final status.`;
   },
-});
+};
 
 const options = {
   model: { id: "openai-chatgpt/gpt-6-luna" },
@@ -59,9 +63,14 @@ try {
   console.log("3. no error");
   check(false);
 } catch (err) {
-  if (!(err instanceof UnknownAgentError)) throw err;
-  console.log(`3. caught: ${err.name} (${err.code}), retryable: ${err.isRetryable}`);
-  check(err.name === "UnknownAgentError" && err.code === "iteration_limit_reached" && err.isRetryable === false);
+  if (!(err instanceof UnknownAgentError)) {
+    // Any other failure, such as a RateLimitError when the account is out of quota, is printed, not hidden.
+    console.log(`3. unexpected: ${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`);
+    process.exitCode = 1;
+  } else {
+    console.log(`3. caught: ${err.name} (${err.code}), retryable: ${err.isRetryable}`);
+    check(err.name === "UnknownAgentError" && err.code === "iteration_limit_reached" && err.isRetryable === false);
+  }
 } finally {
   await strict.dispose();
 }
