@@ -93,7 +93,8 @@ await agent.dispose();
   requests sent. A chain of two or more providers also logs
   `provider <name> failed (<code>): falling back` when a `NetworkError`, `RateLimitError` or
   `AuthenticationError` comes before the first event; a single provider never logs that line. No
-  option turns these lines on or off. An error that is not retried, such as a `ConfigurationError`,
+  agent option turns these lines on or off; they reach you only while a sink is installed with
+  `setDiagnosticsSink`, and `setDiagnosticsSink(undefined)` stops them for the whole process. An error that is not retried, such as a `ConfigurationError`,
   logs nothing there, so the channel is not a full record of failures.
 
 ## Fallback providers
@@ -106,7 +107,10 @@ A failure that moves to the next provider is a `NetworkError` (the connection is
 out, or 5xx or 408 answers outlast the SDK's own retries, three attempts with backoff), a
 `RateLimitError` (HTTP 429) or an `AuthenticationError` (HTTP 401 or 403). Any other error ends the
 run, for example the `ConfigurationError` a provider's HTTP 400 for an unknown model becomes, or the
-`quota_exceeded` error of an HTTP 402.
+`quota_exceeded` error of an HTTP 402 on an OpenAI-compatible provider. Two exceptions: on `ollama`
+a refused connection or unknown host (`ECONNREFUSED`, `ENOTFOUND`) becomes `ConfigurationError`
+`ollama_unreachable`, which ends the run; and Bedrock and Vertex turn a quota error into a
+`RateLimitError`, which moves on.
 
 ```ts title="fallback-provider.ts"
 // Needs: OPENAI_API_KEY and OPENROUTER_API_KEY set
@@ -115,7 +119,8 @@ import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 setDiagnosticsSink((message) => process.stderr.write(`${message}\n`));
 
 const agent = await Agent.create({
-  // The url stands in for an OpenAI outage: nothing listens on port 9.
+  // The url stands in for an OpenAI outage: Node's fetch refuses port 9 ("bad port"),
+  // so every request to it fails before it is sent.
   model: { id: "openai/gpt-4o-mini", url: "http://127.0.0.1:9/v1" },
   providers: {
     routes: [],
@@ -144,8 +149,10 @@ Rules to know:
   same model under that name.
 - A provider that takes an API key and has none (none in `apiKeys`, none in its environment
   variables, and for the first provider no `apiKey` or `LOOPZERO_API_KEY`) is left out of the chain
-  without a message, the first one included. Local, OAuth, Bedrock and Vertex profiles always stay
-  in. When no provider is left, the run ends with `result.error.code` `build_inputs_failed` and
+  without a message, the first one included. Local, OAuth, Bedrock and Vertex profiles stay in
+  without a key. An OAuth profile whose `transform` supplies neither a `fetch` nor an
+  `authorization` header then throws `ConfigurationError` (`provider "<name>" uses OAuth ... but no
+  credential was resolved`) when the chain is built. When no provider is left, the run ends with `result.error.code` `build_inputs_failed` and
   `result.error.cause.code` `provider_unresolved`. When one is left, it gets
   the model name computed for the first provider today, not the one it expects. Give each provider
   a key, or write the id for the provider you have.
@@ -200,8 +207,10 @@ It prints `finished` and the reply, whichever key served it.
   `CredentialPoolExhaustedError`, code `credential_pool_exhausted`, and the message
   `All <provider> credentials exhausted; next retry available at <epoch ms>`.
 - The pool is built again for each `send()`. Rest periods and the `round_robin` position do not
-  carry over, so every send starts from the first key: two sends in a row with `round_robin` both
-  used key A in a probe. A pool protects one send from a bad key; it does not spread sends across keys.
+  carry over, so with `fill_first` and `round_robin` every send starts from the first key: two sends
+  in a row with `round_robin` both used key A in a probe. Those strategies protect one send from a bad
+  key; they do not spread sends across keys. `random` picks a key at random on each request, so its
+  sends do spread.
 - Repeated failures of the same endpoint with the same keys open a circuit breaker for that
   combination, and calls fail fast with code `circuit_open` until it cools down
   ([Advanced](/loopzero/providers-models/advanced#resilience)).
@@ -224,8 +233,9 @@ It prints `finished` and the reply, whichever key served it.
 ## Rerun a turn on another model
 
 `modelFallback` reruns the turn on the next model in its list when the attempt fails before the model
-produced any assistant text or tool call. The caller sees one run: events of the failed attempts are
-dropped, and the user message appears once in the conversation.
+produced any assistant text or tool call. The caller sees one run: `run.stream()` and `run.events()` drop the events of the failed attempts,
+and the user message appears once in the conversation. An `onRunEvent` callback is called directly,
+so it still gets events such as `rate_limit` from a failed attempt.
 
 ```ts title="model-fallback.ts"
 // Needs: OPENROUTER_API_KEY set to an OpenRouter key
