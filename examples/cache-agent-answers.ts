@@ -17,14 +17,21 @@ const agent = await Agent.create({
   systemPrompt: "You answer questions about a web app called Acme Notes in one short sentence.",
 });
 
-let sends = 0; // how many times the agent was called
+let asked = 0; //   questions that went to agent.send
+let retries = 0; // extra agent.send calls after a rate_limit
 
 async function answer(prompt: string): Promise<{ text: string; from: string }> {
   const cached = await cache.consult(prompt);
   if (cached.hit) return { text: cached.response, from: `cache (${cached.source})` };
 
-  sends += 1;
-  const result = await (await agent.send(prompt)).wait();
+  asked += 1;
+  let result = await (await agent.send(prompt)).wait();
+  // A busy provider ends the run with code rate_limit: wait and try again, up to three times.
+  for (let attempt = 1; attempt < 4 && result.error?.code === "rate_limit"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, attempt * 15_000));
+    retries += 1;
+    result = await (await agent.send(prompt)).wait();
+  }
   if (result.status !== "finished" || typeof result.result !== "string") {
     throw new Error(`run ended with status ${result.status}: ${result.error?.code ?? "no text"}`);
   }
@@ -48,6 +55,7 @@ for (const question of questions) {
   else console.log(`  ${text === first ? "the stored answer, word for word" : "another answer"}`);
 }
 
-console.log(`agent.send calls: ${sends} of ${questions.length} questions`);
+console.log(`agent.send calls: ${asked} of ${questions.length} questions`);
+if (retries > 0) console.log(`  plus retries after rate_limit: ${retries}`);
 console.log(cache.stats());
 await agent.dispose();
