@@ -5,7 +5,7 @@ description: The providers option (routes, fallback providers, key pools with ro
 
 # Routing and fallback
 
-Three settings decide what happens when the provider you asked for is not the one you want, or when
+Four settings decide what happens when the provider you asked for is not the one you want, or when
 it fails:
 
 | Setting | Decides | Acts when |
@@ -85,8 +85,16 @@ await agent.dispose();
   Otherwise `first-available-plugin-provider` when the agent was given named, enabled `plugins`, else
   `explicit-route`, and neither has `model`. A `provider/model` id never matches.
 - It does not say whether the run will reach that provider.
-- It does not show which provider a run reached after key and environment rules; read the
-  diagnostics channel for that.
+- It does not show which provider a run reached after key and environment rules. No diagnostic
+  names the provider that answered either: the channel shows a prefix overruled by a route or a key.
+  A retry by the SDK's retry wrapper logs a line that starts `retry 1/3 in 423ms` and names the
+  error, with one provider or many (the delay is random). A key pool's own retry after its first
+  HTTP 429 logs nothing, so with `providers.apiKeys` the channel can show fewer retries than the
+  requests sent. A chain of two or more providers also logs
+  `provider <name> failed (<code>): falling back` when a `NetworkError`, `RateLimitError` or
+  `AuthenticationError` comes before the first event; a single provider never logs that line. No
+  option turns these lines on or off. An error that is not retried, such as a `ConfigurationError`,
+  logs nothing there, so the channel is not a full record of failures.
 
 ## Fallback providers
 
@@ -134,14 +142,17 @@ Rules to know:
 - Each receives the model name it expects: `openai` gets `gpt-4o-mini`, `openrouter` gets
   `openai/gpt-4o-mini`. Any other provider gets the whole id, so list only providers that serve the
   same model under that name.
-- A provider with no key (none in `apiKeys`, none in its environment variables) is left out of the
-  chain without a message, the first one included. When that leaves a single provider, the rule
-  above is skipped today: with no OpenAI key, `LOOPZERO_API_KEY` set and `OPENROUTER_API_KEY` in the
-  environment, a captured request to OpenRouter carried `gpt-4o-mini` instead of
-  `openai/gpt-4o-mini`. Give the first provider a key, or write the id for the provider you have.
+- A provider that takes an API key and has none (none in `apiKeys`, none in its environment
+  variables, and for the first provider no `apiKey` or `LOOPZERO_API_KEY`) is left out of the chain
+  without a message, the first one included. Local, OAuth, Bedrock and Vertex profiles always stay
+  in. When no provider is left, the run ends with `result.error.code` `build_inputs_failed` and
+  `result.error.cause.code` `provider_unresolved`. When one is left, it gets
+  the model name computed for the first provider today, not the one it expects. Give each provider
+  a key, or write the id for the provider you have.
 - A name that is not a registered provider is skipped with a diagnostic.
-- The diagnostic line about falling back names the transport, which reads `openai` for every
-  chat-completions provider.
+- The diagnostic line about falling back names the transport client: `openai` for most
+  chat-completions providers (LM Studio included), `ollama`, `meta`, `anthropic` or
+  `pool-aware:<provider>` for a key pool. It is also written when the last provider fails.
 
 ## Key pools
 
@@ -166,16 +177,20 @@ await agent.dispose();
 
 It prints `finished` and the reply, whichever key served it.
 
-- Empty strings are dropped, so an unset variable does no harm. With one key left the pool is a
-  plain key with no rotation.
+- Empty strings are dropped. With one key left the pool is a plain key with no rotation. With none
+  left, the provider has no pool: for the id's provider, `Agent.create` then throws
+  `missing_api_key` unless `apiKey` or `LOOPZERO_API_KEY` is set. Even then `apiKey` is not used:
+  an array of only empty strings, such as `[process.env.OPENAI_KEY_2 ?? ""]`, still hides it, and
+  the router reads the provider's environment variable (`OPENAI_API_KEY`) instead. With no such
+  variable and no other provider that resolves, the run ends with `build_inputs_failed`, cause
+  `provider_unresolved`, before any request. Leave the provider out of `apiKeys` when it has no key.
 - A first HTTP 429 waits a random time up to 500 ms, then the pool picks a key again with its
   strategy. With `fill_first` that is the same key; with `round_robin` it is the next one (a
-  captured run sent the first request with key A and the retry with key B). A second 429 sets the
-  key aside and moves on. With `round_robin` that move skips a key today: with keys A, B and C and
-  two 429s in a row, a captured run sent A, B, then A again, and never tried C.
-- HTTP 401 and 403 set the key aside and move to another key at once. With `round_robin` and three
-  or more keys, the move skips one key today: a captured run with keys A, B and C sent the first
-  request with A and, after a 403, the next with C. `least_used` also counts the skipped key as used.
+  probe sent the first request with key A and the retry with key B). A second 429 sets the key
+  aside and moves to the next key: with keys A, B and C, `round_robin` and two 429s in a row, a
+  probe sent A, B, then C.
+- HTTP 401 and 403 set the key aside and move to the next key at once: after a 403 on key A, a
+  probe sent the next request with key B.
 - HTTP 402 does not rotate on the OpenAI-compatible providers: it becomes `quota_exceeded`
   (`UnknownAgentError`, `cause.code` such as `openai_quota_exceeded`) and ends the run after one
   request, whatever the other keys hold.
@@ -185,20 +200,24 @@ It prints `finished` and the reply, whichever key served it.
   `CredentialPoolExhaustedError`, code `credential_pool_exhausted`, and the message
   `All <provider> credentials exhausted; next retry available at <epoch ms>`.
 - The pool is built again for each `send()`. Rest periods and the `round_robin` position do not
-  carry over, so every send starts from the first key: two sends in a row both used key A in a
-  captured run. A pool protects one send from a bad key; it does not spread sends across keys.
+  carry over, so every send starts from the first key: two sends in a row with `round_robin` both
+  used key A in a probe. A pool protects one send from a bad key; it does not spread sends across keys.
 - Repeated failures of the same endpoint with the same keys open a circuit breaker for that
   combination, and calls fail fast with code `circuit_open` until it cools down
   ([Advanced](/loopzero/providers-models/advanced#resilience)).
-- Pass `onRunEvent` to `send()` to get a `rate_limit` event, with `attempt` and `retryAfterMs`, each
-  time a 429 is retried.
+- Pass `onRunEvent` to `send()` to get a `rate_limit` event, with `attempt` and `retryAfterMs`. A
+  pool emits one for its first retry after a 429; a 429 that moves to another key emits none, so
+  HTTP 429, 429, 200 on keys A, B, C gave one event. Without a pool, each retry of a 429 emits one.
+- When every key keeps answering 429 with a positive `Retry-After` under 30 seconds, the run never
+  ends today; a `Retry-After: 0` or none rests the key for an hour, so the pool runs out
+  ([Advanced](/loopzero/providers-models/advanced#resilience)). Cancel it with `run.cancel()`.
 - `apiKey` and `apiKeys` for the model's provider together throw `ConfigurationError`
   `credential_pool_ambiguous`. A pool also satisfies the key check of `Agent.create`.
 
 | Strategy | Picks, within one send |
 | --- | --- |
 | `fill_first` | The first key until it is set aside, then the next |
-| `round_robin` | Each key in turn, the retry after a first 429 included. Setting a key aside after a 401, 403 or second 429 skips one key today |
+| `round_robin` | Each key in turn, the retry after a first 429 included |
 | `least_used` | The key used least so far |
 | `random` | A random key |
 
@@ -231,7 +250,9 @@ It prints `status: finished`, the fallback model's id, and one failed attempt:
 attempts: [{"model":"openai/gpt-4o-mini","errorCode":"transport_failure","message":"openrouter transport failure on /v1/chat/completions: fetch failed"}]
 ```
 
-The message names the provider and the path the first attempt used. Both models go through
+The message names the provider the first attempt used. Its path always reads
+`/v1/chat/completions` on a chat-completions provider, whatever the real path was: here the request
+went to `/api/v1/chat/completions`. Both models go through
 OpenRouter here because the key is an OpenRouter key; to fall back across vendors that each need
 their own key, put the keys in `providers.apiKeys` by provider name instead of `apiKey`.
 
@@ -243,8 +264,10 @@ their own key, put the keys in `providers.apiKeys` by provider name instead of `
 What it does not do:
 
 - It never falls over on cancellation, or on a failure whose cause is a `ConfigurationError`. That
-  includes `service_tier_unsupported`, `provider_base_url_missing` and `model_unavailable`: a model the
-  provider does not serve ends the turn with that error, with no fallback.
+  includes `service_tier_unsupported`, `provider_base_url_missing`, `invalid_request`, and
+  `model_unavailable` on HTTP 400 or 404. A model the provider does not serve falls over only when
+  the provider's answer maps to another class, such as `unknown` (`UnknownAgentError`) for a 404
+  without a recognised code ([Advanced](/loopzero/providers-models/advanced#errors)).
 - Once the model has written text or called a tool, the turn stays on it, even if it fails later.
 - The agent keeps its own model. The next turn starts on the first model again.
 - A fallback id given as a string carries no `params`, `serviceTier` or `url`.
@@ -270,7 +293,7 @@ receives each request and resolves `true` to allow it:
 ```text
 providers: {
   routes: [],
-  muse: { onApproval: (request) => request.tool === "read_file" },
+  muse: { onApproval: (request) => request.tool === "<a tool name Muse sends>" },
 }
 ```
 
