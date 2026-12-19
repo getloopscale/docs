@@ -45,5 +45,5 @@ console.log(`meanScore=${second.aggregate.meanScore}, errors=${second.aggregate.
 const [latest] = await store.listExperiments({ dataset: "capitals" });
 console.log(`stored: ${latest?.id} on v${latest?.datasetVersion}, finished=${latest?.endedAt !== undefined}`);
 
-model.assertConsumed(); // throws if a reply was left unused, so no row ran twice
+model.assertConsumed(); // throws if the number of requests differs from the number of scripted replies
 await model.close();
