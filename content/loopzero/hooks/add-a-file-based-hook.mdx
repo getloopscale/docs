@@ -95,9 +95,13 @@ process.stdin.on("end", () => {
 
 ## 3. Turn it on
 
-The SDK reads `hooks.json` only when the agent opts into project settings:
+The SDK reads `hooks.json` only when the agent opts into project settings. `Agent.create` also
+needs a key for the model's provider, in `LOOPZERO_API_KEY` or passed as `apiKey`. Without one it
+throws `AuthenticationError`, code `missing_api_key`, with a message that starts with
+`Missing API key`, before it reads any hook file. This block makes no model call:
 
 ```ts
+// Needs: a key in LOOPZERO_API_KEY (or pass apiKey to Agent.create). No model call is made.
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,14 +154,17 @@ the hook file again, although its description says it does: create a new agent t
 ## Try it
 
 The example writes the two files above into a temporary project, asks the model to store a token in
-`.env`, and lists the hooks with their fingerprints. A `transform_tool_result` plugin prints each tool
-result as the model reads it. The `write_file` tool is a stub: it returns `wrote <path>` and writes
-nothing, so no `config.json` appears in the project. The audit hook creates `audit.log`. The SDK also
-saves the agent in `.loopzero/agents/registry.json` and a session summary in
-`.loopzero/memory/sessions/run-<id>.md` with the prompt and the final answer, each cut to 2,000
-characters with secrets redacted, so delete the temporary project when you are done with it.
-The output below is from a real run; the model chose `config.json` because the denial told it to,
-and the `content` it passes, shown in the audit line, can differ between runs.
+`.env`, and lists the hooks with their fingerprints. A `transform_tool_result` plugin collects each
+tool result as the model will read it, and the program prints them after the run. The `write_file`
+tool is a stub: it returns `wrote <path>` and writes nothing. The audit hook creates `audit.log`.
+
+The SDK also keeps state outside the project. It saves the agent in `agents/registry.json` and a
+session summary in `memory/sessions/<runId>.md`, with the prompt and the final answer cut to 2,000
+characters and secrets redacted. Both live under the state directory:
+`~/.loopzero/projects/<cwd with every character other than a letter or digit turned into ->`. Set
+`LOOPZERO_STATE_DIR` to use another directory, or `LOOPZERO_HOME` to move `~/.loopzero`. The
+example points `LOOPZERO_STATE_DIR` at a temporary directory, so all it writes stays under the
+system's temporary folder.
 
 ```ts title="file-policy-agent.ts"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -165,6 +172,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Plugin, Tool, listProjectHooks } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session summaries in a temporary directory too.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 // A throwaway project folder with a .loopzero/hooks.json.
 const project = mkdtempSync(join(tmpdir(), "hooks-file-policy-"));
@@ -219,7 +229,7 @@ const writeFile = Tool.create({
   handler: ({ path }) => `wrote ${path}`,
 });
 
-// Only here to print the tool results of each step as the model reads them.
+// Only here to collect the tool results of each step as the model will read them.
 const readBack: string[] = [];
 const printer = Plugin.create({
   kind: "general",
@@ -247,13 +257,18 @@ console.log("What the model read back:");
 for (const line of readBack) console.log(`- ${line}`);
 console.log("\nstatus:", result.status);
 
-// PostToolUse runs in the background: wait until the audit line is there.
-for (let i = 0; i < 50 && !existsSync(join(project, "audit.log")); i++) {
+// PostToolUse runs in the background and is not awaited. Every call the policy did not
+// deny gets one audit line, a failed call (bad arguments) too, with exit=1.
+// Wait (up to 10 seconds) until there is one audit line per call that was not denied.
+const audit = join(project, "audit.log");
+const notDenied = readBack.filter((line) => !line.startsWith("Hook denied")).length;
+const auditLines = () =>
+  existsSync(audit) ? readFileSync(audit, "utf8").split("\n").filter((line) => line.length > 0).length : 0;
+for (let i = 0; i < 100 && auditLines() < notDenied; i++) {
   await new Promise((resolve) => setTimeout(resolve, 100));
 }
 console.log("\naudit.log:");
-const audit = join(project, "audit.log");
-console.log(existsSync(audit) ? readFileSync(audit, "utf8").trim() : "(empty: no tool call ran)");
+console.log(existsSync(audit) ? readFileSync(audit, "utf8").trim() : "(empty)");
 
 console.log("\nHooks this project declares:");
 for (const hook of await listProjectHooks(project)) {
@@ -263,23 +278,35 @@ for (const hook of await listProjectHooks(project)) {
 await agent.dispose();
 ```
 
+What the model does after the denial varies between runs, so the output has this shape:
+
 ```text
 What the model read back:
 - Hook denied this tool call: secrets live in .env; write config.json instead
-- wrote config.json
+- wrote <the path of each other write_file call, if any>
+- [stderr]
+<the validation issues as JSON over several lines, only if a call had bad arguments>
 
 status: finished
 
 audit.log:
-PostToolUse write_file {"path":"config.json","content":"TOKEN=abc\n"} exit=0
+PostToolUse write_file {"path":"<path>","content":"<content>"} exit=0
 
 Hooks this project declares:
 - PreToolUse ^write_file$ "node .loopzero/policy.mjs" 10000ms fe4bf70f347e…
 - PostToolUse (any tool) "node .loopzero/audit.mjs" 30000ms 6f273e214fbe…
 ```
 
-The model read the denial as an ordinary tool result and tried another path. The audit hook saw
-only the call that ran. The fingerprints are what an owner approves, see
+Each line is one tool result, in the order the model made the calls. A path that ends in `.env`
+(`.env`, `project.env`) gives the denial line: the hook refused it and the SDK passed the reason to
+the model as an ordinary tool result. A call whose arguments fail the schema, such as a missing
+`content`, gives an error result: a `[stderr]` line, then the validation issues as JSON.
+Any other call gives a `wrote` line. A model can also answer without calling `write_file`; then
+there are no lines. The audit hook runs for every call that was not denied, including a failed one
+(`exit=1`), and the SDK starts it without waiting for it. So the program polls until `audit.log`
+has one line per result that is not a denial, for at most 10 seconds. `(empty)` means every call
+was denied, the model made no call, or the audit command had not finished in those 10 seconds.
+The fingerprints are what an owner approves, see
 [Approve hook commands](/loopzero/hooks/approve-hook-commands).
 
 ### Test the command without a model
@@ -305,8 +332,8 @@ An exit code of 0 with no output allows the call. The `deny` line is what the SD
 Any other event name, such as `SessionStart`, is skipped before its value is checked. The
 exception is a name a plain object inherits, such as `toString` or `constructor`: the SDK treats it
 as an event and checks its value, so `"toString": 1` fails `Agent.create` with `hooks_json_invalid`.
-For a skipped name the SDK writes a warning to stderr once per
-process that starts with `[loopzero-sdk] hooks: event "SessionStart" is not fired by the SDK runtime`,
+For a skipped name the SDK writes a warning once per process to the
+[diagnostics sink](/loopzero/hooks/advanced#see-hook-failures), or to stderr when none is set. The warning starts with `[loopzero-sdk] hooks: event "SessionStart" is not fired by the SDK runtime`,
 lists the supported events and ends with `skipping`. The other events of the file still load.
 
 ## How a command decides
@@ -435,4 +462,4 @@ denies.
 
 - [Approve hook commands](/loopzero/hooks/approve-hook-commands): decide which commands may run.
 - [Block a tool call](/loopzero/hooks/block-a-tool-call): the same refusal from code.
-- [Advanced](/loopzero/hooks/advanced): the order of refusals and every error code.
+- [Advanced](/loopzero/hooks/advanced): the order of refusals and the errors table.
