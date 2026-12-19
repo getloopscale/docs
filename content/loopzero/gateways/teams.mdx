@@ -191,9 +191,9 @@ on an internal Express app that never listens, so `/webhooks/teams` is the only 
 | 405, `Allow: POST` | Any method but `POST` |
 | 413 | The body is over `maxBodyBytes` (default 1 MiB) |
 | 401 | No token in `Authorization`, a token that fails any check, a verifier that throws, or an adapter `teamsChannel.create` did not build |
-| 400 | `malformed_body`: the body is not a JSON object with a non-empty `serviceUrl` (only after a token is present) |
+| 400 | The body cannot be read (for example your code read it before calling the handler), or `malformed_body`: the body is not a JSON object with a non-empty `serviceUrl` (only after a token is present) |
 | 503 | `key_set_unavailable` or `validator_unavailable`, so the Bot Framework retries |
-| 500 | `body_already_read`, or `handler_threw` from `deliver()` |
+| 500 | `handler_threw` from `deliver()` |
 | 200 | A verified activity whose `type` is not `"message"`, or a message `deliver()` answered `"ok"` |
 | 503 | `deliver()` answered `"no_handler"`: nothing is subscribed |
 
@@ -316,11 +316,12 @@ or `{ ok: false, reason, message }`, and the message never holds the token. It c
    (`malformed_body`). A body that something already read or locked is `body_already_read`; pass
    `request.clone()` if your route needs the body too.
 3. The SDK's own validator (`InboundActivityTokenValidator` on 2.1 and later, `ServiceTokenValidator`
-   on 2.0) is loaded from `@microsoft/teams.apps/dist/middleware/index.js` on the first request
-   (`validator_unavailable`).
+   on 2.0) is loaded from `@microsoft/teams.apps/dist/middleware/index.js` on the first request that
+   passes steps 1 and 2 (`validator_unavailable`).
 4. The token header and signature, before the SDK is asked: a token with no `kid`, not RS256, signed
    by a key the published key set does not list, a key not endorsed for the activity's channel, a bad
-   signature, or an audience or `exp`/`nbf` (more than 300 seconds off) the SDK would refuse, is
+   signature, or an audience the SDK would refuse, an `exp` that is 300 seconds or more in the past, or an `nbf`
+   more than 300 seconds in the future, is
    `invalid_token`. A token issued by an Entra tenant gets its tenant checked here, before its key
    (`tenant_mismatch`, `tenant_unverified`).
 5. The SDK validator's own check of the token.
@@ -354,16 +355,16 @@ Options are `{ clientId, tenantId?, cloud? }`:
 
 Building the verifier throws a `TypeError` for an empty `clientId`, an empty `tenantId`, a `tenantId`
 of `common`, `organizations` or `consumers` or one that is not a tenant GUID, a `cloud` missing an
-endpoint or with a non-`https:` endpoint (`http:` only on localhost), a `loginEndpoint` ending in a
+endpoint or with a non-`https:` endpoint (`http:` only on `localhost`, `127.0.0.1` or `[::1]`), a `loginEndpoint` ending in a
 slash, or an `openIdMetadataUrl` that does not end in `/openidconfiguration`.
 
 Key sets: the verifier reads the Bot Framework key set (and, with `tenantId`, that tenant's) when it
 holds no copy or the copy lacks the token's `kid`, and refreshes an hour-old copy in the background.
 Each of these key sets starts no read within 10 seconds of its own previous read, so a key Microsoft
 has just published can be refused for up to 10 seconds. These limits are per verifier, not per client: put
-your own rate limit in front of the route. The SDK also reads the key once more for a token whose
-signature verified; that read has no timeout of the verifier's, so bound the call with your route's
-own timeout.
+your own rate limit in front of the route. A token that passes the verifier's own checks then goes to the
+SDK validator, which may read Microsoft's keys again through its own cached key client; that read has
+no timeout of the verifier's, so bound the call with your route's own timeout.
 
 ```ts title="verifier.ts"
 import { teamsActivityVerifier } from "loopzero-gateway-teams";
@@ -550,11 +551,18 @@ events from `createWebhookHandler` never carry `audio`.
 
 ### Text
 
-`sendMessage` splits text with `splitForTeams` into parts of at most 8000 UTF-16 units, at a blank
-line, then a line break, then a space, without splitting a surrogate pair. A table row stays whole
-only when it fits in 8000 units. Each part
-is its own activity, sent in order; the first failure stops the rest. The result carries the last
-part's activity id as `messageId`.
+`sendMessage` splits text with `splitForTeams` into parts of at most 8000 UTF-16 units, without
+splitting a surrogate pair. It looks for a blank line, then a line break, then a space, in the second
+half of the 8000-unit window; with none there it cuts at the last space, or at 8000. So a blank line
+near the start of a long text is ignored: `"a\n\n" + "b".repeat(8050)` splits into 8000 and 53. When
+the cut falls inside a table row that fits in 8000 units, the part ends before the row and the row
+starts the next part; a row with only line breaks before it gets no such move, so
+`"hi\n| a b |\n" + "x".repeat(8100)` goes out as `hi`, `| a b`, then the rest. When the cut falls
+inside a fenced code block, the part ends at the last line break in the block that leaves room for
+a closing fence, the fence is closed and the next part reopens it. When no line break in the block leaves room, the part is cut inside the line and the fence is still closed and reopened, so a single 17,000-character code line keeps its formatting in every part. Two cases still get the ordinary cut, with no fence closed or reopened. One is a cut on the opening fence line with nothing but line breaks before the fence: `` "```js test\n" + "x".repeat(17000) `` sends a first part of just `` ```js `` and a next part starting `test`. The other is a fence whose code starts too close to the limit to leave room for a closing fence (within 4 characters of it for a plain ```` ``` ```` fence with `\n` line endings, within 5 with `\r\n`): `` "p".repeat(7992) + "\n```\nx\n" + "x".repeat(17000) + "\n```" `` sends a first part of 7,998 characters that ends inside the code with no closing fence, and the next part starts with plain `x` characters outside any code block. So
+`` "```\na\n" + "b".repeat(8100) + "\n```" `` splits into 9, 8000 and 116. Each part
+is its own activity, sent in order; the first failure stops the rest. The result carries the
+`messageId` of the last part that returned one. With a card, the result is the card's send result.
 
 `format: "markdown"` sends `textFormat: "markdown"` and `format: "html"` sends `textFormat: "xml"`.
 When Teams answers 400 to the formatted activity, the adapter writes one stderr line and sends the
