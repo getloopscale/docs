@@ -61,8 +61,24 @@ as `result.error.code`.
 Before each retry the SDK waits a random time up to 500 ms for the first retry and up to 1 s for the
 second. When a 429 carries a `Retry-After` header of more than 0 seconds, the SDK waits that long
 instead, kept between 500 ms and 32 s. A fractional value is rounded up to whole seconds, so `0.2`
-waits 1 s. `Retry-After: 0` counts as no header, and the wait is random. The SDK parses the header on any provider error and puts it in the cause's
-`metadata.retryAfter`, so a 503 with `Retry-After: 15` gives a `NetworkError` whose
+waits 1 s. `Retry-After: 0` counts as no header, and the wait is random. For an HTTP error status from the OpenAI-compatible, Anthropic, Bedrock,
+Ollama or Vertex providers, the SDK parses the header into the cause's `metadata.retryAfter`.
+An `error` event inside an OpenAI Responses API stream that opened with HTTP 200 is not retried,
+even when its code says `rate_limit_exceeded`. The run stops at that event. Without fallback,
+`result.error.cause` is an `UnknownAgentError` with the event's message (such as
+`limit (rate_limit_exceeded)`), no `code` and no `metadata`, so no `retryAfter` reaches you.
+Requests made before that stream still count: a 503 followed by the stream error makes two
+requests to the same model. With `modelFallback`, the next model is tried only when the attempt had not yet committed before
+the error. An attempt commits on the first output event the run emits: a `text-delta` with text, a
+`tool-call-started` or `partial-tool-call` update, a tool call message, or an assistant message with
+non-empty text or any non-text block. Other events do not commit it: a reasoning delta reaches
+`onDelta` as `thinking-delta` and the next model is still tried. With output processors, text is held
+until they run, so a text delta that a processor turns into an empty string emits nothing and does not
+commit. A function call in a Responses stream is held until the response completes, so an error after
+a complete function call still moves on to the next model. If every model fails that way, `result.error.cause` is a
+`ModelFallbackExhaustedError` instead (see [Model fallback](#model-fallback)).
+
+A 503 from an OpenAI-compatible provider with `Retry-After: 15` gives a `NetworkError` whose
 `metadata.retryAfter` is 15. Only a `RateLimitError` uses it to set the retry wait: on that 503 the
 wait stays random. A Bedrock error whose type names
 `Throttling` or `TooManyRequests` becomes a `RateLimitError` whatever its status, so its
@@ -213,10 +229,74 @@ Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simp
 
 `Agent.create` checks the shape of one key only: `apiKey`, or else the `LOOPZERO_API_KEY`
 environment variable, or else the first non-empty key in `apiKeys` for the model's provider. When
-`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. For a built-in provider that takes an API key, that key
+`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. When the model id names a built-in provider that takes an API key, that key
 must be at least 16 characters with no whitespace, and for three providers it must start with their
-prefix: `sk-` for `openai`, `sk-ant-` for `anthropic` and `sk-or-` for `openrouter`. Otherwise
-`Agent.create` throws `AuthenticationError` with code `malformed_api_key`. These checks are skipped
+prefix: `sk-` for `openai`, `sk-ant-` for `anthropic` and `sk-or-` for `openrouter`.
+
+At run time the request goes to the provider of the first route in `providers.routes` when there
+is one. A pool follows the route by name: the SDK reads `apiKeys[<route's provider>]`, not the pool
+of the model's provider, so `anthropic/...` with a first route to `openai` sends the first key of
+`apiKeys.openai`. With no `apiKeys.openai`, the SDK sends your `apiKey` or `LOOPZERO_API_KEY` to
+the routed provider whatever its prefix: `anthropic/...` with a first route to `openai`, keys only
+in `apiKeys.anthropic` and an `sk-ant-` `LOOPZERO_API_KEY` sends that `sk-ant-` key to
+`api.openai.com`, even when `OPENAI_API_KEY` is set. Only with neither does it take
+`OPENAI_API_KEY` from the environment, and it still tries each provider in `providers.fallback`,
+so the request can go out with a credential meant for another vendor, or to the fallback provider.
+The request and the key go to the model's `url` when it has one, else to `OPENAI_API_BASE_URL`
+when that is set, else to `api.openai.com`. Only when none of
+them yields a client does the run end with `result.error.code`
+`build_inputs_failed`, message `No provider client could be resolved (primary=openai). Set OPENAI_API_KEY.`,
+and its `cause` is a `ConfigurationError` with code `provider_unresolved`. Give the routed provider
+its own keys.
+An `apiKey` or `LOOPZERO_API_KEY` joins the pool of the provider the request goes to only when
+`apiKeys` has no list or an empty list for that provider. If it has a list, the pool's keys are sent and the
+single key is not used for that provider. A list of only empty strings, such as `openai: [""]`, also
+blocks the single key: the empty strings are dropped after that check, so the SDK falls back to
+`OPENAI_API_KEY`, and it still builds every provider in `providers.fallback`. When `OPENAI_API_KEY`
+is set, OpenAI stays first in the chain and the request goes to OpenAI's endpoint with that
+environment key, even when a fallback provider has its own key. That endpoint is the model's `url`
+when it has one, else `OPENAI_API_BASE_URL` when it is set, else `api.openai.com`; whichever wins
+gets the request and the key.
+Without `OPENAI_API_KEY`, the request goes to the first fallback provider that can build a client.
+That includes providers that need no key: with `fallback: ["bifrost", "openrouter"]` and a key only
+for OpenRouter, the first request goes to Bifrost (`http://localhost:8080/openai` by default) with
+`Authorization: Bearer bifrost`. The run ends with
+`provider_unresolved` only when no provider in the chain yields a client. The single key is not used for that provider even when its prefix chose the provider: `anthropic/...`
+with an `sk-or-` `LOOPZERO_API_KEY`, no route and two keys in `apiKeys.openrouter` sends a pool key
+to `openrouter.ai`.
+Without a route, when the model id names no known provider (a bare id such as `gpt-4o-mini`),
+the prefix of the `apiKey` or `LOOPZERO_API_KEY` picks the provider: `gpt-4o-mini` with an `sk-or-`
+key goes to `openrouter.ai`, an `sk-ant-` key to Anthropic, an `sk-bf-` key to Bifrost, an
+`nt_live_` key to Neon, and any other `sk-` key to OpenAI. The prefix only picks the provider.
+Bifrost authenticates with nothing, so the SDK sends `Authorization: Bearer bifrost` and your key
+is not sent. The request goes to the model's `url` when it has one, else to `BIFROST_BASE_URL` when
+that environment variable is set (which can be a remote gateway), else to
+`http://localhost:8080/openai`. Neon has no default
+endpoint: without `NEON_AI_GATEWAY_BASE_URL` or the model's `url`, no request is made and the run ends
+with `build_inputs_failed`, whose cause is a `ConfigurationError` with code `provider_base_url_missing`.
+When the model id names a provider, a key that starts with `sk-ant-` or `sk-or-` picks
+the vendor its prefix names only when the model's provider is a hosted built-in provider that
+authenticates with an API key, and, as above, is sent there when that vendor has no pool.
+So `anthropic/...` with an `sk-or-` `apiKey` sends it to
+`openrouter.ai`. A provider with another kind of authentication, such as `bedrock` (AWS bearer
+token), keeps the key: `bedrock/...` with an `sk-or-` key sends it to Bedrock. Otherwise the key
+goes to the model's provider. The prefix of a key in `providers.apiKeys` never changes where it goes.
+Passing the check does not prove the key goes to the provider it was checked for. When the model id
+names no provider (a bare id such as `gpt-4o-mini`), there is no length or prefix check at all; only
+an empty or whitespace-only key is refused, so a 7-character `sk-or-x` passes `Agent.create` and
+fails only at request time. When the model id names a provider, an `sk-ant-` or `sk-or-` key that picks its vendor as described above is checked
+as that vendor's key when there is no first route or the first route goes to that vendor; every
+other key, including `sk-bf-` and `nt_live_` keys, is checked as the model provider's key. So
+`anthropic/...` with an `sk-bf-` key and no route is refused with `malformed_api_key`. And `openai/...`
+with a plain `sk-` key and a first route to `anthropic` passes and sends the key to
+`api.anthropic.com`, and `anthropic/...` with two `sk-or-` keys in `apiKeys.anthropic` and no route
+passes and sends the first one to `api.anthropic.com`. The same pool with a first route to
+`anthropic` is refused with `malformed_api_key`, message
+`API key for provider "anthropic" expected to start with "sk-ant-".`
+Keep the key's vendor, the model's provider and the first route the same.
+`anthropic/...` or `openrouter/...` with a plain `sk-` key and no route is refused, and so is
+`anthropic/...` with a plain `sk-` key and a first route to `openai`. A key that fails these checks makes `Agent.create` throw
+`AuthenticationError` with code `malformed_api_key`. These checks are skipped
 for a key that starts with `loopzero_test_`, for the key `local`, for a provider added by a plugin,
 and when `LOOPZERO_API_BASE_URL` is set to a non-empty value (an empty one counts as unset, so
 the checks still run). An empty key counts as no key, so the next source is
