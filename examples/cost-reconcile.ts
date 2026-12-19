@@ -4,20 +4,20 @@
 import {
   Agent,
   Budget,
-  Tool,
   chargeAndCheckThresholds,
   createCounterBudgetTracker,
   preflightCheck,
+  type CustomTool,
   type RunUsageRecord,
 } from "loopzero-sdk";
-import { z } from "zod";
 
-const getTime = Tool.create({
+// A plain tool with a JSON Schema input, so the example needs no schema library.
+const getTime: CustomTool = {
   name: "get_time",
   description: "Current time.",
-  inputSchema: z.object({}),
+  inputSchema: { type: "object", properties: {} },
   handler: async () => "12:00",
-});
+};
 
 const records: RunUsageRecord[] = [];
 const tracker = createCounterBudgetTracker({ maxTokens: 100_000 });
@@ -51,10 +51,12 @@ await chargeAndCheckThresholds("daily", usd);
 const total = tracker.getTotal();
 console.log("status:", result.status);
 console.log("cost status:", result.cost?.status);
-// Token counts change from run to run, so the program prints only what holds for every run.
+// Token counts change from run to run, so the program prints checks instead of counts.
 console.log("totalTokens is input + output:", usage.totalTokens === usage.inputTokens + usage.outputTokens);
 console.log("tracker tokens = prompt + output:", total.tokens === prompt + usage.outputTokens);
-// Holds for a run that ended on its own, with every call reporting usage, no request processor and no late steered message.
+// This check holds only for a run that ended on its own, with every call reporting usage, no request
+// processor and no late steered message. When the tracker refuses a call (here, at or above 100000 tokens),
+// iterations can equal the call count, so false then is expected and is no accounting error.
 console.log("tracker iterations = model calls - 1:", total.iterations === calls - 1);
 console.log("one usage record for this run:", records.length === 1 && records[0]!.runId === result.id);
 console.log("record usage = result.usage:", JSON.stringify(records[0]!.usage) === JSON.stringify(usage));
