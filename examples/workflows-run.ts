@@ -11,9 +11,14 @@ const classifier = await Agent.create({
 });
 
 // 2. Declare the steps. Each step gets the previous step's output as its input.
+// The SDK only calls inputSchema.safeParse(). If your project's zod is older than the zod
+// loopzero-sdk depends on, the two ZodType declarations differ; the cast keeps tsc quiet.
+type SdkInputSchema = Parameters<typeof Workflow.create>[0]["inputSchema"];
+const ticketInput = z.object({ text: z.string().min(1) }) as unknown as SdkInputSchema;
+
 const triage = Workflow.create({
   name: "ticket-triage",
-  inputSchema: z.object({ text: z.string().min(1) }),
+  inputSchema: ticketInput,
 })
   // A plain function step: no model call.
   .then(fn("normalize", (input: { text: string }) => input.text.trim().replace(/\s+/g, " ")))
@@ -32,6 +37,8 @@ const triage = Workflow.create({
 const run = await triage.run({ text: "  I was charged   twice this month " });
 console.log("status:", run.status);
 console.log("output:", run.output);
+// When the model call fails (no key, a rejected login, a rate limit), the run record says why.
+if (run.status === "failed") console.log("why:   ", run.error?.name, run.error?.message);
 for (const step of run.stepResults) {
   const shown = step.kind === "agent" ? "(the model's reply)" : JSON.stringify(step.output);
   console.log(`  ${step.stepId.padEnd(10)} ${step.kind.padEnd(7)} ${step.status} ${shown}`);

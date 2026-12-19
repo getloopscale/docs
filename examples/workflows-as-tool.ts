@@ -3,8 +3,7 @@ import { Agent } from "loopzero-sdk";
 import { Workflow, fn, workflowAsTool } from "loopzero-sdk/workflow";
 import { z } from "zod";
 
-// The spec type workflowAsTool expects. Typing the schemas with it keeps this file compiling even
-// when your project's zod and the SDK's zod are two different versions.
+// The spec type workflowAsTool expects. The cast only changes the type check, not what runs.
 type ToolSchema = Parameters<typeof workflowAsTool>[1]["inputSchema"];
 
 // Two workflows: one completes, one stops until this program resumes it with an approval.
@@ -43,6 +42,7 @@ const agent = await Agent.create({
 const result = await (await agent.send("Where is order A-1001? Also refund 40 EUR on it.")).wait();
 console.log("agent status:", result.status);
 console.log("reply is text:", typeof result.result === "string" && result.result.length > 0);
+if (result.status === "error") console.log("why:", result.error?.message);
 
 // The tool calls ran the workflows. The refund run waits in the workflow's store.
 const lookups = await lookup.listRuns();
