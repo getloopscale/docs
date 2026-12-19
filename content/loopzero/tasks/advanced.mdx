@@ -50,9 +50,12 @@ task.
 
 ## Concurrency
 
-At most `maxConcurrent` tasks are `running` at once in a process. The others stay `queued`, in the
-order they were submitted. The limit is per process, not per store: two processes sharing a JSON
-folder each run up to their own limit.
+`maxConcurrent` caps the tasks you submit from outside any task: at most that many of them hold a
+slot at once, and the others stay `queued`. Tasks submitted from inside a task's work skip the cap
+(see below). A slot goes to tasks in the order they asked for one, which happens after the store has
+stored them, so with a slow store a later submit can get a slot first. The limit belongs to the
+registry in one loaded copy of `loopzero-sdk`, not to the store: two processes sharing a JSON folder
+each run up to their own limit.
 
 `Task.submit` resolves only once its task has a slot. With every slot taken, `await Task.submit(...)`
 waits until a running task ends, even though the task is already stored and visible to `Task.get`:
@@ -123,14 +126,14 @@ ID that is already stored returns the stored handle and does not call `work`, so
 your own key, such as `import-<upload id>`, keeps a retry that comes after the first submit has
 resolved from starting the same work twice.
 
-A retry that comes while the first submit is still waiting for a slot is safe too: the task is
-already stored as `queued`, so the second call returns that handle and `work` runs once. The gap is
-between the check and the insert, which are two separate store calls. Two `Task.submit` calls with
-the same ID that both look the ID up before either has stored it both pass the check, and the
-result is not predictable: depending on free slots, on whether the calls run inside another task
-and on how fast the store answers, `work` can run twice, or never run while the stored task stays
-`queued` or `running` for good. Calls started in the same tick can hit this. Serialize submits of
-the same ID in your own code, for example with a `Map` of pending promises keyed by ID.
+Within one task registry, submits of the same ID wait for each other: the second looks the ID up
+only after the first has stored it, so two `Task.submit` calls started in the same tick run `work`
+once and both get a handle. The lock belongs to the registry, and the ESM and CommonJS builds of
+`loopzero-sdk` each have their own: a process that loads both (one module `import`s the SDK and
+another `require`s it) can run `work` twice for one ID, even with one shared store. Across processes
+there is no lock at all. The lookup and the insert are two
+separate store calls, so two processes that submit the same ID at the same moment can both pass the
+lookup and both run `work`. Give each ID to one process, or claim the ID in your own database first.
 
 A reused `task.id` on `agent.send` or `workflow.run` does not stop the work from running again, and
 on `Agent.batch` it can make the call return `[]`: see
@@ -146,7 +149,7 @@ change of state:
 | `insert(handle)` | `Promise<void>` | Store the handle, replacing one with the same ID. A rejection makes `Task.submit` reject |
 | `update(id, mutate)` | `Promise<TaskHandle \| undefined>` | Replace the handle with `mutate(current)` and return the new one; `undefined` when the ID is unknown |
 | `get(id)` | `Promise<TaskHandle \| undefined>` | Return the handle or `undefined` |
-| `list(filter)` | `Promise<TaskHandle[]>` | Return at most `filter.limit ?? 100` handles that match `state`, `kind`, `submittedAfter` and `submittedBefore`. Return them newest first, as the JSON store does, so that `submittedBefore` works as a paging cursor |
+| `list(filter)` | `Promise<TaskHandle[]>` | Return at most `filter.limit ?? 100` handles that match `state`, `kind`, `submittedAfter` and `submittedBefore`. The order is yours to choose: `InMemoryTaskStore` does not sort its result, the JSON store returns newest first. Newest first lets a caller page with `submittedBefore` |
 | `delete(id)` | `Promise<boolean>` | Remove the handle; `false` when there was none |
 | `evictTerminalOlderThan(epochMs)` | `Promise<number>` | Remove ended tasks whose end time is before `epochMs`, and return how many |
 | `subscribeCancelRequests(listener, onError)` | `() => void`, synchronously | Optional. Call `listener(id)` when `cancelRequested` becomes `true` on a running task, from any process. Return a function that stops the subscription |
@@ -208,7 +211,8 @@ update logged-task finished
 ```
 
 When `update` throws during a state change, the registry catches it: subscribers still get the
-event, the stored handle keeps its old state, and the failure goes only to the diagnostics sink. An
+event, and the failure goes only to the diagnostics sink. The registry does not roll anything back:
+the stored handle is whatever your `update` left behind. An
 `insert` that throws makes `Task.submit` reject.
 
 ## Errors

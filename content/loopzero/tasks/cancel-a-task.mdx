@@ -52,7 +52,7 @@ submit. It calls no model.
 
 The registry cannot stop a function from the outside. Cancel aborts `ctx.signal`, and the work has
 to notice. Pass the signal to everything that accepts one (`fetch`, `setTimeout` from
-`node:timers/promises`, child processes, database drivers), or check `ctx.signal.aborted` between
+`node:timers/promises`, `child_process.spawn`), or check `ctx.signal.aborted` between
 steps:
 
 ```ts
@@ -113,7 +113,8 @@ cancelled
 
 Aborting your signal does the same as `Task.cancel` on a running task. A signal that is already
 aborted when you call `submit` makes the task `cancelled` at once, without a slot and without calling
-the work; its `cancelled` event carries the abort reason's message.
+the work. Its `cancelled` event carries `reason`: the message when the abort reason is an `Error`,
+and the string `pre-aborted` otherwise, even for `controller.abort("why")`.
 
 A signal that aborts while the task is `queued` does not end it at once. The task stays `queued`, and
 the `submit` promise stays pending, until a slot frees; then the task becomes `cancelled` without
@@ -128,8 +129,20 @@ signal in another process, so they write `cancelRequested: true` on the stored h
 does the rest:
 
 1. The owner watches the store for that flag while it has tasks. The JSON store uses a file watcher
-   on its folder and `PostgresTaskStore` uses `LISTEN`/`NOTIFY`, so the owner hears of it within
-   moments, whether or not the work calls `ctx.emit`.
+   on its folder and `PostgresTaskStore` uses `LISTEN`/`NOTIFY`, so the owner hears of it without
+   waiting for the work to call `ctx.emit`. Neither has a delivery deadline. If the JSON store's
+   watcher fails, the request reaches the work only at its next `ctx.emit`. `PostgresTaskStore`
+   reconnects after a lost connection and then looks up tasks still `running` that have
+   `cancelRequested` set, so a task still running then is aborted even if the work never emits.
+   While the connection is down, each `ctx.emit` starts a read of the flag from the store and does
+   not wait for it. The SDK checks `ctx.signal` once the work's promise settles. If the read returns
+   before that check, the task ends `cancelled`, even when the work has already returned or thrown.
+   If the check comes first, the task ends as if no cancel came: `finished` when the work returned,
+   `error` when it threw (code `work_threw`, unless the thrown value is an `Error` whose `code` is
+   neither `null` nor `undefined`; a plain object such as `{ code: "FULL" }` still gives
+   `work_threw`, see [errors from the work](/loopzero/tasks/run-work-in-the-background)), and in both
+   cases it keeps `cancelRequested: true` on its handle. Which one wins depends on timing, so the
+   time the work settles does not tell you the end state.
 2. The owner aborts the task's `ctx.signal`, as for a local cancel.
 3. The task ends `cancelled` in the store once the work settles.
 
