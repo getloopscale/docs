@@ -7,12 +7,19 @@ description: Stream across continuation rounds with streamToCompletion, runtime 
 
 ## Stream across continuation rounds
 
-A run is cut off when the model is still calling tools after `maxIterations` rounds and the one
-extra round. `RunResult.stoppedAtIterationLimit` is then `true`. If the model wrote no text, the run
-also ends with `error.code: "iteration_limit_reached"`. If it wrote some text first, such as a
+A run is cut off when its rounds (`maxIterations` and the one extra round) run out while the last
+round asked for another one. `RunResult.stoppedAtIterationLimit` is then `true`. A round asks for
+another when the model called a tool, when its reply was empty and the SDK sends one of its at most
+two "please continue" nudges, or when a `Stop` hook printed feedback (at most twice per run), which can
+follow a complete text answer. An empty reply after both nudges are used asks for another round only
+if a `Stop` hook gives feedback; without one the round ends and the flag stays unset. When the rounds run out and the run
+has no final text, it ends with `error.code: "iteration_limit_reached"`, with or without the flag. If it wrote some text first, such as a
 preamble, the run ends `finished` with that text as `result` and no error.
 `agent.streamToCompletion(message, options)` sends the message, and when a run is cut off either
-way it sends a short continuation prompt on the same agent, until the work is done. It
+way it sends a short continuation prompt on the same agent, until the work is done. It reads only
+the flag: an `iteration_limit_reached` run without it, such as three empty replies with
+`maxIterations: 2` and no `Stop` feedback, ends `streamToCompletion` after that round. With a `Stop`
+hook that gives feedback, the same three empty replies set the flag and `streamToCompletion` goes on. It
 yields the `SDKMessage` values of every round as they arrive.
 
 ```ts title="continue.ts"
@@ -70,9 +77,11 @@ terminal=no_progress rounds=1 status=error
 ```
 
 `maxIterations: 2` allows three tool rounds per send (two plus the extra one), so round 0 stops at
-chapter 3. Round 1 starts again from chapter 1: today the continuation request carries the original
-message and the continuation prompt, but not the tool calls and results of the round that was cut
-off, so the model cannot see the work it already did. Two rounds in a row ended at the limit with no
+chapter 3. Round 1 starts again from chapter 1. The agent's history keeps a round's tool calls and
+results only when the round ended with text (and every call has its result). Round 0 had no text,
+so the continuation request carried the original message and the continuation prompt, and the model
+could not see the work it already did. After a round cut off following a preamble, the request also
+carries that round's assistant messages, tool calls and tool results. Two rounds in a row ended at the limit with no
 text, so the result is `no_progress`. Use `streamToCompletion` for tasks whose progress lives outside
 the conversation, such as files the tools write, and give `maxIterations` enough room for the task.
 
@@ -192,7 +201,7 @@ afterwards. `queueMode` changes that on a local agent:
 | `queueMode` | What happens |
 | --- | --- |
 | `"followup"` (default) | The message runs as a new turn after the current one. Its `Run` streams separately |
-| `"steer"` | The text joins the running turn and reaches the model on its next call, after the current tool round. `send()` resolves to the running turn's `Run`. If the turn ends first, the text runs as a followup turn |
+| `"steer"` | The text joins the running turn and reaches the model on its next call, after the current tool round. `send()` resolves to the running turn's `Run`. Text no round picked up when the turn ends runs as a followup turn. Text picked up as the last round ends is sent in one more request when the iteration budget allows, and is dropped when it does not |
 | `"collect"` | Every `"collect"` message sent during the turn is joined into one followup turn |
 
 A steered message reaches the model, and the stream you are reading does not show it as a `user`
@@ -264,8 +273,20 @@ been tested against the real platform.
 `conversation`. A cloud run also answers `true` for `listArtifacts` and `downloadArtifact`, but
 `Run` has no such methods, and the agent methods do not fetch real artifacts today. On a cloud
 agent, `agent.listArtifacts()` and `agent.downloadArtifact(path)` reject with a `ConfigurationError`
-whose code is `cloud_runtime_pre_release`, except with a `loopzero_test_` key, where they return a
-fixed sample file, `dist/report.txt`. On a local agent `listArtifacts()` returns an empty array and
+whose code is `cloud_runtime_pre_release`, except in fixture mode: a `loopzero_test_` key and no
+`LOOPZERO_API_BASE_URL` set. There `listArtifacts()` returns one sample entry, `dist/report.txt`, and
+`downloadArtifact("dist/report.txt")` returns sample bytes. Any other path rejects with
+`UnknownAgentError` code `unknown_artifact` (`Artifact <path> not found`), except a path the SDK
+refuses first, in fixture mode or not, with `ConfigurationError` code `artifact_path_traversal`
+(`Artifact path must stay inside the workspace: <path>`). The SDK refuses a path that:
+
+- contains a NUL byte,
+- starts with `/`, `~` or a letter and a colon such as `C:`,
+- has malformed URL encoding such as `bad%zz`,
+- contains `..` anywhere after the SDK URL-decodes it up to twice. This includes a file name such
+  as `report..txt`, an encoded `report%2E%2Etxt` and a double-encoded `a%252E%252Eb`.
+
+On a local agent `listArtifacts()` returns an empty array and
 `downloadArtifact()` throws `UnsupportedRunOperationError`. The agent has its own
 `agent.supports(op)` for agent operations such as `streamToCompletion`.
 
@@ -309,7 +330,7 @@ again.
 
 | Code | Where you see it | Message or cause |
 | --- | --- | --- |
-| `iteration_limit_reached` | `RunResult.error.code`, `ERROR` status message | The message has two parts joined by a space, the em dash character U+2014 and a space: `Run stopped after <n> iteration(s) without producing a reply`, then ``the model was still calling tools when the budget ran out. Raise `SendOptions.maxIterations` (default 8), or inspect `RunResult.stoppedAtIterationLimit` to continue the run.`` Match on the code, not the text. Only when the model wrote no text |
+| `iteration_limit_reached` | `RunResult.error.code`, `ERROR` status message | The rounds ran out and the run has no final text (also when the last replies were empty, with no tool call). `stoppedAtIterationLimit` is not always `true` with it: an empty reply after the two nudges leaves it unset, unless a `Stop` hook gives feedback. The message has two parts joined by a space, the em dash character U+2014 and a space: `Run stopped after <n> iteration(s) without producing a reply`, then ``the model was still calling tools when the budget ran out. Raise `SendOptions.maxIterations` (default 8), or inspect `RunResult.stoppedAtIterationLimit` to continue the run.`` Match on the code, not the text |
 | `build_inputs_failed` | `RunResult.error.code` | A `send()` option was invalid. `error.cause.code` names it |
 | `invalid_max_iterations` | `RunResult.error.cause.code` | `SendOptions.maxIterations must be a positive integer, got 0` |
 | `tool_runtime_error` | `RunResult.error.code`, `ERROR` status message | `Run stopped after 3 consecutive rounds of failed tool calls. Last failure: <text>` |
@@ -319,6 +340,8 @@ again.
 | `cloud_run_unknown_status` | `RunResult.error.code` on a cloud agent | `Cloud Run stream reported an unrecognised status "<token>"; expected one of <list> (case-insensitive)`. The list is uppercase for a `status` event and lowercase for the `result` event; see [Cloud agents](#cloud-agents) |
 | `cloud_base_url_missing` | Thrown by `send()` on a cloud agent | `A cloud agent needs LOOPZERO_API_BASE_URL, the address of the service that runs it. Only a loopzero_test_ key gets a simulated run without it.` |
 | `cloud_runtime_pre_release` | Rejection of `listArtifacts()` and `downloadArtifact()` on a cloud agent without a `loopzero_test_` key | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` (`downloadArtifact()` has its own wording) |
+| `artifact_path_traversal` | Rejection of `downloadArtifact(path)` on a cloud agent, checked before fixture mode | `Artifact path must stay inside the workspace: <path>` |
+| `unknown_artifact` | Rejection of `downloadArtifact(path)` in fixture mode for a valid path other than `dist/report.txt`. Class `UnknownAgentError` | `Artifact <path> not found` |
 | `unsupported_run_operation` | Class `UnsupportedRunOperationError`. Thrown by `streamToCompletion` on a cloud agent, and by `downloadArtifact()` on a local agent | `Agent.streamToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` from `streamToCompletion`; `Artifacts are not supported for local agents` from `downloadArtifact()` |
 | A provider code, such as `invalid_request` | `RunResult.error.code` | The model provider answered with an error |
 
