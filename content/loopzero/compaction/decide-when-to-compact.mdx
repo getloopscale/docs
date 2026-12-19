@@ -26,8 +26,8 @@ The output is the same on every run:
 least 1. The ratio is exported as `CHARS_PER_TOKEN` (4).
 
 It counts UTF-16 code units, not characters and not tokens: `"€"` and `"😀"` both count as 1. It
-is a cheap guess, not a tokenizer. Keep room for the error in `buffer`, or use the real count that
-every run reports in `result.usage`.
+is a cheap guess, not a tokenizer. Keep room for the error in `buffer`, or use the real count in
+`result.usage`. That field is optional: it is missing when the provider reported no usage.
 
 ## Find the window: `resolveEffectiveContextWindow`
 
@@ -75,7 +75,12 @@ shouldCompact(input: { estimated: number; contextWindow: number; buffer: number;
 | `maxOutput` | `number` | `0` | Room for the reply, on top of `buffer` |
 
 It returns `estimated >= contextWindow - buffer - maxOutput`. When `buffer + maxOutput` is at least
-the window, it always returns `true`.
+the window, it returns `true` for any `estimated` of 0 or more. The inputs are not validated, so a
+negative `estimated` can still give `false`.
+
+Automatic compaction does not call `shouldCompact`. It uses its own test, the last request's usage
+against `Math.floor(window * 9 / 10)`, with no buffer and no `maxOutput`
+([when it fires](/loopzero/compaction/automatic-compaction#when-it-fires)).
 
 This program checks before every send and calls `Agent.compact` when the next request would not fit.
 The estimate is the real token count of the previous turn's last request plus the estimate of the
@@ -137,10 +142,9 @@ Base the estimate on `result.usage` or on your own copy of the messages. `Agent.
 right after `run.wait()` can miss the turn that just finished, because the SDK writes the turn
 after `wait()` resolves. `Agent.compact` can miss it too: the turn is queued only after the SDK
 records usage in `local.usageStore`, and the SDK then empties the write queue while the turn's
-write may still be running, so a compact can run alongside it. This program sets no `usageStore`,
-and in its runs the compaction included the previous turn. With a slow `usageStore` or session
-store, the summary can miss the turn and end up outside the active history
-([details](/loopzero/compaction/compact-a-conversation#when-it-fails)).
+write may still be running, so a compact can run alongside it. If the compact reads the transcript
+before the turn's records land, the summary misses the turn and can end up outside the active
+history ([details](/loopzero/compaction/compact-a-conversation#when-it-fails)).
 
 ## Recognize an overflow: `isContextOverflowError`
 
@@ -157,15 +161,26 @@ Where to find the error:
 - The `AgentRunError` thrown by `Agent.prompt` with `throwOnError: true`.
 
 The SDK sets `context_too_long` when an OpenAI-compatible provider answers with an error body code
-containing `context_length`, `context_window`, `too_many_tokens` or `max_tokens`, and when Anthropic
-answers 400 with a message about a prompt or context that is too long. On `openai-chatgpt` models
-today an overflow ends the run with no `code`, so `isContextOverflowError` returns `false` there;
-match `result.error?.message` for `context_length_exceeded` on that provider.
+(or `error.type` when the body has no `code`) containing `context_length`, `context_window`, `too_many_tokens` or `max_tokens`, and when Anthropic
+answers 400 with a message about a prompt or context that is too long. `openai-chatgpt` models get
+`context_too_long` too when the overflow comes back as an HTTP error with code
+`context_length_exceeded`. A turn run over the stdio transport that ends with a `contextOverflow`
+error gets `context_too_long` as well, unless the error also carries a `quota` field or its message
+matches `billing_error` or `API error 402`: quota wins, the code is `quota_exceeded`,
+`isContextOverflowError` returns `false`. When they report it as an error event inside the stream, the error has
+no `code` and `isContextOverflowError` returns `false`; match `result.error?.message` for
+`context_length_exceeded` to catch that case, and only when `result.error?.code` is absent: a
+`quota_exceeded` error can carry the same words in its message. The recovery below checks both.
 
-A complete recovery: send, and on an overflow compact and ask again. Two facts shape it. The
-refused turn is still written to the transcript, user message included, and compaction keeps that
-message word for word (cut down if it alone is over 20,000 estimated tokens). Sending the same text
-again would put it in the history twice, so the retry only asks for an answer. And the default
+A complete recovery: send, and on an overflow compact and send the same text again. Do not count
+on the refused message being in the compacted history as you sent it. The SDK writes the turn to
+the transcript in the background after the run ends, and it redacts secret-looking text when it
+writes (`Use Bearer abcdefghijklmnopqrstuvwxyz` is stored as `Use Bearer ***`). When the stored
+copy is there, compaction usually keeps it as the newest user message, cut down if it alone is over
+20,000 estimated tokens, so the model can see the request twice. That costs tokens but loses
+nothing. A message that starts with `[[loopzero:compact-summary]]` or
+`[[loopzero:goal-continuation]]` is never kept: it reaches the summarizer only. And
+the default
 summarizer sends the whole history to a model, often the same one: when that history is what
 overflowed, the summary call can be refused too, so `Agent.compact` is in a `try`.
 
@@ -184,10 +199,12 @@ const agent = await Agent.create({
   local: { cwd: dir, sessionDir: join(dir, "sessions") },
 });
 
-// The coded error on most providers, the message on openai-chatgpt models.
-function isOverflow(result: { status: string; error?: { cause?: unknown; message: string } }) {
-  if (result.status !== "error") return false;
-  return isContextOverflowError(result.error?.cause) || /context_length_exceeded/.test(result.error?.message ?? "");
+// The coded error on most providers. The message only when the error has no code
+// (a stream error event), so a quota_exceeded error that mentions the context is never retried.
+function isOverflow(result: { status: string; error?: { code?: string; cause?: unknown; message: string } }) {
+  if (result.status !== "error" || !result.error) return false;
+  if (isContextOverflowError(result.error.cause)) return true;
+  return result.error.code === undefined && /context_length_exceeded/.test(result.error.message);
 }
 
 async function sendOrCompact(text: string) {
@@ -201,8 +218,8 @@ async function sendOrCompact(text: string) {
     console.log(`compaction failed too: ${error instanceof Error ? error.message : String(error)}`);
     return result;
   }
-  // The refused message is already in the history, kept word for word up to 20,000 estimated tokens. Do not send it again.
-  return (await agent.send("Please answer my last message from before the summary.")).wait();
+  // Send the original text again: the stored copy can be missing, redacted or truncated.
+  return (await agent.send(text)).wait();
 }
 
 const result = await sendOrCompact("Name three uses for a paperclip, comma separated.");
@@ -211,10 +228,9 @@ await agent.dispose();
 ```
 
 With a prompt this small it prints `status: finished, overflow: false`. The recovery branch runs
-only when the provider refuses the request, and this run does not exercise it. When the refused
-message alone is over 20,000 estimated tokens, compaction keeps only its first 80,000 characters
-plus `[...truncated for compaction...]`, so the retry can succeed and answer a cut-down version of
-the request. Check the length of what you send if that matters. When the default summarizer fails on a large history, pass your own `summarize` to
+when the run ends with status `"error"` and `isOverflow` matches the error; this run does not
+exercise it. A message that overflowed on its own overflows again on the retry: check the length
+of what you send. When the default summarizer fails on a large history, pass your own `summarize` to
 `Agent.compact`, for example one that calls a model with a larger window.
 
 ## Reference
@@ -223,8 +239,8 @@ the request. Check the length of what you send if that matters. When the default
 
 ## Next
 
-- [Automatic compaction](/loopzero/compaction/automatic-compaction): the same check, run by the SDK
-  after every turn.
+- [Automatic compaction](/loopzero/compaction/automatic-compaction): the check the SDK runs after
+  each turn that does not end deferred.
 - [Compact a transcript](/loopzero/compaction/compact-a-transcript): compact messages you store
   yourself once the check says so.
 - [Errors](/loopzero/errors): every error code and class.
