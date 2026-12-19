@@ -2,7 +2,6 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, listMemoryFacts } from "loopzero-sdk";
-import { stateRoot } from "loopzero-sdk/persistence";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 // Scripted model: a local server with two fixed replies, so the run is offline and the example can print
@@ -26,10 +25,11 @@ const first = await createAgent();
 await (await first.send("Remember (project): the deploy command is 'make ship'.")).wait();
 await first.dispose();
 
+const facts = await listMemoryFacts(cwd);
 console.log("Stored:");
-for (const fact of await listMemoryFacts(cwd)) console.log(`  ${fact.id}: ${fact.text}`);
+for (const fact of facts) console.log(`  ${fact.id}: ${fact.text}`);
 console.log("\nMEMORY.md:");
-console.log(await readFile(join(stateRoot(cwd), "memory", "MEMORY.md"), "utf8"));
+console.log(await readFile(join(facts[0].root, "MEMORY.md"), "utf8")); // fact.root is the folder it is in
 
 // Agent 2: a new agent with an empty conversation. The SDK recalls the fact into its prompt.
 const second = await createAgent();
