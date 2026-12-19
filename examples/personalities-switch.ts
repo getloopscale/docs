@@ -7,6 +7,9 @@ import { ConfigurationError } from "loopzero-sdk/errors";
 
 // A throwaway project with two personality files.
 const cwd = await mkdtemp(join(tmpdir(), "personalities-"));
+// The agent also reads ~/.loopzero/personalities/. Point HOME at the temporary folder so files
+// in your real home folder cannot change the output.
+process.env.HOME = cwd;
 const folder = join(cwd, ".loopzero", "personalities");
 await mkdir(folder, { recursive: true });
 await writeFile(
