@@ -43,9 +43,10 @@ same text or tool calls twice. The run ends with the error and keeps the partial
 
 ### With a pool of keys
 
-When `providers.apiKeys` lists two or more keys for the provider, each call goes through the key
-pool first, and the counts above change. A single key in the list is used as a plain `apiKey`, with
-no pool. For each request the pool picks a healthy key with the strategy set in
+When `providers.apiKeys` lists two or more non-empty keys for a provider that takes a key, each
+call goes through the key pool first, and the counts above change. Empty strings are dropped first.
+A single key left in the list is used as a plain `apiKey`, with no pool. A provider that needs no
+key, such as Ollama, ignores the list. For each request the pool picks a healthy key with the strategy set in
 `providers.credentialPoolStrategy` for that provider: `"fill_first"` (the default, the first
 healthy key in list order), `"round_robin"`, `"least_used"` or `"random"`.
 
@@ -89,8 +90,9 @@ Against a mock server with two keys and the default `"fill_first"` strategy:
 With `"round_robin"` and the responses 429, 429, 400, the keys used are A, B, A and the run ends
 with `invalid_request`.
 
-So with a pool, a bad key or a lasting rate limit ends the run with `credential_pool_exhausted`, not
-`auth_failed` or `rate_limit`. The error's `nextRetryAt` is the earliest time, in epoch
+So with a pool, a bad key cools down and the pool moves to another key; if that key works, the run
+goes on. When every key is refused or keeps hitting the limit, and none comes back within the 30
+seconds, the run ends with `credential_pool_exhausted`, not `auth_failed` or `rate_limit`. The error's `nextRetryAt` is the earliest time, in epoch
 milliseconds, at which a key comes back, and `undefined` when the pool has no reset time for any
 key. Its message is `All <provider> credentials exhausted; next retry available at <nextRetryAt or "unknown">`.
 
@@ -107,14 +109,15 @@ Two things report a retry as it happens.
   such as `retry 1/3 in 418ms — NetworkError`, with ` (Retry-After: 1000ms)` added when the error is a
   `RateLimitError` whose `Retry-After` is more than 0 seconds. A 429 with `Retry-After: 0`, or
   with a date that has already passed, gets no suffix, and neither does a 503 with the header. The key pool's retries send no message, so with a pool, watch the `rate_limit`
-  event. With no sink installed the SDK prints nothing.
+  event. With no sink installed the retry messages are dropped. A few failure diagnostics are
+  written to stderr instead when no sink is installed.
 
 This program installs a sink:
 
 ```ts title="watch-retries.ts"
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
-// With no sink the SDK prints nothing. Install one to see each retry.
+// With no sink the retry messages are dropped. Install one to see each retry.
 // The model server cannot be reached: Node's fetch refuses port 9.
 setDiagnosticsSink((message) => {
   if (message.startsWith("retry ")) console.log(`[sdk] ${message.trim()}`);
@@ -130,7 +133,7 @@ await agent.dispose();
 ```
 
 The call cannot connect, so it prints two retries and then the failure. The wait times are
-random and change on every run:
+random, so they usually differ from run to run:
 
 ```text
 [sdk] retry 1/3 in 418ms — NetworkError
@@ -221,8 +224,11 @@ This is full jitter. With the defaults the ceilings are 100, 200 and 400 ms. Any
 also with `initialDelayMs: 2_000`; only the ceiling grows. If you need a minimum pause, wait
 yourself inside the function, or pass a `sleep` that adds one.
 
-- `retries` must be a non-negative integer. Anything else rejects with a `ConfigurationError`,
-  code `invalid_retry_config`, message `withRetry: retries must be a non-negative integer, got <value>`.
+- `retries` is typed `number` and must be a non-negative integer. `undefined` or `null` gives the
+  default of 3. A number that is not a non-negative integer, such as `-1` or `1.5`, rejects with a
+  `ConfigurationError`, code `invalid_retry_config`, message
+  `withRetry: retries must be a non-negative integer, got <value>`. From plain JavaScript, a value
+  that cannot become a string, such as a `Symbol`, rejects with a `TypeError` instead.
   The other options are not checked.
 - The function always runs at least once, even when `signal` is already aborted. `signal` is
   passed only to `sleep`. The default sleep rejects at once when the signal is aborted, so
@@ -281,9 +287,10 @@ interface ModelFallbackOptions {
 
 - Each model gets its own built-in retry first. A primary model that answers 503 three times is
   called 3 times before the fallback model is tried.
-- A failure falls over only when the run ended with `status: "error"` before any output, and its
-  cause is not a `ConfigurationError` (or a subclass, such as the `ollama_unreachable` error). A
-  cancelled run never falls over.
+- A failure falls over in two cases. The run ended with `status: "error"` before any output, and
+  its cause is not a `ConfigurationError` (or a subclass, such as the `ollama_unreachable` error).
+  Or starting or awaiting the run threw, and the thrown error is not a `ConfigurationError` or an
+  `AgentDisposedError`. A cancelled run never falls over.
 - A failure that does not fall over ends the run at once with its own code, on whichever model it
   happened. A primary 400 ends the run with `invalid_request` and no fallback call.
 - `result.modelFallbackAttempts` lists only the failures that fell over, as

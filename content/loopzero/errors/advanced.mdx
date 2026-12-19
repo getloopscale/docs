@@ -15,7 +15,7 @@ a failure in the same shape.
 
 | Field | Type | Set by `Agent.prompt` | What it holds |
 | --- | --- | --- | --- |
-| `code` | `string \| undefined` (declared on the base class) | Always | The run's code, or `"unknown"` when the run's code is not in the known set. Always a `KnownAgentRunErrorCode` value at run time |
+| `code` | `string \| undefined` (declared on the base class) | Always | The run's code, or `"unknown"` when the run's code is not in the known set. `Agent.prompt` always sets a `KnownAgentRunErrorCode` value. The constructor copies `code` without checking it, so code that bypasses the types can store any string |
 | `cause` | `unknown` | Always | The typed error from `result.error.cause` |
 | `metadata` | `ErrorMetadata \| undefined` | When the cause has it | Copied from the cause: status, `Retry-After`, provider code, body |
 | `provider` | `string \| undefined` | When `metadata` is set | `metadata.provider` |
@@ -69,13 +69,23 @@ them.
 
 ## Keep secrets out of logs
 
-A provider sometimes echoes your key in its error body. The SDK masks known key formats in three
-places: the provider text that OpenAI-compatible providers add to `message` (the Anthropic
-message carries only the status and code), `metadata.raw` when the error is built, and the
-`providerError` getter. The Bedrock and Vertex mappers put the provider's message into `message`
-as it was sent, with no masking. The formats include OpenAI and Anthropic `sk-` keys, Google `AIza` keys,
-AWS access keys, GitHub, GitLab, Slack and Stripe tokens, and Bearer tokens. A credential in another
-format passes through.
+A provider sometimes echoes your key in its error body. The SDK masks secrets in three
+places: the provider text that OpenAI-compatible providers add to `message`, `metadata.raw` when
+the error is built, and the `providerError` getter. An Anthropic error from an HTTP status carries
+only the status and code in `message`. An Anthropic error that arrives inside the stream appends
+the provider's `error.message` to `message` without masking. The Bedrock and Vertex mappers also
+put the provider's message into `message` as it was sent, with no masking.
+
+The masking recognises known key formats: OpenAI and Anthropic `sk-` keys, Google `AIza` keys,
+AWS access keys, GitHub, GitLab, Slack and Stripe tokens, among others. It also masks the token after
+`Bearer` when that token has at least 8 characters from `A-Z a-z 0-9 _ - . + / =`, and the value
+after a name such as `api_key`, `password`, `secret`, `token` or `client_secret` followed by `:` or
+`=`. For a named value it masks only the leading run of `A-Z a-z 0-9 _ - . + /` and stops at any
+other character. It also leaves a named value alone when it already looks masked: exactly 6
+characters, `...`, then 4 characters, such as `password=abcdef...ghij`. So `Bearer abcdefg` stays as it is, `password=p@ssword` becomes
+`password=***@ssword`, and `secret=$abc` stays as it is. A credential in another format, with no
+such name in front of it, also passes through. Treat masked text as reduced risk, and do not log
+provider errors where a leaked key would matter.
 
 `AgentRunError.toJSON()` leaves `metadata.raw` out and masks `raw`. Set
 `LOOPZERO_DEBUG_RAW_ERRORS=1` to include a masked `metadata.raw`; the variable is read on every call:
@@ -151,8 +161,9 @@ is the provider's response body: drop it before you send the error to a browser.
 
 ## Throw SDK errors from your own code
 
-`isTransientError` and `Retry.run` trust `isRetryable` and nothing else. A plain `Error` is never
-transient. To make your own failures follow the same rules, throw an SDK class or extend
+`isTransientError` returns `true` only for an instance of `LoopZeroAgentError` whose `isRetryable`
+is `true`. A plain `Error`, or a plain object with `isRetryable: true`, is never transient.
+`Retry.run` uses `isTransientError` unless you pass your own `isRetryable` predicate. To make your own failures follow the same rules, throw an SDK class or extend
 `LoopZeroAgentError`:
 
 ```ts title="own-errors.ts"
@@ -202,12 +213,12 @@ The codes you are most likely to branch on, where they appear and what to do:
 | Code | Where you see it | Class | What to do |
 | --- | --- | --- | --- |
 | `auth_failed` | `result.error.code` | `AuthenticationError` | Fix or rotate the key. Not retried |
-| `missing_api_key` | Thrown by `Agent.create` | `AuthenticationError`; `ConfigurationError` for a cloud agent | Pass `apiKey`, set `LOOPZERO_API_KEY`, or, for a local agent, list keys in `providers.apiKeys`; a cloud agent does not read the pool. Provider variables such as `OPENAI_API_KEY` are not read |
+| `missing_api_key` | Thrown by `Agent.create` | `AuthenticationError`; `ConfigurationError` for a cloud agent | Pass `apiKey`, set `LOOPZERO_API_KEY`, or, for a local agent, list keys in `providers.apiKeys`; a cloud agent does not read the pool. A provider variable such as `OPENAI_API_KEY` does not satisfy this check; the message only names it when it is set |
 | `credential_pool_ambiguous` | Thrown by `Agent.create` | `ConfigurationError` | `apiKey` was passed together with a `providers.apiKeys` list that holds at least one non-empty key. Keep one of the two |
 | `malformed_api_key` | Thrown by `Agent.create` | `AuthenticationError` | The key has the wrong shape for the provider, for example an Anthropic key that does not start with `sk-ant-` |
 | `rate_limit` | `result.error.code` | `RateLimitError` | Already sent 3 times (2 retries) with one key. Wait `metadata.retryAfter` seconds before the next run |
-| `quota_exceeded` | `result.error.code` | `UnknownAgentError` (402 from an OpenAI-compatible or Anthropic API, or from Vertex with a Gemini model), `RateLimitError` (402 from Bedrock or from Vertex with a Claude model, or a 429 whose body says quota) | Add credit. Retrying does not help |
-| `server_error`, `timeout` | `result.error.code` | `NetworkError` | Already retried. Retry the run later or use `modelFallback` |
+| `quota_exceeded` | `result.error.code` | `UnknownAgentError` (402 from an OpenAI-compatible or Anthropic API, or from Vertex with a Gemini model), `RateLimitError` (402 from Bedrock or from Vertex with a Claude model, or a 429 from an OpenAI-compatible API whose `error.code` contains `insufficient_quota` or `quota_exceeded`, or, when the body has no string `error.code`, whose `error.type` does. A string `error.code` such as `rate_limit` wins over `error.type`, so that 429 stays `rate_limit`) | Add credit. Retrying does not help |
+| `server_error`, `timeout` | `result.error.code` | `NetworkError` | Retried up to 3 attempts in total, unless the model had already streamed output. Retry the run later or use `modelFallback` |
 | `transport_failure`, `response_headers_timeout` | `result.error.code`, `cause.code` | `NetworkError` | Check the URL and that the server is up |
 | `network` | `result.error.code` | `ConfigurationError` with `cause.code` `ollama_unreachable` | Start Ollama with `ollama serve` or set `OLLAMA_HOST`. Not retried |
 | `invalid_request` | `result.error.code` | `ConfigurationError` | Fix the request. Read `metadata.providerCode` and `message` |
@@ -216,7 +227,7 @@ The codes you are most likely to branch on, where they appear and what to do:
 | `model_unavailable` | `result.error.code` | `ConfigurationError` | Check the model ID with the provider |
 | `iteration_limit_reached` | `result.error.code` | `UnknownAgentError` | Raise `maxIterations` or continue the run |
 | `model_fallback_exhausted` | `result.error.code` | `ModelFallbackExhaustedError` | Read `attempts` for each model's error |
-| `mcp_init_failed` | `result.error.code` | The server's error | Check the MCP server's command and logs. The run may also have failed for another reason ([details](/loopzero/errors/model-call-failures#when-an-mcp-server-fails-to-start)) |
+| `mcp_init_failed` | `result.error.code` | The server's error when it is a `LoopZeroAgentError`; otherwise an `UnknownAgentError` whose own `cause` holds the original error | Check the MCP server's command and logs. The run may also have failed for another reason ([details](/loopzero/errors/model-call-failures#when-an-mcp-server-fails-to-start)) |
 | `budget_exceeded` | `err.code` | `BudgetExceededError` | Wait for the budget window to reset |
 | `agent_disposed` | `err.code` | `AgentDisposedError` | Create a new agent or `Agent.resume` it |
 | `unsupported_run_operation` | `err.code` | `UnsupportedRunOperationError` | Check `run.supports(operation)` first |

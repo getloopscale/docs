@@ -3,6 +3,7 @@ import { Agent, UnknownAgentError, type CustomTool } from "loopzero-sdk";
 // A tool the model must call before it answers. Order B-2002 never finishes syncing,
 // so the model keeps calling the tool and runs out of turns.
 // A plain CustomTool takes a JSON Schema, so this example needs no zod.
+// The SDK does not check the arguments against it: the handler gets them as the model sent them.
 const lookupOrder: CustomTool = {
   name: "lookup_order",
   description: "Look up an order by its ID and return its status.",
@@ -39,7 +40,8 @@ const shipped = /shipped/i.test(ok.result ?? "");
 console.log(`   reply says shipped: ${shipped}`);
 check(ok.status === "finished" && shipped);
 
-// 2. One turn only: the model is still calling the tool when the run stops.
+// 2. maxIterations: 1 allows one model request plus one grace request for a reply.
+//    The model is still calling the tool after both, so the run stops.
 //    wait() resolves, and result.error says why.
 const failed = await (await agent.send("What is the status of order B-2002?", { maxIterations: 1 })).wait();
 console.log(`2. status: ${failed.status}`);

@@ -7,10 +7,20 @@ import { RunInSandbox } from '@/components/run-in-sandbox';
 
 # Handle a failed run
 
-A run that fails resolves with `status: "error"`. `result.error` says why: `code` is a stable,
-provider-independent string, `message` is readable text, and `cause` is the typed error behind it.
-This example makes a real model run fail: a tool keeps telling the model to call it again, and the
-run is allowed one turn. It prints what your code receives, first from the result and then as a
+A run that fails resolves with `status: "error"`. `result.error` says why: `message` is readable
+text, `code` is an optional string to branch on, and `cause` is the typed error behind it. For a
+cause that carries `metadata` (a provider HTTP error, or an Ollama server that is not running)
+`code` is the provider-independent `metadata.code`; otherwise it is the cause's own code, or absent.
+The run keeps only its first error. When the SDK records one of its own run-level codes first
+(`mcp_init_failed`, `build_inputs_failed`, `agent_loop_failed` or `before_complete_failed`), `code`
+is that code. When the original error is a `LoopZeroAgentError`, `cause` is that error with its own
+code. Any other error is wrapped: `cause` is an `UnknownAgentError` carrying the run-level code, and
+the original error, with its own `code`, is on `result.error.cause.cause`. So after an MCP server
+times out at startup, a run that later fails reports `mcp_init_failed` with a cause whose code is
+`mcp_timeout`, because the SDK's MCP timeout error is a `LoopZeroAgentError` ([details](/loopzero/errors/model-call-failures#the-code-on-resulterror)). This example makes a real model run fail: a tool keeps telling the model to
+call it again, and the run gets `maxIterations: 1`. That allows one model request plus one grace
+request for a reply, so two in all; when the model calls the tool again in the grace request, the
+run fails. It prints what your code receives, first from the result and then as a
 thrown error.
 
 It uses the model `openai-chatgpt/gpt-6-luna` with a ChatGPT login: the provider reads `auth.json`
@@ -19,8 +29,9 @@ another provider, change the model id. Local providers such as `ollama/...` and 
 no key either. A provider that takes an API key, such as `openai/...`, reads it from `apiKey`, then
 from `LOOPZERO_API_KEY`, then from the first non-empty key in `providers.apiKeys` for that provider.
 Use one of the three; `apiKey` together with a non-empty pool throws `credential_pool_ambiguous`.
-The SDK does not read provider variables such as `OPENAI_API_KEY`, and `Agent.create` throws an
-`AuthenticationError` with the code `missing_api_key` when it finds no key
+A provider variable such as `OPENAI_API_KEY` does not count for this check: `Agent.create` throws
+an `AuthenticationError` with the code `missing_api_key` when it finds none of the three, and the
+message only names the variable if it is set
 ([details](/loopzero/errors/catch-typed-errors)).
 
 <RunInSandbox example="errors-live-run" title="A run that fails" description="A real model run that hits maxIterations, read from result.error and caught with throwOnError" />
@@ -30,7 +41,8 @@ The SDK does not read provider variables such as `OPENAI_API_KEY`, and `Agent.cr
 ## Output
 
 The second line checks the reply instead of printing it, because its wording is the model's own and changes
-from run to run. The rest is the same each time the model calls the tool, as it is told to. This is
+from run to run. The rest is the same each time the model calls the tool again, as it is told to. A model that
+answers without the second call would end the run `finished` instead. This is
 the output of a real run:
 
 <include cwd lang="text">components/example-outputs/errors-live-run.txt</include>
@@ -45,7 +57,8 @@ output above, or step 3 does not throw, it sets exit code 1.
   `maxIterations` ran out, and there was no reply. `result.stoppedAtIterationLimit` is `true`.
 - **The cause is typed.** A failure that did not come with an SDK error is wrapped in an
   `UnknownAgentError` with the same code, so `result.error.cause` is always a `LoopZeroAgentError`
-  when it is set. Its `isRetryable` is `false`: the same request fails the same way.
+  when it is set. Its `isRetryable` is `false`, so the SDK does not send the call again. Whether
+  a second run fails too depends on what the model does.
 - **`throwOnError: true` turns the same failure into a rejection** of `run.wait()` with that cause,
   so `instanceof UnknownAgentError` works in the `catch`.
 - **The agent stays usable.** Run 1 and run 2 use the same agent. A failed send does not dispose it.
@@ -53,8 +66,8 @@ output above, or step 3 does not throw, it sets exit code 1.
 ## A model server that cannot be reached
 
 The run above failed inside the SDK. A failed model call looks the same to your code. This second
-example opens a free port on your own machine, closes it, and points an agent at it. The connection
-is refused, so the call fails the same way every time, with no account and no network. It reads
+example opens a free port on your own machine, closes it, and points an agent at it. Unless another
+program takes that port in the meantime, the connection is refused, with no account and no network. It reads
 the failure from `result.error`, then catches it with `throwOnError`. The message says only
 `fetch failed`; the reason the connection failed is not in it.
 
@@ -67,12 +80,13 @@ This is the output of a real run:
 <include cwd lang="text">components/example-outputs/errors-failed-run.txt</include>
 
 - **`result.error.code` is the code to branch on.** Here it is `transport_failure`, and the cause is
-  a `NetworkError` with the same code. For an HTTP error from a provider the two differ:
-  `result.error.code` is the canonical code, such as `auth_failed`, and the cause's `code` names the
-  provider, such as `openai_auth_failed` ([table](/loopzero/errors/model-call-failures#the-code-on-resulterror)).
-- **A `NetworkError` is retried before the run reports it.** It is retryable, so the SDK sends the
-  call up to 3 times with a short wait between tries. A non-retryable error such as a 401 is sent
-  once. With a pool of keys the counts differ ([details](/loopzero/errors/retries#with-a-pool-of-keys)).
+  a `NetworkError` with the same code. For an HTTP error from a provider, `result.error.code` is the
+  canonical code from `metadata.code`, such as `auth_failed`. The cause's `code` names the provider,
+  such as `openai_auth_failed`, for OpenAI-compatible providers and Anthropic; Bedrock and Vertex
+  Claude errors have no cause `code` ([table](/loopzero/errors/model-call-failures#the-code-on-resulterror)).
+- **This `NetworkError` is retried before the run reports it.** The SDK sends the call up to 3 times
+  with a short wait between tries. It does not retry after the model has streamed output, nor a
+  `circuit_open` error. A non-retryable error such as a 401 is sent once. With a pool of keys the counts differ ([details](/loopzero/errors/retries#with-a-pool-of-keys)).
 - **The thrown error is the same class.** With `throwOnError: true`, `wait()` rejects with the
   `NetworkError` itself, which is also a `LoopZeroAgentError`.
 
@@ -123,8 +137,8 @@ The model server could not be reached.
 retryable: true
 ```
 
-`result.error.code` is typed `string`, so the compiler does not check the `switch` for missing
-cases. Keep a `default` branch.
+`result.error.code` is typed `string | undefined`, not a closed union, so the compiler does not
+check the `switch` for missing cases. Keep a `default` branch.
 
 ## Catch it instead
 
@@ -208,8 +222,11 @@ For provider HTTP errors the two disagree too:
 | 429 with `insufficient_quota` in the body | `code: "quota_exceeded"`, not retryable | `RateLimitError`, `code: "openai_rate_limit"`, retryable |
 | No connection | `code: "unknown"`, not retryable | `NetworkError`, `code: "transport_failure"`, retryable |
 
-`AgentRunError.code` is the canonical code with no provider prefix. The cause's `code` carries the
-provider prefix, and its retryability comes from its class. Decide on `err.code` first: stop on
+`AgentRunError.code` from `Agent.prompt` is always one of the `KnownAgentRunErrorCode` values. The
+cause's `code` is the class's own: provider-prefixed for OpenAI-compatible and Anthropic HTTP errors,
+`transport_failure` for a connection failure (`ollama_unreachable`, on a `ConfigurationError` that
+is not retryable, when an Ollama server refuses the connection or cannot be found), absent for Bedrock and Vertex Claude errors. The
+cause's retryability comes from its class. Decide on `err.code` first: stop on
 `quota_exceeded`, which adding credit fixes and a retry does not. For the other codes, retry on
 `isTransientError(err.cause)`.
 
@@ -229,7 +246,9 @@ provider prefix, and its retryability comes from its class. Decide on `err.code`
   check `ok` first and then `result.status`. Invalid input rejects the whole call before any
   prompt runs ([details](/loopzero/errors/retries#many-prompts-at-once)).
 - **The tool hooks.** `onToolError` fires for each failed tool call (a handler that throws,
-  arguments that fail the schema, a `perToolTimeoutMs` timeout). One failed tool call does not
+  arguments that fail the zod schema of a `Tool.create` tool, a `perToolTimeoutMs` timeout). A plain
+  `CustomTool` object's handler receives the arguments as the model sent them: its JSON Schema
+  is not checked, so check the input in the handler. One failed tool call does not
   fail the run: it goes back to the model, and a round with no failure resets the count. After
   three model rounds in a row that each contain a failed tool call, the run stops with
   `status: "error"` and code `tool_runtime_error`, and the message is
