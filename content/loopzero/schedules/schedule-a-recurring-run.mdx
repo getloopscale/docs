@@ -18,12 +18,31 @@ such as `openai/gpt-4o-mini` and the key in `LOOPZERO_API_KEY`, the one variable
 for it (it does not read `OPENAI_API_KEY`).
 
 The program below gives the agent a temporary workspace with
-`local: { cwd, sessionDir }`. The agent registry and memory notes go under `<cwd>/.loopzero/`. Transcripts go
-under `sessionDir`, which otherwise defaults to `LOOPZERO_HOME` or `~/.loopzero`, outside the
-workspace. With both set, the registry, notes and transcripts stay in the temporary directory.
-The login file is separate: `local` does not move it. When the ChatGPT token is close to expiry, the
-model call refreshes it and writes the new token back to `auth.json` in `LOOPZERO_AUTH_HOME` or
-`~/.loopzero`.
+`local: { cwd, sessionDir, registry: false }` and turns memory off with `memory: { enabled: false }`.
+Several things are written per workspace, and they go to different places:
+
+- Transcripts go under `sessionDir`. Without it they go to the project state directory of `cwd`.
+- The agent registry (`agents/registry.json`) goes to the project state directory. `registry: false`
+  stops the saves, so the agent stays in memory.
+- After each finished run with a reply, the agent writes a session summary with your message and the
+  reply to `memory/sessions/<run id>.md` in the project state directory. This happens unless
+  `memory.enabled` is `false`, and `sessionDir` and `registry` do not change it.
+
+The project state directory is `LOOPZERO_STATE_DIR` when that is set, so every `cwd` shares it.
+Otherwise it is `<LOOPZERO_HOME or ~/.loopzero>/projects/<cwd with each UTF-16 code unit that is
+not an ASCII letter or digit replaced by ->/`. A character outside the Basic Multilingual Plane, such
+as an emoji, is two code units and becomes `--`: `/tmp/caf🌊` maps to `-tmp-caf--`. Workspaces whose
+paths differ only in other characters, such as `/tmp/café` and `/tmp/cafè`, share one directory.
+With all three options set, the run saves no transcript, registry entry or summary outside the
+workspace. `Agent.create` still reads `agents/registry.json` there even with `registry: false`: if
+that file is not valid JSON, it renames it to `registry.json.corrupt.<timestamp>`, and it deletes
+every `registry.json.<pid>.<hex>.tmp` file in that directory. It does not check the file's age or
+whether its writer is still running. If another process sharing the directory is mid-save and the
+sweep deletes its temp file before that process renames it, the save fails with `ENOENT`; if the
+rename wins, the save succeeds and the sweep skips the file. Set `LOOPZERO_STATE_DIR` to a temporary
+directory too if the run must not touch a shared one. The login file is separate: `local` does not move it. When the ChatGPT token is
+close to expiry, the model call refreshes it and writes the new token back to `auth.json` in
+`LOOPZERO_AUTH_HOME` or `~/.loopzero`.
 
 ```ts title="schedule-agent.ts"
 // Needs: a ChatGPT login (auth.json from the OpenAI device login, in LOOPZERO_AUTH_HOME or ~/.loopzero)
@@ -32,16 +51,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Cron, Task } from "loopzero-sdk";
 
-// The agent's workspace: its registry goes under <cwd>/.loopzero/ and its transcripts under sessionDir.
-// Both point into a temporary directory. The login file stays where it is and may be refreshed in place.
+// A temporary workspace. Transcripts go under sessionDir; registry: false keeps the agent registry
+// in memory; memory: { enabled: false } stops the session summary that would go to the project
+// state directory. The login file stays where it is and may be refreshed in place.
 const workspace = mkdtempSync(join(tmpdir(), "schedules-agent-"));
-const local = { cwd: workspace, sessionDir: join(workspace, "sessions") };
+const local = { cwd: workspace, sessionDir: join(workspace, "sessions"), registry: false };
 
 const job = await Cron.create({
   name: "sea-line",
   cron: "* * * * *", // every minute, so the first fire comes within a minute
   message: "Write one sentence about the sea.",
-  agent: { model: { id: "openai-chatgpt/gpt-6-luna" }, local },
+  agent: { model: { id: "openai-chatgpt/gpt-6-luna" }, local, memory: { enabled: false } },
 });
 console.log(`job ${job.name}: ${job.status}`);
 
@@ -81,7 +101,9 @@ if (settled === undefined || settled.state !== "finished") {
 }
 ```
 
-It runs for up to a minute plus the model call. It prints lines of this shape. The ids change on
+The first fire comes at the start of the next minute, then the program waits for the model call.
+The wait loop has no timeout: a fire that waits for a free task slot waits longer, and a fire that
+runs without a task (see [When the fire fails](#when-the-fire-fails)) never ends the loop. It prints lines of this shape. The ids change on
 every run, so the program prints their shapes, and the last line is one sentence the model wrote,
 worded differently each time:
 
@@ -94,8 +116,10 @@ run status: finished
 reply: <one sentence about the sea>
 ```
 
-The program only prints `reply:` when the model answered with text. Anything else throws, so a run
-that exits with code 0 proves the scheduled model call worked.
+The program only prints `reply:` when the run answered with text, and anything else throws. Exit
+code 0 proves a model call only when no test key is set: with `LOOPZERO_API_KEY` set to a key that
+starts with `loopzero_test_`, the SDK answers from its fixtures without calling a model, and the
+program prints a canned reply and exits 0.
 
 Without a login, the agent is still created and the fire's task still ends `finished`. The task
 waits for the run to settle and stores the run's final status in `result.status`, so a task that
@@ -121,9 +145,12 @@ The task id is `cron-<job id>-<fire time in ms>`, and the run id starts with `ru
   due minute. Jobs created after `start` are scheduled at once.
 - **The fire** creates a new agent from the `agent` options, sends `message` to it and records the
   run as a task. The task's `meta` holds `jobId`, `jobName`, `schedule` and `firedAt`.
-- **`local: { cwd, sessionDir }`** sets the fired agent's workspace and transcript directory. Without it the agent uses `process.cwd()`
-  and is added to `<cwd>/.loopzero/agents/registry.json` there. Add `registry: false` to `local` to
-  keep the agent in memory only.
+- **`local: { cwd, sessionDir, registry: false }` and `memory: { enabled: false }`** keep what the
+  fired agent writes inside the temporary workspace. Without them the agent uses `process.cwd()`, is
+  added to `agents/registry.json`, and leaves its transcript and a session summary of each run in the
+  project state directory of that cwd (`LOOPZERO_STATE_DIR`, or
+  `<LOOPZERO_HOME or ~/.loopzero>/projects/<encoded cwd>/`). Creating the agent still reads that
+  directory's registry and moves it aside if it is not valid JSON.
 - **`Agent.getRun(runId)`** returns the run. `wait()` gives its `status` and `result`, the reply text.
 - **`Cron.stop()`** removes every timer. The jobs stay in memory, and a later `Cron.start()` picks
   them up again.
