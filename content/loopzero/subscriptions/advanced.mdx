@@ -10,7 +10,7 @@ description: Every export of the two entry points, validators other than Zod, th
 | Export | From | What it is |
 | --- | --- | --- |
 | `Subscription.create(options)` | `loopzero-sdk/subscription` | Builds a descriptor ([Define a subscription](/loopzero/subscriptions/define-a-subscription)) |
-| `defineSubscription(options)` | `loopzero-sdk/subscription` | The same function under its older name |
+| `defineSubscription(options)` | `loopzero-sdk/subscription` | The older name. `Subscription.create` calls it with the same options and returns its descriptor, so both build the same thing, though they are two different function objects |
 | `subscribe(name, input, options)` | `loopzero-sdk/subscription` | The client ([Subscribe from a client](/loopzero/subscriptions/subscribe-from-a-client)) |
 | `tracked(id, payload)` | `loopzero-sdk/subscription` | Marks a frame with a resume id ([Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect)) |
 | `isTrackedEnvelope(value)` | `loopzero-sdk/subscription` | `true` for any two-item array whose first item is a string |
@@ -182,9 +182,10 @@ ws.addEventListener("message", (event) => {
 
 ## Many server processes
 
-A subscription lives in the process that serves its connection. Every subscriber gets its own run of
-the handler, and nothing is shared between runs or processes. To run several processes behind a
-load balancer:
+A subscription lives in the process that serves its connection. Every subscriber gets its own
+iterator from the handler. Within one `mountSubscriptions` call the runs share the registry, the
+descriptor and the handler function, so module-level state your handler closes over is shared too.
+The SDK passes no events between processes. To run several processes behind a load balancer:
 
 - Have handlers read from a source every process sees: a database table they poll, or a message
   bus they subscribe to inside the handler. Pass `ctx.signal` to it so the subscription ends with the
@@ -195,10 +196,11 @@ load balancer:
 
 ## Errors
 
-Every error the SDK creates for subscriptions is a `SubscriptionError`, a subclass of
-`LoopZeroAgentError` from `loopzero-sdk/errors`. Branch on `code`. The SDK sets a `code` on every
-error it throws, but the field is optional in the types: `new SubscriptionError("x").code` is
-`undefined`, so code of yours that creates one without a `code` gives callers none.
+Most errors the SDK creates for subscriptions are a `SubscriptionError`, a subclass of
+`LoopZeroAgentError` from `loopzero-sdk/errors`, and each of those has a `code` from the table
+below. Branch on `code`. The field is optional in the types: `new SubscriptionError("x").code` is
+`undefined`, so code of yours that creates one without a `code` gives callers none. Some failures
+are not in the table; they are listed after it.
 
 | Field | Type | Set on | What it is |
 | --- | --- | --- | --- |
@@ -221,7 +223,7 @@ error it throws, but the field is optional in the types: `new SubscriptionError(
 | `ws_peer_missing` | `` `ws` peer dependency not installed. Run `pnpm add ws @types/ws` to enable the Node WebSocket adapter, or supply a consumer-supplied adapter via createWebSocketServer({ adapter: customAdapter }). `` | `SubscriptionError` | `handleWsUpgrade` | The `ws` package cannot be imported. `cause` holds the import error |
 | `subscribe_name_invalid` | `LoopZero.subscribe: name must be a non-empty string` | `SubscriptionError` | `subscribe` | Empty or non-string `name` |
 | `subscribe_baseUrl_missing` | `LoopZero.subscribe: opts.baseUrl is required` | `SubscriptionError` | `subscribe` | No string `baseUrl` |
-| `ws_headers_unsupported` | `LoopZero.subscribe(transport='ws'): opts.headers (<names>) cannot be sent over WebSocket, which takes no request headers. Use transport 'sse' or 'auto', or carry the credential in the subscription input.` | `SubscriptionError` | `subscribe` | `transport: "ws"` with `headers` |
+| `ws_headers_unsupported` | `LoopZero.subscribe(transport='ws'): opts.headers (<names>) cannot be sent over WebSocket, which takes no request headers. Use transport 'sse' or 'auto', or carry the credential in the subscription input.` | `SubscriptionError` | `subscribe` | `transport: "ws"` with a `headers` object that has at least one key. `headers: {}` is accepted |
 | `ws_global_missing` | `LoopZero.subscribe(transport='ws'): no global WebSocket available. Use Node >=22 or install 'ws' as a runtime dep + assign to globalThis.WebSocket, or pass opts.WebSocket.` | `SubscriptionError` | `subscribe` | WebSocket chosen and no `WebSocket` constructor |
 | `sse_http_error` | `SSE subscribe failed: HTTP <status> <statusText>` | `SubscriptionError` | `subscribe` | The SSE request got an error status. Final at once except for 408, 425, 429 and 5xx, which are retried first. The server's 400 body, such as `Unknown subscription: <name>`, is not in the message |
 | `sse_http_error` | `SSE subscribe failed: HTTP <status> with no body` | `SubscriptionError` | `subscribe`, after its reconnects | A 2xx response with no body, such as 204. Always retried |
@@ -230,9 +232,26 @@ error it throws, but the field is optional in the types: `new SubscriptionError(
 | any code of your own | `WS server emitted error: <message>` | `SubscriptionError` | `subscribe`, after its reconnects | The handler threw a `SubscriptionError` (or another `LoopZeroAgentError`) with that `code`, over WebSocket |
 | `subscription_disconnected` | `subscription "<name>" disconnected; reconnect exhausted` | `SubscriptionDisconnectError` | `subscribe`, after its reconnects | The last attempt failed with any error that is not a `SubscriptionError`. `cause` is that error, unchanged: for example what `fetch` threw, an error while reading the SSE response body, or an error thrown by the `WebSocket` constructor. When a WebSocket fires an `error` event, the client makes its own `Error("WS connect failed")` (before open) or `Error("WebSocket error")` (after open), so the details of that event are lost |
 
-`…` stands for text that varies with the call. Two failures are not `SubscriptionError`:
-`Subscription.create` and `tracked` throw `TypeError` for wrong arguments, and an abort while the
-client waits to reconnect throws `Error("aborted")`.
+`…` stands for text that varies with the call. Two more codes exist in the server code,
+`node_ws_invalid_raw` and `ws_transport_mismatch`. They guard internal states that
+`mountSubscriptions` does not reach, so a reader does not meet them.
+
+These failures do not come from the table. Some are passed on unchanged, so their class and `code`
+are whatever the code underneath made:
+
+- `Subscription.create` and `tracked` throw `TypeError` for wrong arguments.
+- An abort while the client waits to reconnect throws `Error("aborted")`.
+- An SSE id with a line feed or NUL, or an event name with a line feed, makes the server's encoder
+  throw a `TypeError`, which reaches the client as an `sse_server_error`.
+- `mountSubscriptions` passes on, unchanged, what fails while it reads the manifest: a file system
+  error from reading a manifest path (such as code `ENOENT`), a `SyntaxError` from parsing it, and
+  any error from importing a subscription file (such as code `ERR_MODULE_NOT_FOUND`).
+- `handleSseRequest` rejects without answering the request when the URL cannot be read: a
+  `TypeError` with code `ERR_INVALID_URL` for a `req.url` such as `//`, and `URIError: URI malformed`
+  for a path such as `/api/subscriptions/%`.
+- `subscribe` calls your `retryDelayMs` function directly, so an error it throws reaches you as is,
+  with whatever class and `code` it has. A `SubscriptionError` with code `STOP` thrown there arrives
+  as that error.
 
 ## Reference
 
