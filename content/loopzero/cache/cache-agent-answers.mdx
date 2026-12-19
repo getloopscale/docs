@@ -17,28 +17,109 @@ run ends with status `"error"` and code `missing_credential`, and the program st
 `LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create`; with no key, `Agent.create` throws an
 `AuthenticationError` with code `missing_api_key`.
 
-<include cwd lang="ts" meta='title="cache-agent.ts"'>examples/cache-agent-answers.ts</include>
+```ts title="cache-agent.ts"
+// Needs: a model login (the ChatGPT login in LOOPZERO_AUTH_HOME) and network access.
+import { Agent } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
+
+const model = { id: "openai-chatgpt/gpt-6-luna" };
+
+const cache = Cache.semantic({
+  embedder: createLexicalEmbedder(), // matches shared words; makes no API call
+  threshold: 0.35, //                   how far apart two prompts may be and still match
+  ttl: { default: "1h", exclude: /\b(today|now|latest)\b/i },
+  namespace: "support",
+  modelId: model.id, //                 keep it equal to the model you call
+});
+
+const agent = await Agent.create({
+  model,
+  systemPrompt: "You answer questions about a web app called Acme Notes in one short sentence.",
+});
+
+let asked = 0; //   questions that went to agent.send
+let retries = 0; // extra agent.send calls after a rate_limit
+
+async function answer(prompt: string): Promise<{ text: string; from: string }> {
+  const cached = await cache.consult(prompt);
+  if (cached.hit) return { text: cached.response, from: `cache (${cached.source})` };
+
+  asked += 1;
+  let result = await (await agent.send(prompt)).wait();
+  // A busy provider ends the run with code rate_limit: wait and try again, up to three times.
+  for (let attempt = 1; attempt < 4 && result.error?.code === "rate_limit"; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, attempt * 15_000));
+    retries += 1;
+    result = await (await agent.send(prompt)).wait();
+  }
+  if (result.status !== "finished" || typeof result.result !== "string") {
+    throw new Error(`run ended with status ${result.status}: ${result.error?.code ?? "no text"}`);
+  }
+  await cache.remember(prompt, result.result);
+  return { text: result.result, from: "model" };
+}
+
+const questions = [
+  "How do I export a note as PDF?",
+  "how do I export a note as PDF?", // same words, other case: exact match
+  "How do I export my note as a PDF?", // reworded: similar match
+  "What changed in the latest release?", // excluded by ttl.exclude: always asks the model
+];
+
+let first: string | undefined;
+for (const question of questions) {
+  const { text, from } = await answer(question);
+  first ??= text;
+  console.log(`${from.padEnd(16)} ${question}`);
+  if (from === "model") console.log(`  a new answer from the model (${text.length > 0 ? "not empty" : "empty"})`);
+  else console.log(`  ${text === first ? "the stored answer, word for word" : "another answer"}`);
+}
+
+console.log(`agent.send calls: ${asked} of ${questions.length} questions`);
+if (retries > 0) console.log(`  plus retries after rate_limit: ${retries}`);
+console.log(cache.stats());
+await agent.dispose();
+```
 
 Save it as `cache-agent.ts` and run it with `npx tsx cache-agent.ts`. The `agent.send calls` line
-counts the questions that went to `agent.send`: the two cache hits skip it, so it prints 2. When the
-provider is busy, a run ends with status `"error"` and code `rate_limit`; the program waits and sends
-the question again, up to three more times. A run that retried prints one more line under the count,
-`  plus retries after rate_limit: N`. After the last retry it stops with
-`Error: run ended with status error: rate_limit`.
+counts the questions that went to `agent.send`. The second and third questions are cache hits and
+skip it, so it prints 2. When the provider is busy, a run ends with status `"error"` and code
+`rate_limit`; the loop in `answer` waits and sends the question again, up to three more times. A run
+that retried prints one more line under the count, `  plus retries after rate_limit: N`. If the last
+try still fails, `answer` throws `Error: run ended with status error: rate_limit`.
 
 ## What it prints
 
-This is the output recorded from a real run against `openai-chatgpt/gpt-6-luna` that needed no retry:
+When every run finishes on the first try, it prints:
 
-<include cwd lang="text">components/example-outputs/cache-agent-answers.txt</include>
+```text
+model            How do I export a note as PDF?
+  a new answer from the model (not empty)
+cache (kv)       how do I export a note as PDF?
+  the stored answer, word for word
+cache (semantic) How do I export my note as a PDF?
+  the stored answer, word for word
+model            What changed in the latest release?
+  a new answer from the model (not empty)
+agent.send calls: 2 of 4 questions
+{
+  entries: 1,
+  kvHits: 1,
+  semanticHits: 1,
+  misses: 1,
+  excluded: 1,
+  evicted: 0,
+  embedderFailures: 0
+}
+```
 
-The program prints where each answer came from, not the answer, so these lines are the same on
-every successful run whatever the model says. A run that retried after `rate_limit` adds the `plus retries`
-line under the count.
+The program prints where each answer came from, not the answer, so these lines do not depend on the
+model's wording.
 
-The first question goes to the model and takes as long as a model call. The second is an exact hit
-and the third a similar hit: both return the first answer, word for word, with no model call. The fourth matches `ttl.exclude`, so it goes to the model and is not stored. The
-model's wording changes from run to run; these lines do not.
+The first question goes to the model. The second differs only in case, so it is an exact hit. The
+third is reworded and is a similar hit within `threshold: 0.35`. Both return the first answer, word
+for word, with no model call. The fourth contains "latest", which matches `ttl.exclude`, so it goes
+to the model and is not stored: `entries` stays 1.
 
 `remember` checks `ttl.exclude` again and stores nothing for the fourth question, without counting
 it. A write can still change counters: one that pushes the store past `maxEntries` adds to
@@ -50,9 +131,80 @@ You can fill the cache before the first request, for example with answers from y
 have already approved. Every question below hits, so the agent is created but `agent.send` never
 runs, and the program prints the same lines with or without a model login:
 
-<include cwd lang="ts" meta='title="warm-cache.ts"'>examples/cache-warm.ts</include>
+```ts title="warm-cache.ts"
+import { Agent } from "loopzero-sdk";
+import { Cache, createLexicalEmbedder } from "loopzero-sdk-cache";
 
-<include cwd lang="text">components/example-outputs/cache-warm.txt</include>
+const model = { id: "openai-chatgpt/gpt-6-luna" };
+
+const cache = Cache.semantic({
+  embedder: createLexicalEmbedder(), // matches shared words; makes no API call
+  threshold: 0.35, //                   how far apart two prompts may be and still match
+  namespace: "support",
+  modelId: model.id, //                 keep it equal to the model you call
+});
+
+const agent = await Agent.create({
+  model,
+  systemPrompt: "You answer questions about a web app called Acme Notes in one short sentence.",
+});
+
+// Warm the cache with answers you have already approved, for example from your FAQ.
+await cache.remember("How do I export a note as PDF?", "Open the note, choose Share, then Export as PDF.");
+await cache.remember("How do I delete a notebook?", "Right-click the notebook and choose Delete.");
+
+let sends = 0; // how many times the agent was called
+
+async function answer(prompt: string): Promise<{ text: string; from: string }> {
+  const cached = await cache.consult(prompt);
+  if (cached.hit) return { text: cached.response, from: `cache (${cached.source})` };
+
+  sends += 1; // only a miss reaches the model
+  const result = await (await agent.send(prompt)).wait();
+  if (result.status !== "finished" || typeof result.result !== "string") {
+    throw new Error(`run ended with status ${result.status}: ${result.error?.code ?? "no text"}`);
+  }
+  await cache.remember(prompt, result.result);
+  return { text: result.result, from: "model" };
+}
+
+const questions = [
+  "how do I export a note as PDF?", // same words, other case: exact match
+  "How do I export my note as a PDF?", // reworded: similar match
+  "How do I delete a notebook?", // exact match
+];
+
+for (const question of questions) {
+  const { text, from } = await answer(question);
+  console.log(`${from.padEnd(16)} ${question}`);
+  console.log(`  ${text}`);
+}
+
+console.log(`agent.send calls: ${sends} of ${questions.length} questions`);
+console.log(cache.stats());
+await agent.dispose();
+```
+
+It prints:
+
+```text
+cache (kv)       how do I export a note as PDF?
+  Open the note, choose Share, then Export as PDF.
+cache (semantic) How do I export my note as a PDF?
+  Open the note, choose Share, then Export as PDF.
+cache (kv)       How do I delete a notebook?
+  Right-click the notebook and choose Delete.
+agent.send calls: 0 of 3 questions
+{
+  entries: 2,
+  kvHits: 2,
+  semanticHits: 1,
+  misses: 0,
+  excluded: 0,
+  evicted: 0,
+  embedderFailures: 0
+}
+```
 
 `remember` stores an answer under the `namespace` and `modelId` of the cache. The cache never looks
 at the agent: `modelId` is a string you set, and a hit is served to whatever code calls `consult`.
@@ -63,7 +215,8 @@ Keep `modelId` equal to the model your agent runs. A question that misses goes t
 
 **Build the cache once.** Create it at start-up and share it between requests. Two in-memory
 `Cache.semantic(...)` calls make two separate stores, so an in-memory cache built per request never
-hits. Two JSON caches with the same `dir` and `namespace` in one process share one store
+hits. Two JSON caches with the same `dir` and `namespace` in one process share one store when
+they come from the same loaded copy of the package; the ESM and CommonJS builds each keep their own
 ([Keep the cache on disk](/loopzero/cache/persistence#two-caches-one-directory)).
 
 **Set `modelId` to the model you call.** It is part of every key and of the similar-match filter.
@@ -146,7 +299,7 @@ With a model that calls the tool, as models do for this prompt, it prints `calle
 
 ## Choose the threshold for your prompts
 
-The `threshold` of 0.35 above is a choice for short questions and the lexical embedder. The default,
+The `threshold: 0.35` in both programs above is a choice for short questions and the lexical embedder. The default,
 0.85, is much looser: with the lexical embedder, "What is the capital of France?" is a hit for a
 stored "How do I deploy the app?" at that setting. Pick the value from your own prompts, as shown
 in [How prompts match](/loopzero/cache/how-prompts-match#choose-a-threshold).
