@@ -12,29 +12,31 @@ the task is:
 | The task is | What happens | `Task.cancel` returns |
 | --- | --- | --- |
 | `queued`, in this process or another one sharing the store | It becomes `cancelled` at once and its work never runs. `reason` is stored as `cancelReason` | `{ cancelled: true, alreadyTerminal: false }` |
-| `running` in this process | `ctx.signal` aborts. The task stays `running` until the work returns or throws, then becomes `cancelled` | `{ cancelled: true, alreadyTerminal: false }` |
-| `running` in another process sharing the store | `cancelRequested: true` and `reason` are written to the store. The owning process stops it | `{ cancelled: false, alreadyTerminal: false, requested: true }` |
+| `running` in this process | `ctx.signal` aborts. The task stays `running` until the work returns or throws, then becomes `cancelled`. `Task.cancel` reads the store before it aborts. If the work settles during that read, three outcomes are possible. The abort comes before the registry's final signal check: the task ends `cancelled` without a result. The abort comes after that check: the task ends `finished` with its result, or `error` if the work threw (code `work_threw` unless the thrown value is an `Error` with a non-null `code`; a plain object such as `{ code: "FULL" }` still gives `work_threw`). The registry has already dropped the task's abort controller when the read returns: `Task.cancel` then runs the store update it uses for a task in another process and answers from what that update returns. A handle stored as ended gives `{ cancelled: false, alreadyTerminal: true }`, also when the store wrote the final state and then rejected. A handle still stored `running` because the final write failed before writing gives `{ cancelled: false, alreadyTerminal: false, requested: true }` and `cancelRequested: true`, only if this update succeeds. If it rejects too, the answer is `{ cancelled: false, alreadyTerminal: false }`. Read the handle with `Task.get` to know | `{ cancelled: true, alreadyTerminal: false }`, also when the work settled during the read while the registry still held its abort controller; only when the registry had already dropped the controller, whatever the store update returns: `{ cancelled: false, alreadyTerminal: true }`, `{ cancelled: false, alreadyTerminal: false, requested: true }` or `{ cancelled: false, alreadyTerminal: false }` |
+| `running` in another process sharing the store | `cancelRequested: true` and `reason` are written to the store. The owning process aborts `ctx.signal` when the request reaches it; the work stops only if it checks the signal ([details](#a-task-another-process-runs)) | `{ cancelled: false, alreadyTerminal: false, requested: true }` |
 | `finished`, `error` or `cancelled` | Nothing | `{ cancelled: false, alreadyTerminal: true }` |
 | Unknown, removed by retention, or a malformed ID | Nothing | `{ cancelled: false, alreadyTerminal: false }` |
-| `queued` in another process, and the store failed to write `cancelled` | Nothing. The failure goes to the [diagnostics sink](/loopzero/observability/diagnostics) | `{ cancelled: false, alreadyTerminal: false }` |
-| `running` in another process, and the store failed to write the request | Nothing. The failure goes to the [diagnostics sink](/loopzero/observability/diagnostics) | `{ cancelled: false, alreadyTerminal: false }` |
+| `queued` in another process, and the store's update rejected | The write may or may not have taken effect. The failure goes to the [diagnostics sink](/loopzero/observability/diagnostics) | `{ cancelled: false, alreadyTerminal: false }` |
+| `running` in another process, and the store's update rejected | The write may or may not have taken effect. The failure goes to the [diagnostics sink](/loopzero/observability/diagnostics) | `{ cancelled: false, alreadyTerminal: false }` |
 
 `cancelled: true` means this process acted on the task. For a queued task, that can be only a
 change of the stored state to `cancelled`: when the task is queued by another process, no signal in
-the owning process is aborted, and that process sees the stored state when it gets a slot and does not start the work. If the store fails
-to write that `cancelled` state for a task queued by another process, `Task.cancel` returns
-`{ cancelled: false, alreadyTerminal: false }`, the task stays `queued`, and the failure goes to the
+the owning process is aborted, and that process sees the stored state when it gets a slot and does not start the work. If the store's update
+rejects for a task queued by another process, `Task.cancel` returns
+`{ cancelled: false, alreadyTerminal: false }` and the failure goes to the
 [diagnostics sink](/loopzero/observability/diagnostics) as `[task] store.update failed for <id>: <message>`.
+The SDK does not roll anything back: a store that wrote the change and then threw leaves the task
+`cancelled` (or, for a running task, with `cancelRequested: true`). Read the handle with `Task.get` to know.
 For a task queued in this process, the local signal is aborted first, so `Task.cancel` returns
 `cancelled: true` and the work does not start here even when that write fails. For a task running
 here, it means `ctx.signal` was aborted; it does not mean the work has already stopped, nor that the
 task will end `cancelled`. When the work returns just before the
-cancel lands, the task can still end `finished` with its `result`. Wait for the terminal event and
+cancel lands, the task can still end `finished` with its `result`, or `error` if the work threw. Wait for the terminal event and
 read its type to know which.
 
 The all-false result looks the same for a missing task and for a request the store could not take.
 To tell them apart, call `Task.get(id)`: a handle still `running` without `cancelRequested` means
-the request was lost and you can retry it. `undefined` means the store returned nothing: either
+the request was not stored and you can retry it. `undefined` means the store returned nothing: either
 there is no such task, or, with the JSON store, its file could not be read or parsed. The JSON store
 reports that case only to the [diagnostics sink](/loopzero/observability/diagnostics), as
 `[task-store] failed to read <id>: <message>`.
@@ -117,7 +119,9 @@ aborted when you call `submit` makes the task `cancelled` at once, without a slo
 the work. Its `cancelled` event carries `reason`: the message when the abort reason is an `Error`,
 and the string `pre-aborted` otherwise, even for `controller.abort("why")`.
 
-A signal that aborts while the task is `queued` does not end it at once. The task stays `queued`, and
+`submit` checks the signal again after it has stored the new `queued` handle, so a signal that aborts
+while `submit` is still storing it also makes the task `cancelled` at once. A signal that aborts after
+that point, while the task is `queued`, does not end it at once. The task stays `queued`, and
 the `submit` promise stays pending, until a slot frees; then the task becomes `cancelled` without
 running its work. If the running tasks never end, neither does this one. To drop a queued task at
 once, call `Task.cancel(id)` from the signal's `abort` listener as well.
@@ -160,7 +164,7 @@ sees that before it starts the work. A `running` task cancelled from this proces
 
 | Kind | What `Task.cancel` does |
 | --- | --- |
-| `run` | `running`: cancels the agent run, `run.wait()` resolves with `status: "cancelled"` and the task ends `cancelled`. `queued`: marks the task `cancelled` while the run keeps going to `finished`. Call `run.cancel()` to stop the run itself |
+| `run` | `running`: when the work has attached its listener (one microtask after `started`) and the run has not ended yet, cancels the agent run, `run.wait()` resolves with `status: "cancelled"` and the task ends `cancelled`. A cancel after the run ended, for example from a `progress` listener, leaves the run with the status it ended with (`finished`, `error` or `cancelled`). The task then ends `cancelled` with no `result` if the abort lands before the registry's final check, and `finished` with the run's status in `result` otherwise. The task's own `finished` state does not mean the run succeeded. It returns `cancelled: true` only if the store read sees the task `running` and the registry still holds its abort controller when the read returns; the task then ends `cancelled` only if the abort lands before the registry's final check. If the read sees the task `finished`, it returns `{ cancelled: false, alreadyTerminal: true }` and the task keeps its result. If the controller is already gone, `Task.cancel` answers from a store update, as in the `running` row of the first table: an ended handle gives `{ cancelled: false, alreadyTerminal: true }`, and a handle still stored `running` gives `requested: true` only if that update succeeds. `queued`: marks the task `cancelled` while the run keeps going to `finished`. Call `run.cancel()` to stop the run itself |
 | `batch` | `queued`: no prompt runs, and `Agent.batch` rejects with `batch_task_cancelled` once a slot frees. `running`: does not stop the batch today; every prompt still runs, then `Agent.batch` rejects. Abort the batch's `signal` option instead |
 | `workflow` | The workflow has already completed. If the task is still `queued` or `running` right after `run()` returns, it usually ends `cancelled` and its recorded `result` is lost; a cancel that comes too late leaves it `finished` |
 | `cron` | `queued`: the job does not run for that fire. `running`: cancels an agent run once `send()` has returned it, and misses one still being started; a workflow target keeps running and its result is not recorded |
@@ -175,4 +179,4 @@ Details for each kind are in [Track agent runs, batches and workflows](/loopzero
 
 - [Keep tasks across restarts and processes](/loopzero/tasks/persist-tasks): share a store so other processes and the CLI can cancel.
 - [Watch and query tasks](/loopzero/tasks/watch-and-query): the `cancelled` event and the `cancelReason` field.
-- [Advanced](/loopzero/tasks/advanced): every error the registry raises.
+- [Advanced](/loopzero/tasks/advanced): the named errors the registry raises.
