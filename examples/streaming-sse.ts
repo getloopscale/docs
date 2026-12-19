@@ -3,7 +3,6 @@ import type { AddressInfo } from "node:net";
 import { Agent, type Run } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// A local stand-in for the model, so the example runs with no API key.
 // Scripted model: this example must run with no model key, so a local server plays the model.
 const model = await startScriptedModelServer({ steps: [{ text: "Hello from the agent." }] });
 const agent = await Agent.create({ apiKey: "test", model: model.model, local: { cwd: process.cwd() } });
@@ -12,10 +11,11 @@ const agent = await Agent.create({ apiKey: "test", model: model.model, local: { 
 const server = createServer(async (req, res) => {
   const question = new URL(req.url ?? "/", "http://localhost").searchParams.get("q") ?? "";
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  res.flushHeaders(); // send the headers now, before the model answers
   const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-  // The browser closed the tab: stop the run instead of paying for tokens nobody reads. Listen before
-  // send(): a send queued behind another turn resolves only when its run starts.
+  // The connection closed before the route ended the response: stop the run. Listen before send():
+  // a send queued behind another turn resolves only when its run starts.
   let run: Run | undefined;
   let gone = false;
   res.on("close", () => {
@@ -33,7 +33,7 @@ const server = createServer(async (req, res) => {
     if (event.kind === "delta" && event.update.type === "text-delta") send("text", event.update.text);
     if (event.kind === "delta" && event.update.type === "tool-call-started") send("tool", event.update.toolCall.name);
     if (event.kind === "message" && event.message.type === "status" && event.message.status === "ERROR") {
-      send("error", event.message.message);
+      send("error", event.message.message ?? "The run failed.");
     }
   }
   const result = await run.wait();

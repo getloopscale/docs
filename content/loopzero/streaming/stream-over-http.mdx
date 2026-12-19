@@ -3,42 +3,118 @@ title: Stream over HTTP
 description: Forward a run to a browser as server-sent events with node:http, cancel it when the client disconnects, and read it with EventSource or fetch.
 ---
 
-import { RunInSandbox } from '@/components/run-in-sandbox';
-
 # Stream over HTTP
 
 `loopzero-sdk` streams inside your process. To show a run in a browser, your server reads
 `run.events()` and writes each event to the response. Server-sent events (SSE) suit this: the browser
-reads them with `EventSource` or `fetch`, and they pass through most proxies.
+reads them with `EventSource` or `fetch`.
 
-The SDK does not ship an HTTP handler. The route below uses only `node:http`, and the same loop works
-in any framework that lets you write to a response as you go.
+The SDK has no ready-made route that forwards a run to a browser. (Its `loopzero-sdk/subscription/server`
+module serves SSE for [subscriptions](/loopzero/subscriptions), a different feature.) The program
+below writes the route with `node:http`, starts it, calls it once with `fetch` and stops. The loop
+uses only `res.write()` and `res.end()` of the response.
 
-<RunInSandbox example="streaming-sse" title="Stream over HTTP" description="Forward run.events() as server-sent events" />
+```ts title="sse.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Agent, type Run } from "loopzero-sdk";
 
-<include cwd lang="ts" meta='title="streaming-sse.ts"'>examples/streaming-sse.ts</include>
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna", local: { cwd: process.cwd() } });
+
+// One route: GET /chat?q=... answers with server-sent events.
+const server = createServer(async (req, res) => {
+  const question = new URL(req.url ?? "/", "http://localhost").searchParams.get("q") ?? "";
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  res.flushHeaders(); // send the headers now, before the model answers
+  const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+  // The connection closed before the route ended the response: stop the run instead of paying for
+  // tokens nobody reads. Listen before send(): a send queued behind another turn resolves only when
+  // its run starts.
+  let run: Run | undefined;
+  let gone = false;
+  res.on("close", () => {
+    if (res.writableFinished) return;
+    gone = true;
+    void run?.cancel();
+  });
+  run = await agent.send(question);
+  if (gone) {
+    await run.cancel();
+    return;
+  }
+
+  for await (const event of run.events()) {
+    if (event.kind === "delta" && event.update.type === "text-delta") send("text", event.update.text);
+    if (event.kind === "delta" && event.update.type === "tool-call-started") send("tool", event.update.toolCall.name);
+    if (event.kind === "message" && event.message.type === "status" && event.message.status === "ERROR") {
+      send("error", event.message.message ?? "The run failed.");
+    }
+  }
+  const result = await run.wait();
+  send("done", { status: result.status });
+  res.end();
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const { port } = server.address() as AddressInfo;
+
+// The client side. In a browser, `new EventSource("/chat?q=...")` reads the same frames.
+const response = await fetch(`http://127.0.0.1:${port}/chat?q=${encodeURIComponent("Say hello in one sentence.")}`);
+console.log(`content-type: ${response.headers.get("content-type")}`);
+const frames = (await response.text()).split("\n\n").filter(Boolean);
+const text = frames.filter((frame) => frame.startsWith("event: text"));
+console.log(`text frames: ${text.length}`);
+console.log(`answer: ${text.map((frame) => JSON.parse(frame.slice(frame.indexOf("\ndata: ") + "\ndata: ".length))).join("")}`);
+console.log(`last frame: ${frames.at(-1)?.replace("\n", " | ")}`);
+
+server.close();
+await agent.dispose();
+```
 
 ## Output
 
+A run for this page printed:
+
+```text
+content-type: text/event-stream
+text frames: 2
+answer: Hello!
+last frame: event: done | data: {"status":"finished"}
+```
+
+The answer and the number of `text` frames can change from run to run. The `content-type` line and the
+`done` frame with `"status":"finished"` stay the same.
+
+## Run it with no model key
+
+This copy of the route uses the scripted model server from `loopzero-sdk/testing`, which answers
+each model request with the next step of a fixed list, so it runs in a test or a CI job. It prints the raw
+frames:
+
+<include cwd lang="ts" meta='title="streaming-sse.ts"'>examples/streaming-sse.ts</include>
+
 <include cwd lang="text">components/example-outputs/streaming-sse.txt</include>
+
+The scripted server sends its reply as one chunk, so there is one `text` frame.
 
 ## How the route works
 
-1. It answers with `content-type: text/event-stream` before calling the agent, so the browser knows
-   the response is a stream.
+1. It answers with `content-type: text/event-stream` and sends the headers with `flushHeaders()`
+   before it calls the agent, so the browser knows at once that the response is a stream.
 2. `agent.send()` returns the `Run` at once. The route iterates `run.events()` and writes one frame
-   per event it wants the browser to see: `event: <name>` and `data: <JSON>`, ended by a blank line.
-3. After the loop, `run.wait()` gives the final status, sent as a `done` frame, and the route ends the
-   response.
-4. `res.on("close")` fires when the response ends or the connection drops. If the response did not
-   finish, the client left, and the route calls `run.cancel()`. Breaking out of the loop alone would
-   leave the run calling the model with nobody reading. This was checked by aborting the `fetch`
-   while a tool ran: the run ended with `status: "cancelled"`.
+   for each text delta, tool start and error message: `event: <name>` and `data: <JSON>`, ended by a
+   blank line. It skips every other event.
+3. After the loop, `run.wait()` gives the final status, sent as a `done` frame. `done` is a name this
+   route picked, not something the SDK sends. Then the route ends the response.
+4. `res.on("close")` fires when the response ends or the connection drops. When it fires before the
+   route ended the response, the connection closed early, usually because the client left, and the
+   route calls `run.cancel()`. Breaking out of the loop alone would leave the run calling the model
+   with nobody reading. In a check for this page, a client that aborted its `fetch` after the first
+   frame left the server's run `cancelled`.
 5. The listener is installed before `await agent.send()`, and the route checks `gone` after it. A
    second `send()` on a busy agent waits for the current turn, and resolves only when its own run
-   starts. A client that leaves during that wait would otherwise get a full run nobody reads. With
-   two requests on one agent and the second aborted while queued, the second run ended `cancelled`
-   before its first model request.
+   starts. A client that leaves during that wait would otherwise get a full run nobody reads.
 
 ## Choose what to send
 
@@ -48,7 +124,7 @@ Send the browser only what it renders. A chat UI usually needs:
 | --- | --- | --- |
 | `text` | `delta` with `update.type === "text-delta"` | The reply as it is written |
 | `tool` | `delta` with `update.type === "tool-call-started"` | Show "Searching…" while a tool runs |
-| `error` | `message` with `type: "status"` and `status: "ERROR"` | The run failed; `message` has the text |
+| `error` | `message` with `type: "status"` and `status: "ERROR"` | The run failed. Its `message` field holds the error text when the run has error details, and is absent otherwise |
 | `done` | `run.wait()` | Final `status`, and `usage` if you show token counts |
 
 `args` and `result` of a tool call can hold data the user should not see, such as file contents or
@@ -56,8 +132,8 @@ internal ids. Send them only after you decide they are safe for the browser.
 
 ## Read the stream in the browser
 
-`EventSource` handles the framing and reconnects on its own. This page runs in the browser, served
-from the same origin as the `/chat` route:
+`EventSource` handles the framing and reconnects on its own. This page runs in the browser. It
+calls `/chat` with a relative URL, so serve it from the same server as the route:
 
 ```html
 <!doctype html>
@@ -82,7 +158,7 @@ response, which would send the same question again.
 
 ## Reconnecting
 
-The route above starts a new run for every request. A dropped connection loses the rest of that
+The route above calls `agent.send()` once per request, so every request starts a new run. A dropped connection loses the rest of that
 answer, and the run is cancelled. To let a client reconnect to a run in progress, keep the `Run` in a
 map by its `run.id` on the server, give the client that id, and do not cancel the run when the
 connection closes. Because `run.events()` starts at the

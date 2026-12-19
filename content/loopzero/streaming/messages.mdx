@@ -5,30 +5,61 @@ description: Every SDKMessage type run.stream() yields, its fields, the order a 
 
 # The message stream
 
-`run.stream()` is an async generator of `SDKMessage` values: whole messages, one per step of the run.
-It has no token deltas. Use it when you render complete messages, log a run, or react to tool calls.
-For text as it is written, use [`run.events()`](/loopzero/streaming/token-deltas).
+`run.stream()` is an async generator of `SDKMessage` values: whole messages, in the order the run
+records them. It records the prompt, each reply that has text, the start and the end of each tool
+call, and the closing error of a failed run. It has no token deltas. Use it when you render complete
+messages, log a run, or react to tool calls. For text as it is written, use
+[`run.events()`](/loopzero/streaming/token-deltas).
 
-```ts
-import { Agent } from "loopzero-sdk";
+```ts title="messages.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
-const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, local: { cwd: process.cwd() } });
-const run = await agent.send("What is in package.json?");
+const getWeather = Tool.create({
+  name: "get_weather",
+  description: "Current temperature in a city.",
+  inputSchema: z.object({ city: z.string() }),
+  handler: async ({ city }) => `${city}: 21 °C`,
+});
+
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  tools: [getWeather],
+  local: { cwd: process.cwd() },
+});
+const run = await agent.send("How warm is it in Lisbon? Use the get_weather tool.");
 
 for await (const message of run.stream()) {
   switch (message.type) {
     case "assistant":
-      for (const block of message.message.content) if (block.type === "text") console.log(block.text);
+      for (const block of message.message.content) if (block.type === "text") console.log(`assistant: ${block.text}`);
       break;
     case "tool_call":
-      console.log(`${message.name}: ${message.status}`);
+      console.log(`tool_call: ${message.name} ${message.status} ${JSON.stringify(message.result ?? message.args)}`);
       break;
     case "status":
-      if (message.status === "ERROR") console.error(message.message);
+      if (message.status === "ERROR") console.error(`error: ${message.message ?? "the run failed"}`);
       break;
+    default:
+      console.log(message.type);
   }
 }
+await agent.dispose();
 ```
+
+A run for this page printed:
+
+```text
+system
+user
+tool_call: get_weather running {"city":"Lisbon"}
+tool_call: get_weather completed {"stdout":"Lisbon: 21 °C","stderr":"","exitCode":0}
+assistant: It’s 21 °C in Lisbon.
+```
+
+The model's sentence varies. Some runs add an `assistant` line with a short sentence before the tool
+call.
 
 ## The order of a local run
 
@@ -57,10 +88,10 @@ Every message has `type`, `agent_id` and `run_id`. Switch on `type`.
 | `user` | `message: { role: "user", content: TextBlock[] }` | Once, the prompt |
 | `assistant` | `message: { role: "assistant", content: Array<TextBlock \| ToolUseBlock> }` | Once per reply that has text |
 | `thinking` | `text: string`, `thinking_duration_ms?: number`, `signature?: string` | Once per reply with reasoning |
-| `tool_call` | `call_id`, `name`, `status: "running" \| "completed" \| "error"`, `args?`, `result?`, `truncated?: { args?: boolean; result?: boolean }` | Twice per tool call. Once for a deferred call |
+| `tool_call` | `call_id`, `name`, `status: "running" \| "completed" \| "error"`, `args?`, `result?`, `truncated?: { args?: boolean; result?: boolean }` | Twice per tool call. Once for a deferred call, or a call that was running when you called `run.cancel()` |
 | `status` | `status: "CREATING" \| "RUNNING" \| "FINISHED" \| "ERROR" \| "CANCELLED" \| "EXPIRED"`, `message?` | Only `ERROR`, as the last message of a failed run |
-| `task` | `status?: string`, `text?: string` | No |
-| `request` | `request_id: string` | No |
+| `task` | `status?: string`, `text?: string` | Not by the model loop. The fixture runtime (a `loopzero_test_` key) sends one in its approval script |
+| `request` | `request_id: string` | Not by the model loop. The fixture runtime sends one in the same script |
 | `object_delta` | `partial: unknown`, `attempt: number` | No. `Agent.streamObject` yields its own events |
 
 On a local run, `assistant` content is one `text` block. Tool calls arrive as `tool_call` messages,
@@ -73,10 +104,17 @@ Each tool call yields a `tool_call` message when it starts and another when it e
 `call_id`. Match them on `call_id`, not on `name`: the model can call the same tool several times in
 one reply.
 
-One call gets no second message: a call a permission gate deferred (`behavior: "defer"`). The stream
-shows only its `running` message, the run ends with `status: "deferred"`, and the call waits in
-`RunResult.deferredToolCalls` for a person to approve it. Mark such a call as waiting when
-`wait()` returns `deferred`, or it stays "running" in your UI.
+Two kinds of call get no second message:
+
+- A call a permission gate deferred (`behavior: "defer"`). The stream shows only its `running`
+  message, the run ends with `status: "deferred"`, and the call waits in
+  `RunResult.deferredToolCalls` for a person to approve it. Mark such a call as waiting when
+  `wait()` returns `deferred`.
+- A call that was running when you called `run.cancel()`. The run stops delivering messages at the
+  cancel, so the call's end is never streamed. Mark open calls as stopped when `wait()` returns
+  `cancelled`.
+
+Either way, a UI that waits for the second message shows the call as running for good.
 
 | Field | First message | Second message |
 | --- | --- | --- |
@@ -91,7 +129,7 @@ The exit code tells you why a call failed:
 | `0` | The handler returned | |
 | `1` | The handler threw | `disk full` (the error message) |
 | `124` | Timed out (`perToolTimeoutMs`) | `tool execution timed out` |
-| `124` | The run was cancelled while the tool ran | `tool execution aborted` |
+| `124` | The run's `signal` was aborted, or the agent disposed, while the tool ran | `tool execution aborted` |
 | `126` | A hook, a permission plugin, a protected-path floor or `activeTools` refused the call | The reason, such as `Tool "p" not available in this fork context` |
 | `127` | The model asked for a tool the agent does not have | `Unknown tool nope` |
 
@@ -127,8 +165,8 @@ gave the call instead, so do not join those two sources on the id.
 - **The loop ends when the run ends.** It ends on `finished`, `error`, `cancelled` and `deferred`
   alike. Call `await run.wait()` afterwards for the status, the final text, `usage` and `cost`.
 - **It does not throw on a failed run.** Even with `throwOnError: true` on the agent, the loop ends
-  normally with an `ERROR` status message. `wait()` is what rejects, for most failures; see
-  [failures without an error](/loopzero/streaming/stop-and-errors#failures-without-an-error).
+  normally with an `ERROR` status message. `wait()` is what rejects, for a failure with error
+  details; see [With `throwOnError`](/loopzero/streaming/stop-and-errors#with-throwonerror).
 
 ## Reference
 
