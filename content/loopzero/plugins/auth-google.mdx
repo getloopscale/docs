@@ -8,7 +8,7 @@ description: loopzero-auth-google, the Google OpenID Connect provider. Options, 
 
 `loopzero-auth-google` exports `google(options)`, a provider for [`Auth.create`](/loopzero/plugins/auth-create).
 It signs users in with Google's OpenID Connect endpoints: it finds them by discovery, sends the user
-to Google with PKCE, exchanges the code and reads the user from the userinfo endpoint.
+to Google with PKCE, exchanges the code and reads the user from the verified ID token.
 
 Use it when your users have Google accounts, including Google Workspace. For GitHub accounts use
 [GitHub sign-in](/loopzero/plugins/auth-github); for people with only an email address use
@@ -20,8 +20,8 @@ Use it when your users have Google accounts, including Google Workspace. For Git
 pnpm add loopzero-auth-google loopzero-sdk loopzero
 ```
 
-Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`. No runtime
-dependencies. This page describes version 0.2.0.
+Peer dependencies: `loopzero-sdk >=0.1.0 <1.0.0` and `loopzero >=0.1.0 <1.0.0`. The one runtime
+dependency is `jose ^6.3.1`, which verifies the ID token. This page describes version 0.3.0.
 
 ## Create a Google OAuth client
 
@@ -29,7 +29,9 @@ dependencies. This page describes version 0.2.0.
    **OAuth client ID**, and choose **Web application**.
 2. Add the URL of your callback route under **Authorized redirect URIs**, for example
    `http://localhost:3000/api/auth/google/callback`. It must equal `redirectUri` below.
-3. Put the client ID and secret in your environment as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+3. Copy the client ID and secret. The provider reads no environment variables for them: pass them
+   as options. Keeping them in variables such as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` is
+   your app's choice.
 
 To wire it into routes, follow [Add sign-in to an app](/loopzero/plugins/add-sign-in) with
 `google(...)` in place of `github(...)` and `"google"` as the provider name.
@@ -43,82 +45,132 @@ google({
   redirectUri: string,
   oidcBaseUrl?: string,
   timeoutMs?: number,
+  prompt?: "none" | "consent" | "select_account",
+  requireVerifiedEmail?: boolean,
 })
 ```
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `clientId` | `string` | required | The OAuth client ID |
+| `clientId` | `string` | required | The OAuth client ID. Also the audience the ID token must name |
 | `clientSecret` | `string` | required | Sent in the body of the token request |
 | `redirectUri` | `string` | required | Sent as `redirect_uri` on both requests. Google rejects a value that is not registered |
-| `oidcBaseUrl` | `string` | `https://accounts.google.com` | The issuer to run discovery against. Must be `https`, or `http` on a loopback host (`localhost`, `127.x.x.x`, `::1`) |
-| `timeoutMs` | `number` | `10000` | Limit for each call to the token and userinfo endpoints. Discovery has no limit. The limit covers the wait for the response headers. The timer keeps running while the body is read, and a body still arriving when it fires rejects with the platform's `DOMException` named `TimeoutError` (`code` 23), not with `upstream_timeout` |
+| `oidcBaseUrl` | `string` | `https://accounts.google.com` | The issuer to run discovery against. Must be `https`, or `http` on a loopback host (`localhost`, `127.x.x.x`, `::1`). The discovery document must name exactly this issuer |
+| `timeoutMs` | `number` | `10000` | Limit for each call to the token endpoint and the JWKS endpoint. Discovery has no limit. The limit covers the wait for the response headers. The timer keeps running while the body is read, and a body still arriving when it fires rejects with the platform's `DOMException` named `TimeoutError` (`code` 23), not with `upstream_timeout` |
+| `prompt` | `"none" \| "consent" \| "select_account"` | `"select_account"` | Sent as `prompt`. The default makes a browser signed in to several Google accounts ask which one to use |
+| `requireVerifiedEmail` | `boolean` | `true` | Refuse a sign-in whose ID token does not have `email_verified: true`, with `email_not_verified`. Set `false` only when your own code checks `profile.email_verified` |
 
 There is no `scopes` option. The provider always asks for `openid profile email` and nothing else,
 so it cannot request Drive, Calendar or offline access.
 
 ## How a sign-in runs
 
-1. **Discovery.** On the first call, the provider fetches
-   `<oidcBaseUrl>/.well-known/openid-configuration` and keeps the result for the life of the
-   process. A failed fetch is not kept, so the next call tries again. Every endpoint it returns
-   must be `https` or loopback.
+1. **Discovery.** The first call fetches `<oidcBaseUrl>/.well-known/openid-configuration` through
+   `loopzero/server/auth`, which caches a successful result by issuer for the life of the process.
+   Later calls reuse it until you call `clearOidcCache()` from `loopzero/server/auth` or the
+   process exits. The next call after `clearOidcCache()` fetches the document again.
+   A failed fetch is not kept, so the next call tries again. The document's `issuer` must equal `oidcBaseUrl`
+   without a trailing slash, or the provider throws `issuer_mismatch`. Every endpoint in it must
+   be `https` or loopback `http`.
 2. **Authorization URL.** `createAuthorizationURL(tx)` needs `tx.pkceVerifier`; without one it
    throws `missing_pkce_verifier`. `Auth.create` always provides one. The URL carries
    `response_type=code`, `client_id`, `redirect_uri`, `scope=openid profile email`, `state`,
-   `code_challenge` and `code_challenge_method=S256`.
-3. **Callback.** `handleCallback(request, tx)` checks `code` and `state`, posts the code with the
-   verifier to the token endpoint, then calls the userinfo endpoint with the access token. It
-   accepts a Web `Request` or a Node `IncomingMessage`.
+   `code_challenge`, `code_challenge_method=S256`, `prompt`, and `nonce` when the transaction has
+   one. `Auth.create` puts a random nonce in every transaction.
+3. **Callback.** `handleCallback(request, tx)` checks `code` and `state` and the verifier, then
+   posts the code with the verifier to the token endpoint. The answer must hold an
+   `access_token` and an `id_token`. It accepts a Web `Request` or a Node `IncomingMessage`.
+4. **ID token.** The provider fetches the keys at the discovered `jwks_uri` on every callback and
+   verifies the ID token with `jose`: an RS256 signature, `iss` equal to the issuer (for Google
+   also `accounts.google.com`), `aud` equal to `clientId` or an array that contains it, and an `exp` in the future. When the
+   transaction has a nonce, the token's `nonce` claim must match it.
+5. **Profile.** The profile is built from the verified token's claims. There is no call to the
+   userinfo endpoint.
 
-The ID token is returned in `rawTokens.idToken` as Google sent it. The provider does not verify its
-signature or read its claims: the profile comes from the userinfo endpoint, over the TLS connection.
-
-This program runs the whole flow against a local stand-in for Google, so it needs no account:
+This program runs the whole flow against a local stand-in for Google that signs real ID tokens,
+so it needs no account. It uses `jose` to make the keys; with pnpm, add it to your own project with
+`pnpm add -D jose` to import it.
 
 ```ts
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { google } from "loopzero-auth-google";
+import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { google, GoogleAuthError } from "loopzero-auth-google";
+
+const clientId = "1234.apps.googleusercontent.com";
+const { publicKey, privateKey } = await generateKeyPair("RS256");
+const jwk = { ...(await exportJWK(publicKey)), kid: "k1", alg: "RS256", use: "sig" };
+
+// The ID token the stand-in hands out. Each case below changes some of its claims.
+let claims: Record<string, unknown> = {};
 
 // A stand-in for accounts.google.com, on a loopback address the provider accepts over http.
-const issuer = createServer((req, res) => {
+const issuer = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/.well-known/openid-configuration") {
     res.end(JSON.stringify({
       issuer: base,
       authorization_endpoint: `${base}/o/oauth2/v2/auth`,
       token_endpoint: `${base}/token`,
-      userinfo_endpoint: `${base}/userinfo`,
+      jwks_uri: `${base}/certs`,
     }));
-  } else if (req.url === "/token") {
-    res.end(JSON.stringify({ access_token: "ya29.example", id_token: "eyJ.example", expires_in: 3599 }));
+  } else if (req.url === "/certs") {
+    res.end(JSON.stringify({ keys: [jwk] }));
   } else {
-    res.end(JSON.stringify({ sub: "10769150350006150715113082367", email: "ada@example.com", email_verified: true, name: "Ada" }));
+    const idToken = await new SignJWT(claims)
+      .setProtectedHeader({ alg: "RS256", kid: "k1" })
+      .setIssuer(base)
+      .setAudience(clientId)
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(privateKey);
+    res.end(JSON.stringify({ access_token: "ya29.example", id_token: idToken, expires_in: 3599 }));
   }
 });
 await new Promise<void>((resolve) => issuer.listen(0, "127.0.0.1", resolve));
 const base = `http://127.0.0.1:${(issuer.address() as AddressInfo).port}`;
 
 const provider = google({
-  clientId: "1234.apps.googleusercontent.com",
+  clientId,
   clientSecret: "example-secret",
   redirectUri: "http://localhost:3000/api/auth/google/callback",
   oidcBaseUrl: base,
 });
 
-const tx = { state: "s1", pkceVerifier: "a-verifier-of-at-least-43-characters-xxxxxxxx", createdAt: Date.now(), expiresAt: Date.now() + 600_000 };
+const tx = {
+  state: "s1",
+  nonce: "n1",
+  pkceVerifier: "a-verifier-of-at-least-43-characters-xxxxxxxx",
+  createdAt: Date.now(),
+  expiresAt: Date.now() + 600_000,
+};
 const url = await provider.createAuthorizationURL(tx);
-console.log("authorize at:", url.pathname, "| scope:", url.searchParams.get("scope"), "| method:", url.searchParams.get("code_challenge_method"));
+console.log("authorize at:", url.pathname);
+console.log("params:", [...url.searchParams.keys()].join(", "));
 
-const result = await provider.handleCallback(new Request("http://localhost:3000/api/auth/google/callback?code=c1&state=s1"), tx);
+const callback = new Request("http://localhost:3000/api/auth/google/callback?code=c1&state=s1");
+
+claims = { sub: "10769150350006150715113082367", email: "ada@example.com", email_verified: true, name: "Ada", nonce: "n1" };
+const result = await provider.handleCallback(callback, tx);
 console.log("profile:", result.profile);
 console.log("tokens:", Object.keys(result.rawTokens ?? {}).join(", "));
+
+// The same sign-in with an unverified address, then with a token issued for another sign-in.
+for (const changed of [{ email_verified: false }, { nonce: "from-another-sign-in" }]) {
+  claims = { ...claims, email_verified: true, nonce: "n1", ...changed };
+  try {
+    await provider.handleCallback(callback, tx);
+  } catch (err) {
+    if (!(err instanceof GoogleAuthError)) throw err;
+    console.log(err.code, err.reason ?? "", "|", err.message);
+  }
+}
 issuer.close();
 ```
 
 ```text
-authorize at: /o/oauth2/v2/auth | scope: openid profile email | method: S256
+authorize at: /o/oauth2/v2/auth
+params: response_type, client_id, redirect_uri, scope, state, code_challenge, code_challenge_method, prompt, nonce
 profile: {
   sub: '10769150350006150715113082367',
   email: 'ada@example.com',
@@ -128,6 +180,8 @@ profile: {
   locale: undefined
 }
 tokens: accessToken, refreshToken, idToken, expiresAt
+email_not_verified  | Google reports the account email as not verified
+id_token_invalid nonce | Google ID token nonce does not match the transaction nonce
 ```
 
 `refreshToken` is listed because the key is always set; its value is `undefined` unless Google sent
@@ -146,12 +200,14 @@ interface GoogleProfile {
 }
 ```
 
+Every field comes from the claims of the verified ID token.
+
 | Field | What it holds |
 | --- | --- |
-| `sub` | Google's ID for the account. Stable and case-sensitive: store it as it comes, without lowercasing or trimming, and key your users on it |
-| `email` | The address. Required: a userinfo answer without one fails with `missing_email`. An address can change owner over time, so do not key users on it |
-| `email_verified` | `true` when Google has verified the address. When Google leaves the field out, the provider sets `false`. Check it before you link the account to an existing user with the same address |
-| `name`, `picture`, `locale` | Copied from the userinfo answer when present |
+| `sub` | Google's ID for the account. Stable and case-sensitive: store it as it comes, without lowercasing or trimming, and key your users on it. A token without it fails with `missing_sub` |
+| `email` | The address. A token without it fails with `missing_email`. An address can change owner over time, so do not key users on it |
+| `email_verified` | `true` when the claim is `true`. With the default `requireVerifiedEmail: true` any other value fails the sign-in with `email_not_verified`, so this is always `true`. With `requireVerifiedEmail: false` a missing or false claim gives `false`; check it before you link the account to an existing user with the same address |
+| `name`, `picture`, `locale` | Copied from the claims when they are strings, otherwise `undefined` |
 
 `rawTokens` holds `accessToken`, `refreshToken`, `idToken` and `expiresAt` (milliseconds since the
 epoch, computed from `expires_in`, or `undefined`).
@@ -187,23 +243,36 @@ The provider throws `GoogleAuthError`, exported from the package, with a `code`:
 | `code` | When | Message |
 | --- | --- | --- |
 | `missing_pkce_verifier` | The transaction has no `pkceVerifier`, in either method | `OAuthTransaction must include pkceVerifier for Google (PKCE is mandatory per RFC 7636).`, or `Transaction missing pkceVerifier`, an em dash and `Google requires PKCE` on the callback |
-| `insecure_oidc_url` | `oidcBaseUrl`, or a discovered endpoint, is not `https` and not loopback `http`, or is not a URL | `<what> must use https (got "<protocol>//<host>"); only loopback hosts may use http.`, for example `oidcBaseUrl must use https (got "http://example.com"); only loopback hosts may use http.`; or `<what> "<url>" is not a valid absolute URL` |
+| `insecure_oidc_url` | `oidcBaseUrl` is not `https` and not loopback `http`, or is not a URL. A discovered endpoint fails earlier, in discovery, with `OidcInsecureEndpointError` (below) | `<what> must use https (got "<protocol>//<host>"); only loopback hosts may use http.`, for example `oidcBaseUrl must use https (got "http://example.com"); only loopback hosts may use http.`; or `<what> "<url>" is not a valid absolute URL` |
 | `ssrf_env_override_non_loopback` | `MOCK_GOOGLE_OIDC_BASE_URL` is used and is not a loopback URL | `MOCK_GOOGLE_OIDC_BASE_URL must target a loopback host (got "<host>"); the test override cannot point at an external host (SSRF guard, #192).`, or `MOCK_GOOGLE_OIDC_BASE_URL "<value>" is not a valid URL` |
 | `missing_code` | The callback URL has no `code` | `OAuth callback URL missing code query param` |
 | `state_mismatch` | `state` is missing or differs from `tx.state` | `OAuth state query param does not match transaction state (CSRF guard)` |
 | `token_exchange_failed` | The token endpoint answered with a non-2xx status | `Google token exchange failed: HTTP <status>` |
 | `missing_access_token` | The token answer has no `access_token` | `Google token response did not include access_token` |
-| `no_userinfo_endpoint` | Discovery returned no `userinfo_endpoint` | `OIDC discovery metadata lacks userinfo_endpoint`, an em dash and `cannot fetch profile` |
-| `userinfo_fetch_failed` | The userinfo endpoint answered with a non-2xx status | `Google userinfo fetch failed: HTTP <status>` |
-| `missing_sub` | The userinfo answer has no `sub` | `Google userinfo response missing required sub field` |
-| `missing_email` | The userinfo answer has no `email` | `Google userinfo response missing required email field` |
-| `upstream_timeout` | No response headers from the token or userinfo endpoint within `timeoutMs`. A slow body gives a `DOMException` `TimeoutError` instead | `Google <token endpoint or userinfo endpoint> did not answer within <n> ms` |
+| `missing_id_token` | The token answer has no `id_token` | `Google token response did not include id_token, so the identity cannot be verified` |
+| `issuer_mismatch` | The discovery document's `issuer` differs from `oidcBaseUrl` without its trailing slash | `OIDC discovery for "<base>" names issuer "<issuer>"` |
+| `missing_jwks_uri` | Discovery returned no `jwks_uri` | `OIDC discovery metadata lacks jwks_uri, so the ID token signature cannot be checked` |
+| `jwks_fetch_failed` | The JWKS endpoint answered with a non-2xx status | `Google JWKS fetch failed: HTTP <status>` |
+| `id_token_invalid` | The ID token failed a check. `err.reason` says which: `signature`, `iss`, `aud`, `exp`, `nonce` or `malformed` | `Google ID token failed the <reason> check`, or for the nonce `Google ID token nonce does not match the transaction nonce` |
+| `missing_sub` | The verified token has no `sub`, or an empty one | `Google ID token missing required sub claim` |
+| `missing_email` | The verified token has no `email`, or an empty one | `Google ID token missing required email claim` |
+| `email_not_verified` | `email_verified` is not `true` and `requireVerifiedEmail` is not `false` | `Google reports the account email as not verified` |
+| `upstream_timeout` | No response headers from the token endpoint or the JWKS endpoint within `timeoutMs`. A slow body gives a `DOMException` `TimeoutError` instead | `Google <token endpoint or JWKS endpoint> did not answer within <n> ms` |
 
-Two failures come from discovery in `loopzero/server/auth` and are not `GoogleAuthError`: a
-non-2xx discovery answer throws a plain `Error` with the message
-`OIDC discovery failed: <status> <statusText> at <url>`, and an unsafe endpoint in the discovery
-document throws `OidcInsecureEndpointError` (`code: "oidc_insecure_endpoint"`). A network failure is
-not wrapped either.
+`GoogleAuthError` has a `reason` field, typed `IdTokenFailure` and exported as a type, which is set
+only for `id_token_invalid`.
+
+Three failures come from discovery in `loopzero/server/auth` and are not `GoogleAuthError`:
+
+- A non-2xx discovery answer throws a plain `Error`: `OIDC discovery failed: <status> <statusText> at <url>`.
+- A document without `authorization_endpoint` or `token_endpoint` throws a plain `Error`:
+  `OIDC metadata missing <field>`, an em dash, and `provider response is invalid`.
+- A discovered endpoint (`authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, `jwks_uri`
+  or `end_session_endpoint`) that is not `https` or loopback `http` throws
+  `OidcInsecureEndpointError` (`code: "oidc_insecure_endpoint"`), with the message
+  `OIDC <field> must use HTTPS (received "<url>"). Plain HTTP is allowed only for loopback hosts.`
+
+A network failure is not wrapped either.
 
 ## Next
 
