@@ -39,7 +39,7 @@ combined.
 | --- | --- | --- |
 | The final answer only | `run.wait()` | A `RunResult`: `status`, `result`, `usage`, `cost`, `error` |
 | Text as it arrives, with tool calls in order | `run.events()` | Token deltas and whole messages, interleaved in the order they happened |
-| Whole messages only | `run.stream()` | `SDKMessage` values: the prompt, each assistant message, each tool call twice (start and end) |
+| Whole messages only | `run.stream()` | `SDKMessage` values: the prompt, each assistant message, and a `running` and a final `tool_call` message for a tool call that runs to the end (only `running` after `cancel()`, none for a call the doom-loop guard blocks) |
 | A function called on each delta or step | `onDelta`, `onStep` options of `send()` | The deltas `events()` carries (a delta whose `onDelta` call throws is left out of `events()`); `onStep` once for each finished reply text, tool call and tool result |
 | Runtime signals beside the content | `onRunEvent` option of `send()` | Rate limits, denied tool calls, MCP server status, compaction |
 | The finished turn grouped by step | `run.conversation()` | Assistant messages, tool calls and tool results of the finished run |
@@ -71,10 +71,18 @@ For a local agent:
    processors on it, and sends the approved text as one `text-delta`. Reasoning becomes `thinking-delta` updates,
    closed by one `thinking-completed`.
 4. When the model's reply ends, the run records the whole `assistant` message. If the reply asks for
-   tools, each call is recorded as a `tool_call` message with `status: "running"`, run, and recorded
-   again with `status: "completed"` or `"error"` and its result. Then the SDK calls the model again
-   with the results. This repeats for `maxIterations` rounds (8 by default), plus one extra round
-   the SDK allows by default after the budget runs out. So a run has up to `maxIterations + 1`
+   tools, each call that runs is recorded as a `tool_call` message with `status: "running"`, run, and recorded
+   again with `status: "completed"` or `"error"` and its result. A call the doom-loop window guard
+   blocks is not run and gets no `tool_call` message. The guard's `Blocked:` text becomes its
+   result, and it is not marked as an error. The model sees that text only if another round
+   follows. When the blocked call is to a tool marked `endsRun: true`, the round ends the run the
+   same way a successful `endsRun` call does, with the same exceptions listed below: a `stop` hook
+   that answers with feedback, an output processor that aborts, and a waiting steered message
+   (unless the iteration limit is reached). Its final result is the first call to an `endsRun` tool in
+   the reply whose result is not an error, so an earlier successful call wins over a later blocked
+   one, and the `Blocked:` text is the final result only when no earlier such call succeeded.
+   When the round does not end the run, the SDK calls the model again with the results. This
+   repeats for `maxIterations` rounds (8 by default), plus one extra round the SDK allows by default after the budget runs out. So a run has up to `maxIterations + 1`
    model rounds, and each of them can run tools: with `maxIterations: 1`, two tool rounds run.
    One round can send more than one HTTP request. The SDK retries a transient failure such as
    HTTP 503 twice before any output has streamed. With a credential pool (several keys for one
@@ -90,7 +98,10 @@ For a local agent:
      `test`) does not end the run;
    - when another call in the same reply is held for approval, the run ends `deferred` instead;
    - a `stop` hook that answers with feedback sends that feedback to the model and the run goes on,
-     at most twice per run;
+     at most twice per run. At the iteration limit no request follows and the tool's text is never
+     set as the result. The run finishes with the latest reply text, which can be text the model
+     wrote next to the tool call in that same round; only when no round left any text does it end
+     `error` with code `iteration_limit_reached` (see [Tool call messages](/loopzero/streaming/messages));
    - an output processor that calls `abort()` on the tool's text ends the run `cancelled`;
    - a message steered into the run (see [Advanced](/loopzero/streaming/advanced#send-a-message-while-a-run-streams)) that is still
      waiting is sent to the model, and the run goes on with another model request. At the iteration
@@ -123,18 +134,21 @@ to catch both cases.
 
 The programs on these pages use a local agent (`local: { … }`) and the model
 `openai-chatgpt/gpt-6-luna`, which signs in with a ChatGPT login. A model's wording changes from run
-to run, so compare the shape of your output with the page, not the words. Three included examples use the scripted model server from `loopzero-sdk/testing`
-so that they run with no model key: `examples/streaming-events.ts` on [Stream a response](/loopzero/streaming/stream-a-response#run-it-with-no-model-key),
-`examples/streaming-stop.ts` on [Stop a run and handle errors](/loopzero/streaming/stop-and-errors) and
-`examples/streaming-sse.ts` on [Stream over HTTP](/loopzero/streaming/stream-over-http#run-it-with-no-model-key).
+to run, so compare the shape of your output with the page, not the words. To run streaming code
+with no model key, use `startScriptedModelServer` from `loopzero-sdk/testing`, as the "Run it with no
+model key" sections of [Stream a response](/loopzero/streaming/stream-a-response#run-it-with-no-model-key)
+and [Stream over HTTP](/loopzero/streaming/stream-over-http#run-it-with-no-model-key) do.
 
 A key that starts with `loopzero_test_` selects the SDK's fixture runtime instead, which never calls
 a model and never calls `onDelta` or `onStep`. It picks a canned script by matching words in the
 prompt. For most prompts `stream()` yields `system`, `user` and one `assistant` message and
 `events()` yields nothing. Some prompts select other scripts: `Run two shell commands` adds
 `tool_call` messages, `Use shell to inspect src/index.js, then answer` adds `thinking`, `task` and
-`request` messages, and `failing-tool` ends the run in `error`, with a `status: "ERROR"` message
-without text on both `stream()` and `events()`. Use the scripted server, not a `loopzero_test_` key,
+`request` messages, and the prompt `failing-tool` ends the run in `error`, with a `status: "ERROR"` message
+without text on both `stream()` and `events()`. The SDK checks the scripts in a fixed order and plays
+the first that matches, so a prompt that names two scripts plays the one checked first:
+`Run npm run slow failing-tool` plays the slow script, while `Run two shell commands failing-tool`
+ends in `error`. Use the scripted server, not a `loopzero_test_` key,
 to test streaming code.
 
 A cloud agent's run supports `stream()`, `wait()` and `cancel()` too. Against the platform its
