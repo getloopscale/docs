@@ -115,7 +115,8 @@ rejection and destroy the socket, as the server on
 - An upgrade whose `Upgrade` header is not `websocket` is destroyed. The `ws` package answers a
   handshake it finds invalid, such as one without a valid `Sec-WebSocket-Key`, with an HTTP error.
 - One socket can carry several subscriptions, each started by a `subscribe` message. The `subscribe`
-  client opens one socket per call.
+  client does not share sockets between calls: each connection attempt, including each reconnect,
+  opens a new socket that carries one subscription.
 - When the socket closes, the server aborts the `ctx.signal` of each subscription it tracks on that
   socket. It tracks them by name, so a second `subscribe` message with a name already running on the
   socket replaces the first entry without aborting it. That first handler keeps running after the
@@ -246,8 +247,10 @@ ticker -> hello from ticker.ts
 
 ## Authenticate callers
 
-The handler's `ctx` has no request headers, cookies or user, so the subscription cannot check who
-is calling. Do it in your listener, before the request reaches `handleSseRequest`. A refusal with
+The handler's `ctx` has no request headers, cookies or user. Check headers and cookies in your
+listener, before the request reaches `handleSseRequest`. The handler runs in the listener's async
+context, so if the handler needs the caller, the listener can wrap the call in your own
+`AsyncLocalStorage.run(user, ...)` and the handler reads it with `getStore()`. A refusal with
 401 or 403 is final for the `subscribe` client: it throws at once and does not retry.
 
 The listener can also read the input from the `input` query parameter, to check that a caller asks
@@ -316,13 +319,14 @@ bad JSON: 400 invalid input JSON
 Parse the input inside a `try`. A `JSON.parse` that throws in a `request` listener is an uncaught
 exception and stops the Node process.
 
-Over WebSocket the `subscribe` client sends no headers: with `transport: "ws"`, a `headers` object
-with at least one key throws `ws_headers_unsupported` (`headers: {}` is accepted), and with `"auto"`
-any header makes the client pick SSE. Your `upgrade` listener sees the request headers before it
-calls `handleWsUpgrade`, so it can check a cookie when the client sends one; which cookies a browser
-sends with an upgrade depends on its cookie and origin rules, and was not tested here. Otherwise
-carry a credential in the input and check it in the handler. Over SSE, keep credentials out of the input: it is part of the URL, which proxies and
-access logs record.
+Over WebSocket the `subscribe` client cannot send headers of your own. It calls `new WebSocket(url)`
+with no options, so the request carries only the headers the `WebSocket` implementation adds. With
+`transport: "ws"`, a `headers` object with at least one key throws `ws_headers_unsupported`
+(`headers: {}` is accepted), and with `"auto"` any header makes the client pick SSE. Your `upgrade`
+listener sees the request headers before it calls `handleWsUpgrade`, so it can check a cookie when
+the request carries one. Otherwise carry a credential in the input and check it in the handler. Over
+SSE the input is part of the request URL, so a credential in the input goes wherever your server or
+anything in front of it writes URLs.
 
 ## Shut down
 
@@ -339,8 +343,8 @@ signal does not abort ([WebSocket protocol](/loopzero/subscriptions/advanced#web
 explains when). And a `WebSocket` implementation that fires `error` before `close` makes the
 `subscribe` client treat the close as a failure and reconnect, up to `maxReconnectAttempts` times.
 
-`server.closeAllConnections()` alone leaves WebSocket subscriptions running: Node does not count an
-upgraded socket as one of the server's connections. Keep the sockets in a `Set` as they arrive:
+`server.closeAllConnections()` alone leaves WebSocket subscriptions running: Node's
+`closeAllConnections()` does not close upgraded sockets. Keep the sockets in a `Set` as they arrive:
 
 ```ts
 // Needs: the ws package, 8.23 or later (npm install ws)
@@ -404,14 +408,15 @@ so it waits at `await client` while the handler keeps yielding to the open socke
 - The input travels in the URL over SSE. Node's default header limit of 16 KB applies: a larger
   input gets HTTP 431, which the client throws at once. Over WebSocket the input is a message and
   this limit does not apply.
-- No keep-alive comments are sent while a handler is quiet. A proxy that closes idle connections
-  ends the stream; if it closes cleanly, the `subscribe` client ends its loop without reconnecting.
-  Yield something periodically if a stream can stay quiet for long.
-- `handleSseRequest` adds no CORS headers. A browser on another origin needs your listener to add
-  them. The client's default request is a `GET` with only an `accept: text/event-stream` header; a
-  header such as `Authorization` in `headers` makes the request need a CORS preflight. The browser
-  sends an `OPTIONS` request unless it has a cached preflight result for that request, so your
-  listener must answer `OPTIONS`.
+- No keep-alive comments are sent while a handler is quiet: the connection carries nothing until the
+  next yield. If something between client and server closes the connection cleanly, the `subscribe`
+  client ends its loop without reconnecting. Yield something periodically if a stream can stay quiet
+  for long and your deployment closes idle connections.
+- `handleSseRequest` adds no CORS headers and does not look at the request method. An `OPTIONS`
+  request to a subscription URL gets 200 and runs the handler like a `GET`. The client's default
+  request is a `GET` with only an `accept: text/event-stream` header, plus what you put in `headers`.
+  If clients on another origin call it, answer `OPTIONS` and add the CORS headers in your listener,
+  before you call `handleSseRequest`.
 - Responses are written without waiting for slow clients to drain, so a handler that yields faster
   than a client reads fills the server's memory.
 - Each subscriber runs its own handler. To serve the same events to many subscribers or across
