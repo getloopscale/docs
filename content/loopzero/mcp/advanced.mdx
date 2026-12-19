@@ -133,8 +133,10 @@ flow at a time of its choosing, for example in a settings screen before any agen
 | `lockedRefresh(serverName, refresh)` | Runs `refresh` unless one for the same server is already running, in which case it returns that one's result |
 
 `OAuthTokens` is `{ accessToken, refreshToken?, expiresAt, obtainedAt, scope? }`, times in
-milliseconds since the epoch. Tokens you store under a server's name are what the SDK sends to the
-server of that name, as long as they are valid:
+milliseconds since the epoch. For a server whose config has `auth.oauth`, the SDK sends the access
+token stored under the server's name while its `expiresAt` is more than 30 seconds away. Closer to
+expiry it refreshes the token, or runs the sign-in when there is no refresh token or the refresh
+fails. An `Authorization` entry in the server's `headers` wins over the stored token:
 
 ```ts title="tokens.ts"
 import { mkdtempSync } from "node:fs";
@@ -232,7 +234,7 @@ implements the extension.
 | `cursors` | `McpEventCursorStore` | in memory | Where the position is kept. `createFileMcpEventCursors(path)` keeps it in one JSON file, for one process |
 | `maxAgeMs` | `number` | none | After a long stop, skip events older than this; `onGap` is called |
 | `minPollMs` | `number` | `1000` | The shortest wait between polls when the server suggests less (`nextPollMs`, else 30000 ms). When an answer says `hasMore: true`, the next poll follows at once, whatever `minPollMs` says |
-| `onEvent` | `(event) => void \| Promise<void>` | required | One event at a time, in order: `{ eventId, name, timestamp, data }`. The position moves on when it returns, so after a crash an event may come again; recognise it by `eventId`. An event it rejects three times goes to `onError` (`mcp_event_not_handled`) and is passed over |
+| `onEvent` | `(event) => void \| Promise<void>` | required | One event at a time, in order: `{ eventId, name, timestamp, data }`. With push delivery the position moves on after each event returns; with poll delivery, after every event of one poll answer has returned. Only a string position is kept in `cursors`. So after a crash an event may come again; recognise it by `eventId`. An event it rejects three times goes to `onError` (`mcp_event_not_handled`) and is passed over |
 | `onGap` | `() => void` | none | The server could not continue from the stored position |
 | `onError` | `(error) => void` | none | A failure the watch recovers from, or its end (`mcp_event_subscription_ended`) |
 
@@ -323,8 +325,9 @@ The SDK's own MCP errors carry a `code`. `NetworkError` and `ConfigurationError`
 A few failures arrive without a code: an HTTP server that cannot be reached at all rejects
 `connectMcpServer` with `TypeError: fetch failed` (with `protocolVersion: "2026-07-28"` it is
 `NetworkError` code `mcp_protocol_unsupported` instead, its message ending
-`Version negotiation probe failed: fetch failed`), and a `type: "sse"` sign-in that times out is a
-plain `Error` ([Authenticate](/loopzero/mcp/authenticate#how-long-the-user-has-to-sign-in)).
+`Version negotiation probe failed: fetch failed`), and a `type: "sse"` sign-in that times out rejects with an error of class `SseError` from
+`@modelcontextprotocol/client`, whose `name` is `"Error"`, `code` is `undefined` and message is
+`SSE error: OAuth flow timed out` ([Authenticate](/loopzero/mcp/authenticate#how-long-the-user-has-to-sign-in)).
 
 Inside an agent run, the errors of a tool call do not throw: they become the tool result, and the
 failure to start a server becomes the `mcp_server_failed` event.
@@ -341,7 +344,7 @@ In the messages, `<name>` is the server's configured name.
 | `mcp_disconnected` | `NetworkError` | `MCP <name> reconnect exhausted`, or `MCP <name> disconnected` | A stdio server exited and two restarts failed, or the connection closed mid-request |
 | `mcp_closed` | `NetworkError` | `MCP <name> closed` | The client was closed while a request waited |
 | `mcp_buffer_overflow` | `NetworkError` | `MCP <name> exceeded stdout buffer limit` | A stdio server's unread stdout passed 8 MiB ([Configure servers](/loopzero/mcp/configure-servers)) |
-| `mcp_rpc_error` | `NetworkError` | `MCP <name> returned an error: <server's message>` | The server answered a request with a JSON-RPC error |
+| `mcp_rpc_error` | `NetworkError` | `MCP <name> returned an error: <server's message>` | The server answered `initialize` or a listing request with a JSON-RPC error. A JSON-RPC error to `tools/call` that reaches the LoopZero wrapper does not throw: `callTool` resolves to `{ content: [{ type: "text", text: <message> }], isError: true }`. On a 2026-07-28 connection outside a browser, one error does not reach it on the first try: the underlying MCP client answers code `-32020` (header mismatch) by refreshing the tool list with `tools/list` and sending the same `tools/call` once more, so `callTool` returns the result of that retry; only a second failure becomes an `isError` result. The retry happens only while the client mirrors tool arguments into headers, which it turns off when `globalThis.window` and `globalThis.document` both exist. In a browser, the first `-32020` becomes an `isError` result. Events requests have their own message, under `mcp_http_error` |
 | `mcp_protocol_unsupported` | `NetworkError` | `MCP <name> does not speak a protocol version this client offered (<revisions>): <cause>` | The server speaks no revision the client offered |
 | `mcp_task_aborted` | `NetworkError` | `MCP <name> task <id> was abandoned: the run ended` | A tool call that a 2026-07-28 server answered with a task, and the run was cancelled or the client closed while it ran. The SDK then sends `tasks/cancel` once and ignores any failure, so cancellation on the server is best effort. With `mcpLifecycle: "session"` the pooled client does not watch the run's signal and stays open after the run, so cancelling the run neither abandons the task nor sends `tasks/cancel`; only closing that client does |
 | `mcp_task_expired` | `NetworkError` | `MCP <name> task <id> did not end in its time to live of <ttlMs>ms` | The task outlived the `ttlMs` the server gave it, counted on the client's clock |
@@ -359,7 +362,7 @@ In the messages, `<name>` is the server's configured name.
 | `mcp_config_unreadable` | `ConfigurationError` | `Cannot read <file>: <cause>` | An `mcp.json` that cannot be read. Thrown by `send()` |
 | `invalid_mcp_tool_filter` | `ConfigurationError` | `MCP server "<name>": tools must be an object`, or `MCP server "<name>": tools.<include or exclude> must be an array of non-empty strings` | A malformed `tools` filter: not an object (or an array), or a list that is not strings. Thrown by `Agent.create` |
 | `mcp_auth_unsupported` | `ConfigurationError` | see [Authenticate](/loopzero/mcp/authenticate#errors) | `auth` without `oauth`, or `auth.oauth` on a cloud agent. Thrown by `Agent.create` |
-| `mcp_init_failed` | none: a plain object `{ message, code, cause }`, not an `Error` | `MCP server <name> failed to initialize: <cause's message>` | A server's first connection in an agent run failed. Not thrown: it is the run's `error` (in the result of `wait()`) only when that run ends with status `error`. Its `cause` is the original error when that is a LoopZero error (such as `NetworkError` for a 401); otherwise (such as the `TypeError` of an unreachable server) `cause` is an `UnknownAgentError` whose own `cause` is the original |
+| `mcp_init_failed` | none: a plain object `{ message, code, cause }`, not an `Error` | `MCP server <name> failed to initialize: <cause's message>` | A server's first connection in an agent run failed. By default it is not thrown: it is the run's `error` (in the result of `wait()`) only when that run ends with status `error`. With `throwOnError: true`, `wait()` rejects with this object's `cause` instead. Its `cause` is the original error when that is a LoopZero error (such as `NetworkError` for a 401); otherwise (such as the `TypeError` of an unreachable server) `cause` is an `UnknownAgentError` whose own `cause` is the original |
 | `mcp_elicitation_invalid` | `ConfigurationError` | `MCP <name> elicitation answer rejected: <problem>` | An `onMcpElicitation` answer did not match the form. Not thrown: it goes to the diagnostics sink and `cancel` is sent ([Elicitation](/loopzero/mcp/elicitation)) |
 | `cloud_incompatible_mcp_transport` | `ConfigurationError` | `MCP server "<name>" uses transport "<type>", which a cloud agent cannot send. Use type "http" (Streamable HTTP) or run the agent locally.` | A remote server with `type: "sse"` on a cloud agent. Thrown by `Agent.create` |
 | `cloud_stdio_cwd_rejected` | `ConfigurationError` | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` | A stdio `cwd` on a cloud agent |
