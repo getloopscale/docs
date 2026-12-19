@@ -33,14 +33,16 @@ the reply carries the result:
 What the server does:
 
 - `tools/list` lists every tool with the JSON Schema of its `inputSchema`.
-- `tools/call` runs the handler. A string result is one `text` part. A `Tool.create` tool turns any
-  other return value into a string with `JSON.stringify` before the server sees it, an array of
-  content blocks included, so the client gets one `text` part holding JSON. To send images, give the
+- `tools/call` runs the handler. A string result is one `text` part. A `Tool.create` tool passes any
+  other return value through `JSON.stringify` before the server sees it, an array of content blocks
+  included, so the client gets one `text` part holding JSON. A value `JSON.stringify` cannot handle,
+  such as a `BigInt`, makes the call answer `isError: true` with the error's message
+  (`Do not know how to serialize a BigInt`). To send images, give the
   tool a `toModelOutput` that returns SDK content blocks (`{ type: "text", text }` or
   `{ type: "image", source: { type: "base64", media_type, data } }`): such a nonempty array maps part
   for part, an image block becoming an MCP `image` part.
-- A handler that returns `undefined` gives a client on a 2025 revision a `text` part with no `text`
-  field (`{"type":"text"}`). On 2026-07-28 the server refuses its own result with JSON-RPC error
+- A handler that returns `undefined` gives a client on a 2025 revision a successful answer whose part
+  has no `text`: `{"content":[{"type":"text"}],"isError":false}`. On 2026-07-28 the server refuses its own result with JSON-RPC error
   `-32602`, `Invalid tools/call result: ...`, which the LoopZero client hands on as a result with
   `isError: true`. Return a string or a JSON value.
 - A handler that throws answers `isError: true` with the error's message. An unknown tool answers
@@ -73,12 +75,12 @@ not affect the answer. A `subscriptions/listen` request and a notification do no
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
 | `serverInfo` | `{ version?: string; title?: string }` | version of `loopzero` | How the server describes itself besides its name |
-| `plugins` | `Plugin[]` | none | Their `pre_tool_call` hooks run before each call. A block answers `isError: true` with the plugin's message; a hook that throws refuses the call |
+| `plugins` | `Plugin[]` | none | Their `pre_tool_call` hooks run before the handler of each call to a known tool. A call with no string `name`, to an unknown tool, or to a tool that needs human approval is refused before the hooks run. A block answers `isError: true` with the plugin's message; a hook that throws refuses the call |
 | `hookContext` | `{ agentId: string }` | the server name | The `agentId` the hooks receive |
 | `tasks` | `{ mode?, tools?, syncWindowMs?, ttlMs? }` | off | Lets a long call answer with a task, for clients on 2026-07-28 with the Tasks extension ([below](#ask-the-user-from-a-served-tool), [storage](#where-tasks-are-kept)) |
 | `skills` | `{ dirs?: string[]; inline?: InlineSkill[] }` | none | [Skills](/loopzero/mcp/call-a-server-from-code#load-a-servers-skills-into-an-agent) to publish, for clients on 2026-07-28 with the Skills extension. Every file of a published skill is readable by clients |
 | `subject` | `string` | none | Who is calling, once your server authenticated them. Only the same subject can read or change a task |
-| `protocolVersions` | `string[]` | the four above | The revisions to speak, newest first |
+| `protocolVersions` | `string[]` | the four above | The revisions `initialize` may agree on, and whether `2026-07-28` requests get the modern handling (only when the list includes it). It is not an allowlist: a request on a revision left out is still answered by the older method table |
 
 The handler does not authenticate anyone. Check the caller in your web server before you call it.
 
@@ -132,10 +134,12 @@ if (process.argv[2] === "serve") {
 - The server answers one request at a time, in the order they arrive. A slow tool holds up the
   calls behind it.
 - Stdout carries the protocol. Log to stderr: a `console.log` in a tool writes a line that is not
-  JSON-RPC. The LoopZero client skips such a line; other clients may treat it as an error.
+  JSON-RPC. The LoopZero client skips such a line; keep stdout for answers anyway.
 
-To use it from a desktop client, register the command that starts the file, for example
-`npx tsx /path/to/shouter.ts serve`.
+To use it from a desktop client, register the command that starts the file with `serve`, for
+example `npx tsx /path/to/shouter.ts serve`. The file uses top-level `await`, so `tsx` must load it
+as an ES module: put a `package.json` with `"type": "module"` next to it, or name it `shouter.mts`.
+Otherwise `tsx` stops with `Top-level await is currently not supported with the "cjs" output format`.
 
 ## Serve an agent's tools from a LoopZero app
 
@@ -171,8 +175,9 @@ export default AgentBuilder.create()
   prompt are not used. To let a client talk to the agent itself, use [A2A](/loopzero/a2a).
 - Who may call is decided by the agent's `policy` export, as for its other routes. Every agent file
   must have one: scanning the app (which `loopzero dev` and `loopzero mcp` do) throws
-  `MissingAgentPolicyError` with the message `Agent policy not declared: every agent says who may
-  run it (ADR 0001).` for a file without it. `policy = "public"`, as above, lets anyone who can
+  `MissingAgentPolicyError` for a file without it. Its message starts with `Agent policy not
+  declared: every agent says who may run it (ADR 0001).` and goes on over several lines with the
+  file, the agent, why, and examples of a declaration. `policy = "public"`, as above, lets anyone who can
   reach the app call the tools. A function policy receives `{ subject, params }`, where `subject` is the
   caller your app resolves from the request in `server/context.ts`, or `null`, and `params` is
   `{ agent: "<name>", endpoint: "mcp" }`. It returns `true`, `false` or an `AccessDecision`. A
@@ -355,8 +360,12 @@ exits when its input ends.
 
 A served tool can ask the person behind the client a question with `askMcpClient`, and wait for the
 answer. It works when the call runs as an MCP task: turn on `tasks`, and the client must be on
-revision 2026-07-28 with the Tasks extension and support elicitation. A LoopZero agent with
-[`onMcpElicitation`](/loopzero/mcp/elicitation) is such a client:
+revision 2026-07-28 with the Tasks extension and support elicitation. This works for tools you
+serve with `handleMcpToolsHttp`, `handleMcpStdioLine` or `serveMcpToolsStdio` from
+`loopzero/server/agent`. In an agent served by `loopzero mcp <agent>`, `canAskMcpClient()` is
+`false` inside the tool today and `askMcpClient` throws: the CLI bundles its own copy of the server
+code, which does not share the asking context with `loopzero/server/agent`. A LoopZero
+agent with [`onMcpElicitation`](/loopzero/mcp/elicitation) is such a client:
 
 ```ts title="ask.ts"
 // Needs: an OpenRouter API key in OPENROUTER_API_KEY
@@ -427,8 +436,9 @@ tool result: demo deleted.
   you beforehand. If the tool does not catch it, the client gets its message as the tool's error.
 - `tasks.mode` is `"auto"` by default: a call answers with a task when the tool is still running
   after `syncWindowMs` (2000 ms) or asks the client something. `"always"` makes every call a task;
-  `"off"` never. `tools` sets the mode per tool name. A task is kept for `ttlMs` (24 hours), then a
-  tool still running is aborted.
+  `"off"` never. `tools` sets the mode per tool name. A task is kept for `ttlMs` (24 hours). When a
+  later store check finds it expired, the signal passed to the handler is aborted. That cannot stop
+  a handler that ignores its signal: the handler keeps running.
 - A call becomes a task only while fewer than 100 tasks are registered as running in the process.
   Past that, a call runs without a task, whatever the mode, and answers when the tool ends. A task
   is registered only after the store has saved it, so calls that arrive together while the store is
@@ -459,14 +469,15 @@ With a shared store, any instance answers `tasks/get` and takes the client's ans
 `askMcpClient`. The tool itself keeps running in the instance that took the call. While the tool
 has a question pending, that instance updates the task in the store every second, which also reads
 the client's answers and a cancellation. With no question pending it touches the store only every 10
-seconds, so a cancellation made through another instance can take up to about 10 seconds to stop
-the tool. When
+seconds, so a cancellation made through another instance is noticed up to about 10 seconds later.
+Then the signal passed to the handler is aborted; a handler that ignores the signal keeps running. When
 that instance stops, the tool stops with it: after 45 seconds without a sign of life, a poll marks
 the task `failed` with `The server instance that ran this task stopped`. That poll does not run the
 tool again in another instance. Nothing deduplicates calls, though: a client that sends the same
 `tools/call` again gets a new task, and the tool runs again. A store
 of your own implements `create`, `get`, `update` and `respond` (`McpTaskStore` in
-`loopzero/server/agent`). The PostgreSQL store is untested live against a database.
+`loopzero/server/agent`). The package's tests include runs against a real PostgreSQL, skipped when
+no `POSTGRES_URL` is set; these docs did not run the store against a database.
 
 ## Next
 
