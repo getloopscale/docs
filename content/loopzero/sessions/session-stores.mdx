@@ -23,7 +23,8 @@ same conversations, or when you want sessions in a database you already back up.
 Pass the store to `Agent.create`, and pass it again to `Agent.resume` in a new process: it is not
 written to the registry file.
 
-A store holds the session records only. The agent still writes its registry file and one
+A store holds the session records, and the owner and the writer lease when it has the methods for
+them. The agent still writes its registry file and one
 plain-text summary per finished run, with the user's message and the reply, to the local disk:
 under `~/.loopzero/projects/<encoded cwd>/` by default, or `memory.directory` for the summaries,
 plus `users/<userId>` when `memory.userId` is set (the id lowercased; see
@@ -132,8 +133,16 @@ pooler that hands a connection to another client after each transaction (PgBounc
 `pool_mode = transaction`, for example) breaks that, so the lease no longer keeps a second writer out. What the package states, checked in its code and
 types but not run against a database for this page:
 
-- The first call applies the package's migrations under an advisory lock. A schema written by a
-  newer release makes every call reject with `PostgresSchemaTooNewError`.
+- The first call that uses the database applies the package's migrations under an advisory lock
+  and checks the schema version. When the schema was written by a newer release, that call
+  rejects with `PostgresSchemaTooNewError`, and so does each later call until the check passes.
+  A passed check is kept for as long as the pool lives: the store keeps querying even if another
+  deployment upgrades the schema later, so restart old processes after an upgrade. A store you
+  gave a `pool` keeps the result for its lifetime. A `connectionString` store forgets it in
+  `dispose()`, which ends its own pool, so its next call opens a new pool and runs the migrations
+  and the check again, and can reject with `PostgresSchemaTooNewError` then. Calls with
+  nothing to do never run the check: an append of no records, `release` of a lease the store
+  does not hold, and `dispose` of a store with no lease and no pool of its own.
 - Records are stored as text, so they come back exactly as written, in append order.
 - A read that cannot reach the database rejects with `PostgresStorageError` instead of returning an
   empty session.
@@ -162,7 +171,7 @@ types but not run against a database for this page:
 
 | Code | Class | When | Message |
 | --- | --- | --- | --- |
-| `postgres_storage_failed` | `PostgresStorageError` | A query failed or the database is unreachable. `isRetryable` is `true` for a connection failure | `PostgreSQL <operation> failed on schema "<schema>"<agent>: <driver error message>`, where `<agent>` is ` for agent "<id>"` on calls about one agent and empty otherwise. `<operation>` is the method, such as `migrate`, `readRecords`, `appendRecords`, `forkRecords`, `readOwner`, `writeOwner`, `acquire` or `release` |
+| `postgres_storage_failed` | `PostgresStorageError` | A query failed or the database is unreachable. `isRetryable` is `true` when the driver error's `code` is a SQLSTATE of class `08` or one of `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND` and `EPIPE`. Other connection errors, such as `EHOSTUNREACH`, give `false` | `PostgreSQL <operation> failed on schema "<schema>"<agent>: <driver error message>`, where `<agent>` is ` for agent "<id>"` on calls about one agent and empty otherwise. `<operation>` is the method, such as `migrate`, `readRecords`, `appendRecords`, `forkRecords`, `readOwner`, `writeOwner`, `acquire` or `release` |
 | `postgres_schema_too_new` | `PostgresSchemaTooNewError` | The schema was migrated by a newer release of the package | `PostgreSQL schema "<schema>" (sessions) is at version <n>, but this release of loopzero-storage-postgres supports up to version <m>. Run a release that supports it, or restore a backup taken before the upgrade.` |
 | `postgres_schema_drift` | `PostgresSchemaDriftError` | A migration recorded in the schema has another name than this release ships under that version | `PostgreSQL schema "<schema>" (sessions) records migration <n> as "<name>", but this release ships "<name>" under that version. The schema was changed outside loopzero-storage-postgres; restore it from a backup.` |
 | `postgres_target_not_empty` | `PostgresTargetNotEmptyError` | `importSqliteSessions` found records in the target | `PostgreSQL schema "<schema>" already holds data in session_records of agent "<id>"; nothing was written. Restore or import into an empty schema.` |
@@ -170,15 +179,18 @@ types but not run against a database for this page:
 
 ## Resume on another host
 
-A host that did not create the agent has no registry entry for it. `Agent.resume` then calls the
-store's `readRecords`, and resumes when both of these hold:
+The registry is a file on the local disk, so a host usually has no registry entry for an agent
+another host created, unless the two share or copy that folder. With no entry, `Agent.resume`
+resumes from the store when both of these hold:
 
-- the store has at least one record for the `agentId`, so the agent finished a turn somewhere;
-- you pass `model`, because only the registry stores it.
+- you pass `local.sessionStore` and `model`. The records name the model of each reply, but resume
+  does not read it from them; without both, `Agent.resume` does not read the store at all;
+- the store's `readRecords` returns at least one record for the `agentId`. Any record counts: a
+  failed run's partial turn or a lone compaction boundary is enough.
 
-Otherwise it throws `UnknownAgentError` (`unknown_agent`). Pass `apiKey` too, and any tools, since
-neither is stored: without a key the resume rejects with `AuthenticationError`
-(`missing_api_key`). The lease and the owner check come after that first read, so on this path a
+Otherwise it throws `UnknownAgentError` (`unknown_agent`). Pass any tools too, since they are not
+stored, and `apiKey` when the model's provider needs a caller key: without one, a resume with the
+`openai` model below rejects with `AuthenticationError` (`missing_api_key`). The lease and the owner check come after that first read, so on this path a
 store sees `readRecords` before `acquire` and `readOwner`. Do not rely on the owner check to keep
 records from being read; check access before you call `Agent.resume`.
 
@@ -216,8 +228,9 @@ interface SessionStore {
 
 Things the contract leaves to you:
 
-- **A failed append does not fail the send.** The run still finishes, and the turn is missing from
-  the store. The SDK reports the failure only to a diagnostics sink
+- **A failed append does not fail the send.** The run still finishes, and the SDK does not roll
+  back or check what landed: a store that writes records one by one, like the file store, can keep
+  part of the turn. The SDK reports the failure only to a diagnostics sink
   ([Advanced](/loopzero/sessions/advanced#see-failed-writes)). Retry inside `appendRecords` if a turn
   must not be lost.
 - **A failed read fails the agent.** A `readRecords` that throws makes `Agent.create` or

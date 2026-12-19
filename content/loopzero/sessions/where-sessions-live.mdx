@@ -13,7 +13,7 @@ Without `local.sessionStore`, an agent keeps its session in one JSONL file per a
 
 | Part | Value |
 | --- | --- |
-| `<sessionDir>` | `local.sessionDir`. Default: `LOOPZERO_HOME` when it is set, else `~/.loopzero`. A leading `~` in `sessionDir` or `baseDir` is expanded; `LOOPZERO_HOME` is used as written |
+| `<sessionDir>` | `local.sessionDir`. Default: `LOOPZERO_HOME` when it is set, else `~/.loopzero`. A leading `~` in `sessionDir` or `baseDir` is expanded. `LOOPZERO_HOME` has spaces around it trimmed and a `~` in it is not expanded; an empty or blank value counts as unset |
 | `<encoded cwd>` | The agent's `local.cwd` (default `process.cwd()`; with an array, its first entry) with every character other than `a-z`, `A-Z` and `0-9` replaced by `-`. `/srv/app` becomes `-srv-app` |
 | `<session uuid>` | Derived from the `agentId`: the same id always gives the same UUID. An `agentId` that already is a UUID is used as is, in lower case |
 
@@ -28,7 +28,7 @@ Use a distinct `agentId` per conversation.
 | Function | Returns |
 | --- | --- |
 | `transcriptPath(sessionDir, cwd, agentId)` | The full path above. It does not expand `~`: pass an absolute `sessionDir` |
-| `transcriptRoot()` | The default `sessionDir`: `LOOPZERO_HOME` exactly as set (a `~` in it is not expanded), else `~/.loopzero` with the home folder filled in |
+| `transcriptRoot()` | The default `sessionDir`: `LOOPZERO_HOME` trimmed (a `~` in it is not expanded; a blank value counts as unset), else `~/.loopzero` with the home folder filled in |
 | `encodeProjectDir(cwd)` | The `<encoded cwd>` folder name |
 | `sessionUuidFor(agentId)` | The `<session uuid>` |
 | `legacyTranscriptPath(sessionDir, cwd, agentId)` | The name older SDK versions used: the `agentId` with every character other than letters, digits, `_` and `-` replaced by `-`, plus `.jsonl`. `a.b` gives `a-b.jsonl`. When that file exists, the agent keeps writing to it instead of starting a second file |
@@ -63,25 +63,42 @@ Two more files are written away from the transcript, with any store:
   agent's id, `cwd` and plain-data options such as the model id and a string system prompt, and no
   messages ([the full list](/loopzero/sessions#what-a-session-does-not-store)).
 - `<memory root>/sessions/<runId>.md`, one per finished run, with the user's message and the reply
-  as plain text, masked and cut to 2,000 characters each. The memory root is
+  as plain text, masked. A text longer than 2,000 characters keeps its first 2,000 and gets `…`
+  added. The memory root is
   `~/.loopzero/projects/<encoded cwd>/memory`, or `memory.directory` when set, plus `users/<userId>` when
-  `memory.userId` is set. The id is lowercased, so `Alice` and `alice` share a folder. An id other
-  than 1 to 64 letters, digits, `-` and `_`, starting with a letter or digit, is rejected with
-  `invalid_identifier` and no summary is written. `memory: { enabled: false }` on the agent stops
+  `memory.userId` is set. The id is lowercased, so `Alice` and `alice` share a folder. With an id other
+  than 1 to 64 letters, digits, `-` and `_`, starting with a letter or digit, no summary is
+  written. The SDK catches that `invalid_identifier` error inside, so create, send and dispose all
+  succeed. Only with `memory.enabled: true` can a send report it to the diagnostics
+  sink (stderr by default), as `memory is enabled but its directory was refused`, and at most once
+  per process for each workspace and `memory.directory`, whatever the user id. Validate ids
+  yourself instead of relying on that message. `memory: { enabled: false }` on the agent stops
   these files.
 
 ## When a turn is written
 
 | Moment | What is on disk |
 | --- | --- |
-| `run.wait()` resolves | Not yet the turn: the write starts in the background so `send()` is never blocked by disk I/O |
-| The next `send()` on the same agent starts | The previous turn: the send waits for it |
-| `agent.dispose()` returns | Every turn |
+| `run.wait()` resolves | Not yet the turn: the write starts in the background, and `run.wait()` does not wait for it |
+| The next `send()` on the same agent starts | Usually the previous turn: the send waits for the pending session writes, so a slow disk or store can delay it. With several agents in one process, the wait can end early (see below) |
+| `agent.dispose()` returns | Usually every turn whose write succeeded. `dispose()` waits for the pending writes to finish or fail; a failed write is reported to the diagnostics sink ([Advanced](/loopzero/sessions/advanced#see-failed-writes)), not retried and not thrown. The same early end applies |
 | The run ended with an error | What the run produced before the error, such as the user message and the tool calls that finished |
 | The process was killed during a run | The earlier turns. The turn in flight is lost |
 
 So a reader such as `Agent.transcript()` or `readSessionMessages()` called right after `run.wait()`
 can miss the last turn. Read after `dispose()`, or after the next send.
+
+The wait is shared by every agent in the process. A flush takes all pending writes and waits for
+them, and a second flush that starts meanwhile finds nothing pending and returns at once. So when
+two agents send or dispose at the same moment, one of them can go on before its own write has
+settled, and a transcript read right after can miss that turn. Disposing every agent first
+narrows this, but it is no guarantee. When an agent adds a message, the SDK trims its in-memory
+session cache to 32 agents, dropping the least recently used ones. Opening an agent loads its
+saved session without that check, so the cache can hold more than 32 until the next message, which
+can then evict several at once. An evicted agent's pending write is dropped from the list without
+being awaited, so no flush or `dispose()` waits for it. With more than 32 agents active in one
+process, a read can miss a turn even after every `dispose()` has resolved. When a read must
+see the last turn, check that it is there and read again if it is not.
 
 Each append adds lines to the end of the file. Nothing is rewritten: compaction appends a
 `compact_boundary` record, and a resume starts after the latest one. A line cut off by a crash is
@@ -150,8 +167,11 @@ had. So when an agent opens a session in the file store, it takes a writer lease
 `.writer.lock` file, and keeps it until `dispose()`.
 
 - Another process that opens the same session gets `SessionBusyError` (code `session_busy`,
-  exported from `loopzero-sdk/persistence`) from `Agent.create`, `Agent.resume` or
-  `Agent.getOrCreate`. It does not wait. Its `sessionPath` names the transcript.
+  exported from `loopzero-sdk/persistence`) from `Agent.resume` or `Agent.getOrCreate`, and from
+  `Agent.create` when its registry does not hold the id yet. It does not wait. Its `sessionPath`
+  names the transcript. `Agent.create` checks the registry first: with the same `cwd` and the
+  registry on, it usually throws `ConfigurationError` (`agent_id_already_exists`) before it reaches
+  the lease.
 - Handles in the same process share the lease, so a second `Agent.resume` in one process works.
 - A lock left by a process that died is taken over on the same machine, because that process id is
   no longer alive. A lock written from another host can be taken over once it is 30 seconds old,
@@ -168,7 +188,9 @@ without an `acquire` method take none.
 The records are the format the Claude Code CLI writes, and the file names are UUIDs because the CLI
 only resumes files named that way. The CLI keeps its sessions under `~/.claude`, in the same
 `projects/<encoded cwd>/` layout. This program writes a session to a temporary `sessionDir` and
-prints where the CLI would look for it, so nothing in your home folder changes:
+prints where the CLI would look for it. The transcript stays in a temporary folder; the registry
+and the run summary are still written under `~/.loopzero/projects/<encoded cwd>/`, as for any
+agent ([Other copies on disk](/loopzero/sessions#other-copies-on-disk)):
 
 ```ts title="claude-interop.ts"
 // Needs: a model key in LOOPZERO_API_KEY
