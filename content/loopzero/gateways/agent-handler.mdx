@@ -5,9 +5,20 @@ description: Every option of createAgentHandler from loopzero-gateway-agent, wha
 
 # The agent handler
 
-`createAgentHandler(options)` from `loopzero-gateway-agent` returns a `GatewayHandler` that runs one
-agent turn per message and sends exactly one reply: the answer, `noAnswerText` when the answer is
-empty, or `errorText` when the turn failed. Pass it as `handler` to `GatewayRunner`.
+`createAgentHandler(options)` from `loopzero-gateway-agent` returns a `GatewayHandler`. Pass it as
+`handler` to `GatewayRunner`. Usually it runs one agent turn per message and sends one reply: the
+answer, `noAnswerText` when the answer is empty, or `errorText` when the turn failed. The
+exceptions:
+
+- `progress` lines are sent as messages of their own.
+- A cancelled turn sends no reply unless you set `cancelledText`.
+- With `streamReply`, the reply can be the finished preview instead of a `ctx.reply` call.
+- An `agentFor` that throws fails the message before any turn runs, and the handler tries to send
+  `errorText`. That send is best effort: if it fails too, nothing more is tried.
+- A reply the adapter refuses gets no `errorText`. A reply whose `ctx.reply` throws gets none either,
+  and the handler rethrows that exception as it is, not as `AgentTurnError`.
+- Messages sent with `queueMode: "steer"` or `"collect"` can share one run (see
+  [Steer the running turn](#steer-the-running-turn-with-a-new-message)).
 
 ## What one turn does
 
@@ -18,11 +29,15 @@ empty, or `errorText` when the turn failed. Pass it as `handler` to `GatewayRunn
    data, merged over your `sendOptions`.
 4. Reads the run's stream for progress lines, a checklist or a streamed preview, then waits for the
    result.
-5. Renders the answer for the event's platform, masks `secrets`, applies `decorateReply` and calls
-   `ctx.reply`. A long answer may be sent as several messages by the adapter.
-6. Calls `release()` on the lease, always, then `onTurnEnd`.
-7. For a failed turn, sends `errorText` and throws `AgentTurnError`, so the runner calls your
-   `on_error` hooks.
+5. Masks `secrets` in the text as it streams in and applies `decorateReply`. Then it renders the
+   result for the event's platform, masks it again and calls `ctx.reply`. With `streamReply`, a
+   preview that the final text continues is finished instead. A long answer may be sent as several
+   messages.
+6. Calls `release()` on the lease, always.
+7. For a failed turn, tries once to send `errorText`, ignoring a failure of that send.
+8. Calls `onTurnEnd`. For a failed turn it then throws `AgentTurnError`, so the runner calls your
+   `on_error` hooks. When `ctx.reply` threw while sending the answer, it skips `errorText`, calls
+   `onTurnEnd` with `failed: true` and no `code`, and rethrows that exception unchanged.
 
 The handler starts no typing indicator. `GatewayRunner` shows one while the handler runs.
 
@@ -38,7 +53,7 @@ createAgentHandler(options: AgentHandlerOptions): GatewayHandler
 | `prompt` | `(event) => string` | `event.text` | The text sent to the agent |
 | `readImages` | `boolean` | `true` | Read the event's images and send them with the prompt. `false` sends the text alone and downloads nothing |
 | `ackEmoji` | `string` | none | React to the incoming message when the turn starts. Best effort: a failed reaction never fails the turn |
-| `adapters` | `BasePlatformAdapter[]` | none | The runner's adapters; the ack reaction is sent through the one for the event's platform. Without it no reaction is sent |
+| `adapters` | `BasePlatformAdapter[]` | none | The runner's adapters. The ack reaction goes through `ctx.react` when the context has one, else through the adapter for the event's platform. `GatewayRunner`'s context has no `react`, so with that runner no reaction is sent unless you pass `adapters` |
 | `progress` | `(output) => string \| undefined` | none | Called with each progress event of the run; a returned line is sent as its own message |
 | `progressChecklist` | `boolean \| { title?, showAfterMs? }` | `false` | Show progress as one list edited in place instead of a message per line |
 | `streamReply` | `boolean` | `false` | Show the answer while the model writes it, on adapters with a streaming preview |
@@ -62,7 +77,8 @@ character (`"👀"`; Telegram accepts only its own list of reaction emoji), Slac
 when it failed.
 
 - **One agent per conversation, kept across restarts:** `Agent.getOrCreate(router.resolveAgentId(event), options)`
-  with `release: () => {}`. The same agent object serves every turn of the conversation, and the
+  with `release: () => {}`. While the SDK keeps the agent cached, each turn gets the same agent object;
+  after it is disposed or evicted, or after a restart, the next call builds a new one. The
   handlers of two quick messages [run side by side](/loopzero/gateways/runner#the-runner-does-not-wait-for-a-message),
   so do not dispose it in `release`. Their turns queue on the agent: the second starts when the first ends.
 - **A fresh agent per message, no memory:** `Agent.create(options)` with
@@ -157,7 +173,7 @@ is masked again before it is sent.
 | `text` | `string` | The masked reply. In `onTurnEnd`, what the handler tried to send: the decorated answer, `noAnswerText`, `errorText` or `cancelledText`, before the platform rendering. It is set even when the send was refused, and it is `""` for a cancelled turn without `cancelledText`, even if streamed paragraphs were sent |
 | `failed` | `boolean` | `true` when the turn errored or its reply could not be delivered. With `failed: true`, `text` may never have reached the recipient |
 | `cancelled` | `true` | Present only in `onTurnEnd`, for a run that ended `cancelled` |
-| `code` | `string` | The failure code, when there is one. Absent for `unexpected_error` |
+| `code` | `string` | The failure code. Absent for `unexpected_error`, and for a refused reply or `cancelledText`, so test `failed` first |
 | `usage` | `{ inputTokens?, outputTokens? }` | Token usage the run reported |
 
 ## Stop or steer a running turn
@@ -203,7 +219,7 @@ class LocalChat extends BasePlatformAdapter {
   }
 }
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder: use a fresh one for the demo.
+// Agent.getOrCreate registers agents in a state folder named after the working folder: use a fresh one for the demo.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-stop-")));
 
 const router = new SessionRouter();
@@ -394,14 +410,16 @@ replies sent: 1
 What to know before you steer:
 
 - `send` with `"steer"` resolves with the running turn's `Run` when the text went in. When no turn
-  is running it starts a new turn instead, whose answer this hook does not send; the example
-  avoids that by steering only while `running` holds the turn.
+  is running it starts a new turn instead, whose answer this hook does not send. The example
+  steers only while `running` holds the turn. That narrows the window without closing it: the SDK
+  can close the turn to steering just before the handler removes the entry.
 - The hook passes `event.text`, a string, so only text is steered. A message with attachments
   would lose them, which is why the hook lets a message with `images` through as a normal turn
   that queues behind the running one.
-- A steered message that arrives after the model's last call runs afterwards as its own turn. The
-  hook has already blocked the message, and nothing reads that turn, so the user gets no reply
-  to it.
+- A steered message that arrives after the model's last call, while the turn is still open, goes
+  into the same turn: the SDK makes one more model call for it. Once the turn is closed to
+  steering, `send` starts a new turn. Steered text that a failed or cancelled turn never used is
+  also sent as a new turn. Nothing reads those new turns, so the user gets no reply to them.
 - Steering works on a local agent only. A cloud agent ignores the mode and queues the message as
   `"followup"`, so this hook would start a turn whose answer nobody sends.
 - `"collect"` is the third mode: every `"collect"` message sent while a turn runs is joined, with a
@@ -410,9 +428,9 @@ What to know before you steer:
   so a hook that sends with `"collect"` and blocks the message, like the one above, leaves the
   batched answer unsent. Leave collected messages to your own code that reads the `Run`.
 - Do not put `queueMode: "steer"` or `"collect"` in `sendOptions`. Each message then has its own
-  handler, every handler reads the same run, and the answer is sent once per message: in a test,
-  two messages under `"steer"` sent the same answer twice, and three under `"collect"` sent the
-  batched answer twice. Keep the default `"followup"` there.
+  handler, every handler that gets the same `Run` reads it, and each sends the answer: in a run
+  against the scripted model server, two messages under `"steer"` sent the same answer twice, and
+  three under `"collect"` sent the batched answer twice. Keep the default `"followup"` there.
 
 ## Images
 
@@ -422,9 +440,11 @@ each image base64-encoded, in the shape `Agent.send` takes.
 - At most `MAX_INBOUND_IMAGES` (4) images of one message are read.
 - An image over `MAX_INBOUND_IMAGE_BYTES` (5 MiB, 5242880 bytes) is left out, checked first against
   the size the platform reported and again after the download.
-- Each image left out, or whose download failed, is named in a bracketed line under the prompt, such
-  as `[An attached image of 7340032 bytes was left out: at most 5 MiB each is read.]`, so the model
-  can say what it did not see.
+- Each image left out for its size, or whose download failed, gets a bracketed line under the
+  prompt, such as `[An attached image of 7340032 bytes was left out: at most 5 MiB each is read.]`.
+  The images after the fourth share one line, such as
+  `[2 more attached images were left out: at most 4 are read per message.]`. The model can then say
+  what it did not see.
 
 Use `readImages: false` for a model that takes no image input. Voice notes (`event.audio`) are not
 sent to the agent; [`withMediaUnderstanding`](/loopzero/gateways/advanced#voice-notes-and-images-as-text)
@@ -448,7 +468,9 @@ Three ways, from simplest to richest:
   paragraphs go out as one message, which is edited as more paragraphs arrive and ends as the reply,
   `decorateReply` included. Only whole paragraphs are shown. If the final text does not continue
   what was shown (a `decorateReply` that writes above the answer), the preview stays and the reply is
-  sent whole after it. On an adapter without a streaming preview the reply is sent once.
+  sent whole after it. On an adapter without a streaming preview nothing is shown until the turn
+  ends. The same rule then applies: a reply that does not continue the paragraphs received so far
+  goes out as two messages, those paragraphs and then the whole reply.
 
 ## Cards from the model
 
@@ -483,15 +505,20 @@ process.once("SIGINT", () => void runner.stop());
 ```
 
 A card that is malformed or over the platform's limits is not sent: the model gets
-`{ sent: false, problems: [...] }` with every problem, to fix and call again. On a platform without
+`{ sent: false, problems: [...] }` with the problems found, to fix and call again. On a platform without
 cards it is told to answer in text. The tool's name is `render_card` unless you pass `name`. It does
 not mask `secrets` in what the model writes on a card.
 
 ## Failures
 
-A failed turn sends `errorText` and throws `AgentTurnError`. The error carries `platform` and `code`
-only, never the prompt, the answer or a model message, so it is safe to log. Its message is
-`agent turn failed on <platform>: <code>`.
+A failed turn tries to send `errorText` (best effort) and throws `AgentTurnError`. The exception is
+an exception thrown by `ctx.reply` while sending the answer or the `cancelledText`: the handler sends
+no `errorText`, reports `failed: true` without a `code` to `onTurnEnd`, and rethrows the original
+error. An `on_error` hook that checks only for `AgentTurnError` misses it. Its message is
+`agent turn failed on <platform>: <code>`. It carries `platform` and `code`, never the prompt, the
+answer or a model message. For `turn_start_failed` it also has a `cause`: your `onTurnStart` error,
+or an `AggregateError` of it and a failed cancel. That cause comes from your code, so check what it
+holds before you log it.
 
 | `code` | When |
 | --- | --- |

@@ -7,18 +7,22 @@ description: What an adapter can send and how to find out (capabilities), the Se
 
 Every send goes through an adapter's `sendMessage`, whether you call `ctx.reply` in a handler,
 `DeliveryRouter.send` from a job, or the adapter directly. The first two check attachments,
-buttons and cards against the adapter before calling it; a direct call skips those checks. Platforms differ in what they can show,
-so the gateway gives you two things: `adapter.capabilities`, to choose before you send, and a
-`SendResult` with a code, so nothing is dropped in silence.
+buttons and cards against the adapter before calling it. A direct call skips that central check;
+some adapters, such as Telegram, Slack and Teams, run their own. Platforms differ in what they can
+show, so the gateway gives you two things: `adapter.capabilities`, to choose before you send, and a
+`SendResult` with a code for a refusal. A direct call to an adapter can still drop what it cannot
+show; see [Buttons](#buttons).
 
 ## The result of a send
 
-Sends never throw for a platform error. They resolve:
+Sends resolve a platform error as a result. An adapter can still throw on an answer it cannot
+read, such as a WhatsApp Cloud HTTP 200 whose body is not JSON or is `null`, so a caller also needs
+`try`. They resolve:
 
 ```text
 interface SendResult {
   readonly ok: boolean;
-  readonly messageId?: string;           // the platform's id of the (last) message sent
+  readonly messageId?: string;           // usually the platform's id of the last part; Nextcloud Talk gives the first part, LINE makes up its own, Slack may omit it
   readonly error?: {
     readonly code: SendErrorCode | string;
     readonly message: string;
@@ -44,13 +48,14 @@ interface SendResult {
 | `rate_limit` | The platform throttled the send; see `retryAfterMs` | Not this part (see below) |
 | `permission_denied` | The credential is valid but may not post here (HTTP 403) | Not this part |
 | `auth_failed` | The credential was rejected (HTTP 401) | Not this part |
-| `timeout` | The platform or the request timed out (HTTP 408) | Not this part |
-| `server_error` | The platform failed (HTTP 5xx) | Not this part |
+| `timeout` | The platform or the request timed out (HTTP 408) | Unknown |
+| `server_error` | The platform failed (HTTP 5xx) | Unknown |
 | `network_error` | The request got no answer | Unknown |
-| `platform_error` | Any other refusal | Not this part |
+| `platform_error` | Any other refusal | Usually not. On Slack, a client exception whose Slack error code has no mapping (or that has no code, such as a lost response after the post) lands here, so there the part may have been sent. Known Slack codes map to `rate_limit`, `channel_not_found`, `permission_denied`, `auth_error`, `attachment_too_large`, `attachments_unsupported` or `message_too_long` |
 
-The codes the core checks before calling the platform (`empty_text` to `invalid_card`) mean nothing
-was sent when the core refuses the message. An adapter can also map a platform refusal to one of
+The core checks attachments, buttons and cards before calling the adapter (`attachments_unsupported`
+to `invalid_card`). `empty_text`, `not_connected` and `invalid_channel` are the adapter's own checks.
+These codes mean nothing was sent when such a check refuses the message. An adapter can also map a platform refusal to one of
 these codes, and then text may already be out. Slack maps `file_upload_size_restricted` to
 `attachment_too_large`, and `file_type_not_allowed`, `blocked_file_type`, `file_uploads_disabled`,
 `file_uploads_except_images_disabled`, `slack_connect_blocked_file_type` and
@@ -180,7 +185,8 @@ video: attachments_unsupported
 2 KB file: attachment_too_large
 ```
 
-When a video is refused, the same bytes can usually go as a `file`.
+When a video is refused, the same bytes can go as a `file` if the adapter sends files and takes
+that media type and size.
 
 ## Buttons
 
@@ -204,8 +210,9 @@ interface OutboundButton { readonly label: string; readonly action: OutboundButt
 
 Telegram renders `url`, `callback` and `web_app`; Slack renders `url` and `callback`. Through
 `ctx.reply`, `DeliveryRouter` or `Outbox`, every other adapter's buttons are refused with
-`buttons_unsupported` before the adapter is called. An adapter's own `sendMessage` does not check:
-called directly, an adapter without buttons may send the text and drop them while answering
+`buttons_unsupported` before the adapter is called. Some adapters, such as Telegram and Slack, also
+check in their own `sendMessage`; others do not. Called directly, an adapter without buttons may
+send the text and drop them while answering
 `ok: true` (a direct LINE send of text, buttons and a card did exactly that). Before calling an
 adapter yourself, check its `capabilities`, or call the exported `refuseUnsupportedButtons(adapter,
 out)` and `refuseUnsupportedCard(adapter, out)`, which return the refusal or `undefined`. How your app receives a `callback` press is
@@ -216,8 +223,8 @@ pages. A `pre_inbound` hook can also answer with buttons through `HookDecision.b
 
 A card is one description of a structured message, drawn by each platform in its own layout:
 Telegram, Slack, Discord and Teams show cards. Through `ctx.reply`, `DeliveryRouter` or `Outbox`,
-a card for any other adapter is refused with `cards_unsupported`; a direct `sendMessage` call is
-not checked, as for buttons.
+a card for any other adapter is refused with `cards_unsupported`. A direct `sendMessage` call is
+checked only by the adapter itself: Telegram, Slack and Teams check cards, others may not.
 
 ```text
 interface CardSpec {
@@ -233,7 +240,9 @@ interface CardSpec {
 }
 ```
 
-Every string is plain text; the adapter escapes what its platform would read as markup. Image and
+Every string is meant as plain text. Telegram and Discord escape what their platform would read as
+markup. Slack escapes only `&`, `<` and `>` and draws fields as mrkdwn, so `*` or `_` in a field can
+still format. Image and
 link addresses must be `http` or `https`. A card cannot be sent with attachments.
 
 ```ts title="cards.ts"
@@ -296,7 +305,7 @@ for an explicit `"plain"`, so `**x**` sent without a format shows as bold there.
 `createAgentHandler` renders every answer with `channelRendering(event.platform)`, which returns the
 `format` to declare and a `translate` function for the text. It rewrites four inline markers (bold,
 italic, strikethrough, inline code); headings, links, lists and quotes pass through, and fenced code
-is not handled.
+is left unchanged.
 
 ```ts title="rendering.ts"
 import { channelRendering, type PlatformName } from "loopzero-gateway";
@@ -336,12 +345,19 @@ in `renderings`.
 On Telegram the model's bold and italic are removed. To keep them, pass your own rendering in
 `renderings: { telegram: { format: "markdown", translate: (t) => t } }` and check the result on a real
 chat: Telegram refuses unbalanced markup, and the adapter then resends that part as plain text.
-`toDialect(text, platform)` is the text rewrite alone.
+`toDialect(text, platform)` rewrites the markers for `whatsapp`, `line` and `sms` only, and returns
+the text unchanged for any other platform.
 
 ## Long messages
 
-An adapter for a platform with a length limit splits a long text into several messages, cutting at
-paragraphs, then lines, then words, and `messageId` names the last one. The limits are on
+An adapter for a platform with a length limit splits a long text into several messages. How it cuts depends
+on the adapter. Mattermost, Slack, Teams and WhatsApp cut at paragraphs, then lines, then
+words. Discord cuts at paragraphs, then lines, and otherwise at 1,900 characters, even inside a word; with
+`format: "plain"`, a part whose escaped text would pass 2,000 characters is split again in 950-character
+windows, so it can send more messages (see [Discord](/loopzero/gateways/discord)). Buzz, ClickClack, QQ, Twitch, WeChat, WeCom, X, Yuanbao, Zalo and Zalo Personal cut between
+characters, wherever the limit falls. LINE, SMS and Nextcloud Talk keep table rows whole and
+otherwise cut between characters. `messageId` names the last part, except on Nextcloud Talk, where it names the first part, and on
+LINE, whose API returns no id: there it is a made-up `line-<time>-<index>`. The limits are on
 [Platforms](/loopzero/gateways/platforms#what-each-adapter-can-send). The splitters are exported as
 `chunkText` and `chunkByGrapheme` for your own use; see [Advanced](/loopzero/gateways/advanced#split-text).
 

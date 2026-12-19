@@ -10,12 +10,13 @@ answer to a GitHub webhook. The same adapters do that, through four tools.
 
 | Tool | From | Use it for |
 | --- | --- | --- |
-| `DeliveryRouter` | `loopzero-gateway` | Send a message to any channel of a registered platform, now |
-| `Outbox` + `deliverQueued` | `loopzero-gateway` | Send through a durable job queue: once per key, retried, in order per channel |
+| `DeliveryRouter` | `loopzero-gateway` | Send a message now through a registered adapter, to a channel that adapter accepts |
+| `Outbox` + `deliverQueued` | `loopzero-gateway` | Send through a durable job queue, which handles the key, the retries and the order |
 | `gatewayDeliverPort` | `loopzero-gateway-agent` | Give the `loopzero-agents` scheduler a way to post its answers |
 | `createTrigger` / `createEventRun` | `loopzero-gateway-agent` | Run an agent on a webhook delivery or another event, and post the answer |
 
-An adapter must be connected to send. In a process that also runs `GatewayRunner`, use the same
+Whether an adapter must be connected to send depends on the adapter: LINE refuses with
+`not_connected` before `connect()`, Telegram does not check. In a process that also runs `GatewayRunner`, use the same
 adapter objects: the runner connects them.
 
 ## Send now: `DeliveryRouter`
@@ -97,25 +98,29 @@ console.log(await deliverQueued(router, input));
 
 `DeliveryRouter` keeps one adapter per platform; `register` again replaces it. `send(request)` takes
 the target (`platform`, `channel`) and the same content as a reply: `text`, `format`, `replyTo`,
-`attachments`, `buttons`, `card`. It never throws for a platform error, and it refuses attachments,
+`attachments`, `buttons`, `card`. Each adapter keeps its own rules on where it can send: X, for example, only answers a
+mention it delivered. It resolves a platform error as a result, but it passes on an exception the adapter throws (a
+WhatsApp Cloud answer with an unreadable body is one), so wrap the call in `try`. It refuses attachments,
 buttons and cards the adapter cannot show, as the runner does. It sends the text as given: unlike
 `createAgentHandler`, it does not rewrite markdown for the platform.
 
 ## Send durably: `Outbox`
 
-A reply sent straight from your code is lost when the process stops before the platform answers, and
-sent twice when the code runs again after a crash. `Outbox` writes the request to a job queue under a
+A reply sent straight from your code can be lost if the process stops before the platform answers,
+and can be sent twice if the code runs again after a crash. `Outbox` writes the request to a job queue under a
 key first; a job then sends it.
 
 | `Outbox` option | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `queue` | `{ enqueue(job) }` | required | Any queue with that method. `PostgresJobBackend` from `loopzero` fits as is |
+| `queue` | `{ enqueue(job) }` | required | Any queue with that method. `PostgresJobBackend` from `loopzero/server/jobs` fits as is |
 | `job` | `string` | `"gateway-outbox"` | The job name your worker handles with `deliverQueued` |
 | `keepKeyForSeconds` | `number` | `604800` (7 days) | How long a sent key stays taken |
 
 - `outbox.send(request, { key })` enqueues a job with `idempotencyKey: "outbox:<key>"` and
-  `concurrencyKey: "<platform>:<channel id>"`. The same key queued again is not sent again; one
-  channel's messages are sent in the order queued, if the queue honours the concurrency key.
+  `concurrencyKey: "<platform>:<channel id>"`, with `:<topic id>` added when the channel has one.
+  Deduplication and order are the queue's work. With `PostgresJobBackend`, the key is scoped to the
+  job name and held while the job exists and for `keepKeyForSeconds` after it finished. Jobs of one
+  concurrency key run one at a time, in the order they became available.
 - Attachment bytes are stored in base64 in the job input. A file attachment read from a stream
   rejects with `TypeError`: a queue cannot hold a stream.
 - `deliverQueued(router, input, { minIntervalMs?, signal? })` sends one queued message. It resolves
@@ -131,7 +136,7 @@ key first; a job then sends it.
   to the channel waits.
 
 If the process stops after the platform accepted the message and before the queue marks the job
-done, the retry sends it again. Platforms take no idempotency key for a message.
+done, the retry sends it again. The gateway's send API has no idempotency key field.
 
 ## Post a scheduler's answers
 
@@ -281,7 +286,7 @@ posted to #ops: Billing v2.4.1 was deployed by Ada, but the health check failed.
 | `deliveryTtlMs` | `number` | 24 hours | How long a claimed id is kept |
 | `secrets` | `string[]` | `[]` | Values masked out of the answer |
 | `failureCodes` | `string[]` | built-in list | Extra codes `write` may print as they are; any other code is written `unknown` |
-| `write` | `(line) => void` | none | One line per failure, a code only, never the body or headers |
+| `write` | `(line) => void` | none | One line, a code only, when `map` throws, a run fails or a reply is not delivered. Never the body or headers. A failed check, a long id, a missing adapter or an unreadable body only show in the status |
 
 The body is untrusted. The trigger wraps it with `frameUntrusted("payload", body)`, which escapes a
 forged closing tag, and adds a notice telling the model to treat it as data. Give the trigger's
@@ -293,15 +298,15 @@ steps into a key or an array index). Numbers and booleans are written as text, o
 missing field or `null` as nothing. It throws `PayloadTemplateError` at once for a template with no
 placeholder, and per delivery for a body that is not a JSON object or array.
 
-`handle` takes a web `Request`, so it mounts directly in any framework built on the Fetch API; in
-Express, build the `Request` from the raw body.
+`handle` has the signature `handle(request: Request): Promise<Response>`. Your server builds the
+web `Request` and writes back the `Response`.
 
 ## Run an agent on any event: `createEventRun`
 
 For events that do not arrive over HTTP (a mail from your inbox, a queue message), `createEventRun`
 does the same work without the HTTP part. `run(body, attributes?)` frames the body with
 `frameUntrusted("event", body, attributes)`, runs one turn and delivers one message, and resolves when
-the run ends; it never rejects.
+the run ends. The returned promise does not reject, but `run` throws at once when `deliverTo` throws.
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |

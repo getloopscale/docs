@@ -72,7 +72,7 @@ import { GatewayRunner, SessionRouter } from "loopzero-gateway";
 import { createAgentHandler } from "loopzero-gateway-agent";
 import { SMSAdapter, createWebhookServer } from "loopzero-gateway-sms";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -116,7 +116,7 @@ Each phone number gets its own session: `sender.id` and `channel.id` are both th
 | --- | --- | --- | --- | --- |
 | `backend` | `"twilio" \| "plivo" \| "vonage"` | all | required | Picks the provider |
 | `fromNumber` | `string` | all | required | The sender of every reply. Passed to the provider as is, so a short code or alphanumeric sender id works for sending |
-| `publicUrl` | `string` | all | required | The URL the provider posts to. Twilio and Plivo signatures are checked against it, never against the request's own URL |
+| `publicUrl` | `string` | all | required | The URL the provider posts to. Twilio and Plivo signatures are checked against it. The constructor accepts an empty string; `createWebhookServer` then checks against a URL rebuilt from the request's `X-Forwarded-Proto`, `Host` and path |
 | `defaultCountry` | `string` | all | none | ISO country code (`"US"`, `"BR"`) for numbers without a `+`. Used for outbound recipients on every backend, and for inbound `From`/`To` on Twilio only |
 | `accountSid` | `string` | twilio | required | Twilio Account SID |
 | `authToken` | `string` | twilio | required | Twilio Auth Token. Calls the API and verifies `X-Twilio-Signature` |
@@ -153,7 +153,7 @@ called again. With `app`, they open no listener and you call `app.listen` yourse
 
 | Answer | When |
 | --- | --- |
-| `204` | Signature valid and body parsed. The handler runs after the answer is sent |
+| `204` | Signature valid and body parsed. Dispatch starts before this answer and is not awaited, so the handler can start before the `204` is sent |
 | `401` `invalid signature` | Signature missing or wrong, or the adapter is not connected yet (Twilio, Plivo) |
 | `400` `parse failed: ...` | A `From` or `To` that is not a valid phone number |
 | `413` | Body over 1 MiB |
@@ -167,10 +167,11 @@ Things to know:
   started, or has stopped), the request is still answered `204` and the message is dropped. The
   provider does not retry it.
 - **Mount it before body parsers.** The route reads the raw bytes. If `express.urlencoded()` or
-  `express.json()` already read the body, the route sees an empty body, logs a diagnostic to stderr
-  and answers `401`.
+  `express.json()` already read the body, the route sees an empty body and logs a diagnostic to stderr.
+  Most requests then fail the signature check with `401`. A Vonage token without `payload_hash` still
+  verifies, and the empty body then fails to parse with `400`.
 - A handler that throws is logged to stderr as `[gateway-sms] handler threw: <message>`; the
-  provider already has its `204`.
+  provider still gets `204`.
 
 ### `smsChannel` with `createWebhookHandler` (Twilio)
 
@@ -190,7 +191,7 @@ import { GatewayRunner, SessionRouter, configFromEnv, createChannels, createWebh
 import { createAgentHandler } from "loopzero-gateway-agent";
 import { smsChannel } from "loopzero-gateway-sms";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -247,9 +248,9 @@ route answers:
 
 | Answer | When |
 | --- | --- |
-| `200` | Handed to the runner. Under `GatewayRunner` the hooks and the handler run in the background, so this comes back before the `pre_inbound` hooks have decided, before the handler starts and before any reply |
+| `200` | Handed to the runner. Under `GatewayRunner` the hooks and the handler run in the background and are not awaited, so this does not wait for the `pre_inbound` hooks, the handler or any reply. The handler can start before the `200` comes back |
 | `401` | Signature missing or wrong, or an adapter the descriptor did not build (it holds no options to check with) |
-| `400` | No `MessageSid`, or a `From` or `To` that is not a valid phone number |
+| `400` | No message id: the id is `MessageSid`, or `SmsMessageSid` only when `MessageSid` is absent, so an empty `MessageSid=` hides a valid `SmsMessageSid` and answers 400. Also a `From` or `To` that is not a valid phone number |
 | `503` | No handler subscribed, so Twilio can retry |
 | `500` | The handler threw. Only the words `[sms] handler threw` reach stderr, never the message text |
 
@@ -376,7 +377,7 @@ Inbound has no deduplication and no media: MMS images and audio are not read.
 
 ## Send messages
 
-`ctx.reply()` and `adapter.sendMessage({ channel: { id }, text })` send to `channel.id`:
+`ctx.reply(text, opts?)` and `adapter.sendMessage({ channel: { id, type: "dm" }, text })` send to `channel.id`:
 
 1. The text must not be empty (`empty_text`), and `attachments` must be empty
    (`attachments_unsupported`).
@@ -403,11 +404,13 @@ splitForSMS(text: string, limit = 1600): string[]
 normalizeE164(input: string, defaultCountry?: string): string
 ```
 
-`splitForSMS` returns a text of up to `limit` characters as one part. A longer text becomes parts of
-at most `limit` characters each, prefix included, numbered `(i/N) `. It cuts at the character count,
-in the middle of a word if that is where the limit falls; it never cuts inside an emoji or a
-combining sequence, and it moves a cut that falls inside a Markdown table row back to the start of
-that row. Characters are UTF-16 units. The package does not count GSM-7 or UCS-2 segments: your
+`splitForSMS` returns a text of up to `limit` characters as one part. A longer text becomes parts
+numbered `(i/N) `, each at most `limit` characters with the prefix. It cuts at the character count,
+in the middle of a word if that is where the limit falls. It never cuts inside an emoji or a
+combining sequence, so a part that holds one longer than the room left goes over `limit`:
+`splitForSMS("👨‍👨‍👧‍👦abc", 10)` gives `["(1/2) 👨‍👨‍👧‍👦", "(2/2) abc"]`. A cut that falls inside a Markdown
+table row moves back to the start of that row when the row fits in one part; a longer row is cut
+like any other text. Characters are UTF-16 units. The package does not count GSM-7 or UCS-2 segments: your
 provider still splits each part into the billed segments of its own encoding, so one 1600-character
 part is several billed messages. A `limit` too small for the prefix throws `RangeError`.
 
@@ -550,7 +553,7 @@ import { createServer } from "node:http";
 import { Agent } from "loopzero-sdk";
 import { createVoiceCallHandler } from "loopzero-gateway-sms";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -601,8 +604,9 @@ Redirects are refused.
 
 ## Errors
 
-Thrown errors are `ConfigurationError`, a subclass of the core's `GatewayConfigurationError`. Read
-`error.code`.
+The errors below are `ConfigurationError`, a subclass of the core's `GatewayConfigurationError`. Read
+`error.code`. `splitForSMS` also throws `RangeError`, and `placeCall` a plain `Error`, as described
+above.
 
 | Code | Thrown by | Cause |
 | --- | --- | --- |
@@ -627,9 +631,9 @@ Thrown errors are `ConfigurationError`, a subclass of the core's `GatewayConfigu
 
 ## Limits
 
-- **Short codes on Twilio inbound.** Twilio's `From` and `To` must parse as phone numbers. If your
-  `fromNumber` is a short code, every inbound message gets `400`; so does a message from a short code
-  or an alphanumeric sender.
+- **Short codes on Twilio inbound.** Twilio's `From` and `To` must parse as phone numbers. A message
+  whose `From` or `To` is a short code or an alphanumeric sender gets `400`. The configured
+  `fromNumber` is not checked on inbound.
 - **Plivo and Vonage numbers are international.** A `+` is added to their `From` and `To`;
   `defaultCountry` does not apply to them.
 - **Vonage mixes two APIs.** Inbound must be Messages API webhooks with a JWT; outbound uses the SMS

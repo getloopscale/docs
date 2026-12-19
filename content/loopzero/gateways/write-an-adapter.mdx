@@ -8,8 +8,9 @@ description: Connect a platform the packages do not cover. Add it to the Message
 An adapter connects one platform to the gateway. If yours is not among the
 [30 platforms](/loopzero/gateways/platforms), or you want to put the gateway in front of your own
 web chat, write one: a class that extends `BasePlatformAdapter`, and a type that adds the platform to
-`MessageEvent`. Everything else (the runner, hooks, sessions, `createAgentHandler`, streaming)
-works with it unchanged.
+`MessageEvent`. The runner, hooks, sessions and streaming work with it unchanged.
+`createAgentHandler` also needs a rendering for the new platform; see
+[step 1](#1-add-the-platform-to-messageevent).
 
 ## A complete adapter
 
@@ -91,9 +92,15 @@ class LocalChatAdapter extends BasePlatformAdapter {
   }
 
   override async editMessage(messageId: string, out: OutboundMessage): Promise<SendResult> {
-    const refused = this.refuseUnsendable(out, { className: "LocalChatAdapter", connected: this.connected });
+    const refused = this.refuseAttachments(out) ??
+      this.refuseUnsendable(out, { className: "LocalChatAdapter", connected: this.connected });
     if (refused) return refused;
-    const answer = await server.edit(messageId, this.outboundText(out));
+    if (!messageId.startsWith("msg-")) {
+      return { ok: false, error: { code: "invalid_message_id", message: `not a message id: ${messageId}` } };
+    }
+    const text = this.outboundText(out);
+    if (text.length > 200) return { ok: false, error: { code: "edit_too_long", message: "edit over 200 characters" } };
+    const answer = await server.edit(messageId, text);
     return answer.status === 200
       ? { ok: true, messageId }
       : sendErrorFromHttp(answer.status, `edit failed (${answer.status})`);
@@ -140,17 +147,20 @@ console.log("before connect:", JSON.stringify(await new LocalChatAdapter("t").se
 built: [ 'local' ] rejected: 0
 capabilities: {"edit":true,"attachments":[],"typing":false,"reactions":false,"threads":false,"streamingPreview":{"minUpdateIntervalMs":50}}
   [server] msg-1: "Streaming replies "
-  [server] msg-1 now: "Streaming replies are "
-  [server] msg-1 now: "Streaming replies are edited in "
+  [server] msg-1 now: "Streaming replies are edited "
+  [server] msg-1 now: "Streaming replies are edited in place "
   [server] msg-1 now: "Streaming replies are edited in place as "
-  [server] msg-1 now: "Streaming replies are edited in place as text "
   [server] msg-1 now: "Streaming replies are edited in place as text arrives. "
 finish: {"ok":true,"messageId":"msg-1"}
 before connect: {"ok":false,"error":{"code":"not_connected","message":"LocalChatAdapter.connect() has not succeeded"}}
 ```
 
-The number of edits depends on timing: the stream sends at most one request per
-`minUpdateIntervalMs` and coalesces the text that arrives meanwhile.
+The number of edits depends on timing: the stream waits `minUpdateIntervalMs` between updates and
+coalesces the text that arrives meanwhile. Two cases send again without that wait. A formatted
+preview the adapter refuses with any code other than `rate_limit` is retried at once without the
+format. A final part refused with `rate_limit` is retried once after `retryAfterMs`, only when the
+result carries `retryAfterMs` and it is at most `maxRetryAfterMs`. A reply that ends as a single
+`sendMessage` (no preview was shown and nothing was cut) gets no retry at all.
 
 ## 1. Add the platform to `MessageEvent`
 
@@ -185,11 +195,11 @@ they cannot deliver to a platform added this way.
 | Member | Must | Notes |
 | --- | --- | --- |
 | `platform` | Be the registry key | `DeliveryRouter` and `createChannels` route by it. The runner answers each event through the adapter that received it, and sends only when `event.platform` equals the adapter's `platform` (else `no_adapter`) |
-| `connect()` | Resolve `true` on success, `false` on a platform failure | Idempotent. Throw only for a programmer error. Under `connectFailure: "isolate"` with `reconnect`, a thrown network error is retried and a credential error (401, 403) is not. A `false` is not retried unless `reconnect.retryFalse` is `true` |
+| `connect()` | Resolve `true` on success, `false` on a platform failure | Idempotent. The base class documents that it never throws. The runner still handles a throw: under `connectFailure: "isolate"` with `reconnect`, a thrown transient error (network, DNS, 5xx) is retried and a credential error (401, 403) is not. A `false` is not retried unless `reconnect.retryFalse` is `true` |
 | `disconnect()` | Close the connection | Idempotent, safe when never connected |
 | `onInbound(handler)` | Keep one handler and return an unsubscribe function | A second call replaces the first. `this.subscribe(handler)` does this |
 | `deliver(event)` | Run the handler for an event received elsewhere (a webhook) | Resolve `"ok"`, `"no_handler"` or `"handler_threw"`. `this.deliverInbound(event)` does this |
-| `sendMessage(out)` | Resolve a `SendResult` | Never throw for a platform error. Empty text with no attachment is `empty_text` |
+| `sendMessage(out)` | Resolve a `SendResult` | Never throw for a platform error. Empty text with no attachment is `empty_text`, unless the adapter sends a card instead (Telegram does) |
 
 A handler is user code and may throw. The adapter must contain the throw, report it as the
 handler's failure, and keep delivering. `subscribe` and `deliverInbound` (through `runHandler`) do
@@ -203,15 +213,17 @@ Protected helpers for `sendMessage`:
 | `refuseUnsendable(out, { className, connected, channel? })` | `empty_text`, then `not_connected`, then `invalid_channel` when `channel.valid(id)` is false |
 | `refuseAttachments(out)` | `attachments_unsupported` when the adapter does not declare `supportsAttachments` |
 | `refuseCard(out)` / `refuseCardEdit(out)` | The refusal for `out.card`, for an adapter that declares `cardSupport` |
-| `outboundText(out)` | The text, rewritten to the platform's dialect when `out.format` is `markdown` |
+| `outboundText(out)` | The text, rewritten with `channelRendering(this.platform)` when `out.format` is `markdown`. For a platform the core does not know, that throws `RangeError` |
 | `dispatchOnce(seen, event, label)` | For webhooks: `"duplicate"` when the `SeenIds` set already holds the id, else runs the handler |
 
 Map an HTTP failure with `sendErrorFromHttp(status, message, { retryAfter?, platformCode? })`: 429 is
 `rate_limit` (with `retryAfterMs` from a `Retry-After` in seconds or a date), 401 `auth_failed`, 403
-`permission_denied`, 408 `timeout`, 5xx `server_error`, anything else `platform_error`. The runner
+`permission_denied`, 408 `timeout`, 5xx `server_error`, any other status from 100 to 599
+`platform_error`. A status that is not an integer in that range throws `RangeError`. The runner
 does not retry a send: `ctx.reply` calls `sendMessage` once and returns its result unchanged.
-`Outbox` retries `rate_limit`, `timeout`, `server_error`, `network_error` and `not_connected`, and
-treats every other code as final, so return these standard codes rather than a platform code of
+For a queued send, `deliverQueued` throws `DeliveryRetryLaterError` for `rate_limit`, `timeout`,
+`server_error`, `network_error` and `not_connected`, and `DeliveryRefusedError` for every other
+code. The queue's worker decides whether and when to retry. So return these standard codes rather than a platform code of
 your own for failures a retry can fix. `StreamingReply` and `ProgressChecklist` honour
 `retryAfterMs` of a `rate_limit`.
 
@@ -222,7 +234,7 @@ construction.
 
 | Member | Default | Set it when |
 | --- | --- | --- |
-| `supportsEdit` | `false` | You override `editMessage`. Edits must refuse `edit_too_long` instead of splitting |
+| `supportsEdit` | `false` | You override `editMessage`. Edits apply the send's local checks plus `invalid_message_id`, and refuse `edit_too_long` instead of splitting |
 | `streamingPreview` | `undefined` | You can edit: `{ minUpdateIntervalMs, maxCharsPerMessage(format) }` from the platform's limits |
 | `supportsAttachments` | `false` | `sendMessage` sends `out.attachments` |
 | `attachmentKinds` | `["image"]` when attachments are supported | You send other kinds (`"audio"`, `"video"`; `"file"` follows `fileUpload`) |
@@ -245,8 +257,9 @@ when the platform does not prove who sent a message.
 
 For a webhook platform, set `transport: "webhook"` and a `webhook` with `verify(adapter, request)`
 and `ingest(adapter, payload)`, which resolves `"delivered"`, `"malformed"` or `"no_handler"`.
-`createWebhookHandler` then routes `/webhooks/local` to it. `verifyHmac` checks most HMAC signature
-schemes in constant time; see [Advanced](/loopzero/gateways/advanced#verify-signatures).
+`createWebhookHandler` then routes `/webhooks/local` to it. `verifyHmac` compares in constant time.
+You set the algorithm, the encoding, an optional prefix, case-insensitive hex, and one secret or a
+list of them for rotation; see [Advanced](/loopzero/gateways/advanced#verify-signatures).
 
 ## Test it
 

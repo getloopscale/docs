@@ -47,7 +47,7 @@ const message = (text: string): MessageEvent => ({
   channel: { id: "dm-ada", type: "dm" }, text, receivedAt: Date.now(),
 });
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. A fresh folder per run keeps
+// Agent.getOrCreate saves agents in a state folder named after the working folder. A fresh folder keeps
 // one run from resuming the agents (and the model address) of the last one.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-test-")));
 

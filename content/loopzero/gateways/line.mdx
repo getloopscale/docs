@@ -19,16 +19,17 @@ token is fresh, then through the push API.
 ## Install
 
 ```bash
-pnpm add loopzero-gateway-line loopzero-gateway loopzero-gateway-agent loopzero-sdk @line/bot-sdk express
+pnpm add loopzero-gateway-line loopzero-gateway loopzero-gateway-agent loopzero-presenter loopzero-sdk @line/bot-sdk express
 ```
 
 | Peer | Needed for | What happens without it |
 | --- | --- | --- |
 | `loopzero-gateway` | Everything | The package does not load |
 | `@line/bot-sdk` (`^9` or `^11`) | `connect()`, so every send and `GatewayRunner.start()` | The package loads. `connect()` writes `[gateway-line] connect failed: gateway-line: peer-dep "@line/bot-sdk" not installed. Run: pnpm add @line/bot-sdk` to stderr and returns `false`, so `runner.start()` rejects with `adapter "line" connect returned false` |
-| `express` (4 or 5) | `createWebhookServer` only | `createWebhookServer` rejects with `ConfigurationError` coded `express_not_installed` |
+| `express` (`^4.18.0 \|\| ^5.0.0`) | `createWebhookServer` only | `createWebhookServer` rejects with `ConfigurationError` coded `express_not_installed` |
 
-Both optional peers are loaded with a dynamic `import()` when first used. The signature helpers,
+`loopzero-presenter` is a required peer of `loopzero-gateway-agent`, which imports it at load.
+Both optional peers of this package are loaded with a dynamic `import()` when first used. The signature helpers,
 `lineChannel` and `splitForLine` work with neither installed.
 
 ## Set up the LINE channel
@@ -59,7 +60,7 @@ The adapter, a runner with an agent handler, and the package's webhook server on
 
 ```ts title="line-bot.ts"
 // Runs until you stop it.
-// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
+// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), OPENAI_API_KEY for the openai/gpt-4o-mini model, @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,7 +69,7 @@ import { GatewayRunner, SessionRouter } from "loopzero-gateway";
 import { createAgentHandler } from "loopzero-gateway-agent";
 import { LineAdapter, createWebhookServer } from "loopzero-gateway-line";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -139,8 +140,8 @@ boolean or the strings `"true"` and `"false"`, and refuses a value of the wrong 
 ## Receive webhooks
 
 LINE signs each request with `base64(HMAC-SHA256(channelSecret, rawBody))` in `x-line-signature`.
-The check must run on the exact bytes LINE sent: a body parsed and serialised again no longer
-matches. There are three ways to wire the route.
+The check hashes the body string it is given, so pass the body as LINE sent it. A body parsed and
+serialised again matches only if the result is byte for byte the same. There are three ways to wire the route.
 
 ### The package's Express server
 
@@ -161,7 +162,7 @@ It mounts one `POST` route that captures the raw body and then answers:
 | 400 | `invalid JSON body` | Signed body that is not JSON |
 | 400 | `missing 'events' array of objects` | JSON without an `events` array, or with an event that is not an object |
 | 413 | `{"error":"request body too large"}` | Body over 1 MiB (`DEFAULT_WEBHOOK_MAX_BYTES`) |
-| 200 | empty | Everything else. Dispatch starts in the background after the answer |
+| 200 | empty | Everything else. Dispatch is started and not awaited, so the handler can start before or after the answer is sent |
 
 With `app`, `start()` and `stop()` open and close nothing; your app listens. Mount the route
 before any global body parser such as `express.json()`. A parser that ran first leaves no raw
@@ -234,12 +235,14 @@ so LINE's URL is `https://<host>/webhooks/line`. Unlike the Express server, it w
 | 500 | `verify` or `ingest` threw; `onError(platform, error)` is called |
 | 200 | `ingest` answered `"delivered"`, which includes a batch with nothing for the handler (follows, stickers, LINE's empty verification request) |
 
-With a `GatewayRunner`, `"delivered"` means the handler was started. The runner's inbound wrapper
-runs the handler in the background, so the 200 goes back before the agent answers.
+With a `GatewayRunner`, `"delivered"` means the batch was handed to the runner, or held nothing for
+it. The runner's `pre_inbound` hooks can still drop an event. The runner does not wait for the
+handler, so the 200 does not wait for the answer. Nothing orders the two either: a handler that
+replies at once can send its reply before the HTTP response goes back.
 
 ```ts title="line-route.ts"
 // Runs until you stop it.
-// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
+// Needs: a LINE Messaging API channel (LINE_CHANNEL_SECRET, LINE_CHANNEL_ACCESS_TOKEN), OPENAI_API_KEY for the openai/gpt-4o-mini model, @line/bot-sdk installed and a public HTTPS URL that forwards to port 3000
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -250,7 +253,7 @@ import { GatewayRunner, SessionRouter, configFromEnv, createChannels, createWebh
 import { createAgentHandler } from "loopzero-gateway-agent";
 import { lineChannel } from "loopzero-gateway-line";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -400,7 +403,8 @@ stderr as `[gateway-line] handler threw: <message>` and the next event still run
 
 `adapter.deliver(event)` takes an already built `MessageEvent` and resolves
 `"ok" | "no_handler" | "handler_threw"`. It applies the mention gate, but it does not cache a reply
-token, so the answer to an event delivered this way goes out by push.
+token. The answer goes out by push unless a live token from an earlier webhook event in the same
+chat is still cached.
 
 ## What reaches your handler
 
@@ -473,14 +477,17 @@ message quota.
    `[gateway-line] no reply token for <chat> ... using push API` to stderr when a send starts
    with push.
 
-An agent turn that takes longer than 60 seconds answers by push. If the reply API refuses the
+A send more than 60 seconds after the latest event in that chat answers by push. Any send to the
+chat takes the token, including one your code makes outside a reply. If the reply API refuses the
 token, the send fails with `invalid_request`; the adapter does not retry it as a push.
 
 ### Splitting and formatting
 
 Text longer than 5000 UTF-16 units is split into several messages, each sent with its own API call.
-Cuts fall on grapheme boundaries, so emoji are never cut in half, and a Markdown table row that
-fits in one message is moved whole to the next one.
+Cuts fall on grapheme boundaries, so emoji are never cut in half. A single grapheme longer than
+5000 units stays whole, so that part is over the limit (`splitForLine("a" + "\u0301".repeat(5001))`
+gives one part of 5002 units). A Markdown table row that fits in one message is moved whole to
+the next one.
 
 ```ts title="line-split.ts"
 import { splitForLine } from "loopzero-gateway-line";
@@ -547,7 +554,7 @@ Thrown, all `ConfigurationError` (a `GatewayConfigurationError` from `loopzero-g
 
 | Code | Cause |
 | --- | --- |
-| `not_connected` | `connect()` has not succeeded |
+| `not_connected` | `connect()` was never called, or `disconnect()` ran. A failed `connect()` can leave the client set, and then sends go ahead |
 | `empty_text` | `text` is `""` |
 | `attachments_unsupported` | `attachments` is not empty |
 | `rate_limit` | LINE answered 429 |
@@ -560,7 +567,7 @@ value, `line-<ms>-<part index>`, not an ID LINE issued.
 
 ## Limits and surprises
 
-- `createWebhookServer` answers 200 before it dispatches. A request that arrives while no handler
+- `createWebhookServer` answers 200 without waiting for dispatch. A request that arrives while no handler
   is subscribed (before `runner.start()`, after `runner.stop()`, or after a failed connect) is
   acknowledged and dropped, and LINE does not redeliver it. Use `createWebhookHandler` with
   `lineChannel` when that matters; it answers 503.
@@ -570,8 +577,8 @@ value, `line-<ms>-<part index>`, not an ID LINE issued.
 - The adapter does not deduplicate redelivered events.
 - Only text and audio messages reach the handler. Images, video, stickers, locations and postbacks
   are skipped.
-- A reply that starts more than 60 seconds after the message, every part after the first, and any
-  proactive send go through push and use quota.
+- Every part after the first goes through push and uses quota. So does the first part of any send
+  more than 60 seconds after the latest event in that chat, or after an earlier send took the token.
 
 ## Next
 

@@ -31,7 +31,7 @@ npm install loopzero-gateway-teams loopzero-gateway @microsoft/teams.apps
 
 For the examples on this page, also install `loopzero-gateway-agent`, `loopzero-sdk` and `express`.
 
-- `loopzero-gateway` (0.7.0 or later) and `@microsoft/teams.apps` (`^2.0.0`) are peer dependencies.
+- `loopzero-gateway` (0.7.0 or later, below 1.0.0) and `@microsoft/teams.apps` (`^2.0.0`) are peer dependencies.
   Neither is optional.
 - The package loads `@microsoft/teams.apps` with a dynamic `import()`, so importing
   `loopzero-gateway-teams` costs nothing until `connect()` runs or `teamsActivityVerifier` checks its
@@ -78,7 +78,7 @@ import { createAgentHandler } from "loopzero-gateway-agent";
 import { TeamsAdapter } from "loopzero-gateway-teams";
 import { Agent } from "loopzero-sdk";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -112,9 +112,10 @@ On this route the SDK answers the HTTP request; the adapter only receives the ac
 its check.
 
 The SDK skips its token check when you construct its `App` with
-`dangerouslyAllowUnauthenticatedRequests`, or when the environment variable
-`DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS` is set and the option is not. The adapter never sets
-the option, so keep that variable out of production.
+`dangerouslyAllowUnauthenticatedRequests`, or when the option is not set and the environment
+variable `DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS` is `1`, `true`, `yes` or `on` (any case).
+`0`, `false`, `no` or `off` keep the check, a blank value is ignored, and any other value is an
+error. The adapter never sets the option, so keep that variable out of production.
 
 ## Use `createWebhookHandler`
 
@@ -134,7 +135,7 @@ import { createAgentHandler } from "loopzero-gateway-agent";
 import { teamsChannel } from "loopzero-gateway-teams";
 import { Agent } from "loopzero-sdk";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -189,15 +190,17 @@ on an internal Express app that never listens, so `/webhooks/teams` is the only 
 | 503 | `isStarted("teams")` is false |
 | 405, `Allow: POST` | Any method but `POST` |
 | 413 | The body is over `maxBodyBytes` (default 1 MiB) |
-| 401 | No `Authorization: Bearer` token, a token that fails any check, a verifier that throws, or an adapter `teamsChannel.create` did not build |
+| 401 | No token in `Authorization`, a token that fails any check, a verifier that throws, or an adapter `teamsChannel.create` did not build |
 | 400 | `malformed_body`: the body is not a JSON object with a non-empty `serviceUrl` (only after a token is present) |
 | 503 | `key_set_unavailable` or `validator_unavailable`, so the Bot Framework retries |
 | 500 | `body_already_read`, or `handler_threw` from `deliver()` |
 | 200 | A verified activity whose `type` is not `"message"`, or a message `deliver()` answered `"ok"` |
 | 503 | `deliver()` answered `"no_handler"`: nothing is subscribed |
 
-Each refusal except `malformed_body` writes one line, `teams verifier refused (<reason>)`, to
-stderr with `console.warn`. No token, claim or body text is logged or answered.
+Each verifier refusal except `malformed_body` writes one line, `teams verifier refused (<reason>)`,
+to stderr with `console.warn`, and a verifier that throws writes `teams verifier refused (verifier_threw)`.
+The other answers in the table write no such line, and neither does the 401 for an adapter
+`teamsChannel.create` did not build. No token, claim or body text is logged or answered.
 
 `deliver()` answers `"ok"` for a group message the mention gate drops, and, under `GatewayRunner`,
 as soon as the runner has taken the event: the runner's inbound wrapper dispatches in the
@@ -307,29 +310,33 @@ routes are covered in [Inbound audio](#inbound-audio).
 The verifier never throws for a request. It answers `{ ok: true, activity, token: { appId, serviceUrl } }`
 or `{ ok: false, reason, message }`, and the message never holds the token. It checks, in this order:
 
-1. An `Authorization: Bearer <token>` header (`missing_authorization`).
+1. A token in the `Authorization` header (`missing_authorization` when the header is missing, empty
+   or only `Bearer`). A value without the `Bearer ` prefix is read as the token itself.
 2. The body: read at most 1 MiB, and it must be a JSON object with a non-empty `serviceUrl`
    (`malformed_body`). A body that something already read or locked is `body_already_read`; pass
    `request.clone()` if your route needs the body too.
-3. The token header and signature, before the SDK is asked: a token with no `kid`, not RS256, signed
+3. The SDK's own validator (`InboundActivityTokenValidator` on 2.1 and later, `ServiceTokenValidator`
+   on 2.0) is loaded from `@microsoft/teams.apps/dist/middleware/index.js` on the first request
+   (`validator_unavailable`).
+4. The token header and signature, before the SDK is asked: a token with no `kid`, not RS256, signed
    by a key the published key set does not list, a key not endorsed for the activity's channel, a bad
    signature, or an audience or `exp`/`nbf` (more than 300 seconds off) the SDK would refuse, is
-   `invalid_token`. A forged token therefore never makes the bot fetch a key set.
-4. The SDK's own validator (`InboundActivityTokenValidator` on 2.1 and later, `ServiceTokenValidator`
-   on 2.0), loaded from `@microsoft/teams.apps/dist/middleware/index.js` on the first request.
-5. The claims of the accepted token: `aud` must be the client id or one of its `api://` forms
+   `invalid_token`. A token issued by an Entra tenant gets its tenant checked here, before its key
+   (`tenant_mismatch`, `tenant_unverified`).
+5. The SDK validator's own check of the token.
+6. The claims of the accepted token: `aud` must be the client id or one of its `api://` forms
    (`audience_mismatch`), `serviceurl` must equal the activity's `serviceUrl` (`serviceurl_mismatch`),
-   the tenant must match (`tenant_mismatch`, `tenant_unverified`), and the activity's `channelId`
-   must be `msteams` (`channel_mismatch`).
+   the activity's `channelId` must be `msteams` (`channel_mismatch`), and the tenant must match
+   (`tenant_mismatch`, `tenant_unverified`).
 
 | Reason | Meaning | Answer with |
 | --- | --- | --- |
-| `missing_authorization` | No bearer token | 401 |
+| `missing_authorization` | No token in the `Authorization` header | 401 |
 | `malformed_body` | Over 1 MiB, unreadable, not JSON, or no `serviceUrl` | 400 |
 | `body_already_read` | Your route read the body first. A retry fails the same way | 500 |
 | `invalid_token` | Forged, unsigned, expired or for another audience | 401 |
 | `audience_mismatch` | The token is for another app | 401 |
-| `serviceurl_mismatch` | The token was issued for another service URL. Also every Entra-issued (agentic identity) token, which carries no `serviceurl` claim | 401 |
+| `serviceurl_mismatch` | The token has no `serviceurl` claim or was issued for another service URL | 401 |
 | `channel_mismatch` | A genuine token, but the activity comes from Web Chat, Direct Line or the Bot Framework Emulator (also the portal's "Test in Web Chat"). Test in Teams | 401 |
 | `tenant_mismatch` | The token's `tid` is another tenant | 401 |
 | `tenant_unverified` | `tenantId` is set and the token has no `tid`, or no `tenantId` is set and the token was issued by an Entra tenant | 401 |
@@ -352,8 +359,8 @@ slash, or an `openIdMetadataUrl` that does not end in `/openidconfiguration`.
 
 Key sets: the verifier reads the Bot Framework key set (and, with `tenantId`, that tenant's) when it
 holds no copy or the copy lacks the token's `kid`, and refreshes an hour-old copy in the background.
-No read starts within 10 seconds of the previous one, whatever is sent, so a key Microsoft has just
-published can be refused for up to 10 seconds. These limits are per verifier, not per client: put
+Each of these key sets starts no read within 10 seconds of its own previous read, so a key Microsoft
+has just published can be refused for up to 10 seconds. These limits are per verifier, not per client: put
 your own rate limit in front of the route. The SDK also reads the key once more for a token whose
 signature verified; that read has no timeout of the verifier's, so bound the call with your route's
 own timeout.
@@ -429,9 +436,12 @@ The adapter handles activities whose `type` is `"message"` and ignores the rest.
 - `sender`: `{ id: from.id, displayName: from.name }`, falling back to `from.aadObjectId`, then `"anonymous"`.
 - `channel.id`: the conversation id, which is also what replies are sent to. `personal` maps to
   `type: "dm"`; `groupChat` and `channel` map to `type: "group"`, and a channel post adds `topicId`
-  (the Teams channel id). An unknown conversation type maps to `"dm"` with one warning on stderr.
+  (the Teams channel id). An unknown conversation type maps to `"dm"`. `normalizeTeamsActivity`
+  writes a warning to stderr for it on every call; the `teamsChannel` route clears the unknown type
+  first, so it writes none.
 - `receivedAt`: the activity `timestamp`, or now.
-- `addressed`: in a group, `true` or `false` by the mention rule below. Left unset in a DM.
+- `addressed`: in a group, `true` or `false` by the mention rule below, or unset when the activity
+  names no `recipient.id`. Left unset in a DM.
 
 `event.teams` holds:
 
@@ -443,7 +453,7 @@ The adapter handles activities whose `type` is `"message"` and ignores the rest.
 | `tenantId` | `string \| undefined` | `conversation.tenantId` |
 | `channelId` | `string \| undefined` | The Teams channel id, for a channel post |
 | `teamId` | `string \| undefined` | The team id, for a channel post |
-| `raw` | `unknown` | The activity as received |
+| `raw` | `unknown` | The activity passed to `normalizeTeamsActivity`. On the SDK route the SDK has already stripped mentions from its text; the `teamsChannel` route clears an unknown `conversationType` |
 
 There is no dedupe. The package keeps no record of activity ids, so an activity the Bot Framework
 delivers twice reaches the handler twice.
@@ -501,8 +511,8 @@ The second message never reached the handler, and `deliver()` still answered `"o
 A file a user sends the bot in a personal chat arrives as a
 `application/vnd.microsoft.teams.file.download.info` attachment. When its `fileType` is `aac`,
 `flac`, `m4a`, `mp3`, `oga`, `ogg`, `opus`, `wav`, `weba` or `wma`, the first such file becomes
-`event.audio`, read on demand with `await event.audio.read()`. `durationSeconds` is 0 and `size` is
-absent, because Teams reports neither. Other attachments, including images, are not surfaced.
+`event.audio`, read on demand with `await event.audio.read()`. The adapter reads only `downloadUrl`,
+`fileType` and `tenantId` from the attachment, so `durationSeconds` is 0 and `size` is absent. Other attachments, including images, are not surfaced.
 
 The download goes to the attachment's `downloadUrl`, only when it is HTTPS on a `sharepoint.com`
 host (`untrusted_host` otherwise). Microsoft wants an app-only token for `https://<host>/.default`
@@ -539,7 +549,8 @@ events from `createWebhookHandler` never carry `audio`.
 ### Text
 
 `sendMessage` splits text with `splitForTeams` into parts of at most 8000 UTF-16 units, at a blank
-line, then a line break, then a space, without splitting a surrogate pair or a table row. Each part
+line, then a line break, then a space, without splitting a surrogate pair. A table row stays whole
+only when it fits in 8000 units. Each part
 is its own activity, sent in order; the first failure stops the rest. The result carries the last
 part's activity id as `messageId`.
 
@@ -547,7 +558,8 @@ part's activity id as `messageId`.
 When Teams answers 400 to the formatted activity, the adapter writes one stderr line and sends the
 part again as plain text. Any other failure is returned as is.
 
-Replies go to `event.channel.id`, the conversation id. The SDK keeps the conversation references, so
+Replies go to `event.channel.id`, the conversation id. Each send builds a new conversation reference
+from that id, the app id and the SDK's service URL, so
 `adapter.sendMessage({ channel: { id, type: "dm" }, text })` also works later, for a conversation the
 bot is part of, while the adapter is connected.
 
@@ -619,7 +631,7 @@ Every refusal is a `SendResult` with `ok: false`; `sendMessage` never throws.
 | `auth_failed` | The platform answered 401 or 403 |
 | `rate_limit` | 429 |
 | `timeout` | 408 |
-| `invalid_request` | 400 or 404. A send that got 400 was already retried once as plain text |
+| `invalid_request` | 400 or 404. A text part that got 400 was already retried once as plain text. A card is not retried |
 | `server_error` | 5xx, or a network error such as `ECONNREFUSED` |
 | `unknown` | Anything else |
 
@@ -657,7 +669,9 @@ mapTeamsError(err: unknown): { code: "auth_failed" | "rate_limit" | "invalid_req
 Types: `TeamsAdapterOptions`, `TeamsActivityVerifierOptions`, `TeamsActivityVerifyResult`,
 `TeamsCloudEndpoints`, `TeamsFileAccessToken`, `TeamsMessageEvent`.
 
-`normalizeTeamsActivity` never throws: a partial activity gets `"unknown"` ids. `stripTeamsMentions`
+`normalizeTeamsActivity` gives a partial activity `"unknown"` ids. A `text` of `null` or
+`undefined` becomes `""`. It throws a `TypeError` when `text` is any other value that is not a
+string, such as a number. `stripTeamsMentions`
 removes only the `<at>` tag whose name equals `botDisplayName`, keeps the name inside other tags,
 and collapses whitespace.
 

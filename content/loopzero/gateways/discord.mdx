@@ -54,7 +54,7 @@ import { GatewayRunner, SessionRouter } from "loopzero-gateway";
 import { createAgentHandler } from "loopzero-gateway-agent";
 import { DiscordAdapter } from "loopzero-gateway-discord";
 
-// Agent.getOrCreate saves agents in .loopzero/ of the working folder. This example runs in a fresh
+// Agent.getOrCreate saves agents in a state folder named after the working folder. This example runs in a fresh
 // temporary folder; a real bot keeps one folder so its conversations survive a restart.
 process.chdir(mkdtempSync(join(tmpdir(), "gateway-bot-")));
 
@@ -102,7 +102,7 @@ interface DiscordAdapterOptions {
 | --- | --- | --- | --- |
 | `token` | `string` | required | The bot token from the Developer Portal. Used by `client.login()` in `connect()`. The constructor does not check it. |
 | `intents` | `GatewayIntentBits[]` (from `discord.js`) | `[Guilds, GuildMessages, MessageContent, DirectMessages, DirectMessageReactions]` | The gateway intents the client asks for. Passing `[]` writes a warning to stderr, because the bot then receives no message content. Keep at least `Guilds`, `GuildMessages` and `MessageContent`. |
-| `requireMention` | `boolean` | `true` | When `true`, a guild or thread message reaches your handler only if it mentions the bot. DMs always pass. `false` delivers every message the bot can see. |
+| `requireMention` | `boolean` | `true` | When `true`, a guild or thread message reaches your handler only if it mentions the bot. DMs always pass. `false` lets through every message the bot can see whose author is not a bot. |
 | `fetch` | `typeof fetch` | the global `fetch` | The function that downloads inbound attachments from Discord's CDN. Meant for tests. |
 
 The client is always created with the `Channel` partial, which discord.js needs to deliver DMs.
@@ -118,8 +118,9 @@ discord.js holds a WebSocket to Discord and emits `messageCreate`. The adapter t
    messages. Bots cannot answer each other in a loop.
 3. Applies the mention gate. A mention is the bot's user id in the message's `mentions.users`: a
    direct `@bot`, or a reply that pings the bot. A reply with the ping turned off, `@everyone`,
-   `@here` and role mentions do not count. Until the client is ready the bot's id is unknown, so
-   with `requireMention` on every guild message is dropped and one stderr line says
+   `@here` and role mentions do not count. While the bot's user id is unavailable (`client.user`
+   is not set yet), the gate cannot tell, so with `requireMention` on every guild message is
+   dropped and one stderr line says
    `[discord] dropping every group message: requireMention is on and the bot user id is not known until the client is ready`.
 4. Builds the event and calls your handler. A handler that throws is reported on stderr as
    `[discord] handler threw: <message>`, and the next message is still delivered.
@@ -206,13 +207,16 @@ await runner.start();
 | `typing`, `reactions`, `threads` | `true` |
 
 **Splitting.** A text over 2000 characters goes out as several messages. `splitForDiscord` cuts
-inside a 1900 character window, at a blank line if there is one, else at a newline, else at the
-window edge, and keeps table rows whole. The reply target goes on the first message; the
+inside a 1900 character window. It cuts at the last blank line in the window if that is at least
+halfway in, else at the last newline if that is at least halfway in, else at the window edge. It
+keeps a table row whole when the row fits in the window; a longer row is cut. The reply target goes on the first message; the
 `messageId` returned is that of the last one.
 
 **Formats.** Discord renders markdown itself, so `markdown` and an unset `format` are sent as they
 are. `format: "plain"` escapes `\`, `*`, `_`, `` ` `` and `~` so they show literally. Escaping can
-double a text's length, so a plain part that grows past 2000 characters is split again at 1000.
+double a text's length, so a part whose escaped text is over 2000 characters is split again before escaping, in a 950
+character window (a part of up to 1000 stays whole). For example, `"*".repeat(1500)` in plain goes
+out as two messages of 1900 and 1100 characters.
 `html` is sent as is; Discord does not render HTML.
 
 **Attachments.** Images, audio clips and files ride on the last message of the text, or go alone
@@ -229,9 +233,11 @@ out, so check `capabilities.buttons` before you call it yourself.
 button (5 per row). A `table` becomes a code block, `fields` and `metric` become inline fields, and
 text is escaped. Discord shows an embed's description, fields and image in that order, so a card
 that mixes them differently takes several embeds. A card over Discord's limits is refused as
-`invalid_card` with every problem listed: 256 characters for a title or field name, 1024 for a
-field value, 4096 for a description, 25 links, 10 embeds, 6000 characters for the whole card,
-80 for a link label and 512 for a link URL. A card with attachments is also `invalid_card`.
+`invalid_card` with each limit it breaks listed: 256 characters for a title or field name, 1024
+for a field value, 4096 for a description, 25 links, 10 embeds, 6000 characters for the titles,
+descriptions, field names and field values together, 80 for a link label and 512 for a link URL.
+A card with attachments is also `invalid_card`, with that problem added to the list. A card that
+is malformed in itself lists only those problems, without the Discord limits.
 
 **Edits and streaming.** `editMessage(messageId, out)` replaces the text of a message the bot sent,
 with one REST call. A text that a send would split into more than one message is refused as
@@ -247,15 +253,19 @@ it while your handler runs. It does nothing before `connect()` and ignores error
 ## Personas and threads
 
 `sendAs(persona, out)` posts under another name and picture, for a bot that speaks as several
-characters. Discord has no "post as" for a bot, so the adapter creates a webhook named
-`"LoopZero personas"` (`PERSONA_WEBHOOK_NAME`) in the channel the first time and reuses it. That
-needs the Manage Webhooks permission. If someone deletes the webhook, the adapter creates a new one
-once and retries.
+characters. Discord has no "post as" for a bot, so the adapter posts through a webhook. The first time in
+a channel it lists the channel's webhooks and uses the first one that has a token and belongs to
+this bot's application, whatever its name. Only when there is none does it create one named
+`"LoopZero personas"` (`PERSONA_WEBHOOK_NAME`). It remembers the webhook for that channel. Listing
+and creating need the Manage Webhooks permission. If Discord answers that the webhook is unknown
+(error 10015) before any part was sent, the adapter forgets it, finds or creates one again, and
+retries once.
 
 - In a thread the message goes through the parent channel's webhook into the thread.
-- In a DM there are no webhooks, so the message goes out under the bot's own name.
-- Mentions in a persona message ping nobody, `out.replyTo` is not used, and attachments
-  (`attachments_unsupported`) and cards (`cards_unsupported`) are refused.
+- In a DM there are no webhooks, so the message goes out under the bot's own name, as
+  `sendMessage` sends it, with `out.replyTo` as the reply target.
+- Through a webhook, mentions ping nobody and `out.replyTo` is not used. Attachments (`attachments_unsupported`) and cards
+  (`cards_unsupported`) are refused everywhere.
 
 `startThread(channelId, messageId, name)` starts a public thread on a message. The name is trimmed
 and cut to 100 characters, the thread archives after a day without activity, and it needs the
@@ -374,15 +384,15 @@ For a client id of `123`, a redirect of `https://example.com/discord/callback` a
 https://discord.com/oauth2/authorize?client_id=123&scope=bot&permissions=309774584896&integration_type=0&response_type=code&redirect_uri=https%3A%2F%2Fexample.com%2Fdiscord%2Fcallback&state=s1
 ```
 
-`exchangeDiscordOAuthCode` throws `DiscordOAuthError`, and never puts the client secret in its
-message. Its `code` is:
+`exchangeDiscordOAuthCode` throws `DiscordOAuthError`. Its message includes the network error's
+message or Discord's `error` value as they are, without redaction. Its `code` is:
 
 | `code` | When |
 | --- | --- |
 | Discord's `error`, such as `invalid_grant` | Discord refused the exchange |
 | `http_<status>` | Discord refused it with no `error` field |
 | `network_error` | Discord could not be reached |
-| `missing_guild` | Discord answered without a server, because the link did not ask for the `bot` scope |
+| `missing_guild` | Discord's answer was not JSON, had no `guild`, or had a `guild` without a string `id` |
 
 ## Other exports
 
@@ -465,14 +475,17 @@ throwing. `error.code` is one of these:
 ## Limits and surprises
 
 - WebSocket only. There is no webhook mode, so run the bot in a process that stays up.
-- With `requireMention` on, guild messages are dropped until the client is ready. `runner.start()`
-  waits for ready, so this matters only for events you pass to `deliver()` yourself.
+- With `requireMention` on, guild messages are dropped while `client.user` is not set, since
+  the gate needs the bot's user id. discord.js sets it during login, before messages arrive, so
+  this mostly affects events you pass to `deliver()` before `connect()`.
 - `adapter.deliver(event)` applies the mention gate but not the bot filter, since a hand-built
   event has no discord.js author. An event it drops answers `"ok"`. Without discord.js
   mentions on `raw`, it looks for `<@id>` or `<@!id>` in the text.
 - The text keeps the mention markup (`<@123> hello`). Remove it yourself if the model should not
   see it.
-- `@types/node` 26 with `skipLibCheck: false` fails to compile discord.js's own types. The package
+- `@types/node` 26 with `skipLibCheck: false` fails to compile the types of
+  `@sapphire/shapeshift` 4, which discord.js pulls in, because they import
+  `InspectOptionsStylized` from `util`. The package
   ships `shims/types-node-26.d.ts`; add
   `node_modules/loopzero-gateway-discord/shims/types-node-26.d.ts` to `include` in your
   `tsconfig.json`, or pin `@types/node` to `^22`, or set `skipLibCheck: true`.
