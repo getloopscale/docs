@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, readSessionMessages } from "loopzero-sdk";
 
-const cwd = mkdtempSync(join(tmpdir(), "work-")); // the agent registry goes to <cwd>/.loopzero
+const cwd = mkdtempSync(join(tmpdir(), "work-")); // names the session folder and the registry entry
 const sessionDir = mkdtempSync(join(tmpdir(), "sessions-")); // default: ~/.loopzero
 
 const agent = await Agent.create({
@@ -54,9 +54,10 @@ All three keep something from earlier turns. They answer different needs.
 
 | | Session | [Memory](/loopzero/memory) | [Compaction](/loopzero/compaction) |
 | --- | --- | --- | --- |
-| What it keeps | The whole conversation of one agent, turn by turn, with tool calls | Facts the agent saved, such as "the user prefers metric units" | A summary that stands in for older turns of a session |
-| Who sees it | The agent with that `agentId` | Every agent that shares the memory folder or `userId` | The same agent, on its next sends |
-| Sent to the model | Replayed as messages, every send | Recalled into the prompt when relevant | Replayed in place of the turns it summarises |
+| What it keeps | The whole conversation of one agent, turn by turn, with tool calls | Facts saved as Markdown files, such as "the user prefers metric units" | A boundary record, the recent user messages and one summary message, appended to the session |
+| On by default | Yes | No: `memory: { enabled: true }` | Yes: after a run (other than one that ends deferred) whose last request used 90% or more of the effective context window, the session is compacted. You can also compact by hand |
+| Who sees it | The agent with that `agentId` | Agents with memory on that use the same memory folder and the same `userId` | The same agent, on its next sends and after a resume |
+| Sent to the model | The stored messages, on every send | Facts picked for the turn, in a `<memory>` block of the system prompt, and the tools `memory_search` and `memory_get` | The recent user messages and the summary, in place of the turns before the boundary |
 | Use it for | Continuing a chat after a restart, one conversation per user or ticket | Knowledge that outlives a conversation | Conversations that approach the context window |
 
 Use a session when the next message only makes sense with the previous ones. Start a new `agentId`
@@ -113,15 +114,34 @@ finished. A process that is killed during a run writes nothing for that turn.
 
 Within one process, `Agent.resume` reuses the options the agent was opened with, including
 `sessionStore`, `sessionDir` and `sessionOwnerId`, and lays the options you pass over them. A new
-process only has the registry file, `<cwd>/.loopzero/agents/registry.json`, which keeps the model,
-a string `systemPrompt` and `local.cwd`
-([What survives a restart](/loopzero/agents/lifecycle#what-survives-a-restart)). So after a restart:
+process only has the registry file, `~/.loopzero/projects/<encoded cwd>/agents/registry.json`. It
+keeps only some fields, even of options that are plain data:
+
+| Option | Kept in the registry | Dropped |
+| --- | --- | --- |
+| `name`, model id, string `systemPrompt` | all | |
+| `sendDefaults` | every field that is plain data | `currentTime.now`, so a custom clock becomes the system clock |
+| `memory` | `enabled`, `namespace`, `userId`, `scope`, `activeRecall`, `index` (`tools`, `backend`, embedding `provider` and `model`), `maxFacts`, `directory` | every other field, including `autoInject`, `review` and `mirror` |
+| `skills`, `plugins` | the enabled names | |
+| `context` | `manager`, `maxTokens` | `maxBytesPerFile`, `maxBytesTotal` |
+| `providers` | `routes[]` (`capability`, `provider`, `model`), `fallback` | `routes[].extractToolCallsFromContent`, `apiKeys`, `credentialPoolStrategy`, `muse.onApproval` |
+| `agents` (subagent definitions) | `description`, `prompt`, `model`, `tools`, `sandbox` | `withheldBuiltinTools` and every other field |
+| `local` | a string `cwd`, `settingSources`, `compatSources`, whether `sandboxOptions` is on | the rest |
+
+See [What survives a restart](/loopzero/agents/lifecycle#what-survives-a-restart). So after a restart:
 
 - The `apiKey` is gone. Pass it again, or set `LOOPZERO_API_KEY`.
 - `sessionDir` and `sessionStore` are gone. Pass them again, or the agent opens the default folder,
   finds nothing and starts with an empty conversation, without an error.
 - `sessionOwnerId` is gone. Pass it again, or the owner is not checked.
 - Tools and other options that are not in the registry are gone.
+- Dropped fields fall back to their defaults without an error. A restarted agent injects memory
+  again even if you set `autoInject: false`, stops reviewing turns and mirroring facts unless you
+  pass `memory.review` and `memory.mirror` again, uses the default context file limits, reads the
+  system clock instead of your `currentTime.now`, has no key pool (`providers.apiKeys`) to rotate,
+  denies every Muse permission request because `providers.muse.onApproval` is gone, and a
+  subagent can get back a built-in tool its definition withheld. Pass the full options to
+  `Agent.resume` in every new process.
 
 Secrets in some known formats, such as `sk-...` keys, are masked before the write. The masking has
 limits ([Secrets are masked](/loopzero/sessions/where-sessions-live#secrets-are-masked-before-the-write));
@@ -129,21 +149,22 @@ treat a session as sensitive data.
 
 ## Other copies on disk
 
-A `sessionStore` replaces the transcript files only. These files are still written under the
-agent's `cwd`, whatever the store:
+A `sessionStore` replaces the transcript files only. These files are still written to the local
+disk, in a state folder named after the agent's `cwd`, whatever the store:
 
 | File | Holds | Turn it off |
 | --- | --- | --- |
-| `<cwd>/.loopzero/agents/registry.json` | The agent's id, model, string system prompt and `cwd`. No messages | It is always written |
+| `<state root>/agents/registry.json` | The agent's id, `cwd` and the plain-data options listed above. No messages | `local: { registry: false }`. A restarted process then resumes only from a `sessionStore`, with `model` passed again |
 | `<memory root>/sessions/<runId>.md` | One file per finished run, with the user's message and the reply as text, each masked like the session and cut to 2,000 characters | `memory: { enabled: false }` on the agent |
 
-The memory root is `<cwd>/.loopzero/memory` by default, or `memory.directory` when you set it. With
-`memory.userId`, `users/<userId>` is added to it, with the id lowercased. So in a multi-user setup
+The state root is `~/.loopzero/projects/<encoded cwd>`, with the same encoding as the session
+folder. `LOOPZERO_HOME` replaces `~/.loopzero`, and `LOOPZERO_STATE_DIR` replaces the whole state
+root. The memory root is `<state root>/memory` by default, or `memory.directory` when you set
+it. With `memory.userId`, `users/<userId>` is added to it, with the id lowercased. So in a multi-user setup
 the summaries sit in one folder per user, and `Alice` and `alice` share one. The id must be 1 to 64
 characters, start with a letter or digit and hold only letters, digits, `-` and `_`. Any other id
 fails with `ConfigurationError` code `invalid_identifier`; the send still finishes, and no summary
-is written. Set `cwd` to a folder you control, and
-turn the summaries off when conversations must live only in your database.
+is written. Turn the summaries off when conversations must live only in your database.
 
 ## Next
 
