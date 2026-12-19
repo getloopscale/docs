@@ -14,8 +14,11 @@ const model = await startScriptedModelServer({
   ],
 });
 
-const cwd = await mkdtemp(join(tmpdir(), "loopzero-review-")); // the store goes to <cwd>/.loopzero/memory
-// The reviewer's run ignores local.sessionDir, so move every transcript with LOOPZERO_HOME.
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-review-"));
+// The reviewer's run ignores local.sessionDir, so move all state with LOOPZERO_HOME:
+// the store goes to <cwd>/.home/projects/<encoded cwd>/memory.
+// LOOPZERO_STATE_DIR would win over LOOPZERO_HOME, so clear it first.
+delete process.env.LOOPZERO_STATE_DIR;
 process.env.LOOPZERO_HOME = join(cwd, ".home");
 const agent = await Agent.create({
   apiKey: "test",

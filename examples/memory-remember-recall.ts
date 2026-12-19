@@ -2,6 +2,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, listMemoryFacts } from "loopzero-sdk";
+import { stateRoot } from "loopzero-sdk/persistence";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
 // Scripted model: a local server with two fixed replies, so the run is offline and the example can print
@@ -10,12 +11,13 @@ const model = await startScriptedModelServer({
   steps: [{ text: "Noted." }, { text: "make ship" }],
 });
 
-const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store goes to <cwd>/.loopzero/memory
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-"));
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps the store in <cwd>/.state/memory, not ~/.loopzero
 const createAgent = () =>
   Agent.create({
     apiKey: "test",
     model: model.model,
-    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
     memory: { enabled: true },
   });
 
@@ -27,7 +29,7 @@ await first.dispose();
 console.log("Stored:");
 for (const fact of await listMemoryFacts(cwd)) console.log(`  ${fact.id}: ${fact.text}`);
 console.log("\nMEMORY.md:");
-console.log(await readFile(join(cwd, ".loopzero", "memory", "MEMORY.md"), "utf8"));
+console.log(await readFile(join(stateRoot(cwd), "memory", "MEMORY.md"), "utf8"));
 
 // Agent 2: a new agent with an empty conversation. The SDK recalls the fact into its prompt.
 const second = await createAgent();

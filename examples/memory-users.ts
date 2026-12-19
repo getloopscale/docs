@@ -5,6 +5,7 @@ import { addMemoryFact, Agent, listMemoryFacts, memoryPartitionId, removeMemoryF
 
 // Per-user stores, written from your code and read by agents.
 const cwd = await mkdtemp(join(tmpdir(), "loopzero-users-"));
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps the store in <cwd>/.state/memory, not ~/.loopzero
 
 // Seed two users' memories without an agent. userId must match [a-z0-9][a-z0-9-_]*.
 await addMemoryFact(cwd, "Prefers metric units.", { userId: "ada" });
@@ -32,7 +33,7 @@ for (const userId of ["ada", "bob"]) {
   const agent = await Agent.create({
     apiKey: process.env.OPENROUTER_API_KEY,
     model: { id: "openai/gpt-4o-mini" },
-    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
     memory: { enabled: true, userId },
   });
   const run = await (await agent.send("Which units do I prefer? Answer in a few words.")).wait();

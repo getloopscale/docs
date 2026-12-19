@@ -18,12 +18,13 @@ const messages = [
 const diagnostics: string[] = [];
 setDiagnosticsSink((line) => diagnostics.push(line.trim()));
 
-const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store goes to <cwd>/.loopzero/memory
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-"));
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps the store in <cwd>/.state/memory, not ~/.loopzero
 const createAgent = () =>
   Agent.create({
     apiKey: process.env.OPENAI_API_KEY,
     model: "openai/gpt-4o-mini",
-    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
     memory: { enabled: true },
   });
 

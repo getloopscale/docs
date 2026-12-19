@@ -3,13 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
-const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the memory store lives under cwd
+const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-")); // the store is keyed by cwd
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps the store in <cwd>/.state/memory, not ~/.loopzero
 
 const createAgent = () =>
   Agent.create({
     apiKey: process.env.OPENROUTER_API_KEY,
     model: { id: "openai/gpt-4o-mini" },
-    local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+    local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
     memory: { enabled: true },
     systemPrompt: "You are concise. Recall from memory when asked.",
   });

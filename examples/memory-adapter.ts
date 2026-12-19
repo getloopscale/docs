@@ -2,7 +2,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  Agent, extractRawId, type MemoryAdapter, type MemoryFact, MemoryAdapterError, mkMemoryId, Plugin, Tool,
+  Agent, extractRawId, type SDKAgent, type MemoryAdapter, type MemoryFact, MemoryAdapterError, mkMemoryId, Plugin, Tool,
 } from "loopzero-sdk";
 import { z } from "zod";
 
@@ -62,20 +62,22 @@ try {
 
 // 2. The adapter registered in an agent. agent.memory routes to it, and a tool lets the model search it.
 const cwd = await mkdtemp(join(tmpdir(), "loopzero-adapter-"));
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps run state in <cwd>/.state, not ~/.loopzero
+let agent: SDKAgent | undefined; // declared with a type so the tool's handler can reach the agent created below
 const recallTool = Tool.create({
   name: "recall_memory",
   description: "Search what is remembered about the current user. Pass one or two keywords.",
   inputSchema: z.object({ query: z.string() }),
   handler: async ({ query }) => {
-    const found = (await agent.memory?.recall(query, undefined, 5)) ?? [];
+    const found = (await agent?.memory?.recall(query, undefined, 5)) ?? [];
     console.log("tool recall_memory ->", found.map((f) => f.content));
     return found.map((f) => f.content).join("\n") || "nothing remembered";
   },
 });
-const agent = await Agent.create({
+agent = await Agent.create({
   apiKey: process.env.OPENROUTER_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
-  local: { cwd, sessionDir: join(cwd, ".sessions") }, // transcripts stay in the temp folder
+  local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
   plugins: [mapMemory()],
   memoryContext: { userId: "ada" },
   tools: [recallTool],
