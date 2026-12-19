@@ -9,7 +9,7 @@ const cache = Cache.semantic({
   threshold: 0.35, //                   how far apart two prompts may be and still match
   ttl: { default: "1h", exclude: /\b(today|now|latest)\b/i },
   namespace: "support",
-  modelId: model.id, //                 answers from another model never match
+  modelId: model.id, //                 keep it equal to the model you call
 });
 
 const agent = await Agent.create({

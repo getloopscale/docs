@@ -7,7 +7,7 @@ const cache = Cache.semantic({
   embedder: createLexicalEmbedder(), // matches shared words; makes no API call
   threshold: 0.35, //                   how far apart two prompts may be and still match
   namespace: "support",
-  modelId: model.id, //                 answers from another model never match
+  modelId: model.id, //                 keep it equal to the model you call
 });
 
 const agent = await Agent.create({

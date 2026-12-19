@@ -13,7 +13,7 @@ const prompts = [
   "  how do I DEPLOY the app? ", //     same words, other case and spacing
   "How do I deploy my application?", // two words differ
   "How do I delete the app?", //        one word differs, and the meaning flips
-  "What is the capital of France?", //  nothing in common
+  "What is the capital of France?", //  shares only "the": distance 0.83
 ];
 
 for (const prompt of prompts) {
