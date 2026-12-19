@@ -26,7 +26,9 @@ async function handleRequest(caller: Caller, message: string) {
   return boundary.withAgent(caller, async (agent) => {
     const run = await agent.send(message);
     const result = await run.wait(); // finish the run before withAgent disposes the agent
-    return { agentId: agent.agentId, status: result.status, reply: String(result.result ?? "") };
+    // On a failed run, result.error says why (a model or network failure, for example).
+    const reply = result.status === "error" ? `${result.error?.code ?? ""} ${result.error?.message ?? ""}` : result.result;
+    return { agentId: agent.agentId, status: result.status, reply: String(reply ?? "") };
   });
 }
 
