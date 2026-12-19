@@ -31,6 +31,9 @@ const agent = await Agent.create({
   local: { cwd: dir, sessionDir: dir },
 });
 
+// Each run's end, so the program can wait for the server side to finish before it shuts down.
+const runEnds: Promise<unknown>[] = [];
+
 const server = createServer(async (req, res) => {
   const message = new URL(req.url ?? "/", "http://localhost").searchParams.get("q") ?? "Say hello.";
   // Listen for a hang-up before anything else: send() itself can wait behind another turn.
@@ -42,15 +45,17 @@ const server = createServer(async (req, res) => {
   res.flushHeaders(); // writeHead alone holds the headers until the first write
   const write = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 
-  // onDelta receives the model's text as it is generated. The signal cancels the run,
-  // including the model request in flight, when the client goes away.
+  // onDelta receives the model's text as it is generated. The signal cancels the run
+  // when the client goes away; several deltas can still arrive after that.
   const run = await agent.send(message, {
     signal: hangUp.signal,
     onDelta: ({ update }) => {
-      if (update.type === "text-delta") write("delta", { text: update.text });
+      if (update.type === "text-delta" && !res.destroyed) write("delta", { text: update.text });
     },
   });
-  const result = await run.wait();
+  const ended = run.wait();
+  runEnds.push(ended);
+  const result = await ended;
   console.log(`[server] run ${result.status}`);
   if (!res.destroyed) {
     // usage is missing when no model call completed: send null instead.
@@ -87,7 +92,8 @@ const controller = new AbortController();
 const second = await fetch(`${base}/?q=${encodeURIComponent("Write 300 words about lighthouses.")}`, { signal: controller.signal });
 await second.body!.getReader().read();
 controller.abort();
-await new Promise((resolve) => setTimeout(resolve, 1000));
+// Wait until the server has seen both runs end, then shut down.
+await Promise.all(runEnds);
 
 server.close();
 await agent.dispose();
@@ -104,7 +110,9 @@ It prints, with the model's own list of rivers:
 
 The number of deltas depends on how the provider splits the text. The second request shows the
 cancel path: the client reads the first bytes and aborts, the server sees `close` before the
-response finished, aborts the signal, and the run ends with `status: "cancelled"`.
+response finished, aborts the signal, and the run ends with `status: "cancelled"`. The program waits
+for that run to end before it closes the server and disposes the agent, because disposing an agent
+aborts a run still in progress.
 
 How it fits together:
 
@@ -118,7 +126,8 @@ How it fits together:
 - Call `res.flushHeaders()` after `writeHead`. Node sends the headers with the first body write, so
   without it the client waits for the first delta before its `fetch` resolves.
 - `run.wait()` still resolves at the end. The `done` event here sends `status` and `usage`; add
-  `result` or `cost` if the client needs them. Each of them can be missing, as listed in
+  `result` or `cost` if the client needs them. `status` is always there; `usage`, `result` and
+  `cost` can be missing, as listed in
   [Fields that can be missing](/loopzero/server/serve-an-agent-over-http#fields-that-can-be-missing).
 
 A browser `EventSource` can only send `GET` requests. For a `POST` with a JSON body, read the
@@ -169,7 +178,7 @@ run. The [streaming section](/loopzero/streaming) covers `SDKMessage` in full.
 
 | Call | What it stops |
 | --- | --- |
-| `send(message, { signal })` | The run, from the moment the signal aborts. It reaches the model request, so the provider connection closes. A send still waiting behind another turn ends `cancelled` without calling the model, and an already aborted signal never calls it |
+| `send(message, { signal })` | The run. While the model's reply streams, the abort takes effect when the provider's next chunk arrives: the run then ends `cancelled` and the provider connection closes. Every text record already in the chunk being read is still delivered, so several `onDelta` calls can fire after the abort; check `signal.aborted` in each one. A provider that stalls holds the run until its next chunk or the 60-second stream idle timeout. A send still waiting behind another turn ends `cancelled` without calling the model, and an already aborted signal never calls it |
 | `run.cancel()` | The run. It ends with `status: "cancelled"`; text not yet received is dropped. You need the `Run` first, so it cannot stop a send that is still queued |
 | `ctx.signal` in a tool handler | Nothing by itself: it tells a cooperative tool that the run was cancelled, so it can stop early |
 

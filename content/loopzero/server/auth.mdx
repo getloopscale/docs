@@ -17,27 +17,31 @@ and does not talk to a provider itself:
   [`loopzero-auth-google`](/loopzero/plugins/auth-google) ship ready ones, and any object with a
   `name` and two methods works.
 
-Once a user is signed in, `auth.getSession(req)` gives you their id for the
-[pool key and the tools](/loopzero/server/conversations-and-users).
+Once a user is signed in, `auth.getSession(req)` returns whatever your session manager stored for
+them, or `null`. Store a user id in the session (the example below stores `userId`) and you can use
+it for the [pool key and the tools](/loopzero/server/conversations-and-users).
 
 ## The flow end to end
 
-This program runs a `node:http` server with the four auth routes and a stand-in identity provider
-under `/fake-idp`, then drives it with `fetch` the way a browser would. It calls no model and needs
-no account:
+The program below is `examples/server-oauth-flow.ts` in this repository. It defines an in-memory
+session manager and a provider named `demo`, serves `GET /auth/<provider>`,
+`GET /auth/demo/callback`, `POST /auth/signout`, `GET /me` and a stand-in identity provider under
+`/fake-idp` from one `node:http` server, then sends requests with `fetch` and a small cookie jar,
+the way a browser would. It calls no model and needs no account:
 
 <include cwd lang="ts" meta='title="server-oauth-flow.ts"'>examples/server-oauth-flow.ts</include>
 
-It prints the same thing on every run:
+Its recorded output:
 
 <include cwd lang="text">components/example-outputs/server-oauth-flow.txt</include>
 
 What happens at each step:
 
-1. `GET /auth/demo?returnTo=/dashboard` calls `startSignIn`. It returns a `302` to the provider's
-   authorization URL and sets the `__Host-loopzero_oauth_tx` cookie, which holds the transaction
-   encrypted.
-2. The provider sends the browser back to `/auth/demo/callback` with `code` and `state`.
+1. The example's `GET /auth/demo?returnTo=/dashboard` route calls `startSignIn`. That returns a
+   `302` to the URL the provider's `createAuthorizationURL` built, and sets the
+   `__Host-loopzero_oauth_tx` cookie, which holds the transaction encrypted.
+2. The example's `/fake-idp/authorize` route redirects to `/auth/demo/callback` with `code` and
+   `state`, as a real provider would after the user agrees.
 3. `finishSignIn` reads the transaction cookie, compares `state`, calls the provider's
    `handleCallback`, passes the profile to `onSignIn`, writes the session and clears the transaction
    cookie. It returns `{ session, returnTo }`.
@@ -68,7 +72,7 @@ Auth.create<TSession>(options: DefineAuthOptions<TSession>): AuthOrchestrator<TS
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
 | `session` | `SessionManager<TSession>` | Required | Reads and writes your session cookie |
-| `providers` | `AuthProvider<unknown, string>[]` | `[]` | The providers, looked up by `name`. Empty is allowed: then only `signIn` works |
+| `providers` | `AuthProvider<unknown, string>[]` | `[]` | The providers, looked up by `name`. Empty is allowed: `signIn`, `signOut` and `getSession` still work, and the four flow methods throw `AuthProviderNotFoundError` |
 | `onSignIn` | `({ profile, provider }) => Promise<TSession>` | The profile is stored as the session | Turns a provider profile into the session you store |
 | `onSignOut` | `(session: TSession \| null) => void \| Promise<void>` | None | Called after `signOut` destroyed the session |
 
@@ -100,13 +104,15 @@ interface SessionManager<TSession> {
 | `getSession` | `getSession` | Return the session of this request, or `null` |
 | `createSession` | `finishSignIn`, `signIn` | Store `data` and set the session cookie on `res` |
 | `destroySession` | `signOut` | Clear the session cookie |
-| `rotateSession` | `finishSignIn`, `signIn`, before `createSession` | Retire the session id the request arrived with, so an id planted before sign-in stops working. An error it throws is ignored |
+| `rotateSession` | `finishSignIn`, `signIn`, before `createSession` | Whatever your manager needs to do with the session the request arrived with before a new one is written. A server-side store should delete the old id here, as the example does. Its return value is not used, and an error it throws is ignored |
 | `createSessionWeb` | `finishSignInWeb` | Append the session `Set-Cookie` to `headers`. Optional; must issue a fresh session id, because the Web flow does not call `rotateSession` |
 | `getCookieSecret` | `Auth.create` | Optional. The secret that encrypts the transaction cookie. With an array, the first entry is used |
 
 The example above implements one in memory. `createSessionManager(config)` from
 `loopzero/server/auth` is a ready one that keeps the session encrypted in the cookie itself; it has
-neither `createSessionWeb` nor `getCookieSecret`.
+neither `createSessionWeb` nor `getCookieSecret`. Its `rotateSession` decrypts the old cookie and
+writes a fresh encrypted copy. It keeps no server-side record, so a copy of the old cookie stays
+valid until its `maxAge` runs out.
 
 ### `createSessionManager` options
 
@@ -116,7 +122,7 @@ neither `createSessionWeb` nor `getCookieSecret`.
 | `cookieName` | `string` | `"loopzero_session"` | The name of the session cookie |
 | `maxAge` | `number` | `604800` (7 days) | Seconds the cookie and the session inside it stay valid |
 
-The cookie gets `HttpOnly; SameSite=Lax; Path=/` and `Max-Age`. It does not get `Secure`.
+The cookie gets `HttpOnly; SameSite=Lax; Max-Age=<maxAge>; Path=/`, and `Secure` as well when `NODE_ENV` is `production`.
 
 `createSessionManager` checks the secret when it is called and throws a plain `Error`:
 
@@ -159,6 +165,7 @@ interface AuthProvider<TProfile, TName extends string = string> {
 interface OAuthTransaction {
   state: string;          // 24 random bytes, base64url
   pkceVerifier?: string;  // 32 random bytes, base64url, set on every transaction
+  nonce?: string;         // 24 random bytes, base64url, set on every transaction, for OIDC providers
   returnTo?: string;      // the checked returnTo, absent when it resolved to "/"
   createdAt: number;
   expiresAt: number;      // createdAt + 10 minutes
@@ -255,12 +262,14 @@ flow needs no database and works across server instances.
 | Name | `__Host-loopzero_oauth_tx` |
 | Attributes | `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600` |
 | Lifetime | 10 minutes. A later callback fails with `oauth_transaction_expired` |
-| Contents | `state`, `pkceVerifier`, `returnTo`, `createdAt`, `expiresAt`, as JSON |
+| Contents | `state`, `pkceVerifier`, `nonce`, `createdAt`, `expiresAt`, and `returnTo` when it is not `/`, as JSON |
 | Encryption | AES-256-GCM, with a key derived from the secret by HKDF-SHA256 |
 | Cleared | On a successful `finishSignIn` or `finishSignInWeb`. A failed callback leaves it in place until it expires |
 
-The `__Host-` prefix and `Secure` mean a browser keeps the cookie only over HTTPS. Serve the auth
-routes over HTTPS, or behind a proxy that terminates TLS.
+The cookie is always written with the `__Host-` prefix and `Secure`, also outside production.
+Browsers treat such cookies by their own rules for HTTPS and local hosts, which these packages do
+not control and which the examples here do not test; serve the auth routes over HTTPS, or behind a
+proxy that terminates TLS.
 
 ### The secret
 
@@ -306,7 +315,7 @@ It prints:
 "/../admin" -> /../admin
 ```
 
-- A path that starts with `/` and stays on the origin is kept as written, `..` included.
+- The value is trimmed of surrounding whitespace first. A path that starts with `/` and stays on the origin is then kept as written, `..` included.
 - An absolute URL on the same origin becomes its path, query and hash.
 - A protocol-relative `//host/path` is checked by the origin it resolves to. On another host it
   becomes `/`. On the same host it is returned as written, with both slashes: `//app.example.com/foo`
@@ -414,7 +423,7 @@ retryable.
 | `AuthProviderNotFoundError` | `auth_provider_not_found` | the four flow methods | `Auth provider not found: 'gitlab'. Register it in defineAuth({ providers: [...] }).` It also has `providerName` |
 | `AuthCallbackError` | `oauth_transaction_expired` | `finishSignIn`, `finishSignInWeb` | `OAuth transaction cookie missing or expired (>10min). Please retry sign-in.` |
 | `AuthCallbackError` | `oauth_state_mismatch` | the same | `OAuth state mismatch. Possible CSRF attempt or stale callback.` |
-| `AuthCallbackError` | `oauth_provider_error` | the same | `Provider returned error: <error> (<error_description>)`, for any `?error=` other than `access_denied` |
+| `AuthCallbackError` | `oauth_provider_error` | the same | `Provider returned error: <error>`, followed by ` (<error_description>)` when the description is present and not empty, for any non-empty `?error=` other than `access_denied`. An empty `?error=` is ignored |
 | `AuthCancelledError` | `user_declined_consent` | the same | The provider's `error_description`, or `User declined consent at provider`. It extends `AuthCallbackError` and has `errorDescription` |
 
 The provider's `?error=` is checked first, so a declined sign-in reports `AuthCancelledError` even
