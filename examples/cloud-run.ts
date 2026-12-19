@@ -1,4 +1,4 @@
-// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key simulates the run locally.
+// Scripted model: a loopzero_test_ key makes the SDK build and run the cloud agent in this process, with no service and no model call.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,5 +38,5 @@ const file = await agent.downloadArtifact(artifacts[0].path);
 console.log("content:", file.toString("utf8").trim());
 
 await agent.dispose();
-// A cloud send leaves a timer that keeps Node alive for up to 5 minutes after the run ends.
+// A cloud send leaves a timer that keeps Node alive for up to 5 minutes after the send.
 process.exit(0);

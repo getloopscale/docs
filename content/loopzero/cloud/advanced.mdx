@@ -14,12 +14,13 @@ from a fixed list of operations the runtime never performs. It does not look at 
 URL, so `supports("listArtifacts")` is `true` on every cloud agent, while `listArtifacts()` works
 only in fixture mode and rejects with `cloud_runtime_pre_release` otherwise.
 
-The agent id does not tell the runtimes apart either: an `agentId` you pass is used as given. Keep
+The agent id does not tell the runtimes apart either. Without a base URL an `agentId` you pass is
+kept as given, and with one the service's id replaces it, so a `bc-` prefix proves nothing. Keep
 track of which agent is which where you create them:
 
 ```ts
 // Needs: a key for openai/gpt-4o-mini in OPENAI_API_KEY, for the local agent
-// Scripted model: only the cloud agent is simulated, with a loopzero_test_ key, because the LoopScale service is not live yet.
+// Scripted model: only the cloud agent is simulated, with a loopzero_test_ key, so the example needs no service.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -71,8 +72,35 @@ agents. Fork inheritance requires local credential + system-prompt access. Use a
 into your schema with a second call made in your process: a short-lived local agent with the cloud
 agent's `model` and `apiKey`, in the current directory. That second call needs a key the model
 provider accepts, which a LoopScale key is not. In fixture mode the local step gets text instead of
-a tool call and throws `GenerateObjectError` `no_tool_call`. To get structured data from a cloud
-agent today, ask for JSON in the message and parse `result.result` yourself.
+a tool call and throws `GenerateObjectError` `no_tool_call`, with the message ``The model returned
+text instead of calling the `output` tool.`` Before that second call, the cloud run's result is
+checked, and these also throw `GenerateObjectError`:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `upstream_run_failed` | The cloud run ended `"error"` | `Agent run failed before an answer could be structured: <error message> [<error code>]`, with `unknown error` and `?` when the run has no `error` |
+| `run_cancelled` | The cloud run ended `"cancelled"` | `Agent run was cancelled before an answer could be structured.` |
+| `no_text_answer` | The cloud run finished with no text | `The tool loop finished with no text answer (tool-only completion) — there is nothing to structure.` |
+
+After the local call, two more codes can follow. `no_tool_call` is the one above. `parse_failed`,
+with the message `Schema parse failed after all retries.`, means the last attempt called the tool and
+its value failed your schema. Earlier attempts may have made no tool call at all; only the last one
+decides between the two codes. Two `errorStrategy` values return instead of throwing, and both put
+the last attempt's unparsed value in `raw`. With `"return-raw"`, `object` is that value as it came.
+With `"return-partial"` and an object schema, `object` keeps only the top-level fields that pass
+their own schema: for `{ a: "ok", b: "bad" }` against a schema of a string `a` and a number `b`,
+`object` is `{ a: "ok" }`. A schema with no object shape, such as a union or an array, gets no
+salvage: `object` is the raw value unchanged, as with `"return-raw"`. So does a raw value that is
+not an object.
+
+With `throwOnError: true` on the agent, a cloud run that ended `"error"` with an `error.cause` makes
+`generate` reject with that cause before these checks. A run that ended `"error"` with no `error`
+or no `cause`, such as one the service reported `ERROR` or `EXPIRED`, still throws
+`GenerateObjectError` `upstream_run_failed`. A status the SDK does not know, such as `PAUSED`, then rejects with
+`NetworkError` `cloud_run_unknown_status`, not `GenerateObjectError`. Catch `LoopZeroAgentError` to
+cover both.
+
+`GenerateObjectError` is exported from `loopzero-sdk`, not from `loopzero-sdk/errors`.
 
 ## Concurrent sends
 
@@ -91,13 +119,16 @@ create one agent per task.
   `cloud_runtime_pre_release`, and `Agent.getRun(runId, { runtime: "cloud", agentId })` throws the
   same code. `Agent.listRuns(agentId)` returns no runs for a cloud agent.
 - **Fixture values are fixed.** Fixture mode always replies `Cloud run completed.`, reports the
-  `getloopscale/example` branch and pull request, and lists `dist/report.txt`. It does not look at
-  your message, repositories or options beyond the checks in `Agent.create`.
+  `getloopscale/example` branch and pull request, and lists `dist/report.txt`, whatever your message
+  and repositories. Your message and the agent's model do appear in its `system` and `user` events,
+  and send options are checked and applied as on any cloud send ([Send options](/loopzero/cloud/configure#send-options)).
 - **The registry is local.** `Agent.archive`, `unarchive`, `rename` and `delete` change
   `.loopzero/agents/registry.json` only ([Manage cloud agents](/loopzero/cloud/manage-cloud-agents)).
-- **`throwOnError` misses errors the service reports.** A `result` event with status `ERROR` ends the
-  run as `"error"` without `result.error`, so `throwOnError: true` does not reject. Check
-  `result.status`.
+- **`throwOnError` misses errors the service reports.** A `result` event with status `ERROR` or
+  `EXPIRED` ends the run as `"error"` without `result.error`, so `throwOnError: true` does not
+  reject. Check `result.status`.
+- **A silent stream fails after 60 seconds.** When the run's event stream sends nothing for 60000 ms,
+  the run ends `"error"` with `NetworkError` `stream_idle_timeout`.
 - **A request that never got an answer is an `UnknownAgentError`.** With `throwOnError: true`, a
   refused connection rejects with `UnknownAgentError` and no `code`, not `NetworkError`. Catch
   `LoopZeroAgentError` to cover both.
@@ -115,7 +146,9 @@ from a browser or another service.
 
 ## Errors
 
-Error classes come from `loopzero-sdk/errors`. All of them extend `LoopZeroAgentError`. Most carry a
+The error classes in these tables come from `loopzero-sdk/errors`, and all of them extend
+`LoopZeroAgentError`. `GenerateObjectError` ([above](#generate-on-a-cloud-agent)) comes from
+`loopzero-sdk`. Most carry a
 `code`; the exceptions are the `UnknownAgentError` for a run request that got no answer, and an error
 mapped from an HTTP response whose body names no `code` (see [On the create request](#on-the-create-request)). Messages are quoted as
 the SDK writes them; `<name>`, `<key>` and similar stand for your values.
@@ -137,7 +170,7 @@ Each of these throws before any request is sent.
 | `invalid_decision_settings` | `ConfigurationError` | `decisions` is set to an object | `decisions is local-only: a cloud agent cannot run its tool` |
 | `invalid_decision_settings` | `ConfigurationError` | `decisions` is not an object | `decisions must be an object: { model?, maxRetries? }` |
 | `cloud_incompatible_mcp_stdio_local` | `ConfigurationError` | A stdio MCP `command` starts with `/`, `~/`, `./` or `../` | `MCP server "<name>" uses a local-FS command path (<command>). Cloud agents can't reach local binaries — use a bare command (npx, uvx, node, …) that the PaaS VM image provides, or switch to an HTTP MCP server.` |
-| `cloud_stdio_cwd_rejected` | `ConfigurationError` | A stdio MCP server sets `cwd` | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` |
+| `cloud_stdio_cwd_rejected` | `ConfigurationError` | A stdio MCP server sets a non-empty `cwd`; `cwd: ""` passes | `MCP server "<name>" uses stdio with cwd, which is rejected for cloud agents` |
 | `cloud_incompatible_mcp_transport` | `ConfigurationError` | A URL MCP server's `type` is not `"http"` | `MCP server "<name>" uses transport "<type>", which a cloud agent cannot send. Use type "http" (Streamable HTTP) or run the agent locally.` |
 | `mcp_auth_unsupported` | `ConfigurationError` | An MCP server sets `auth.oauth` | `MCP server "<name>" declares auth.oauth, which the SDK cannot run for a cloud agent` |
 | `mcp_auth_unsupported` | `ConfigurationError` | An MCP server sets `auth` without `oauth` | `MCP server "<name>" declares auth without auth.oauth, which the SDK cannot honour; use auth.oauth or set an Authorization header` |
@@ -191,7 +224,9 @@ one status with a fallback code: `NetworkError` with code `timeout`.
 | `agent_disposed` | `AgentDisposedError` | `send` | The agent was disposed | `Agent "<id>" has been disposed. Create a new agent or use Agent.resume().` |
 | `cloud_run_http_error` | `NetworkError`, in `result.error` | the run | The run request answered a non-2xx status | `Cloud Run endpoint returned <status>: <first 200 characters of the body>` |
 | `invalid_model_selection`, `invalid_service_tier`, `invalid_model_param` | `ConfigurationError` | `send` | An invalid `model` send option | As at `Agent.create` |
-| `cloud_run_unknown_status` | `NetworkError`, in `result.error` | the run | The stream sent a status token the SDK does not know | `Cloud Run stream reported an unrecognised status "<token>"; expected one of CREATING, RUNNING, FINISHED, ERROR, CANCELLED, EXPIRED (case-insensitive)` |
+| `cloud_run_unknown_status` | `NetworkError`, in `result.error` | the run | A `status` event with a token the SDK does not know | `Cloud Run stream reported an unrecognised status "<token>"; expected one of CREATING, RUNNING, FINISHED, ERROR, CANCELLED, EXPIRED (case-insensitive)` |
+| `cloud_run_unknown_status` | `NetworkError`, in `result.error` | the run | A `result` event with a status the SDK does not know | `Cloud Run stream reported an unrecognised status "<token>"; expected one of creating, running, finished, error, cancelled, expired (case-insensitive)` |
+| `stream_idle_timeout` | `NetworkError`, in `result.error` | the run | The stream sent nothing for 60000 ms | `SSE stream idle for 60000ms — upstream stalled` |
 | none | `UnknownAgentError`, in `result.error.cause` | the run | The run request got no answer | The `fetch` error's message, such as `fetch failed` |
 | `cloud_runtime_pre_release` | `ConfigurationError` | `listArtifacts` | Outside fixture mode | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` |
 | `cloud_runtime_pre_release` | `ConfigurationError` | `downloadArtifact` | Outside fixture mode | `Cloud runtime is pre-release. downloadArtifact() will fetch real PaaS artifacts when the cloud runtime ships; today it is only available in fixture mode (loopzero_test_* keys).` |
@@ -203,7 +238,8 @@ one status with a fallback code: `NetworkError` with code `timeout`.
 | `unsupported_run_operation` | `UnsupportedRunOperationError` | `runToCompletion` | Not available on a cloud agent | `Agent.runToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` |
 | `unsupported_run_operation` | `UnsupportedRunOperationError` | `streamToCompletion` | Not available on a cloud agent | `Agent.streamToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` |
 | `unsupported_run_operation` | `UnsupportedRunOperationError` | `usePersonality` | Not available on a cloud agent | `Agent.usePersonality() is not supported on cloud agents (pre-release). Use a local agent or wait for cloud GA.` |
-| `unknown_agent` | `UnknownAgentError` | `Agent.get`, `Agent.resume`, `Agent.rename`, `Agent.archive`, `Agent.unarchive`, `Agent.listRuns` | The id is not in this process or the registry | `Agent <id> not found` |
+| `unknown_agent` | `UnknownAgentError` | `Agent.get`, `Agent.rename`, `Agent.archive`, `Agent.unarchive`, `Agent.listRuns` | The id is not in this process or the registry | `Agent <id> not found` |
+| `unknown_agent` | `UnknownAgentError` | `Agent.resume` | The id is not in this process or the registry, and no `local.sessionStore` holds records for it. The store is read only when the options passed to `resume` also set `model` | `Agent "<id>" not found. Use Agent.create({ agentId, ... }) for first-time setup, or catch UnknownAgentError to branch resume-vs-create.` |
 
 ## Next
 

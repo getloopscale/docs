@@ -1,4 +1,4 @@
-// Scripted model: a cloud agent runs only on the LoopScale service, which is not live yet; a loopzero_test_ key builds it locally.
+// Scripted model: a loopzero_test_ key makes the SDK build and run the cloud agent in this process, with no service and no model call.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
