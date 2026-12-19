@@ -16,7 +16,7 @@ const boundary = createAgentBoundary({
       systemPrompt:
         `You answer questions for ${caller.name}, who is on the ${caller.plan} plan. ` +
         "Answer in one short sentence and address them by name.",
-      // Keep this caller's data off disk: no transcript, no registry entry.
+      // No memory summary and no registry entry for this caller. The session transcript is still written.
       memory: { enabled: false },
       local: { registry: false },
     }),
