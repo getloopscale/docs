@@ -1,7 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
 // No model is called: onBeforeCreate and onBeforeSend run before any request leaves the process.
 // The model id names a local Ollama model, which needs no key; it is never contacted.
+// A fresh temporary working directory, so the agent registry is new on every run.
+const cwd = mkdtempSync(join(tmpdir(), "hooks-tool-callbacks-"));
 const blocked = new Set(["user-42"]);
 const sendsLeft = new Map<string, number>([["ticket-7", 0]]);
 
@@ -14,6 +19,7 @@ const onBeforeCreate = ({ conversationId, userId }: { conversationId: string; us
 try {
   await Agent.create({
     model: { id: "ollama/llama3.2" },
+    local: { cwd },
     metadata: { userId: "user-42" },
     onBeforeCreate,
   });
@@ -25,6 +31,7 @@ try {
 const agent = await Agent.create({
   agentId: "ticket-7",
   model: { id: "ollama/llama3.2" },
+  local: { cwd },
   metadata: { userId: "user-7" },
   onBeforeCreate,
   onBeforeSend: ({ conversationId, previousMessageCount }) => {
