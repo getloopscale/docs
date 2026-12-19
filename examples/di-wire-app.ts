@@ -1,7 +1,8 @@
 import "reflect-metadata";
 import { Container, Injectable, Scope } from "loopzero-di";
 
-// The classes with constructor parameters are registered with useFactory and an inject list.
+// The classes with constructor parameters are built inside useFactory: most get their arguments
+// from an inject list, and RequestContext reads the request seed with container.requestSeed().
 // That wiring needs no decorator metadata, so this file runs under tsx as well as tsc.
 
 interface Order {
