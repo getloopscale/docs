@@ -57,8 +57,11 @@ stored them, so with a slow store a later submit can get a slot first. The limit
 registry in one loaded copy of `loopzero-sdk`, not to the store: two processes sharing a JSON folder
 each run up to their own limit.
 
-`Task.submit` resolves only once its task has a slot. With every slot taken, `await Task.submit(...)`
-waits until a running task ends, even though the task is already stored and visible to `Task.get`:
+A `Task.submit` that stores a new task resolves only once that task has a slot. With every slot
+taken, `await Task.submit(...)` waits until a running task ends, even though the task is already
+stored and visible to `Task.get`. Two kinds of submit return without a slot: one whose ID is already
+stored (it returns the stored handle) and a new one whose `signal` is already aborted (it returns at once
+and the task ends `cancelled`):
 
 ```ts
 import { Task } from "loopzero-sdk";
@@ -126,14 +129,17 @@ ID that is already stored returns the stored handle and does not call `work`, so
 your own key, such as `import-<upload id>`, keeps a retry that comes after the first submit has
 resolved from starting the same work twice.
 
-Within one task registry, submits of the same ID wait for each other: the second looks the ID up
-only after the first has stored it, so two `Task.submit` calls started in the same tick run `work`
-once and both get a handle. The lock belongs to the registry, and the ESM and CommonJS builds of
-`loopzero-sdk` each have their own: a process that loads both (one module `import`s the SDK and
-another `require`s it) can run `work` twice for one ID, even with one shared store. Across processes
-there is no lock at all. The lookup and the insert are two
-separate store calls, so two processes that submit the same ID at the same moment can both pass the
-lookup and both run `work`. Give each ID to one process, or claim the ID in your own database first.
+Within one task registry, submits of the same ID wait for each other: the second starts its store
+call only after the first has finished its own. The store call is `insertIfAbsent` when the store
+has it, an atomic "store unless the ID is taken" that also returns the handle already there. Every
+built-in store has it: `InMemoryTaskStore` checks its map, `JsonFileTaskStore` creates the file
+with an exclusive link that fails when it exists, and `PostgresTaskStore` runs
+`INSERT ... ON CONFLICT (task_id) DO NOTHING`. So two `Task.submit` calls with one ID run `work`
+once, whether they come from the same tick, from the ESM and CommonJS builds of `loopzero-sdk` in one
+process configured with one shared store object, or from two processes sharing a JSON folder or a
+PostgreSQL table. A store without `insertIfAbsent` falls back to `get` and then `insert`, two
+separate calls: two registries (two processes, or the two builds) that submit one ID at the same
+moment can both find it free and both run `work`. Implement `insertIfAbsent` in your own store.
 
 A reused `task.id` on `agent.send` or `workflow.run` does not stop the work from running again, and
 on `Agent.batch` it can make the call return `[]`: see
@@ -141,15 +147,17 @@ on `Agent.batch` it can make the call return `[]`: see
 
 ## Write your own store
 
-`customStore` takes any object with the `TaskStore` methods. The registry calls them for every
+`customStore` takes any object with the `TaskStore` methods. The types `TaskStore` and
+`TaskInsertResult` are exported from `loopzero-sdk/task-store`. The registry calls them for every
 change of state:
 
 | Method | Returns | Must |
 | --- | --- | --- |
-| `insert(handle)` | `Promise<void>` | Store the handle, replacing one with the same ID. A rejection makes `Task.submit` reject |
+| `insert(handle)` | `Promise<void>` | Store the handle, replacing one with the same ID. `Task.submit` calls it to admit a task when the store has no `insertIfAbsent`, and calls it to overwrite a newly admitted `queued` handle with a `cancelled` one when `options.signal` is already aborted. An ID that is already stored returns the stored handle before the signal is checked, so no `insert` happens and the existing task is not cancelled. A rejection makes `Task.submit` reject |
+| `insertIfAbsent(handle)` | `Promise<TaskInsertResult>` | Optional. In one atomic step, store the handle only when its ID is free. Return `{ inserted: true, handle }`, or `{ inserted: false, handle: <the stored one> }`. `Task.submit` uses it when present, and a rejection makes `Task.submit` reject |
 | `update(id, mutate)` | `Promise<TaskHandle \| undefined>` | Replace the handle with `mutate(current)` and return the new one; `undefined` when the ID is unknown |
 | `get(id)` | `Promise<TaskHandle \| undefined>` | Return the handle or `undefined` |
-| `list(filter)` | `Promise<TaskHandle[]>` | Return at most `filter.limit ?? 100` handles that match `state`, `kind`, `submittedAfter` and `submittedBefore`. The order is yours to choose: `InMemoryTaskStore` does not sort its result, the JSON store returns newest first. Newest first lets a caller page with `submittedBefore` |
+| `list(filter)` | `Promise<TaskHandle[]>` | Return at most `filter.limit ?? 100` handles (a positive integer; `InMemoryTaskStore` still returns one match for `limit: 0`, the JSON store none) that match `state`, `kind`, `submittedAfter` and `submittedBefore`. The order is yours to choose: `InMemoryTaskStore` does not sort its result, the JSON store returns newest first. Newest first lets a caller page with `submittedBefore` |
 | `delete(id)` | `Promise<boolean>` | Remove the handle; `false` when there was none |
 | `evictTerminalOlderThan(epochMs)` | `Promise<number>` | Remove ended tasks whose end time is before `epochMs`, and return how many |
 | `subscribeCancelRequests(listener, onError)` | `() => void`, synchronously | Optional. Call `listener(id)` when `cancelRequested` becomes `true` on a running task, from any process. Return a function that stops the subscription |
@@ -180,11 +188,16 @@ The simplest store wraps a built-in one:
 
 ```ts
 import { Task, type TaskFilter, type TaskHandle, type TaskStore } from "loopzero-sdk";
-import { InMemoryTaskStore } from "loopzero-sdk/task-store";
+import { InMemoryTaskStore, type TaskInsertResult } from "loopzero-sdk/task-store";
 
 class LoggingTaskStore implements TaskStore {
   private readonly inner = new InMemoryTaskStore();
   async insert(handle: TaskHandle) { console.log("insert", handle.id, handle.state); await this.inner.insert(handle); }
+  async insertIfAbsent(handle: TaskHandle): Promise<TaskInsertResult> {
+    const result = await this.inner.insertIfAbsent(handle);
+    console.log("insertIfAbsent", handle.id, handle.state, "inserted:", result.inserted);
+    return result;
+  }
   async update(id: string, mutate: (h: TaskHandle) => TaskHandle) {
     const next = await this.inner.update(id, mutate);
     console.log("update", id, next?.state);
@@ -201,11 +214,13 @@ class LoggingTaskStore implements TaskStore {
 
 Task.configure({ customStore: new LoggingTaskStore() });
 await Task.submit("custom", () => "ok", { id: "logged-task" });
+await Task.submit("custom", () => "never runs", { id: "logged-task" });
 await new Promise((resolve) => setTimeout(resolve, 50));
 ```
 
 ```text
-insert logged-task queued
+insertIfAbsent logged-task queued inserted: true
+insertIfAbsent logged-task queued inserted: false
 update logged-task running
 update logged-task finished
 ```
@@ -213,7 +228,10 @@ update logged-task finished
 When `update` throws during a state change, the registry catches it: subscribers still get the
 event, and the failure goes only to the diagnostics sink. The registry does not roll anything back:
 the stored handle is whatever your `update` left behind. An
-`insert` that throws makes `Task.submit` reject.
+`insert` that throws makes `Task.submit` reject, and there is no rollback either. With an
+already-aborted signal, the stored handle stays `queued` only if your `insert` failed before its
+write took effect; an `insert` that wrote the `cancelled` handle and then threw leaves it
+`cancelled`. Read the handle back with `get` instead of inferring its state from the rejection.
 
 ## Errors
 
@@ -221,6 +239,7 @@ the stored handle is whatever your `update` left behind. An
 | --- | --- | --- | --- |
 | `InvalidTaskIdError` | `invalid_task_id` | `Task.submit` with a bad `id`; the registration of `agent.send` with a bad `task.id`, as an unhandled rejection | `invalid task id: <id>` |
 | `InvalidTaskIdError` | `invalid_task_id` | A built-in store method given a bad ID | `store rejects invalid task id: <id>` |
+| `TaskStoreUnreadableError` | `task_store_unreadable` | `JsonFileTaskStore.insertIfAbsent`, so `Task.submit`, when `<id>.json` exists but cannot be read or parsed. The ID stays taken | `task <id>: a file for this id exists in <dir> but could not be read` |
 | `TaskNotFoundError` | `task_not_found` | `Task.subscribe` for an ID this process has no events for | `Task not found: <id>` |
 | `UnsupportedTaskOperationError` | `task_op_unsupported` | `send` with `task` on a cloud agent | `Task operation "send" is not supported on CloudAgent (pre-release; see ADR D370)` |
 | `TaskCancelWatchError` | `task_cancel_watch_failed` | `JsonFileTaskStore.subscribeCancelRequests` when it cannot watch the folder, for example one deleted after the store was built | `could not watch the task store directory <dir>` |
@@ -228,10 +247,11 @@ the stored handle is whatever your `update` left behind. An
 | `ConfigurationError` | `invalid_concurrency` | `Task.configure` with a `maxConcurrent` that is not a positive integer | `async-semaphore: permits must be a positive integer, got <value>` |
 | `ConfigurationError` | none | `Task.configure` with both `store` and `customStore` | `Task.configure takes store or customStore, not both` |
 | `LoopZeroAgentError` | `batch_task_failed` | `Agent.batch` with `task`, when the batch itself threw | `Batch task <id> failed: <message>` |
+| `LoopZeroAgentError` | `batch_task_no_terminal_event` | `Agent.batch` with `task`, when the task's event stream ended without `finished`, `errored` or `cancelled` | `Batch task <id> ended without a terminal event` |
 | `LoopZeroAgentError` | `batch_task_cancelled` | `Agent.batch` with `task`, when the task was cancelled | `Batch task <id> was cancelled`, plus `: <reason>` when a `queued` batch was cancelled with one |
 
-Every class is exported from `loopzero-sdk` and from `loopzero-sdk/errors`, and extends
-`LoopZeroAgentError`. When the registry itself uses a store's cancel watch, it catches every
+Every class is exported from `loopzero-sdk` and from `loopzero-sdk/errors`. `LoopZeroAgentError`
+extends `Error`, and every other class in the table extends `LoopZeroAgentError`. When the registry itself uses a store's cancel watch, it catches every
 `TaskCancelWatchError` and writes only a string, `[task] cancel request watch failed: <message>`, to
 the [diagnostics sink](/loopzero/observability/diagnostics); there is no error object to read a
 `code` from there. `Task.get`, `Task.list` and `Task.cancel` do not throw for an unknown or
