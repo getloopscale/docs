@@ -116,8 +116,18 @@ aborts a run still in progress.
 
 How it fits together:
 
-- `onDelta` is a `send()` option. The SDK calls it with `{ update }` for each piece of the run as it
-  happens. `update.type === "text-delta"` carries the next piece of reply text in `update.text`.
+- `onDelta` is a `send()` option. The SDK calls it with `{ update }` for each piece of the run.
+  Text usually arrives as the provider streams it, with two exceptions. When the agent has output
+  processors, text deltas are held back and delivered after processing, possibly as one piece. When a
+  provider route sets `extractToolCallsFromContent: true` and the request has tools, text that could
+  start a leaked `<function=...>` tool call is held until it is ruled out or the reply ends, so
+  several pieces can arrive late and as one delta. The held text has an 8,192-character cap
+  as soon as the first character of the tool name after `<function=` arrives, even while the name
+  is still incomplete and only matches the start of an allowed name. Only text whose marker is
+  incomplete, or whose name has not started yet, is held with no size limit. Past the cap, the
+  held text reaches `onDelta` as text before the reply ends. At the end of the reply, a complete
+  leaked call to an allowed tool is run as a tool call only when the reply has no native tool call;
+  if it has one, the leaked call stays text and only the native call runs. `update.type === "text-delta"` carries the next piece of reply text in `update.text`.
 - Register `res.on("close")` before you call `send()`. When another turn is running on the same
   agent, `send()` waits for it, and a client can hang up during that wait. An aborted signal stops
   the queued send before it calls the model.
@@ -130,8 +140,9 @@ How it fits together:
   `cost` can be missing, as listed in
   [Fields that can be missing](/loopzero/server/serve-an-agent-over-http#fields-that-can-be-missing).
 
-A browser `EventSource` can only send `GET` requests. For a `POST` with a JSON body, read the
-response with `fetch` and parse the frames yourself, as the client half of the example does.
+The example's client sends `GET` requests with the prompt in the `q` query parameter, reads the
+response with `fetch` and parses the frames itself. A browser `EventSource` can only send `GET`
+requests. For a `POST` with a JSON body, use `fetch` and the same frame parsing.
 
 ## What `onDelta` delivers
 
@@ -170,10 +181,14 @@ then the `text-delta` pieces.
 
 `run.stream()` is an async generator over the run's messages: `system`, `user`, `tool_call`,
 `assistant` and the others of `SDKMessage`. An `assistant` message holds a whole reply, not a piece
-of one, when the model call ends normally. When the call is aborted the message text is `[aborted]`.
-When it fails mid-stream you may get no `assistant` message at all: one with the partial text is
-added only when the call threw, some text had arrived and the agent has no output processors. A
-provider that reports the failure as an error event adds none. Use it to forward tool calls and complete messages, for example to a log or a chat transcript
+of one, when the model call ends normally. When the call stops early, what you get depends on how. An abort through the `send()` signal
+usually gives an `assistant` message with the text `[aborted]`, and can still give the whole reply
+when the provider's finish reason arrived before the abort was seen. `run.cancel()` ends the run at
+once and drops every `assistant` message the SDK records after the cancel, even for a reply that has already reached its finish
+reason. An `assistant` message the SDK recorded before the cancel is kept, and `run.stream()` still yields it
+even when you start reading only after the cancel. When the call fails mid-stream, the partial text received so far can arrive as an `assistant`
+message (after the output processors, if the agent has any), or no `assistant` message arrives at
+all. Do not rely on one shape. Use it to forward tool calls and complete messages, for example to a log or a chat transcript
 UI that renders whole bubbles. Use `onDelta` for typing-style output. You can use both on the same
 run. The [streaming section](/loopzero/streaming) covers `SDKMessage` in full.
 
@@ -181,7 +196,7 @@ run. The [streaming section](/loopzero/streaming) covers `SDKMessage` in full.
 
 | Call | What it stops |
 | --- | --- |
-| `send(message, { signal })` | The run. While the model's reply streams, the abort is checked when the provider's next chunk arrives. For OpenAI Chat Completions style providers, if the reply has already ended by then (`[DONE]`, or a finish reason in that chunk or an earlier one, such as when the last chunk carries only usage), that reply is kept; otherwise the run ends `cancelled`. The Ollama adapter instead stops reading and keeps the text so far as the reply, so its run can end `finished` with a cut-off answer. A kept reply ends the run `finished` only when it is the last one. When it asks for tools, the run does not stop there: each tool call is skipped and gets an "aborted" result. For ordinary tools the run then ends `cancelled` before the next model call. If one of the calls is to a tool with `endsRun: true`, that aborted result is accepted as the tool's output and the run ends `finished`, with the aborted text (`[stderr]` and `tool execution aborted`, or `tool execution timed out` when the abort reason is a `TimeoutError` as from `AbortSignal.timeout`) as its result. So an abort near the end of the final reply can lose the race. Every text record already in the chunk being read is still delivered, so several `onDelta` calls can fire after the abort; check `signal.aborted` in each one. A provider that stalls holds the run until its next chunk. Providers read over SSE give up after 60 seconds without a chunk; the Ollama adapter has no such idle timeout. A send still waiting behind another turn ends `cancelled` without calling the model, and an already aborted signal never calls it |
+| `send(message, { signal })` | The run. While the model's reply streams, the abort is checked when the provider's next chunk arrives. For OpenAI Chat Completions style providers, if the reply has already ended by then (`[DONE]`, or a finish reason in that chunk or an earlier one, such as when the last chunk carries only usage), that reply is kept; otherwise the run ends `cancelled`. The Ollama adapter passes the signal to its `fetch`, so an abort usually ends a read in progress and the run `cancelled` without waiting for the next chunk; an abort seen between chunks keeps the text so far as the reply, so its run can then end `finished` with a cut-off answer. A kept reply ends the run `finished` only when it is the last one. When it asks for tools, the run does not stop there: each tool call is skipped and gets an "aborted" result. For ordinary tools the run then ends `cancelled` before the next model call. If one of the calls is to a tool with `endsRun: true`, that aborted result is accepted as the tool's output and the run ends `finished`, with the aborted text (`[stderr]` and `tool execution aborted`, or `tool execution timed out` when the abort reason is a `TimeoutError` as from `AbortSignal.timeout`) as its result. So an abort near the end of the final reply can lose the race. Every text record already in the chunk being read is still delivered, so several `onDelta` calls can fire after the abort; check `signal.aborted` in each one. Providers read over SSE give up after 60 seconds without a chunk, so an aborted run on a stalled OpenAI style provider ends at its next chunk or at that limit; the Ollama adapter has no such idle timeout. A send still waiting behind another turn ends `cancelled` without calling the model, and an already aborted signal never calls it |
 | `run.cancel()` | The run. It ends with `status: "cancelled"`; text not yet received is dropped. You need the `Run` first, so it cannot stop a send that is still queued |
 | `ctx.signal` in a tool handler | Nothing by itself: it tells a cooperative tool that the run was cancelled, so it can stop early |
 
