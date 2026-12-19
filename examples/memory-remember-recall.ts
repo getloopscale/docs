@@ -11,13 +11,14 @@ const model = await startScriptedModelServer({
 });
 
 const cwd = await mkdtemp(join(tmpdir(), "loopzero-memory-"));
-process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // keeps the store in <cwd>/.state/memory, not ~/.loopzero
+process.env.LOOPZERO_STATE_DIR = join(cwd, ".state"); // other runtime state stays out of ~/.loopzero
+const memory = { enabled: true, directory: join(cwd, "memory") }; // the fact files go to <cwd>/memory
 const createAgent = () =>
   Agent.create({
     apiKey: "test",
     model: model.model,
     local: { cwd, sessionDir: join(cwd, ".sessions") }, // JSONL session transcripts go to <cwd>/.sessions
-    memory: { enabled: true },
+    memory,
   });
 
 // Agent 1: a message that starts with "Remember" and a colon stores a fact before the model runs.
@@ -25,11 +26,11 @@ const first = await createAgent();
 await (await first.send("Remember (project): the deploy command is 'make ship'.")).wait();
 await first.dispose();
 
-const facts = await listMemoryFacts(cwd);
+const facts = await listMemoryFacts(cwd, memory); // same settings, same folder
 console.log("Stored:");
 for (const fact of facts) console.log(`  ${fact.id}: ${fact.text}`);
 console.log("\nMEMORY.md:");
-console.log(await readFile(join(facts[0].root, "MEMORY.md"), "utf8")); // fact.root is the folder it is in
+console.log(await readFile(join(memory.directory, "MEMORY.md"), "utf8"));
 
 // Agent 2: a new agent with an empty conversation. The SDK recalls the fact into its prompt.
 const second = await createAgent();
