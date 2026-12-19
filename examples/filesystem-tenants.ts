@@ -6,7 +6,7 @@ import { createListDirTool, createWriteFileTool } from "loopzero-sdk-tools";
 
 const root = await mkdtemp(join(tmpdir(), "loopzero-tenants-"));
 
-// Called on every tool call with the tool context. Its `context` is what agent.send() was given.
+// Called when a tool call passes the tool's own path checks. Its `context` is what agent.send() was given.
 const perTenant: FilesystemProvider = (ctx) => {
   const tenant = (ctx as { context?: { tenant?: unknown } } | undefined)?.context?.tenant;
   if (typeof tenant !== "string" || !/^[a-z0-9-]+$/.test(tenant)) {
