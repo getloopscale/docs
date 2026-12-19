@@ -27,7 +27,8 @@ await first.writeFile("notes.txt", "kept across reconnects\n");
 console.log("exit code:", (await first.execute("exit 3")).exitCode);
 console.log("env:      ", (await first.execute('echo "STAGE=$STAGE"')).stdout.trim());
 
-// A second process reattaches by id and finds the file.
+// A second connection in this process reattaches by id. The fake host keeps its sandboxes in memory,
+// so reattaching from another process needs a real provider.
 const again = await HostedSandbox.connect(driver, { workDir: "/work", sandboxId: first.sandboxId });
 console.log("reattach: ", await again.start(), "->", (await again.readFile("notes.txt")).trim());
 
