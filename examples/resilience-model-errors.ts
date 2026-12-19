@@ -24,8 +24,9 @@ await scenario("429 with Retry-After: 1", [{ error: { status: 429, retryAfterSec
 await scenario("400", [{ error: { status: 400 } }, { text: "never sent" }]);
 await scenario("500 three times", [{ error: { status: 500 } }, { error: { status: 500 } }, { error: { status: 500 } }]);
 
-// Two keys for one provider make a pool, and a pool has a circuit breaker. Three failed
-// requests open it, and the next send fails without a request.
+// Two keys for one provider make a pool, and a pool has a circuit breaker. Three consecutive
+// 500s that reach the pool open it (a 401 or 403 rotates keys and does not count), and the
+// next send fails without a request.
 const server = await startScriptedModelServer({
   steps: [{ error: { status: 500 } }, { error: { status: 500 } }, { error: { status: 500 } }, { text: "unused" }],
 });
