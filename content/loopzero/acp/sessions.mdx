@@ -5,12 +5,12 @@ description: How serveAcp turns editor sessions into agents, what a per-session 
 
 # Sessions
 
-An editor opens a session with `session/new` whenever it wants a new conversation; when it does is up to the editor. `serveAcp` keeps each session in
+An editor opens a session with `session/new`. `serveAcp` keeps each session in
 memory with the agent that serves it, the folder the editor sent and the handle that cancels the
 current turn. Nothing about sessions is written by `loopzero-acp` itself; what reaches disk is what
 your agents write.
 
-## A factory gives each session its own agent
+## A factory is called once per session
 
 `agent` takes a function `(sessionId) => AgentLike | Promise<AgentLike>`. On every `session/new`
 the server makes a random UUID, awaits your function with it and stores the agent under that id.
@@ -41,7 +41,7 @@ session then talks to that one agent:
 
 | | Factory | Single agent |
 | --- | --- | --- |
-| Conversation | One per session | One for all sessions: session 2's first request carries session 1's messages |
+| Conversation | One per session when each call creates a new agent with its own `agentId`; shared when calls return the same object | One for all sessions: session 2's first request carries session 1's messages |
 | Permission questions | Asked in the session that made the tool call | In `"ask"` and `"deny"` mode, every session whose prompt passed validation registers its own permission hook on the shared agent (`"auto"` registers none), but each hook skips calls made under another session's prompt (the server tags each `agent.send` with the session id through `AsyncLocalStorage`). Only the session whose prompt made the call is asked |
 | Warning | None | On the first session, `log` gets `[acp] WARN: serveAcp received a single SDKAgent instance; sessions will share conversation state. Pass a factory (sessionId) => Agent.create(...) for per-session isolation (D351).` |
 | `session/list` titles | Each agent's `agentId` | The same `agentId` for every session |
@@ -50,16 +50,28 @@ Use a single agent only when one editor session at a time is all you expect.
 
 ## What a session does not isolate
 
-A factory isolates what lives in the agent object: the conversation and in-process state. The
-agents still share the disk. Two session agents created with the same `local.cwd` share one state
+The server does not check that your factory returns a new object. A factory such as
+`() => existingAgent` gives every session the same agent. The one check it makes on the returned
+agent is for permissions: with `permissionDefault` `"ask"` or `"deny"`, an agent with no
+`pluginManager()` makes `session/new` fail with `-32603`, the message
+`permission enforcement unavailable on this runtime (no plugin manager) ...` and
+`data.code` `permission_enforcement_unavailable`; `"auto"` skips this check. For separate conversations, create a new
+agent with a distinct `agentId` in each call, as `Agent.create({ ..., agentId: sessionId })` does.
+Even then the SDK's module-level state is shared: the agents and the conversations are held in
+in-memory maps keyed by agent id. The ES module build and the CommonJS build each have their own
+agent registry map, but both write and read the same registry file on disk, and entries read from
+that file are added to the map. The conversation map and the record of which transcripts were
+already read are stored on the global object, so both builds use the same ones: two agents with
+the same `agentId` in one process share one conversation, whichever build created them. The agents also share the disk. Two session agents created with the same `local.cwd` share one state
 folder, `~/.loopzero/projects/<folder>/`, where `<folder>` is the `cwd` with every character other
 than an ASCII letter or digit replaced by `-`. Different folders can map to the same state folder:
 `/tmp/a.b` and `/tmp/a-b` both give `-tmp-a-b`, and `/tmp/café` gives `-tmp-caf-`. Both write run records to its `memory/sessions/`, register
 in its `agents/registry.json`, and keep their transcripts there. `LOOPZERO_STATE_DIR` replaces the
 whole state folder and `LOOPZERO_HOME` replaces `~/.loopzero`. An older
 `<cwd>/.loopzero/agents/registry.json` is still read when the new registry file does not exist, with a warning
-that names the new location; new writes never go there. Anything your tools write is shared
-too. See [Memory](/loopzero/memory) and [Sessions in the SDK](/loopzero/sessions) for what reads those
+that names the new location; new writes never go there. The server gives
+each agent no folder of its own, so a file your tools write to a path that several sessions can
+reach is seen by all of them. See [Memory](/loopzero/memory) and [Sessions in the SDK](/loopzero/sessions) for what reads those
 files back.
 
 ## The working folder
@@ -158,8 +170,9 @@ the shorter message.
 
 ## List sessions
 
-`session/list` returns every session this server process holds, whatever filter the request
-carries:
+`session/list` returns every session held by this `serveAcp` call, and ignores the parameters of
+the request (the protocol SDK checks their shape first). Each `serveAcp` call has its own store, so a
+second server in the same process does not list these sessions:
 
 | Field | Value |
 | --- | --- |
@@ -192,21 +205,42 @@ The list lives in memory. A restart empties it, and it never reads conversations
 `initialize` advertises `loadSession: true` unless you pass `capabilities: { loadSession: false }`.
 On `session/load` the server does not call your factory. It calls
 `Agent.resume(sessionId, { local: { cwd } })`, which looks for an agent whose `agentId` is the ACP
-session id. It looks first among the agents already created in this Node process, by any server or
-any code, whatever their folder. Only when none matches does it read the agent registry of the
+session id. It looks first in the in-memory map of the loaded copy of `loopzero-sdk`, whatever the agent's
+folder. When none matches, it loads the agent registry of the
 requested folder, `~/.loopzero/projects/<folder>/agents/registry.json` (see
-[What a session does not isolate](#what-a-session-does-not-isolate) for the path rules). The
+[What a session does not isolate](#what-a-session-does-not-isolate) for the path rules), into that
+map. Each copy of the SDK (the ES module build and the CommonJS build each count as one) loads the
+registry once per `cwd` value and reuses that load on every later lookup with the same `cwd`, and
+`Agent.create` loads it too. So an agent that another process, or the other build, saves to that
+file after this copy loaded it for that `cwd` is not found by lookups with that `cwd`. A lookup
+with a `cwd` this copy has not loaded yet reads the file again, and with `LOOPZERO_STATE_DIR` set
+every `cwd` points at the same file. The
 server's own session store is checked only to reject an id that is already open, as the table shows.
 So two servers in one process do not isolate this lookup.
 
 | Case | Answer |
 | --- | --- |
 | The id is already open on this server (each `serveAcp` call has its own store) | `-32602` `session <id> already loaded` |
-| `Agent.resume` throws, for example because the factory did not set `agentId: sessionId` | `-32001` `session not found: <id>`, followed by a hint to pass `conversationStorage` to `Agent.create`. The real cause goes to `log` |
-| The agent is found | An empty result; the id stays valid and the next prompt continues the conversation |
+| `Agent.resume` throws, for example because the factory did not set `agentId: sessionId` | `-32001` `session not found: <id>`, followed by a hint to pass `conversationStorage` to `Agent.create`. `Agent.create` has no such option; transcripts are placed with `local.sessionStore`. The real cause goes to `log` |
+| The agent is found | An empty result; the id stays valid and the next prompt goes to the resumed agent |
 
-The server sends no history back on load. The editor shows whatever it kept itself, while the agent
-holds the earlier messages.
+The server sends no history back on load. `Agent.resume` merges the request's `cwd` into the
+options it found for the agent. When a process first reads a conversation for a given `cwd`
+and agent id, it reads earlier messages from the transcript store those options give it and marks
+that pair as read. While the mark stays, a resume in the same process keeps the messages already in
+memory, even when the store has newer ones. The mark goes away when the agent is disposed (the
+server disposes every open agent when its input closes) and when the conversation is evicted from
+the in-memory cache. That cache holds 32 conversations, and the limit is enforced only when a
+message is appended to a conversation: the append moves that conversation to the newest place and
+then evicts the oldest ones above 32. Resuming does not count as use. Resuming 32 other
+conversations neither evicts this one nor moves it, so resuming it again still returns the old
+messages. Once a later append evicts it, the next resume reads the store again. A `serveAcp`
+restarted in the same process also gets the newer stored messages. When the agent is still
+in memory in the same process, its original `local` options are kept, including a
+`local.sessionStore`, and messages already in memory also stay when the store holds none. `mcpServers` is not kept: resume sets it to `undefined`, so MCP servers
+passed to `Agent.create` are no longer used by the resumed agent's runs. After a restart, the registry does not keep `local.sessionStore` (see the table
+below), so the agent reads the default store under the state folder. Whether earlier messages come
+back then depends on what that store holds; the server reports no error either way.
 
 A session that is open on this server cannot be loaded again: the answer is `already loaded`, and
 no method closes a session. So `session/load` is useful after a restart, when the new process finds
@@ -223,7 +257,7 @@ your factory's `Agent.create` options:
 | `model` | `id` | `url` and every other field, so a model served from a custom URL is not used. The file also keeps a full copy of the model, `url` included, in a separate top-level `model` field, but `Agent.resume` does not read it |
 | `apiKey` | | All of it |
 | `systemPrompt` | A string | A function |
-| `local` | `cwd` when it is one string, `settingSources`, `compatSources`, and whether the sandbox is on | A `cwd` array (the file keeps only its first folder, in a separate top-level `cwd` field), the other sandbox options |
+| `local` | `cwd` when it is one string, `settingSources`, `compatSources`, and whether the sandbox is on | A `cwd` array (the file keeps only its first folder, in a separate top-level `cwd` field), `sessionStore`, the other sandbox options |
 | `sendDefaults` | All of it, copied as JSON | Values JSON cannot hold, such as functions |
 | `skills`, `plugins` | The `enabled` list | `inline` skills, a skills function, code plugins |
 | `memory` | `enabled`, `namespace`, `userId`, `scope`, `activeRecall`, `maxFacts`, `directory`, and `index.tools`, `index.backend`, `index.embedding.provider` and `.model` | `autoInject`, `storePath` and every other field |
@@ -239,7 +273,7 @@ the provider has neither. A failed run whose error code matches no
 stop reason answers `-32603`, unless the code or the message contains `aborted`: then the answer is
 `{ stopReason: "cancelled" }`. If your
 agent needs its key, URL or tools after a restart, pass `capabilities: { loadSession: false }` so
-editors do not offer to reload. The handler still answers an editor that calls it anyway.
+`initialize` does not advertise session loading. The handler still answers an editor that calls it anyway.
 
 ## Fork, close and the methods with no handler
 

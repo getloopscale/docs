@@ -1,43 +1,28 @@
 // Needs: @agentclientprotocol/sdk@^0.22.1 installed beside loopzero-acp (see Install), and a stored ChatGPT login
-import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
-import { Agent, Tool } from "loopzero-sdk";
-import { z } from "zod";
-
-// loopzero-acp imports its peer @agentclientprotocol/sdk as it loads. With the peer installed beside it
-// (see Install) this hook never acts. A pnpm install that keeps the peer only in its virtual store
-// (node_modules/.pnpm/node_modules) fails that import; the hook retries the lookup from there.
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    try {
-      return nextResolve(specifier, context);
-    } catch (error) {
-      const parent = context.parentURL ?? "";
-      const at = parent.lastIndexOf("/node_modules/");
-      if (!specifier.startsWith("@agentclientprotocol/") || at === -1) throw error;
-      const store = `${parent.slice(0, at)}/node_modules/.pnpm/node_modules/loopzero-acp.js`;
-      return nextResolve(specifier, { ...context, parentURL: store });
-    }
-  },
-});
-// Imported after the hook is in place: a static import would load before it.
-const { serveAcp } = await import("loopzero-acp");
-const { connectAcpAgent } = await import("loopzero-acp/client");
+import { Agent, type CustomTool } from "loopzero-sdk";
+import { serveAcp } from "loopzero-acp";
+import { connectAcpAgent } from "loopzero-acp/client";
 
 if (process.argv.includes("--serve")) {
   // The server: this same file, started again as a child process, serving over its stdin and stdout.
-  const readFile = Tool.create({
+  // Tools as plain objects with a JSON Schema, so this file needs no zod.
+  const readFile: CustomTool = {
     name: "read_file",
     description: "Read a file in the workspace.",
-    inputSchema: z.object({ path: z.string() }),
-    handler: ({ path }) => `contents of ${path}: buy milk`,
-  });
-  const writeFile = Tool.create({
+    inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    handler: ({ path }) => `contents of ${String(path)}: buy milk`,
+  };
+  const writeFile: CustomTool = {
     name: "write_file",
     description: "Write a file in the workspace.",
-    inputSchema: z.object({ path: z.string(), text: z.string() }),
-    handler: ({ path }) => `wrote ${path}`,
-  });
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" }, text: { type: "string" } },
+      required: ["path", "text"],
+    },
+    handler: ({ path }) => `wrote ${String(path)}`,
+  };
   await serveAcp({
     agent: (sessionId) =>
       Agent.create({
