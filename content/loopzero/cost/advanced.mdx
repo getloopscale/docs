@@ -125,7 +125,7 @@ diagnostics, not only budget ones.
 
 The `Budget` class in `loopzero-sdk` is marked `@deprecated`, and its note points to
 `loopzero-sdk-budget`. Both packages ship today and both work. What
-`loopzero-sdk-budget` 0.2.0 exports:
+`loopzero-sdk-budget` 0.3.0 exports:
 
 | Export | What it is |
 | --- | --- |
@@ -138,6 +138,9 @@ The `Budget` class in `loopzero-sdk` is marked `@deprecated`, and its note point
 | `normalizeUsage`, `inferApiMode` | The same readers as in `loopzero-sdk` |
 | `startOfDayUtc`, `startOfWeekUtc`, `windowStartMs` | The window boundaries |
 | `defaultMode`, `getBudgetOptionsRaw` | The mode with its default, and the options a budget was created with |
+| `createMemorySpendLedger`, `SpendLedger`, `reserveOrThrow`, `SpendCapExceededError`, `spendGate` | A ledger that reserves a cost before a call is paid, under a USD cap per key and UTC period. See [Cap spend per key and period](#cap-spend-per-key-and-period) |
+| `periodBounds(period, now?)` | Start (inclusive) and end (exclusive) of the UTC `"utc-day"` or `"utc-month"` that holds `now` |
+| `assertSpendInputs(entry, cap)` | The input check every ledger runs. Throws `RangeError` |
 
 `FormatCostUsdOptions`:
 
@@ -170,6 +173,85 @@ Differences that matter if you move to it:
   keep `computeCost` from `loopzero-sdk`.
 - `formatCostUsd` rounds to cents: `formatCostUsd(0.004)` is `$0.00`. Format small amounts yourself.
 
+### Cap spend per key and period
+
+The spend ledger is separate from budgets. It caps what one key (a provider, a project) may spend
+in a UTC day or month, and it records the cost before the call, so two callers can never pass the
+cap together. `reserve(entry, cap)` answers `{ status: "reserved", reservation, spentUsd }`, or
+`{ status: "over_cap", spentUsd, capUsd }` and records nothing. `release(id)` gives a reservation
+back when the call did not happen; an unknown or already released id does nothing.
+
+| `SpendEntry` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `key` | `string` | required | What the cap is on. Each key has its own cap. Empty throws `RangeError` |
+| `costUsd` | `number` | required | Finite and not negative, else `RangeError` |
+| `tags` | `Record<string, string>` | none | Labels for reports. They never change the sum |
+| `at` | `Date` | the ledger's clock | Picks the period the cost falls in |
+
+| `SpendCap` field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `capUsd` | `number` | required | The most the key may spend in one period. `0` is allowed. Negative or not finite throws `RangeError: spend capUsd must be a finite non-negative number, got <value>` |
+| `period` | `"utc-day" \| "utc-month"` | required | A calendar day or month in UTC, start included, end excluded. Anything else throws `RangeError: unknown spend period "<period>": use "utc-day" or "utc-month"` |
+
+`createMemorySpendLedger({ now? })` takes one option: `now: () => Date`, the ledger's clock,
+which defaults to the system clock. `spent(key, period, now?)` answers the key's spend in the
+period that holds `now`, which defaults to the ledger's clock; pass a date to read an earlier day
+or month. A cost that lands exactly on the cap fits. The memory ledger also lets up to 1e-9 USD
+over the cap through, to absorb float rounding; `PostgresSpendLedger` compares exact `numeric`
+sums with no such margin, so a cost of `1.0000000005` against a cap of `1` is reserved in memory
+and `over_cap` in PostgreSQL. Its clock is the database's `now()` when `at` or `now` is left out.
+
+```ts title="spend-ledger.ts"
+import { createMemorySpendLedger, reserveOrThrow, SpendCapExceededError, spendGate } from "loopzero-sdk-budget";
+
+const ledger = createMemorySpendLedger({ now: () => new Date("2026-12-19T10:00:00Z") });
+const cap = { capUsd: 1, period: "utc-day" } as const;
+
+const first = await ledger.reserve({ key: "speech", costUsd: 0.6 }, cap);
+console.log(first.status, first.spentUsd);
+console.log((await ledger.reserve({ key: "speech", costUsd: 0.6 }, cap)).status);
+
+if (first.status === "reserved") await ledger.release(first.reservation.id);
+console.log("after release:", await ledger.spent("speech", "utc-day"));
+await ledger.reserve({ key: "speech", costUsd: 0.25, at: new Date("2026-12-18T09:00:00Z") }, cap);
+console.log("yesterday:", await ledger.spent("speech", "utc-day", new Date("2026-12-18T12:00:00Z")));
+console.log("this month:", await ledger.spent("speech", "utc-month"));
+console.log("within 1e-9:", (await ledger.reserve({ key: "tts", costUsd: 1.0000000005 }, cap)).status);
+
+try {
+  await ledger.reserve({ key: "speech", costUsd: 0.1 }, { capUsd: -1, period: "utc-day" });
+} catch (error) {
+  console.log(String(error));
+}
+
+const gate = spendGate(ledger, { key: "speech", ...cap });
+console.log("gate:", typeof (await gate.reserve(1)), await gate.reserve(0.01));
+
+try {
+  await reserveOrThrow(ledger, { key: "speech", costUsd: 0.5 }, cap);
+} catch (error) {
+  if (error instanceof SpendCapExceededError) console.log(error.code, "-", error.message);
+}
+```
+
+```text
+reserved 0.6
+over_cap
+after release: 0
+yesterday: 0.25
+this month: 0.25
+within 1e-9: reserved
+RangeError: spend capUsd must be a finite non-negative number, got -1
+gate: string null
+spend_cap_exceeded - spend cap for "speech" exceeded: 0.5 USD more on top of 1 USD spent this utc-day passes the cap of 1 USD
+```
+
+`createMemorySpendLedger` keeps reservations in one process. Two processes each have their own,
+so together they can spend twice the cap. For a cap shared across processes,
+`loopzero-storage-postgres/spend` exports `PostgresSpendLedger` (untested live here).
+`spendGate(ledger, { key, capUsd, period, tags? })` returns `{ reserve(costUsd), release(id) }`,
+where `reserve` answers the reservation id or `null` over the cap.
+
 ## Smaller helpers
 
 | Helper | From | What it does |
@@ -189,10 +271,12 @@ Differences that matter if you move to it:
 | `ConfigurationError` | `unimplemented_budget_scope` | `Budget.create` | `scope` is `"agent"` or `"call"`: `Budget scope "<scope>" is declared but not implemented — only "process" is honoured. A budget created with it would have been accounted process-wide with no warning.` |
 | `ConfigurationError` | `invalid_budget_amount` | `Budget.reserve` | Negative or non-finite estimate, in every mode: `estimatedUsd must be a finite number >= 0 (got -1)` |
 | `ConfigurationError` | `invalid_budget_amount` | `reservation.settle` (rejects) | Negative or non-finite amount: `actualUsd must be a finite number >= 0 (got -1)`. The hold stays open |
+| `SpendCapExceededError` | `spend_cap_exceeded` | `reserveOrThrow` | The cost does not fit under the cap. Nothing was recorded. Message: `spend cap for "<key>" exceeded: <cost> USD more on top of <spent> USD spent this <period> passes the cap of <cap> USD`. Exported from `loopzero-sdk-budget` |
 | `PostgresStorageError` | `postgres_storage_failed` | `PostgresUsageStore` methods | A query failed. `isRetryable` is `true` for connection failures ([Record usage](/loopzero/cost/record-usage#store-in-postgresql)) |
 
-All but `PostgresStorageError` are exported from `loopzero-sdk` and `loopzero-sdk/errors`;
-`PostgresStorageError` comes from `loopzero-storage-postgres`. `computeCost`, `normalizeUsage`,
+`BudgetExceededError` and `ConfigurationError` are exported from `loopzero-sdk` and
+`loopzero-sdk/errors`. `SpendCapExceededError` comes only from `loopzero-sdk-budget`, and
+`PostgresStorageError` from `loopzero-storage-postgres`. `computeCost`, `normalizeUsage`,
 `chargeAndCheckThresholds` and `preflightCheck` with an unregistered name never throw.
 `UnsupportedBudgetOperationError` (`budget_op_unsupported`) is exported, but nothing in the package
 throws it.
