@@ -45,7 +45,7 @@ this page.
 
 ```ts title="bot.ts"
 // Runs until you stop it.
-// Needs: matrix-js-sdk installed, a Matrix access token and a model provider key
+// Needs: matrix-js-sdk installed, a Matrix access token and a model credential in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,8 +163,10 @@ The text mention check still matches it, since any body containing `@bot` counts
 
 Numbers accept a number or a digit string, booleans `true`, `false` or those strings. Setting
 `MATRIX_ENCRYPTION_STORE_DIR` turns encryption on with that directory, and
-`MATRIX_ENCRYPTION_PASSWORD` becomes its `storagePassword`. A value of the wrong type or a bad
-combination gives `invalid_config`. A value the constructor rejects keeps the constructor's code, so
+`MATRIX_ENCRYPTION_PASSWORD` becomes its `storagePassword`. A scalar value of the wrong type or a
+bad combination gives `invalid_config`. The `encryption` object is only checked to be an object:
+today `encryption: {}` (no `storeDir`) makes `create` throw a plain `TypeError` with no `code`
+(`Cannot read properties of undefined (reading 'length')`). A value the constructor rejects keeps the constructor's code, so
 `MATRIX_MAX_FILE_BYTES=0` gives `max_file_bytes_invalid`:
 
 ```ts
@@ -210,9 +212,16 @@ event on only when all three hold:
 - its sender is not the bot's own `userId`;
 - it is no older than `freshnessWindowMs` (60 seconds by default).
 
-The age check keeps the first sync from replaying the last ten messages of every room into your
-agent. The sync token lives in memory only, and the plain timeline path keeps no list of handled
-event ids. After a restart, a message younger than the window is delivered again.
+An event that passes still has to be normalized (it needs an event id and a sender) and pass the
+mention gate before your handler sees it.
+
+The listener is attached only after `startClient()` returns, and with `encryption` only after the
+first sync has finished. Events the client emits before that are not delivered at all. So the age
+check drops the first sync's messages that are older than the window, and a younger one reaches
+the handler only if the client emits it after the listener is attached. With `encryption`, the
+adapter also listens for decrypted events, so a first-sync message that finishes decrypting after
+`connect()` can still reach the handler once. The sync token lives in memory only, and the plain timeline path keeps no list of handled
+event ids, so after a restart a message younger than the window can be delivered a second time.
 
 `shouldDispatchSyncEvent` is that filter, exported so you can test against it:
 
@@ -399,8 +408,12 @@ An inbound `m.file` arrives in `event.files`, an `m.image` in `event.images` and
 ## Outbound
 
 `ctx.reply` and `adapter.sendMessage` send to `channel.id`, which may be a room id (`!abc:server`)
-or an alias (`#general:server`). Anything else returns `send_failed` with the
-`ConfigurationError` message `invalid room reference`. Aliases are resolved once and cached until
+or an alias (`#general:server`). The adapter checks only the first character: a `channel.id` that
+starts with neither `!` nor `#` returns `send_failed` with a `ConfigurationError` message (code
+`invalid_room_ref`). For a `channel.id` of `room` the message begins
+`gateway-matrix: invalid room reference "room"`, then a dash and `expected '!' (room id) or '#' (alias)`.
+Match on the beginning, or on `expected '!' (room id)`, rather than on the whole string. One that starts with `!` is used as it is, and one that starts with `#`
+is sent to the server to resolve. Aliases are resolved once and cached until
 `disconnect()`.
 
 The capabilities the adapter declares:
@@ -489,7 +502,9 @@ await matrix.disconnect();
 
 ## Encrypted rooms
 
-Matrix encrypts DMs and private rooms by default. Without `encryption`:
+Whether a room is encrypted is decided by the room (its state, or matrix-js-sdk's crypto API), not
+by the adapter. Many Matrix clients turn encryption on for new DMs and private rooms. Without
+`encryption`:
 
 - an encrypted room's messages are skipped, with one stderr line per room:
   `room <id> is end-to-end encrypted; skipping it (set opts.encryption to talk in it)`;
@@ -511,7 +526,7 @@ interface MatrixEncryptionOptions {
 
 ```ts title="encrypted-bot.ts"
 // Runs until you stop it.
-// Needs: matrix-js-sdk and indexeddbshim installed, MATRIX_HOMESERVER_URL, MATRIX_USER_ID and an access token from a login in MATRIX_ACCESS_TOKEN, a model provider key, and MATRIX_STORE_KEY as 32 base64 bytes
+// Needs: matrix-js-sdk and indexeddbshim installed, MATRIX_HOMESERVER_URL, MATRIX_USER_ID and an access token from a login in MATRIX_ACCESS_TOKEN, a model credential in LOOPZERO_API_KEY, and MATRIX_STORE_KEY as 32 base64 bytes
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -560,19 +575,28 @@ What to know before you turn it on:
   both `storageKey` and `storagePassword` throw `encryption_key_conflict`, a key that is not 32
   bytes throws `encryption_storage_key_invalid`, an empty password `encryption_storage_password_invalid`.
 - **`connect()` returns `false`** (and says why on stderr) when `whoami` reports no device id for
-  the token, when the store does not open (usually a key other than the one it was created with),
-  or when `indexeddbshim` is missing (`EncryptionStoreNotInstalledError`, code
+  the token, when the client has no `initRustCrypto` method, when matrix-js-sdk's Rust crypto cannot
+  open the store (usually a key other than the one it was created with), or when `indexeddbshim` is missing (`EncryptionStoreNotInstalledError`, code
   `indexeddbshim_not_installed`).
 - **One store per process.** The store lives in the process-wide `indexedDB` global. A second
   `storeDir` in the same process gives `encryption_store_conflict`, and an `indexedDB` installed by
-  other code gives `indexeddb_already_installed`. Both make `connect()` return `false`.
+  other code gives `indexeddb_already_installed`. Both make `connect()` return `false`. Any other
+  error during `connect()` is written to stderr as `connect failed: <message>`. It makes `connect()`
+  return `false` when it is one of the package's `ConfigurationError`s (whatever its code) or carries
+  `httpStatus` 401 or 403 or `errcode` `M_UNKNOWN_TOKEN`, and reject otherwise. Check both the returned value and a rejection.
 - **Keep `storeDir`.** Losing it gives the bot new device keys that other members have to trust
   again. Without `storageKey` or `storagePassword`, anyone who can read the directory can read the
   SQLite files.
-- **Undecryptable messages** inside the freshness window are reported once each on stderr with the
-  event id, room and reason. History from before the bot's device existed cannot be decrypted.
-  A message decrypted late (its key arrived after the first attempt) is still delivered, once, if
-  it is still inside the freshness window.
+- **Undecryptable messages** inside the freshness window, sent by someone other than the bot, are
+  reported on stderr with the event id, room and reason. The adapter remembers the last 1000
+  reported ids, so a repeat failure is normally logged once; an id that has dropped out of that
+  list can be logged again. History from before the bot's device existed cannot be decrypted.
+- **Late decryption.** A message decrypted late (its key arrived after the first attempt) is still
+  delivered if it is inside the freshness window, its room is known to the client and it passes
+  the mention gate. The decrypted-event listener skips ids it has already seen among its last
+  10000. An event with no id is not skipped there, but the adapter still drops it, because
+  normalizing needs an event id. That list is separate from the plain timeline path,
+  which keeps no list of ids.
 - **Files in encrypted rooms** are encrypted before upload with a fresh AES-256-CTR key per file.
   The homeserver gets only ciphertext as `application/octet-stream`, without the file name.
   A room counts as encrypted when its state says so or the crypto API does.
@@ -588,7 +612,7 @@ What to know before you turn it on:
 | `AliasCache` | `resolve(client, refOrId): Promise<string>`, `clear()`, `size()` | Alias to room id resolution with a cache. |
 | `shouldDispatchSyncEvent` | `(event, { botUserId, freshnessWindowMs }, now?) => boolean` | The sync filter. |
 | `subscribeToTimeline` | `(client, handler, opts) => { unsubscribe() }` | Attaches the filtered `Room.timeline` listener. |
-| `subscribeToDecryptedEvents` | `(client, handler, onFailure, opts) => { unsubscribe() }` | The same for `Event.decrypted`, each event id once. |
+| `subscribeToDecryptedEvents` | `(client, handler, onFailure, opts) => { unsubscribe() }` | The same for `Event.decrypted`. It skips an event id already seen among its last 10000. An event with no id passes this check, but the handler gets it only when its room is known to the client. |
 | `matrixEventToMessageEvent` | `(event, room, media?) => MatrixMessageEvent \| undefined` | Normalizes one event. Without `media`, no files are attached. |
 | `detectChannelType` | `(room \| undefined) => "dm" \| "group"` | Two joined members is a DM. |
 
