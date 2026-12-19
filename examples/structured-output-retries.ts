@@ -1,5 +1,5 @@
 // Scripted model: a real model cannot be made to fail validation on cue, and this test needs every retry path.
-import { Agent, GenerateObjectError } from "loopzero-sdk";
+import { Agent, GenerateObjectError, type GenerateObjectOptions } from "loopzero-sdk";
 import { type ScriptedStep, startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
@@ -24,7 +24,8 @@ async function attempt(label: string, steps: ScriptedStep[], options: { errorStr
       apiKey: "test",
       model: model.model,
       local: { cwd: process.cwd() },
-      schema: Ticket,
+      // The cast lets this file type-check when the project resolves a different zod copy than loopzero-sdk.
+      schema: Ticket as GenerateObjectOptions<any>["schema"],
       prompt: "Users who sign in with SSO get a blank page.",
       memory: { enabled: false },
       ...options,
@@ -48,14 +49,14 @@ type WireMessage = {
   role: string;
   content: unknown;
   tool_call_id?: string;
-  tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
+  tool_calls?: Array<{ id: string; type: string; function: { name: string; arguments: string } }>;
 };
 const second = (retried.requests[1]?.body?.messages ?? []) as WireMessage[];
 console.log("                  the retry sends:");
 for (const m of second) {
   const answers = m.tool_call_id ? ` (result of ${m.tool_call_id})` : "";
   console.log(`    ${m.role.padEnd(10)}${JSON.stringify(m.content)}${answers}`);
-  for (const call of m.tool_calls ?? []) console.log(`              ${call.id} calls ${call.function.name} with ${call.function.arguments}`);
+  for (const call of m.tool_calls ?? []) console.log(`              ${call.id} (type ${JSON.stringify(call.type)}) calls ${call.function.name} with ${call.function.arguments}`);
 }
 await retried.close();
 
