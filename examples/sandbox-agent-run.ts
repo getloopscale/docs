@@ -1,5 +1,6 @@
 // Needs: an OpenRouter key in OPENROUTER_API_KEY (the example calls a real model).
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
@@ -28,15 +29,18 @@ const agent = await Agent.create({
 });
 
 try {
-  const run = await agent.send(
-    "Run `cat package.json`, then run `echo \"$(cat package.json | wc -l) line\" > report.txt`. Tell me the package name.",
-  );
-  const result = await run.wait();
+  const prompt =
+    "Run `cat package.json`, then run `echo \"$(cat package.json | wc -l) line\" > report.txt`. Tell me the package name.";
+  let result = await (await agent.send(prompt)).wait();
+  // A model call can fail for a reason outside your code (a timeout, a rate limit). Try once more.
+  if (result.status === "error") result = await (await agent.send(prompt)).wait();
   console.log("status:          ", result.status);
+  if (result.status !== "finished") console.log("error:           ", result.error?.message);
   console.log("shell_exec calls:", shellCalls);
   console.log("reply:           ", result.result);
   // The model's second command wrote this file in the sandbox folder.
-  console.log("report.txt:      ", (await readFile(join(workDir, "report.txt"), "utf8")).trim());
+  const report = join(workDir, "report.txt");
+  console.log("report.txt:      ", existsSync(report) ? (await readFile(report, "utf8")).trim() : "(not written)");
 } finally {
   await agent.dispose();
   await rm(workDir, { recursive: true, force: true });
