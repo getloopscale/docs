@@ -15,7 +15,7 @@ await writeFile(
   "---\nglobs: [\"src/api/**\"]\n---\nValidate every request body.",
 );
 
-// Scripted model: the test asserts the exact system prompt the SDK sends; the scripted server records each request and replies without a key (a globalThis.fetch stub would work too).
+// Scripted model: the test prints the system prompt the SDK sends and checks its parts; the scripted server records each request and replies without a key (a globalThis.fetch stub would work too).
 const model = await startScriptedModelServer({ steps: [{ text: "ok" }, { text: "ok" }] });
 const agent = await Agent.create({
   apiKey: "test",
