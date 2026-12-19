@@ -31,24 +31,33 @@ function createRepository<T extends Table>(db: unknown, table: T): Repository<T>
 | Method | SQL it runs | Returns | Throws |
 | --- | --- | --- | --- |
 | `findById(id)` | `select ... where <pk> = id limit 1` | The row, or `null` | `OrmValidationError` for a bad id |
-| `findMany(where?)` | `select ... [where <condition>]` | Every matching row, `[]` when none | Driver errors only |
+| `findMany(where?)` | `select ... [where <condition>]` | Every matching row, `[]` when none | Driver and Drizzle errors, such as `No value for placeholder "p" was provided` for an unbound `sql.placeholder` |
 | `insert(values)` | `insert ... returning <every column>` | The stored row, with generated keys and defaults | `OrmConfigurationError` if the driver has no `.returning()`; `OrmValidationError` if it returned no row |
 | `update(id, patch)` | `update ... set <patch> where <pk> = id returning <every column>` | The updated row | `OrmValidationError` for a bad id or when no row matched; `OrmConfigurationError` if the driver has no `.returning()` |
 | `delete(id)` | `delete ... where <pk> = id` | `undefined`, whether or not a row existed | `OrmValidationError` for a bad id |
-| `query()` | Nothing yet: returns `select().from(table)` | Drizzle's select builder, typed `unknown` | Nothing |
+| `query()` | Nothing yet: returns `select().from(table)` | Drizzle's select builder, typed `unknown` | No check of its own. A `db` without a `select()` method throws a `TypeError` |
 
 Some limits are worth knowing before you hit them:
 
-- One row per call. There is no bulk insert, upsert or bulk update. Use Drizzle for those.
-- `findMany` has no ordering, limit or column selection. Use `query()` or Drizzle.
+- The types allow one row per call, and there is no upsert. Do not pass an array (cast past the types).
+  On a table without agent columns, or outside a `withAgentContext`, it inserts every row and returns
+  only the first. On a table with `agentId`, `runId` or `conversationId` inside a context, the fill step
+  spreads the array into one object: in a SQLite run, `[{ id: 20 }, { id: 30 }]` stored a single row
+  with a generated id and neither requested row. Use Drizzle's `db.insert(table).values([...])` for
+  bulk writes.
+- `update` matches rows by the key column. With the `id` fallback on a column that is not unique, one
+  call can change several rows and return only the first.
+- `findMany` has no ordering, limit or column selection. Chain `orderBy` and `limit` on `query()`;
+  for a column subset, call `db.select({ ... })` yourself.
 - `update` with an empty patch, or one whose fields are all `undefined`, throws `OrmValidationError`
   with `Repository.update on "<table>" id="<id>": the patch sets no column.` before any query. Inside a
   `withAgentContext` it succeeds when the context sets a value for an agent column the table has: a
   table with `agentId` and a context of `{ runId: "r" }` still throws.
 - `insert` and `update` fill `agentId`, `runId` and `conversationId` when a `withAgentContext` is active
   ([Agent-aware columns](/loopzero/orm/agent-columns)).
-- Driver errors are not wrapped. A duplicate key on better-sqlite3 throws the driver's own
-  `SqliteError: UNIQUE constraint failed: notes.id`.
+- `loopzero-orm` does not wrap driver errors. A duplicate key on better-sqlite3 throws the driver's own
+  `SqliteError: UNIQUE constraint failed: notes.id`. On sqlite-proxy and the pg drivers, Drizzle wraps
+  it in `DrizzleQueryError` (`Failed query: ...`) with the driver error as `cause`.
 
 ## Filter with findMany
 
@@ -84,11 +93,14 @@ It prints `[ { id: 1, title: 'Fix login', priority: 3 } ]`, then the rows with i
 ## The query() builder
 
 `query()` returns `db.select().from(table)` for the repository's table: a Drizzle builder you can
-chain on and `await`. It always selects every column. Two reasons to use it instead of calling `db`
+chain on and `await`. It selects every column of the table, and a join such as `leftJoin` adds the
+joined table's columns. Two reasons to use it instead of calling `db`
 yourself:
 
 - Inside a [`@Transactional`](/loopzero/orm/transactions) method it is built on the open transaction,
-  like the other methods. A `db.select()` you write yourself runs outside it.
+  like the other methods. A `db.select()` you write yourself is not routed to the transaction by
+  `loopzero-orm`. Whether it sees the transaction's writes depends on the driver: on a pool it runs on
+  another connection, while a sqlite-proxy over one connection runs it inside the open transaction.
 - A service that receives only a repository can still run a query the five methods do not cover.
 
 Its declared type is `unknown`. Cast it to the type of the same builder built from `db`:
@@ -116,8 +128,9 @@ const top = await (tasksRepo.query() as ReturnType<typeof selectTasks>).orderBy(
 console.log(top); // [ { id: 1, title: 'Fix login', priority: 3 } ]
 ```
 
-For aggregates (`count()`), joins or a column subset, call `db.select({ ... })` yourself. `query()`
-cannot change the selected columns.
+For aggregates (`count()`) or a column subset, call `db.select({ ... })` yourself: `query()` cannot
+narrow or replace the selected columns. Joins work on `query()`: `.leftJoin(other, on)` returns the
+table's columns plus the joined ones.
 
 ## Primary-key rules
 
@@ -183,7 +196,7 @@ Rule 3 has a trap: a table whose `id` column is not unique gets a repository any
 | `undefined` | `Repository.findById: id is required and non-null (received undefined).` |
 | `null` | `Repository.findById: id is required and non-null (received null).` |
 | `""` | `Repository.findById: id is required and non-empty (received empty string).` |
-| A `bigint`, object, boolean... | `Repository.delete: id must be string or number (received bigint).` |
+| A `bigint`, object, boolean... | `Repository.delete: id must be string or number (received <type>).`, for example `(received bigint).`, `(received object).` or `(received boolean).` |
 
 The method name in the message is the one you called. All four are `OrmValidationError`. A `bigint`
 primary key (`bigint(..., { mode: "bigint" })`) therefore cannot be used with these three methods;
