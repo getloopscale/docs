@@ -37,6 +37,7 @@ for (const userId of ["ada", "bob"]) {
   });
   const run = await (await agent.send("Which units do I prefer? Answer in a few words.")).wait();
   console.log(`\n${userId} asks: ${run.result}`);
+  if (run.error) console.log("Error:", run.error.code, run.error.message);
   await agent.dispose();
 }
 

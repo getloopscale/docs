@@ -84,5 +84,6 @@ const agent = await Agent.create({
 console.log("agent.memory.write ->", await agent.memory?.write("Ada's team ships on Thursdays."));
 const run = await (await agent.send("On which day does my team ship?")).wait();
 console.log("Agent:", run.status);
+if (run.error) console.log("Error:", run.error.code, run.error.message);
 console.log("Reply:", run.result);
 await agent.dispose();

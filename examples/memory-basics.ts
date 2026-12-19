@@ -33,7 +33,9 @@ const statuses = new Set<string>();
 for (const message of messages) {
   const before = (await listMemoryFacts(cwd)).length;
   diagnostics.length = 0;
-  statuses.add((await (await first.send(message)).wait()).status);
+  const run = await (await first.send(message)).wait();
+  statuses.add(run.status);
+  if (run.error) console.log("Error:", run.error.code, run.error.message);
   const facts = await listMemoryFacts(cwd);
   const stored = facts.length > before ? facts[facts.length - 1]! : undefined;
   if (stored) {
@@ -52,5 +54,6 @@ setDiagnosticsSink(undefined);
 const second = await createAgent();
 const t2 = await (await second.send("What is the deploy command? Answer with just the command.")).wait();
 console.log("Agent 2:", t2.status);
+if (t2.error) console.log("Error:", t2.error.code, t2.error.message);
 console.log("Recalled:", t2.result);
 await second.dispose();
