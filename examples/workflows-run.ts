@@ -5,7 +5,7 @@ import { z } from "zod";
 
 // 1. An agent that labels a ticket. Its reply is the classify step's output.
 const classifier = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY, // a provider key is not read from the environment on its own
+  apiKey: process.env.OPENROUTER_API_KEY, // only LOOPZERO_API_KEY is read from the environment on its own
   model: { id: "openai/gpt-4o-mini" },
   systemPrompt: "Answer with one word: billing, shipping or other.",
 });

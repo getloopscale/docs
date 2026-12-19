@@ -80,7 +80,11 @@ are never removed. Delete the rest yourself.
 
 ## Continue a failed run
 
-With `durability: "step"`, a run that fails or is cancelled keeps its last checkpoint.
+With `durability: "step"`, a run that fails or is cancelled keeps its last checkpoint, once it has one.
+A run that fails its `inputSchema` or its initial state check, whose first checkpoint cannot be written (a
+`BigInt` input), or whose signal was aborted before it started, writes no checkpoint: `listRuns()` does not show it and there is nothing to resume.
+A `ctx.setState()` that fails the state check in a later step does leave the checkpoint of the
+step before it, so that run can be resumed.
 `Workflow.resume({ runId, workflow })` continues it from the step after that checkpoint, so the
 steps that completed do not run again:
 
@@ -98,13 +102,18 @@ The example calls no model and writes to a new temporary directory, so every run
 - The resumed run's `stepResults` keeps the entries of the first attempt, the failed one included,
   so `reserve` appears twice: first `failed`, then `completed`.
 - The checkpoint is deleted when the run completes.
-- With the `memory` and `json` backends, the run's input, every step output and the state must
-  survive `JSON.stringify`, because they are written at every step. An input such as a `BigInt`
+- With the `memory` and `json` backends, `JSON.stringify` must not throw on the run's input, any step
+  output or the state, because they are written at every step. The `json` backend reads them back
+  through `JSON.parse`, so a resumed run sees JSON values: `undefined` fields dropped, a `Date` as a string. An input such as a `BigInt`
   fails the run before its first step with `WorkflowNotSerializableError`. A
   [store of your own](#write-your-own-store) gets the values unchecked.
-- Each top-level step costs a `save` to the backend, plus an `appendHistory` with `keepHistory`. On a
-  store over the network that is one or two calls per step, and `PostgresWorkflowSnapshotStore` runs
-  a `SELECT` and an `INSERT` for each `appendHistory`.
+- The run costs one `save` call when it starts with at least one step left to run (none for a
+  workflow with no steps or a resume after the last step), and each top-level step that completes costs one
+  more `save`, plus one `appendHistory` call with `keepHistory`. A step that fails or suspends
+  writes no history entry: a suspension costs one `save` for the snapshot, and a failure one `save`
+  that marks the last checkpoint `failed`. How many database round trips that makes depends on the store:
+  `PostgresWorkflowSnapshotStore` runs one statement for the `save` and two (a `SELECT` and an
+  `INSERT`) for each `appendHistory`, plus the lease renewals.
 - Compensation does not remove checkpoints. Resuming a run whose earlier steps were
   [compensated](/loopzero/workflows/steps#compensation) continues with outputs that were undone, so
   start a new run instead.
@@ -141,7 +150,8 @@ setInterval(() => void recoverAbandoned(), 60_000);
 How it works:
 
 1. Under `durability: "step"` with a store that has `leases`, the worker that runs a run claims a
-   lease on it, renews it every `leaseMs / 3`, and releases it when the run ends.
+   lease on it, renews it every `Math.floor(leaseMs / 3)` milliseconds (at least 1; 10,000 with the default
+   `leaseMs`), renews it once more before compensating, and releases it when the run ends.
 2. `recover()` lists the `"running"` checkpoints of the workflow and asks the store which of them have
    a lease that ended without being released. Their worker stopped renewing: it died, or it stalled
    or lost the store for longer than `leaseMs`.
@@ -160,11 +170,12 @@ Rules to plan for:
   backend has leases but lives in one process, so it cannot see another process die.
 - A worker loses its lease when a renewal returns `false`, when renewals keep failing past the end
   of the lease, or when a save is refused because the run was taken over. The SDK then aborts the
-  run: it ends `status: "failed"` with `WorkflowLeaseLostError` (code `workflow_lease_lost`), its
-  snapshot writes are refused, and compensation does not start, since another worker may be
+  run: it ends `status: "failed"` with `WorkflowLeaseLostError` (code `workflow_lease_lost`), and
+  compensation does not start, since another worker may be
   continuing it. An `fn` step already running is not stopped unless it watches the signal, a history entry
   (`appendHistory`) is not checked against the lease, and compensation already under way runs to
-  its end. Keep steps idempotent.
+  its end. The SDK keeps calling `leases.save` and `leases.delete` with its token after the loss;
+  refusing a stale token is the store's job, which the bundled stores do. Keep steps idempotent.
 - `recover({ signal })` aborts the run being continued and starts no other.
 
 ## History and reruns
