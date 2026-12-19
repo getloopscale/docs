@@ -7,9 +7,14 @@ import { startScriptedModelServer } from "loopzero-sdk/testing";
 const model = await startScriptedModelServer({ steps: [{ text: "Hello from the agent." }] });
 const agent = await Agent.create({ apiKey: "test", model: model.model, local: { cwd: process.cwd() } });
 
-// One route: GET /chat?q=... answers with server-sent events.
+// One route: GET /chat?q=... answers with server-sent events. Anything else gets a 404.
 const server = createServer(async (req, res) => {
-  const question = new URL(req.url ?? "/", "http://localhost").searchParams.get("q") ?? "";
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (req.method !== "GET" || url.pathname !== "/chat") {
+    res.writeHead(404).end();
+    return;
+  }
+  const question = url.searchParams.get("q") ?? "";
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   res.flushHeaders(); // send the headers now, before the model answers
   const send = (event: string, data: unknown) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
