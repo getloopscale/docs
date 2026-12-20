@@ -41,9 +41,14 @@ returned them. It resolves with the number of messages handed to a handler.
   `poll` succeeds. Until then they stay in memory and are not delivered.
 - A `poll` that throws makes `pump()` reject. Addresses after it are not polled in that call.
 - Without a transport, `pump()` resolves with `0`.
+- Two `pump()` calls do not wait for each other. The bus awaits handlers within one call, but has no
+  lock between calls. When a second `pump()` starts while a handler from the first is still running,
+  it polls the next messages and runs their handlers at the same time, so a newer message can finish
+  before an older one.
 
 The bus has no timer of its own. Call `pump()` on an interval, after a webhook, or whenever your
-process has time:
+process has time. To handle messages one at a time and in order, never start a `pump()` while the
+previous one is running. The loop below skips a tick when the last pump has not finished:
 
 ```ts title="pump-loop.ts"
 import { inMemoryTransport, MessageBus } from "loopzero-sdk/a2a";
@@ -53,8 +58,17 @@ const sender = new MessageBus({ transport });
 const receiver = new MessageBus({ transport });
 receiver.register("reports", (msg) => console.log("report:", msg.payload, "from", msg.from));
 
-const timer = setInterval(() => {
-  receiver.pump().catch((err) => console.error("poll failed:", err));
+let pumping = false;
+const timer = setInterval(async () => {
+  if (pumping) return; // the last pump is still running: skip this tick to keep messages in order
+  pumping = true;
+  try {
+    await receiver.pump();
+  } catch (err) {
+    console.error("poll failed:", err);
+  } finally {
+    pumping = false;
+  }
 }, 200);
 
 await sender.send("collector", "reports", { type: "daily", payload: { errors: 3 } });
@@ -89,10 +103,22 @@ routes, matched on the last path segment, so you can mount it under any prefix:
 | `persistPath` | `string` | none | A JSON file the queues are written to after every change (atomic replace, mode `0600`) and read from at start. Without it the queues live in memory and are lost on restart |
 
 With `persistPath`, a change is applied only after the file was written. A file that exists but is
-not valid JSON, or does not hold queues of messages, makes `createHttpMailboxHandler` throw
-`A2AMailboxError` (`Mailbox file <path> is not valid: <why>`) and is left as it was.
+is unreadable or does not hold queues of messages makes `createHttpMailboxHandler` throw
+`A2AMailboxError` with the message `Mailbox file <path> is not valid: <why>`, and the file is left as
+it was. `<why>` is one of:
 
-Changes are applied one at a time, so concurrent `put`s do not lose messages. The queue order is the
+| `<why>` | When |
+| --- | --- |
+| `unreadable or not JSON` | Reading the file failed, or it is not JSON. The read or parse error is the `cause` |
+| `expected an object of recipient queues` | The JSON is not an object, for example an array |
+| `bad queue for "<recipient>"` | A value is not an array, holds an invalid message, or holds a message whose `to` is not `<recipient>` |
+
+The file is read once, when the handler is created. Each handler keeps its own queues in memory and
+writes all of them to the file on every change. Give each file to one handler in one process: two
+handlers on the same `persistPath`, in one process or in two, overwrite each other's writes, and
+messages that one of them accepted with `200` disappear from the file.
+
+Within one handler, changes are applied one at a time, so concurrent `put`s do not lose messages. The queue order is the
 order in which request bodies finished arriving, not the order the requests started: each body is read
 before the change is queued. Two concurrent sends from one process can land in either order. Await
 each `send` before the next one when order matters, and always with a
@@ -124,12 +150,22 @@ those built-ins. On plain Node, adapt `node:http`:
 ```ts title="mailbox-server.ts"
 // Runs until you stop it.
 import { createServer } from "node:http";
+import { mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable } from "node:stream";
 import { createHttpMailboxHandler } from "loopzero-sdk/a2a";
 
+// The same file on every launch, so queued messages survive a restart.
+// The system temp folder can be emptied on reboot: in production, use a folder you keep.
+const folder = join(tmpdir(), "a2a-mailbox-demo");
+mkdirSync(folder, { recursive: true });
+const persistPath = join(folder, "queues.json");
+console.log(`queues in ${persistPath}`);
+
 const mailbox = createHttpMailboxHandler({
   token: process.env.A2A_MAILBOX_TOKEN ?? "change-me-to-a-long-random-token",
-  persistPath: "./a2a-mailbox.json",
+  persistPath,
 });
 
 const server = createServer(async (req, res) => {
@@ -171,13 +207,21 @@ server.listen(port, "127.0.0.1");
 | `fetchImpl` | `typeof fetch` | global `fetch` | The function used to send requests. Pass your own for a proxy, retries or tests |
 
 `baseUrl` must use `https:`. Plain `http:` is accepted only for `localhost`, `127.0.0.1` and
-`[::1]`. Anything else, a URL with a user name or password in it, or a string that is not a URL
-throws `ConfigurationError` with code `a2a_mailbox_insecure_url` when the transport is created.
+`[::1]`. Otherwise `httpMailboxTransport` throws `ConfigurationError` with code
+`a2a_mailbox_insecure_url` when the transport is created. The message is `Mailbox baseUrl refused: <why>`:
+
+| `<why>` | When |
+| --- | --- |
+| `not a valid URL` | `new URL(baseUrl)` throws |
+| `credentials in the URL` | The URL has a user name or password, for example `https://u:p@mailbox.example.com` |
+| `use https:, or http: only on localhost, 127.0.0.1 or [::1]` | Any other scheme, or `http:` to another host |
 
 A mailbox answer that is not 2xx rejects with `A2AMailboxError`: message
 `Mailbox put failed with HTTP <status>` or `Mailbox take failed with HTTP <status>`, with `status`
 set. `isRetryable` is `true` for 5xx (including `507`, a full queue) and `false` for 4xx. A `take`
-answer that is JSON but not `{ envelopes: [...] }` rejects with `Mailbox take answered with a malformed body`.
+answer that is JSON but not `{ envelopes: [...] }`, or that holds one envelope which is not a valid
+message, rejects with `Mailbox take answered with a malformed body` (`status` 200, `isRetryable`
+`false`). The mailbox emptied that queue when it answered, so none of the batch reaches a handler.
 A `2xx` answer that is not JSON at all rejects with the `SyntaxError` from `response.json()`, not
 `A2AMailboxError`. A network failure rejects with the `fetch` error unchanged.
 
@@ -207,6 +251,101 @@ order.paid { order: 'A-1001' } from billing
 delivered: 1
 ```
 
+## Get a reply across processes
+
+`request` does not cross a transport. To get an answer from an agent in another process, send a
+message that carries an id, have the receiver `send` its answer back to `msg.from` with the same id,
+and keep one pending promise per id on the asking side. Add your own timeout, since nothing else
+will settle the promise if the answer never comes. Start the timer before `send` and do not wait for
+`send` to finish, so a slow or stalled transport cannot stretch the wait past the deadline. When
+`send` fails in time, remove the pending entry and its timer, and pass the error on:
+
+```ts title="reply-over-transport.ts"
+import { randomUUID } from "node:crypto";
+import { type A2AMessage, inMemoryTransport, MessageBus } from "loopzero-sdk/a2a";
+
+// One transport stands in for the HTTP mailbox. Each bus would live in its own process.
+const transport = inMemoryTransport();
+const billingBus = new MessageBus({ transport });
+const pricingBus = new MessageBus({ transport });
+
+// Pricing answers every "quote" with a "quote.answer" sent back to the sender, carrying the same id.
+pricingBus.register("pricing", async (msg) => {
+  const { id, sku } = msg.payload as { id: string; sku: string };
+  await pricingBus.send("pricing", msg.from, { type: "quote.answer", payload: { id, price: sku === "KT-100" ? 39.5 : null } });
+});
+
+// Billing keeps one pending promise per id and settles it when the answer arrives.
+const pending = new Map<string, (price: unknown) => void>();
+billingBus.register("billing", (msg: A2AMessage) => {
+  if (msg.type !== "quote.answer") return;
+  const { id, price } = msg.payload as { id: string; price: unknown };
+  pending.get(id)?.(price);
+  pending.delete(id);
+});
+
+function askPrice(sku: string, timeoutMs = 2_000): Promise<unknown> {
+  const id = randomUUID();
+  return new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => {
+      if (pending.delete(id)) reject(new Error(`no answer for ${sku} within ${timeoutMs} ms`));
+    }, timeoutMs);
+    pending.set(id, (price) => {
+      clearTimeout(deadline);
+      resolve(price);
+    });
+    // send is not awaited, so the deadline bounds the whole wait, even when the transport stalls.
+    // A send that fails before the deadline rejects at once; one that fails after it is ignored.
+    billingBus.send("billing", "pricing", { type: "quote", payload: { id, sku } }).catch((err) => {
+      if (pending.delete(id)) {
+        clearTimeout(deadline);
+        reject(err);
+      }
+    });
+  });
+}
+
+// Each process pumps on a timer, never starting a pump while the last one runs. Here both share one loop.
+let pumping = false;
+const timer = setInterval(async () => {
+  if (pumping) return;
+  pumping = true;
+  try {
+    await pricingBus.pump();
+    await billingBus.pump();
+  } catch (err) {
+    console.error("pump failed:", err);
+  } finally {
+    pumping = false;
+  }
+}, 50);
+
+console.log("KT-100 costs", await askPrice("KT-100"));
+console.log("ZZ-9 costs", await askPrice("ZZ-9"));
+pricingBus.unregister("pricing"); // pricing goes away: the next quote waits in the transport
+try {
+  await askPrice("KT-100", 300);
+} catch (err) {
+  console.log((err as Error).message);
+}
+clearInterval(timer);
+```
+
+```text
+KT-100 costs 39.5
+ZZ-9 costs null
+no answer for KT-100 within 300 ms
+```
+
+`msg.from` is the address the sender wrote, so the answer goes wherever the question claimed to come
+from. Over a plain transport anyone can claim any address. Over a
+[sealed transport](/loopzero/a2a/sealed-messages), `msg.from` is the name you gave the sender's key,
+and `send` to that name seals the answer for that key.
+
+The last quote shows the limit of the pattern: the message is still waiting in the transport for
+`pricing`. A pricing process that comes back later handles it and sends an answer nobody waits for.
+Put a deadline in the payload if a late answer must be ignored on the other side too.
+
 ## Security model
 
 The HTTP mailbox protects the mailbox, not the messages:
@@ -226,7 +365,10 @@ public keys of both sides, sequence numbers and timestamps.
 - Delivery is at most once per `take`. A process that takes messages and crashes before handling
   them loses them. `pump()` hands back only the messages of an address unregistered mid-batch.
 - Order is kept per address within one mailbox, in the order request bodies finished arriving.
-  Concurrent sends can swap. Nothing orders messages across addresses.
+  Concurrent sends can swap. Nothing orders messages across addresses. Overlapping `pump()` calls
+  can run handlers out of order on the receiving side.
+- A `persistPath` file belongs to one handler. The mailbox does not scale out to several server
+  processes over one file.
 - A full queue stays full until its address is polled. Senders get `507` in the meantime.
 - Queues for addresses nobody polls are never cleaned up.
 
@@ -234,4 +376,4 @@ public keys of both sides, sequence numbers and timestamps.
 
 - [Sealed messages](/loopzero/a2a/sealed-messages): encrypt and authenticate messages over this mailbox.
 - [Advanced](/loopzero/a2a/advanced#write-your-own-transport): write a transport for your own queue.
-- [Remote agents over HTTP](/loopzero/a2a/remote-agents): when you need an answer, not a mailbox.
+- [Remote agents over HTTP](/loopzero/a2a/remote-agents): when the caller waits for an answer in one HTTP call.

@@ -347,9 +347,15 @@ The reply is the translator model's text, so it can differ, for example `Bonjour
 | `description` | `string` | required | The tool description the model reads. Say what the remote agent is good at |
 | `protocol` | `"jsonrpc"` | not set | `"jsonrpc"` sends A2A JSON-RPC `message/send` and reads a JSON answer. Not set, the tool sends LoopZero's own `{ "message": ... }` body and reads the event stream a LoopZero agent route answers |
 | `auth` | `{ bearer?: string; apiKey?: { header: string; value: string } }` | none | `bearer` sends `Authorization: Bearer <token>`. `apiKey` sends `<header>: <value>` |
-| `headers` | `Record<string, string>` | none | Extra headers on every request. `auth` is applied after them and wins a clash |
-| `timeoutMs` | `number` | none | Gives up after this many milliseconds and aborts the request. Without it, only the run's own cancellation stops a call |
+| `headers` | `Record<string, string>` | none | Extra headers on every request. They can replace the tool's own `content-type` and `accept`. `auth` is applied after them and wins a clash. Names are compared without case, so `Authorization` in `headers` loses to `auth.bearer` |
+| `timeoutMs` | `number` | none | Gives up after this many milliseconds and aborts the HTTP request. Without it, the client sets no deadline of its own. See the note on `perToolTimeoutMs` below |
 | `fetchImpl` | `(url: string, init: RequestInit) => Promise<Response>` | global `fetch` | The function that sends the request |
+
+Every call is a `POST`. With `protocol: "jsonrpc"` the tool sends `content-type: application/json`
+and `accept: application/json`, and a body with a fresh random `id` and `messageId`. Without
+`protocol` it sends `content-type: application/json`, `accept: text/event-stream` and
+`X-LoopZero-Action: 1`. The tool keeps no state between calls: each call is a new conversation
+unless the remote side ties calls together itself.
 
 The tool forwards the run's `AbortSignal` to `fetchImpl`. With `timeoutMs` set, cancelling the run
 rejects the call at once with the abort reason (wrapped in an `Error` when it is not one). Without
@@ -359,13 +365,28 @@ the abort reason. With `protocol: "jsonrpc"`, a usable answer is returned even t
 cancelled: the jsonrpc path does not check the signal again after it has read the answer. That can
 happen with the global `fetch` too, when the run is cancelled after the body was already read.
 
+Two deadlines can apply to a call. `timeoutMs` belongs to the A2A tool: it aborts the HTTP request and
+rejects with `A2ATimeoutError`. `perToolTimeoutMs` in the run's `SendOptions` (or in
+`sendDefaults`) belongs to the agent loop and bounds every tool: when it passes, the model gets an
+error tool result (`isError: true`) whose text is `[stderr]` followed by `tool execution timed out`,
+and the tool's handler is not told. The model does not see an exit code. A `postToolUse` hook
+receives `exitCode: 124` for that call, and a call cancelled with the run gets 124 too. The
+`output.stderr` text depends on the abort reason, not on which deadline fired: it is
+`tool execution timed out` when the reason is a `TimeoutError` and `tool execution aborted`
+otherwise. A run `signal` made with `AbortSignal.timeout()` also gives `tool execution timed out`,
+so stderr alone identifies the per-tool deadline only when the run's signal is cancelled with
+another reason, such as a plain `controller.abort()`. Without `timeoutMs`, the HTTP request keeps running in the background until the remote answers
+or the run is cancelled. Set `timeoutMs` below `perToolTimeoutMs` so the request is aborted first.
+
 ### Reading the answer
 
 With `protocol: "jsonrpc"`:
 
 - A `message` result returns its text parts, one per line, or an empty string if it has none.
 - A `task` result returns the text of `status.message`, or else the text of its `artifacts`. A task
-  with neither is an error.
+  with neither is an error. The fallback happens only when `status.message` has no text part at all.
+  A text part with an empty string counts as text: a task whose status says `""` and whose artifact
+  says `report` resolves with `""`, and the artifact is ignored.
 - A JSON-RPC `error` that is an object becomes a tool error with its code and message. It wins over
   `result`: an answer with both rejects, even when the `result` is usable.
 - The tool does not check `jsonrpc: "2.0"` or that the answer's `id` matches the request. Any JSON
@@ -397,6 +418,7 @@ reason below.
 | `jsonrpc` body is JSON but not an object | `the answer was not a JSON-RPC response` |
 | `jsonrpc` result is neither `kind: "message"` nor `kind: "task"` | `the result was neither a message nor a task` |
 | `jsonrpc` task with no text in `status.message` or `artifacts` | `the task answered no text` |
+| Stream carried an error frame | The frame's error text, for example `quota exhausted`. The original error is the `cause`: an `AgentTurnError` with the remote's `code` when the stream also sent an error code, otherwise the stream reader's error |
 | Stream ended without its finish frame | `the stream ended before its finish frame after <n> chunks`, plus ` (response content-type <type>)` when no chunk arrived |
 | Stream had no text and some unreadable frames | `no text after <n> unreadable frames` |
 | Remote turn stopped for a tool approval | `the remote awaits approval of "<tool>", which A2A cannot give` |
