@@ -37,8 +37,9 @@ interface WebhookRequest {
 | Stripe | `stripe.webhooks.constructEvent`: an HMAC-SHA256 of the raw body and a timestamp, under the `whsec_...` endpoint secret, with Stripe's replay tolerance | `rawBody`, `headers['stripe-signature']` |
 | AbacatePay | The per-merchant secret you set on the webhook, compared in constant time. It arrives in the `x-webhook-secret` header and in the `?webhookSecret=` query parameter; the header wins when both are present | `headers['x-webhook-secret']` or `url`, then `rawBody` |
 
-Read the body once, with `await request.text()`, before anything else touches it. A body that was
-parsed and serialised again has different bytes, and the Stripe signature no longer matches.
+Read the body once, with `await request.text()`, before anything else touches it. Stripe verifies
+the signature over the exact bytes, and a body that was parsed and serialised again can differ in
+spacing, key order or escapes, so its signature can stop matching.
 
 ## Event types
 
@@ -55,7 +56,9 @@ Handlers subscribe to six normalised types. The gateway's own event name stays i
 | `unknown` | any other, for example `invoice.payment_succeeded` | any other, for example `subscription.completed` |
 
 To act on an `unknown` event, register a handler for `unknown` and branch on
-`event.providerEventType`. Subscription renewals arrive this way on both gateways.
+`event.providerEventType`. Any event name not in the table, such as Stripe's
+`invoice.payment_succeeded`, arrives this way. Which events a gateway sends for a subscription
+renewal was not checked against a live account.
 
 ## What a delivery returns
 
@@ -82,9 +85,15 @@ network hop), and alert on the logged line `failed to release idempotency claim 
 error`.
 
 The error in a `handler_error` result is always the same fixed text. The handler's own error is
-written to `console.error` with the event id, after `whsec_`, `sk_live_`, `sk_test_`, `pk_*` and
-`rk_*` keys and URL credentials are masked, so a key in an exception message does not reach the
-response or the log in clear.
+written to `console.error` with the event id, after a pattern-based redaction. A `whsec_`,
+`sk_live_`, `sk_test_`, `pk_live_`, `pk_test_`, `rk_live_` or `rk_test_` prefix is found only at a
+word start, so not right after an ASCII letter, ASCII digit or underscore: `order_sk_test_demo` is
+logged as it is. Any other character counts as a word start, so `ésk_test_demo` is logged as
+`ésk_test_***REDACTED***`. After a prefix that is found, only the run of ASCII letters and digits
+(`A-Z`, `a-z`, `0-9`) that follows is masked, so `sk_test_demo-suffix` is logged as
+`sk_test_***REDACTED***-suffix` and `sk_test_café` as `sk_test_***REDACTED***é`. In a URL, `//user:password@` is masked only when both are present,
+the user has no `/`, `:`, `@` or space, and the password has no `/`, `@` or space, so `https://:pw@host` is logged as it
+is. Anything else is logged unchanged, so do not put secrets in handler error messages. The response never carries the handler's message.
 
 ## Handlers
 
@@ -227,8 +236,8 @@ await store.release("stripe:evt_1");
 console.log(await store.markProcessed("stripe:evt_1")); // true
 ```
 
-An `IdempotencyStore` decides only whether an event is new. It never expires a row, so delete old
-rows yourself if the table grows.
+An `IdempotencyStore` decides only whether an event is new. Neither shipped store expires a row, so
+delete old rows yourself if the table grows, or give a store of your own a retention rule.
 
 ## Stripe only: typed events
 
@@ -313,25 +322,27 @@ startup.
 
 | Result | Status | Body |
 | --- | --- | --- |
-| `ok` | 200 | `{ "received": true, "eventId": "...", "duplicate": false }` |
+| `ok` | 200 | `{ "received": true, "eventId": "...", "duplicate": <false, or true for a repeat> }` |
 | `signature_invalid` | 400 | `{ "error": "SIGNATURE_INVALID", "message": "..." }` |
 | `handler_error` | 500 | `{ "error": "HANDLER_ERROR", "eventId": "..." }` |
 
-You subclass it and supply four fields. The class binds no URL and no access rule; the endpoint
-must be public and exempt from CSRF, which your `@Controller` declaration decides. Calling `handle`
-directly shows the mapping:
+You subclass it and supply four fields. The class binds no URL and no access rule. `@Controller` takes only a
+prefix and a host; the endpoint must also be made public and exempt from CSRF, which LoopZero reads
+from separate metadata on your class (see the `loopzero-http` docs). Calling `handle` directly shows
+the mapping. A request without a `stripe-signature` header is refused before Stripe is involved, so
+this needs no account; the key below is a placeholder that only lets the client be built:
 
 ```ts
-// Needs: a Stripe account (STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET) and npm install stripe@14
 import { createMemoryStore } from "loopzero-plugin-payments";
 import { StripeWebhookControllerBase } from "loopzero-plugin-payments/server";
 import { stripePayments, WebhookRegistry } from "loopzero-plugin-payments/stripe";
 
-const plugin = stripePayments();
+// A placeholder key: no call reaches Stripe in this program.
+const plugin = stripePayments({ secretKey: process.env.STRIPE_SECRET_KEY ?? "sk_placeholder", webhookSecret: "whsec_placeholder" });
 
 class StripeWebhookController extends StripeWebhookControllerBase {
   protected readonly stripe = plugin.getStripeClient();
-  protected readonly webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
+  protected readonly webhookSecret = plugin.options.webhookSecret ?? "";
   protected readonly registry = new WebhookRegistry();
   protected readonly store = createMemoryStore();
 }
