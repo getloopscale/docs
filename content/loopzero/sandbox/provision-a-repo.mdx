@@ -54,8 +54,20 @@ commands: on the host, in a container or in a remote sandbox. `repoDir` is the p
 | `timeoutMs` | `number` | the backend's `timeoutMs` | Timeout of each clone attempt. It must be positive and finite |
 | `attempts` | `number` | `1` | How many times to try the clone. Before each retry the partial folder is removed |
 
-The checkout uses the backend's default timeout, not `timeoutMs`. A large repository over a slow
-network needs a `timeoutMs` above the 30 second default.
+`provisionRepo` passes `timeoutMs` to the backend's `execute` for each clone attempt and keeps no
+clock of its own. It treats an attempt as failed only when the backend reports a non-zero exit code,
+then retries or throws `clone failed`. So the deadline is as strict as the backend makes it.
+On a timeout `LocalSandbox` returns exit code `124` with `timedOut: true`, but it kills only the
+`/bin/sh` it started: processes that shell started, such as the `git` doing the clone, keep running.
+Before you retry or remove the folder by hand, expect a timed-out clone to still be writing to it.
+On a timeout `DockerSandbox` runs `docker rm -f` on the container with a 10 second limit and ignores
+a failure of that command. The attempt still returns exit code `124` either way. A failed removal
+leaves the container's state unknown: with the default `--rm` it may already be gone, or it and the
+clone in it may still be running, so check `docker ps` before you retry. A hosted backend's
+driver receives the value. When the driver returns `timedOut: true`, the result is exit code `124`
+and the attempt fails, whatever exit code the driver gave. When the driver returns exit code `0`
+without `timedOut`, the clone counts as a success even after the deadline. The checkout uses the
+backend's default timeout, not `timeoutMs`.
 
 ## Without a sandbox
 
@@ -104,9 +116,70 @@ is missing makes `provisionRepo` reject with `SandboxNotAvailableError` (`sandbo
 | `rm -rf` of the partial folder failed before a retry | `[<id>] clone failed: <stderr>; cleanup before retry failed: <stderr>` |
 | Folder exists with files in it and `attempts` is 1 | `[row-1] clone failed: fatal: destination path 'row-1' already exists and is not an empty directory.` |
 | `git rev-parse --show-toplevel` failed after the clone | `[<id>] resolve repoDir failed: <stderr>` |
-| The ref does not exist | `[r3] checkout nope failed: error: pathspec 'nope' did not match any file(s) known to git` |
+| The ref matches no revision and no tracked file | `[r3] checkout nope failed: error: pathspec 'nope' did not match any file(s) known to git` |
 
 The clone and checkout messages end with `git`'s own `stderr`, so they vary with the `git` version.
+
+`provisionRepo` does not check that `ref` names a revision. `git checkout <ref>` also accepts a
+tracked file path, so `ref: "README.md"` succeeds: it restores that file and leaves the repository
+on the default branch. `git rev-parse --verify <ref>` alone does not close that gap: it accepts any
+full 40-character hex string, even one with no object behind it, and it accepts `HEAD:README.md`,
+which names a file. When the ref comes from untrusted input, clone at `HEAD`, resolve the ref with
+`git rev-parse --verify --end-of-options "<ref>^{commit}"`, which succeeds only for an existing
+commit, and check out the commit ID it prints:
+
+```ts
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LocalSandbox, provisionRepo, shellEscapePosix } from "loopzero-sdk/sandbox";
+
+// A small local repository stands in for the one you evaluate: one commit, tagged v1.4.0.
+const origin = await mkdtemp(join(tmpdir(), "widget-origin-"));
+const git = (...args: string[]) => execFileSync("git", ["-C", origin, ...args], { encoding: "utf8" }).trim();
+git("init", "--quiet");
+await writeFile(join(origin, "README.md"), "widget\n");
+git("add", ".");
+git("-c", "user.name=docs", "-c", "user.email=docs@example.com", "commit", "--quiet", "-m", "first");
+git("tag", "v1.4.0");
+
+const workDir = await mkdtemp(join(tmpdir(), "evals-"));
+const sandbox = new LocalSandbox({ workDir });
+
+const untrusted = ["v1.4.0", "README.md", "HEAD:README.md", "1111111111111111111111111111111111111111"];
+for (const [i, ref] of untrusted.entries()) {
+  // Clone at HEAD, so provisionRepo's own checkout changes nothing.
+  const { repoDir } = await provisionRepo(sandbox, { repoUrl: origin, ref: "HEAD", instanceId: `row-${i}` });
+  const dir = shellEscapePosix(repoDir);
+  // Resolve the ref to a commit inside the clone. Anything else fails.
+  const resolved = await sandbox.execute(
+    `git -C ${dir} rev-parse --verify --quiet --end-of-options ${shellEscapePosix(`${ref}^{commit}`)}`,
+  );
+  if (resolved.exitCode !== 0) {
+    console.log(`${ref}: not a commit, skipped`);
+    continue;
+  }
+  const sha = resolved.stdout.trim();
+  // Check out the commit ID, never the raw ref.
+  const checkout = await sandbox.execute(`git -C ${dir} checkout --quiet ${shellEscapePosix(sha)}`);
+  console.log(`${ref}: checked out ${sha.slice(0, 7)}, exit ${checkout.exitCode}`);
+}
+
+await rm(origin, { recursive: true, force: true });
+await rm(workDir, { recursive: true, force: true });
+```
+
+It prints the short commit ID of your run in place of `<sha>`:
+
+```text
+v1.4.0: checked out <sha>, exit 0
+README.md: not a commit, skipped
+HEAD:README.md: not a commit, skipped
+1111111111111111111111111111111111111111: not a commit, skipped
+```
+
+`--end-of-options` needs git 2.30 or later in the sandbox.
 
 ```ts
 import { execFileSync } from "node:child_process";
