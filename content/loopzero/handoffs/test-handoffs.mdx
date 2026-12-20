@@ -1,0 +1,174 @@
+---
+title: Test handoffs
+description: Check handoff wiring in a test with no model and no key, using the scripted model server from loopzero-sdk/testing. What to assert, how one server plays several agents, and the mistakes a test should catch.
+---
+
+# Test handoffs
+
+A real model decides whether to transfer, so a test against one can pass on one run and fail on the
+next. What your code controls is the wiring: which tools the sender gets, what the receiver is sent,
+what happens when a transfer is refused. `startScriptedModelServer` from `loopzero-sdk/testing` tests
+that part. It is a local server that speaks the chat protocol and answers each model request with the
+next step of a script you write: a text reply, tool calls, or an HTTP error. No key and no network are
+needed: point each agent at `server.model` and pass `apiKey: "test"`.
+
+## A test file
+
+The example below runs three checks with `node:assert`. Wrap each block in `test()` from your test
+runner when you move it into a suite.
+
+<include cwd lang="ts" meta='title="handoffs.test.ts"'>examples/handoffs-test.ts</include>
+
+It prints:
+
+<include cwd lang="text">components/example-outputs/handoffs-test.txt</include>
+
+## How one server plays several agents
+
+Each model request takes the next step, whichever agent sent it. In a handoff the order is fixed: the
+sender's model is called first and gets the step with the tool call, then the receiver's model gets
+the next step. In a chain, the steps follow the chain. `server.requests` keeps every request body in
+arrival order, so `requests[0]` is the sender's and `requests[1]` the receiver's.
+
+| Step | What it is | Script it as |
+| --- | --- | --- |
+| Text | A final reply | `{ text: "Refund issued." }` |
+| Tool calls | One or more calls in one response | `{ toolCalls: [{ name: "transfer_to_billing", input: { reason: "refund" } }] }` |
+| Error | The model request fails with this HTTP status | `{ error: { status: 400 } }` |
+
+A request after the last step is answered with HTTP 500, and the agent's run ends with status
+`error`. `assertConsumed()` then throws `UnexpectedModelCallError` (code `unexpected_model_call`,
+message `Unexpected model call 2: the script has only 1 step.`). Steps left over make it throw
+`UnconsumedModelStepsError` (code `unconsumed_model_steps`, message
+`2 scripted model steps remain unconsumed.`). Call it at the end of each test. It checks only how
+many requests arrived, not which agent sent them: when the transfer is refused, the sender's model takes
+the second step and `assertConsumed()` still passes. To prove the receiver answered, also check that the
+second request holds the receiver's system prompt, as the first check in the example does.
+
+## What to assert
+
+| Behaviour | Where to look |
+| --- | --- |
+| The sender was offered the transfer tool | `server.requests[0].tools`, each entry `{ function: { name } }` |
+| The receiver got the user's words | The last message of the receiver's request, role `user` |
+| The receiver's reply is the final answer | `result.result` of the sender's run, and `status: "finished"` |
+| The sender's model was not called after the transfer | `assertConsumed()` with one step for the sender and one for the receiver, plus the receiver's system prompt as the first message of `server.requests[1]` |
+| A refused transfer reached the sender's model | The `tool` message of the sender's second request: `[stderr]`, a line break, then the error message |
+| The transfer completed | A `tool_call` event for the tool with `status: "completed"` in the sender's `run.stream()` |
+
+The receiver's request holds its own system prompt and one user message. The sender's earlier turns
+are not in it ([What the receiver sees](/loopzero/handoffs#what-the-receiver-sees)).
+
+## A finished run does not prove a transfer
+
+When the sender has no handoff plugin, the scripted call to `transfer_to_billing` goes to a tool that
+does not exist. The model gets `Unknown tool transfer_to_billing` as a failed tool result, the next
+step answers, and the run ends `finished`. Check the `tool_call` event, not only the status:
+
+```ts title="missing-wiring.ts"
+// Scripted model: the test must call transfer_to_billing on every run, to show what a missing plugin does.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
+
+const model = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "transfer_to_billing", input: {} }] }, { text: "I can help with that myself." }],
+});
+// The handoff plugin was forgotten here.
+const support = await Agent.create({ apiKey: "test", model: model.model, name: "support" });
+
+const run = await support.send("Refund order 42.");
+let transferred = false;
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.name === "transfer_to_billing") {
+    const stderr = (event.result as { stderr?: string } | undefined)?.stderr;
+    console.log(["tool_call:", event.status, stderr].filter(Boolean).join(" "));
+    if (event.status === "completed") transferred = true;
+  }
+}
+const result = await run.wait();
+console.log("status:", result.status, "| transferred:", transferred);
+
+await support.dispose();
+await model.close();
+```
+
+```text
+tool_call: running
+tool_call: error Unknown tool transfer_to_billing
+status: finished | transferred: false
+```
+
+## Two transfers in one step
+
+When one step holds two transfer calls, the SDK runs both receivers at the same time, so with one
+shared server you cannot tell which receiver takes which step. Give each agent its own server. Each
+script then belongs to one agent, and the order between agents no longer matters:
+
+```ts title="parallel.ts"
+// Scripted model: each agent needs its own fixed script, because the two receivers run at the same time.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { Handoff } from "loopzero-sdk-handoff";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
+
+const supportModel = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "transfer_to_billing", input: {} }, { name: "transfer_to_shipping", input: {} }] }],
+});
+const billingModel = await startScriptedModelServer({ steps: [{ text: "Billing: refund issued." }] });
+const shippingModel = await startScriptedModelServer({ steps: [{ text: "Shipping: parcel found." }] });
+
+const billing = await Agent.create({ apiKey: "test", model: billingModel.model, name: "billing" });
+const shipping = await Agent.create({ apiKey: "test", model: shippingModel.model, name: "shipping" });
+const support = await Agent.create({
+  apiKey: "test",
+  model: supportModel.model,
+  name: "support",
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing, shipping] })],
+});
+
+const result = await (await support.send("Refund order 42 and find my parcel.")).wait();
+console.log("result:", result.result);
+console.log("requests:", supportModel.requests.length, billingModel.requests.length, shippingModel.requests.length);
+for (const server of [supportModel, billingModel, shippingModel]) server.assertConsumed();
+
+for (const agent of [support, billing, shipping]) await agent.dispose();
+for (const server of [supportModel, billingModel, shippingModel]) await server.close();
+```
+
+```text
+result: Billing: refund issued.
+requests: 1 1 1
+```
+
+Both receivers ran. The result is the reply of the first transfer in call order, as
+[Chains and loops](/loopzero/handoffs/chains-and-loops#several-transfers-in-one-step) describes.
+
+## Things to know
+
+- **Fixed agent IDs outlive the test.** An `agentId` you set is kept in a registry on disk for the
+  working directory, and a second `Agent.create` with it rejects with `agent_id_already_exists`.
+  Call `Agent.delete(id)` after the test, or leave `agentId` unset so each run gets a new one
+  ([details](/loopzero/handoffs/chains-and-loops#give-each-agent-an-id-and-use-it-as-parentagentid)).
+- **Generated IDs appear in messages.** A refusal names the receiver's `agentId`, so build the expected
+  text from `billing.agentId` as the example does.
+- **`handoffTo` needs a step only for the receiver.** It never calls the sender's model.
+- **What a scripted test does not tell you** is whether a real model picks the transfer. That depends
+  on the prompt and the `toolDescription`; check it with a few real runs
+  ([Transfer control](/loopzero/handoffs/transfer-control#tell-the-model-when-to-transfer)).
+
+## Next
+
+- [Transfer control](/loopzero/handoffs/transfer-control): the same wiring against a real model.
+- [When a handoff fails](/loopzero/handoffs/when-a-handoff-fails): every refusal message to assert on.
+- [Evals](/loopzero/evals): score what a real model replies.

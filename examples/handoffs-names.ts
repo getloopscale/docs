@@ -1,6 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, type SDKAgent } from "loopzero-sdk";
 import { ConfigurationError } from "loopzero-sdk/errors";
 import { Handoff, HandoffNameCollisionError } from "loopzero-sdk-handoff";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
 
 // No message is sent, so no model is called: everything here happens in Agent.create and Handoff.create.
 const base = { model: { id: "openai-chatgpt/gpt-6-luna" } };

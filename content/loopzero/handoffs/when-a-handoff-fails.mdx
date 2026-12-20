@@ -59,6 +59,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
+
 // The ChatGPT login in LOOPZERO_AUTH_HOME signs the model calls, so no apiKey is passed.
 const model = { id: "openai-chatgpt/gpt-6-luna" };
 const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
@@ -158,7 +161,8 @@ The table lists the failures the handoff package produces:
 applies only to the [`handoffs` option](/loopzero/handoffs/advanced#the-handoffs-option-of-agentcreate).
 With the plugin, raise the limit with `Handoff.asPlugin({ targets, maxHandoffDepth: N })`. In the example, `billing`'s model server was offline, and the text
 after `status=error:` came from its provider; it differs with your model and the failure. The tool
-result carries only the message, so you cannot catch these classes around `send()`.
+result carries only the message, so you cannot catch these classes around `send()`; the sender's
+[`onToolError`](#get-the-error-object-with-ontoolerror) receives the error object itself.
 [`handoffTo`](/loopzero/handoffs/hand-off-from-code) throws the ones for refused transfers, but it
 does not throw for the last row: it resolves with that text as its reply.
 
@@ -166,6 +170,18 @@ The tool can also fail in ways the table does not list, with the message of what
 `receiver.send()` that rejects, a receiver's `wait()` that throws while its run is not in status
 `error`, and the SDK's own tool timeout or abort (the stream's `tool_call` event then has exit code
 124).
+
+**A timeout does not stop the receiver.** With `perToolTimeoutMs` set, on `send()` or in
+`sendDefaults`, a transfer that takes longer fails with `tool execution timed out`. The sender's model
+sees that failure only if the run is allowed another model request. It is not when this is the third
+step in a row with a failed tool call, or when a limit is used up, such as `maxIterations` in a
+`budgetTracker` or the iteration budget. Then the run ends before the next model request, even on the
+first timeout, and the sender's model never sees it. The tool call's `error` status does not mean the
+receiver did no work. The handoff passes the receiver no abort signal, so its run goes on after the sender has
+finished. With `perToolTimeoutMs: 30` and an `onHandoff` that waited 220 ms, the sender finished with
+its own reply, and then the receiver's model was called with the user's message. The receiver's reply
+is dropped, but it stays in the receiver's history, and what its tools did stays done. Before you retry
+a timed-out transfer, check whether the receiver already acted.
 
 Two things do not fail a transfer:
 
@@ -187,6 +203,9 @@ import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
 
 const apiKey = process.env.OPENROUTER_API_KEY;
 const model = { id: "openai/gpt-4o-mini" };
@@ -231,6 +250,72 @@ reply: <support's answer>
 
 With a custom `toolName`, match on your own names in place of the `transfer_to_` prefix.
 
+### Get the error object with `onToolError`
+
+The stream gives you the message as text. To get the error the transfer threw, with its class and
+fields, pass `onToolError` to the sender's `Agent.create`. It is called once for each transfer that
+throws, with `{ toolName, args, error, conversationId, callId, durationMs, attempt }`, and `error` is
+the object that was thrown when it is an `Error`, so `instanceof` and fields such as `receiverAgentId`
+work. Anything else thrown, such as a plain object from your `onHandoff`, arrives as
+`new Error(String(value))`, so its fields are lost; throw `Error` subclasses. Here `billing` is
+disposed before `support` sends, on purpose:
+
+```ts
+// Needs: an OpenRouter key in OPENROUTER_API_KEY.
+import { Agent } from "loopzero-sdk";
+import { Handoff, HandoffReceiverDisposedError, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
+
+const apiKey = process.env.OPENROUTER_API_KEY;
+const model = { id: "openai/gpt-4o-mini" };
+const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
+
+const billing = await Agent.create({ apiKey, local, model, name: "billing", systemPrompt: "You are billing." });
+const billingId = billing.agentId;
+const support = await Agent.create({
+  apiKey,
+  model,
+  local,
+  name: "support",
+  systemPrompt:
+    `${RECOMMENDED_HANDOFF_PROMPT_PREFIX}\n\nYou are front-line support. Transfer every refund request to billing. ` +
+    "If the transfer fails, do not try again: answer yourself in one sentence.",
+  plugins: [Handoff.asPlugin({ parentAgentId: "support", targets: [billing] })],
+  onToolError: ({ toolName, error }) => {
+    if (error instanceof HandoffReceiverDisposedError) {
+      const who = error.receiverAgentId === billingId ? "billing" : error.receiverAgentId;
+      console.log(`${toolName}: ${error.name}, receiver ${who}`);
+    } else {
+      console.log(`${toolName}: ${error.message}`);
+    }
+  },
+});
+
+await billing.dispose(); // The mistake this example shows: the receiver is gone.
+const result = await (await support.send("Refund order 42.")).wait();
+console.log("reply:", result.result);
+await support.dispose();
+```
+
+When the model calls the transfer, it prints the error line, then `support`'s own reply, whose wording
+varies:
+
+```text
+transfer_to_billing: HandoffReceiverDisposedError, receiver billing
+reply: <support's answer>
+```
+
+A refusal from `isEnabled` or `inputType` arrives as a plain `Error` with the message from the table,
+and a timeout as an `Error` with the message `tool execution timed out`. A transfer blocked by a plugin
+`pre_tool_call` hook does not call `onToolError`, because no tool code ran. An error thrown inside
+`onToolError` is caught and the run goes on. Its message goes only to the diagnostics channel, which
+is silent by default: call `setDiagnosticsSink` from `loopzero-sdk` to see it.
+
 ## Errors when you create the sender
 
 The plugin checks its targets while `Agent.create` runs, so these reject the `Agent.create` of the
@@ -248,6 +333,9 @@ import { Handoff, HandoffNameCollisionError } from "loopzero-sdk-handoff";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
 
 // No message is sent, so no model is called. Agent.create still needs the key.
 const local = { sessionDir: mkdtempSync(join(tmpdir(), "handoffs-")) };
@@ -297,4 +385,5 @@ error of the `handoffs` option and its full message are in [Advanced](/loopzero/
 
 - [Chains and loops](/loopzero/handoffs/chains-and-loops): when the depth and pair errors happen.
 - [Hand off from code](/loopzero/handoffs/hand-off-from-code): `handoffTo`, which throws these errors.
+- [Test handoffs](/loopzero/handoffs/test-handoffs): assert on these messages in a test, with no model.
 - [Advanced](/loopzero/handoffs/advanced): the fields on each error class.

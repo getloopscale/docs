@@ -1,6 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 import { Handoff, RECOMMENDED_HANDOFF_PROMPT_PREFIX } from "loopzero-sdk-handoff";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
 
 // A fake model that plays both agents: support calls the transfer tool, then billing answers.
 const model = await startScriptedModelServer({

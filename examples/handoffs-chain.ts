@@ -5,6 +5,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
+
 // Triage hands off to billing, and billing hands off to refunds: a chain of two hops.
 async function chain(label: string, triageDepth: number) {
   const model = await startScriptedModelServer({

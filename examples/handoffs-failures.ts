@@ -1,6 +1,12 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, type SDKAgent } from "loopzero-sdk";
 import { Handoff, type HandoffOptions } from "loopzero-sdk-handoff";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Keep the SDK's agent registry and run memory in a temporary directory instead of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "handoffs-home-"));
 
 // Support calls transfer_to_billing, the transfer fails, and support's own model answers instead.
 async function attempt(label: string, options: HandoffOptions, billingFails = false) {
