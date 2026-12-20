@@ -57,9 +57,10 @@ commands: on the host, in a container or in a remote sandbox. `repoDir` is the p
 `provisionRepo` passes `timeoutMs` to the backend's `execute` for each clone attempt and keeps no
 clock of its own. It treats an attempt as failed only when the backend reports a non-zero exit code,
 then retries or throws `clone failed`. So the deadline is as strict as the backend makes it.
-On a timeout `LocalSandbox` returns exit code `124` with `timedOut: true`, but it kills only the
-`/bin/sh` it started: processes that shell started, such as the `git` doing the clone, keep running.
-Before you retry or remove the folder by hand, expect a timed-out clone to still be writing to it.
+On a timeout `LocalSandbox` returns exit code `124` with `timedOut: true`. It sends `SIGTERM` to
+the `/bin/sh` process it started, does not signal that process's children, and does not wait for
+them. Whether the `git` doing the clone stops at once depends on the shell and on `git`, so the
+SDK does not promise that the folder is no longer being written when the attempt returns.
 On a timeout `DockerSandbox` runs `docker rm -f` on the container with a 10 second limit and ignores
 a failure of that command. The attempt still returns exit code `124` either way. A failed removal
 leaves the container's state unknown: with the default `--rm` it may already be gone, or it and the
@@ -124,9 +125,12 @@ The clone and checkout messages end with `git`'s own `stderr`, so they vary with
 tracked file path, so `ref: "README.md"` succeeds: it restores that file and leaves the repository
 on the default branch. `git rev-parse --verify <ref>` alone does not close that gap: it accepts any
 full 40-character hex string, even one with no object behind it, and it accepts `HEAD:README.md`,
-which names a file. When the ref comes from untrusted input, clone at `HEAD`, resolve the ref with
-`git rev-parse --verify --end-of-options "<ref>^{commit}"`, which succeeds only for an existing
-commit, and check out the commit ID it prints:
+which names a file. Appending `^{commit}` does not close it either: in `<rev>:<path>` everything
+after the colon is a path, so `HEAD:notes` becomes `HEAD:notes^{commit}`, and when the repository
+has a file named `notes^{commit}` that resolves to the file's blob. When the ref comes from untrusted
+input, clone at `HEAD`, resolve the ref with
+`git rev-parse --verify --end-of-options "<ref>^{commit}"`, confirm with `git cat-file -t` that the
+ID it prints is a `commit`, and check out that ID:
 
 ```ts
 import { execFileSync } from "node:child_process";
@@ -140,6 +144,8 @@ const origin = await mkdtemp(join(tmpdir(), "widget-origin-"));
 const git = (...args: string[]) => execFileSync("git", ["-C", origin, ...args], { encoding: "utf8" }).trim();
 git("init", "--quiet");
 await writeFile(join(origin, "README.md"), "widget\n");
+// A file whose name ends in ^{commit}, as a repository you do not control could have.
+await writeFile(join(origin, "notes^{commit}"), "not a commit\n");
 git("add", ".");
 git("-c", "user.name=docs", "-c", "user.email=docs@example.com", "commit", "--quiet", "-m", "first");
 git("tag", "v1.4.0");
@@ -147,7 +153,7 @@ git("tag", "v1.4.0");
 const workDir = await mkdtemp(join(tmpdir(), "evals-"));
 const sandbox = new LocalSandbox({ workDir });
 
-const untrusted = ["v1.4.0", "README.md", "HEAD:README.md", "1111111111111111111111111111111111111111"];
+const untrusted = ["HEAD:notes", "v1.4.0", "README.md", "HEAD:README.md", "1111111111111111111111111111111111111111"];
 for (const [i, ref] of untrusted.entries()) {
   // Clone at HEAD, so provisionRepo's own checkout changes nothing.
   const { repoDir } = await provisionRepo(sandbox, { repoUrl: origin, ref: "HEAD", instanceId: `row-${i}` });
@@ -161,6 +167,12 @@ for (const [i, ref] of untrusted.entries()) {
     continue;
   }
   const sha = resolved.stdout.trim();
+  // rev-parse can still name a file through <rev>:<path>. Check the object's type.
+  const type = await sandbox.execute(`git -C ${dir} cat-file -t ${shellEscapePosix(sha)}`);
+  if (type.stdout.trim() !== "commit") {
+    console.log(`${ref}: resolves to a ${type.stdout.trim()}, skipped`);
+    continue;
+  }
   // Check out the commit ID, never the raw ref.
   const checkout = await sandbox.execute(`git -C ${dir} checkout --quiet ${shellEscapePosix(sha)}`);
   console.log(`${ref}: checked out ${sha.slice(0, 7)}, exit ${checkout.exitCode}`);
@@ -173,6 +185,7 @@ await rm(workDir, { recursive: true, force: true });
 It prints the short commit ID of your run in place of `<sha>`:
 
 ```text
+HEAD:notes: resolves to a blob, skipped
 v1.4.0: checked out <sha>, exit 0
 README.md: not a commit, skipped
 HEAD:README.md: not a commit, skipped
