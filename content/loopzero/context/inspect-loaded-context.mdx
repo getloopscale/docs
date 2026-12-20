@@ -11,19 +11,25 @@ import { RunInSandbox } from '@/components/run-in-sandbox';
 each and an estimate of their size. It reads the agent's state and calls no model, so you can log it
 at startup, show it in a UI, or assert on it in a test.
 
-<RunInSandbox example="context-inspect" title="Inspect loaded context" description="snapshot() before and after reload()" />
+The example below reads the snapshot at `Agent.create`, before and after `agent.reload()`. It calls
+no model. A send changes the snapshot too ([when the snapshot changes](#when-the-snapshot-changes)).
+
+<RunInSandbox example="context-inspect" title="Inspect loaded context" description="snapshot() at create and after reload()" />
 
 <include cwd lang="ts" meta='title="run.ts"'>examples/context-inspect.ts</include>
 
 ## Output
 
-The program creates the agent and reads `snapshot()`, and never calls `send()`. A run prints:
+Recorded from a real run:
 
 <include cwd lang="text">components/example-outputs/context-inspect.txt</include>
 
 - `AGENTS.md` is not in the list: it needs the `"agents"` grant
   ([files written for other tools](/loopzero/context/context-files#files-written-for-other-tools)).
+- `api.md` is not in the list: its `paths` pattern applies only to a send whose `contextPaths`
+  match `src/api/**` ([Scope rules by path](/loopzero/context/scope-rules-by-path)).
 - `LOOPZERO.local.md`, written after `Agent.create`, appears only after `reload()`.
+- Every line comes from the files alone, so it is the same on every run.
 
 ## The snapshot
 
@@ -77,7 +83,14 @@ When the file's folder is not the git root (or `cwd`, without a git repository),
 and that folder, relative to the git root. `.loopzero/LOOPZERO.md` and `.loopzero/context/` entries
 never get it. Examples: `LOOPZERO.md.root@packages/api` for
 `packages/api/LOOPZERO.md` in a monorepo, `loopzero-rules@.loopzero/rules` for every rule file. All
-rule files of one folder therefore share a name; tell them apart by `path`.
+project rule files of one folder therefore share a name; tell them apart by `path`.
+
+The [user files](/loopzero/context/context-files#user-files) are named differently. Your own
+`LOOPZERO.md` is `user:LOOPZERO.md`, and each user rule file has its own name,
+`user:rules/<file name>`, such as `user:rules/tone.md`. User files usually sit outside `cwd` and then
+have no `path`, but a user folder under `cwd` (through `LOOPZERO_HOME`) gives them one. The `user:`
+prefix is not reserved: a project `.loopzero/context/` entry or `.loopzero/context.json` source can
+be named `user:LOOPZERO.md` too. So `name` alone does not prove a source came from your user folder.
 
 ## When the snapshot changes
 
@@ -86,29 +99,70 @@ The agent reads the files at these moments only, and the snapshot shows the resu
 | Moment | What is read |
 | --- | --- |
 | `Agent.create` | Every context file |
-| `agent.reload()` | Every context file again. `reload()` also re-reads skills, plugins and subagents. It does not re-read hooks or project MCP servers |
-| A `send()` whose `contextPaths` differ from the previous send's | Every context file again, with the new scope |
-| The first `send()` that starts a new run after `agent.invalidateCache(reason)` | Every context file again: the send runs `reload()` first. A `queueMode: "steer"` send that joins a run in progress does not, and the reload waits for the next new run |
+| `agent.reload()` | Every context file again. `reload()` also re-reads skills, plugins and subagents. It does not re-read hooks or project MCP servers, although its type comment says it does: a `hooks.json` written after `Agent.create` is ignored until you create a new agent |
+| A `send()` whose `contextPaths` differ from the previous send's, including a send without `contextPaths` after a scoped one | Every context file again, with the new scope (none, for a send without `contextPaths`). In a `queueMode: "collect"` batch only the first send's `contextPaths` count ([collected sends](/loopzero/context/scope-rules-by-path#collected-sends)) |
+| The first `send()` that starts a new run after `agent.invalidateCache(reason)`, with or without `contextPaths` | Every context file again: the send runs `reload()` first. A `queueMode: "steer"` send that joins a run in progress does not, and the reload waits for the next new run |
 
 An edit to a context file between those moments is not seen. The agent does not watch the files. To
 pick up an edit in a long-running process, call `agent.reload()` after the change, for example from
 a file watcher.
 
 `agent.invalidateCache(reason, { applyNow: true })` disposes the agent instead, so you must create a
-new one. `reload()` also clears the scope of the last send, so rules activated by `contextPaths` drop out until
-the next send that names matching paths.
+new one. `reload()` also clears the scope of the last send, so rules activated by `contextPaths` drop
+out until the next send that names matching paths.
+
+The two ways of reading again fail differently. `agent.reload()` throws when a context file is broken
+(an invalid `.loopzero/context.json` throws `context_json_invalid`, for example), and you can catch
+it. A pending invalidation is cleared before the send reads the files, and a read that fails there
+does not throw: the diagnostics channel gets a line that starts
+`[loopzero-sdk] invalidateCache reload failed (continuing)`, and the invalidation is used up. The
+failed read also forgets the scope of the last send. What happens next depends on the send:
+
+- A send without `contextPaths` goes on with the instructions from the last good read.
+- A send with `contextPaths` reads the files again for its scope. That read throws
+  `context_json_invalid` from `send()`, right after the `continuing` line.
+
+Every read records its scope before it starts, so a failed read counts as the last scope too. A
+later send reads again, and throws again, only when its `contextPaths` differ from the most recently
+attempted scope. A send that repeats that scope does not read and goes on with the instructions from
+the last good read. For example: a scoped send throws, the next send without `contextPaths` throws,
+and a second send without `contextPaths` succeeds with the old instructions.
+
+After you fix the file, call `agent.reload()` or `invalidateCache` again.
+
+### Edits and the conversation
+
+The `<context>` block is not stored in the conversation. The agent builds the system prompt once at
+the start of each send, from the last read, and sends it ahead of the history on every model call of
+that send. So after a `reload()` the next send carries the new text, and the earlier turns stay as
+they were. You do not need a new agent or a new session to change the context mid-conversation.
+
+A `reload()` during a run, from a tool or a file watcher, updates the snapshot at once but not the
+run: its later model calls keep the prompt it started with. In a run whose tool called `reload()`
+after a scoped send, the snapshot lost the scoped rule right away, the run's second model call still
+carried it, and only the next send went without it.
+
+Recorded with the [scripted model server](/loopzero/context/test-context), the messages of three
+sends with `LOOPZERO.md` edited before the second and the third (one `reload()`, one
+`invalidateCache`) are:
+
+```text
+system: <context> … one … </context>     user: q1
+system: <context> … two … </context>     user: q1   assistant: a   user: q2
+system: <context> … three … </context>   user: q1   assistant: a   user: q2   assistant: b   user: q3
+```
 
 ## When `agent.context` is `undefined`
 
 `agent.context` exists only when `context` was passed to `Agent.create`, on a local agent. Use
 optional chaining (`agent.context?.snapshot()`) in code that handles agents created elsewhere.
 
+## Reference
+
+- [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`ContextSource`](/loopzero/reference/ContextSource) · [`ContextSourceStatus`](/loopzero/reference/ContextSourceStatus) · [`ContextBudget`](/loopzero/reference/ContextBudget)
+
 ## Next
 
 - [Test your context](/loopzero/context/test-context): assert on the prompt itself, not only on the list of files.
 - [Size limits](/loopzero/context/size-limits): what makes a file `"summarized"`.
 - [Context files](/loopzero/context/context-files): why a file is or is not in the list.
-
-## Reference
-
-- [`SDKContextManager`](/loopzero/reference/SDKContextManager) · [`ContextSnapshot`](/loopzero/reference/ContextSnapshot) · [`ContextSource`](/loopzero/reference/ContextSource) · [`ContextSourceStatus`](/loopzero/reference/ContextSourceStatus) · [`ContextBudget`](/loopzero/reference/ContextBudget)
