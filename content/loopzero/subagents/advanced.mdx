@@ -13,6 +13,10 @@ status `completed` or `error` and a `result`. That `result` has the shape the
 run's events use for every custom tool, `{ stdout, stderr, exitCode }`, with the child's answer in
 `stdout` or its error in `stderr`.
 
+A child that ends without text, including one whose tool call an inherited `pre_tool_call` hook
+deferred, gives `completed` with `(no response)` in `stdout`, not `error`
+([details](/loopzero/subagents/subagent-tool#when-the-child-fails)).
+
 The child's own events, its tool calls and text, are not in the supervisor's stream. To follow a
 child, use [`onDelegationStart` and `onDelegationComplete`](/loopzero/subagents/control-delegation),
 or log from the tools you give it.
@@ -75,7 +79,11 @@ the child.
 ## Parallel delegations
 
 When the supervisor's model calls two subagent tools in one turn, the two children run at the same
-time, and the supervisor's model gets both results before its next turn. Each child is a separate
+time, and the supervisor's model gets both results before its next turn. At most four tool calls of
+one turn run at once. With six delegations in one turn, four children start, and the fifth and
+sixth wait for a free slot, so the turn takes about two child runs' time. A scripted run with six
+delegations whose children each held a tool for 300 ms measured a peak of four at once. The public
+options do not change this limit. Each child is a separate
 agent with its own conversation, and all of them run in the same process. Every child gets the
 supervisor's code plugins. Which custom tools it gets depends on how you defined it. A child from
 an `agents` entry gets the supervisor tools its `tools` whitelist names (all of them without a
@@ -95,6 +103,62 @@ supervisor's `result.usage` and `result.cost` count only the supervisor's own ca
 not report the child's usage to the supervisor. To bound it, pick a smaller `model` for the child,
 [cap its steps](/loopzero/subagents/control-delegation#what-a-step-cap-does) and forward only the
 context it needs.
+
+To measure it, use an `on_session_end` plugin hook. It runs once at the end of every run that
+reaches the agent loop and gets that run's `agentId`, `runId`, `usage` and `cost` (the values
+`RunResult.usage` and `RunResult.cost` carry). Both are absent when the run recorded no usage. A
+cost the provider reported is used first. When the SDK has no price for the model, `cost` is still
+there with `status: "unknown"` and `amountUsd: undefined`, so read `cost.amountUsd`, not just
+whether `cost` exists. A run that fails while its inputs are built never reaches the loop and fires
+no hook: a child given an invalid `modifiedMaxSteps`, such as `0`, ends with `build_inputs_failed`
+and is not counted. To count every attempt, count in `onDelegationStart`: `onDelegationComplete`
+does not run for a delegation that `onDelegationStart` rejects, and neither hook runs for one
+refused with `max_delegation_depth`. Children inherit the supervisor's code
+plugins, so the hook fires for each child run too, with the child's own `agentId`. The child's run
+ends first:
+
+```ts title="usage.ts"
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model call
+import { Agent, Plugin } from "loopzero-sdk";
+
+const runs: { agentId: string; tokens: number }[] = [];
+const meter = Plugin.create({
+  kind: "general",
+  name: "meter",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("on_session_end", (end) => {
+      runs.push({ agentId: end.agentId, tokens: end.usage?.totalTokens ?? 0 });
+    });
+  },
+});
+
+const supervisor = await Agent.create({
+  apiKey: process.env.OPENROUTER_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "For ANY translation you MUST delegate to the translator subagent. Reply with only its result.",
+  plugins: [meter],
+  agents: {
+    translator: {
+      description: "Translate a short English phrase into French.",
+      prompt: "You translate English to French. Reply with only the translation.",
+    },
+  },
+});
+
+const result = await (await supervisor.send("Translate 'good morning' into French.")).wait();
+for (const run of runs) {
+  const who = run.agentId === supervisor.agentId ? "supervisor" : "child";
+  console.log(`${who}: ${run.tokens} tokens`);
+}
+console.log("result.usage.totalTokens:", result.usage?.totalTokens);
+
+await supervisor.dispose();
+```
+
+The block prints one line per run, `child` first and `supervisor` last, each with its token count,
+then the supervisor's `result.usage.totalTokens`, which equals the supervisor's line. The counts
+depend on the model.
 
 ## Cloud agents
 
@@ -117,9 +181,10 @@ was checked in the SDK's code only and is untested live here.
 | --- | --- | --- |
 | `agentOptionsFromDefinition(definition, parent)` | `loopzero-sdk/a2a` | The `Agent.create` options for a child running `definition` under `parent`: key, model, tools whitelist, withheld builtins, plugins, setting sources and `parent.local.cwd` |
 | `withSubagentToolScope(definition, fn)` | `loopzero-sdk/subagents` | Runs `fn` with the definition's `tools` whitelist as the active tool scope. A run started inside it blocks a call to another tool with `Tool blocked by fork whitelist: Tool "<name>" not available in this fork context`. A `send(text, { activeTools })` inside `fn` replaces the scope with its own list for that run, so do not pass `activeTools` there |
+| `effectiveToolNames(options)` | `loopzero-sdk` | The tool names an agent created with these `AgentOptions` offers the model: builtins left after withholding, then custom tool names, as `{ names, unresolved }`. `unresolved` lists `"mcp"`, `"plugins"` or `"reasoning"` when such a source is configured and cannot be listed without a run. A `SubAgent.create` tool you pass in `tools` is listed like any custom tool. An empty `unresolved` does not prove `names` is complete: generated subagent tools are never listed, neither those built from inline `agents` nor those a run adds from `agents/*.md` files its `local.settingSources` lets it read ([which folders](/loopzero/subagents/subagent-files#which-folders-are-read)). A child built with `agentOptionsFromDefinition` inherits the parent's `settingSources`; with `["project"]` it gets the project's subagent tools at run time even when this function reports `{ names: [], unresolved: [] }`. Pass it the options from `agentOptionsFromDefinition` to check a child's other tools. Passing a tool returned by `SubAgent.create` throws `effective_tools_expected_options`; that tool keeps its spec inside its handler |
 | `subagentToolWhitelist(definition)` | `loopzero-sdk/subagents` | The whitelist as a `Set<string>`, or `undefined` when `tools` is absent or empty |
 | `discoverSubagents`, `loadSubagentDefinition` | `loopzero-sdk/subagents-loader` | Read `.loopzero/agents/*.md` ([details](/loopzero/subagents/subagent-files#read-the-files-from-your-code)) |
-| `Agent.describe(agentId)` | `loopzero-sdk` | The agent's subagents, as `{ name, description, model?, tools? }`. It reads the files again with its own rule: the project folder when `local.settingSources` is absent or lists `"project"`, the user folder when it lists `"user"` or `"all"`, and never `compatSources`. So the list can differ from what the agent delegates to, for example with no `settingSources` (it lists project files the agent does not have) or with `["all"]` (it leaves out the project files and lists only the user folder's) |
+| `Agent.describe(agentId)` | `loopzero-sdk` | The agent's subagents, as `{ name, description, model?, tools? }`. It reads the files again with its own rule: the project folder when `local.settingSources` is absent or lists `"project"`, the user folder when it lists `"user"` or `"all"`, each kept only if `local.subagentSources` (when set) lists that level, and never `compatSources`. So `subagentSources: []` makes it list no file subagent, even with `settingSources: ["project", "user"]`. So the list can differ from what the agent delegates to, for example with no `settingSources` (it lists project files the agent does not have) or with `["all"]` (it leaves out the project files and lists only the user folder's) |
 
 Use them to run a subagent outside a delegation, for example from a job queue, with the same
 inheritance rules:
@@ -188,12 +253,12 @@ optional:
 | Field | Type | Default | What the child gets from it |
 | --- | --- | --- | --- |
 | `apiKey` | `string` | none | The child's `apiKey`. Without it, the child's `Agent.create` resolves a key the usual way |
-| `model` | `string \| ModelSelection` | none | The child's model when the definition has none or `"inherit"`. A string becomes `{ id }`. With neither set, the child gets no `model`. If the child's options then have a `local` block (from `parent.local.cwd`, `settingSources`, `compatSources` or a sandbox setting), `Agent.create` throws `missing_model`: `Local agents require a model selection`. Set a model on the parent or the definition |
+| `model` | `string \| ModelSelection` | none | The child's model when the definition has none or `"inherit"`. A string becomes `{ id }`. With neither set, the child gets no `model`. If the child's options then have a `local` block (from `parent.local.cwd`, `settingSources`, `subagentSources`, `compatSources` or a sandbox setting), `Agent.create` throws `missing_model`: `Local agents require a model selection`. Set a model on the parent or the definition |
 | `tools` | `readonly CustomTool[]` | `[]` | The tools the definition's `tools` whitelist selects from. Without a whitelist the child gets all of them |
 | `withheldBuiltinTools` | `readonly BuiltinToolName[]` | none | Builtins the child must not get, joined with the definition's own and those a whitelist leaves out |
 | `builtinTools` | `readonly "shell"[]` | none | The builtin opt-in, copied to the child |
 | `plugins` | `readonly Plugin[]` | none | Code plugins, copied to the child whole |
-| `local` | `Pick<LocalOptions, "cwd" \| "settingSources" \| "compatSources" \| "sandboxOptions">` | none | `cwd` becomes the child's `local.cwd`; `settingSources` and `compatSources` are copied; `sandboxOptions.enabled` becomes the child's sandbox setting when the definition has no `sandbox`, and `true` wins over the definition's `sandbox: false`. Other `sandboxOptions` fields are not copied |
+| `local` | `Pick<LocalOptions, "cwd" \| "settingSources" \| "subagentSources" \| "compatSources" \| "sandboxOptions">` | none | `cwd` becomes the child's `local.cwd`; `settingSources`, `subagentSources` and `compatSources` are copied; `sandboxOptions.enabled` becomes the child's sandbox setting when the definition has no `sandbox`, and `true` wins over the definition's `sandbox: false`. Other `sandboxOptions` fields are not copied |
 
 `BuiltinToolName` is `"shell" | "memory_search" | "memory_get"`.
 
@@ -211,9 +276,15 @@ optional:
 | `subagent_missing_frontmatter` | `ConfigurationError` | the same | A frontmatter block that is never closed |
 | `subagents_read_error` | `ConfigurationError` | the same | A subagents folder that exists and cannot be read |
 | `subagent_unknown_setting_source` | `ConfigurationError` | `discoverSubagents` | A `settingSources` entry other than `"project"` or `"user"` |
+| `subagent_unknown_source` | `ConfigurationError` | `Agent.create`, `agent.reload()` | A `local.subagentSources` entry other than `"project"` or `"user"`: `local.subagentSources: "<entry>" is not a level of agents/*.md (accepted: project, user)` |
+| `unconsumed_model_steps`, `unexpected_model_call` | `UnconsumedModelStepsError`, `UnexpectedModelCallError` | `assertConsumed()` of a scripted model server | A test whose script has steps left, or too few ([Test subagents](/loopzero/subagents/test-subagents#how-the-steps-are-shared)) |
 | `tool_missing_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` tool with an empty `name`: `Custom tool requires a non-empty name` |
 | `tool_invalid_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` name that does not match `/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/` |
 | `tool_reserved_name` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` name that starts with `mcp_`, or that is a builtin's (`shell`, `memory_search`, `memory_get`) and the agent does not list that builtin in `withheldBuiltinTools`: `Custom tool name "<name>" collides with a reserved SDK tool name` |
+| `tool_missing_description` | `ConfigurationError` | `Agent.create`, `send()` | A `SubAgent.create` tool with an empty `description`: `Custom tool "<name>" requires a non-empty description` |
+| `duplicate_tool_name` | `ConfigurationError` | `Agent.create`, `send()` | Two entries of one `tools` array with the same name: `Duplicate custom tool name "<name>"`. A `tools` entry and an `agents` key with the same name are not caught ([details](/loopzero/subagents/subagent-tool#name-the-tool)) |
+| `effective_tools_expected_options` | `ConfigurationError` | `effectiveToolNames` | A tool from `SubAgent.create` passed instead of `AgentOptions` |
+| `tool_runtime_error` | run error, not thrown | the supervisor's run ends with status `error` | Three model turns in a row each with at least one failed tool call: a handler that threw (such as a failed delegation), a call to a tool the agent does not have, a call that ran past `perToolTimeoutMs`, a `shell` command with a nonzero exit, or an MCP tool that returned an error. A call blocked by a whitelist, a plugin or the doom loop window is not a failure here; a turn whose calls were all blocked or succeeded resets the count. Checked first: a plugin-deferred call in the turn ends the run `deferred`; an `endsRun` tool whose result is not an error, a blocked one included, ends it `finished` with the tool's reply when no `stop` hook returns nonempty `feedback`, when a `Stop` command in that check denies, or when the run has already used its two feedback turns; otherwise the feedback is accepted and the tool's reply is dropped. On the last permitted model call (the grace call after `maxIterations`), accepted feedback ends the run with `stoppedAtIterationLimit: true`, as `finished` with the latest nonempty assistant text from any turn of the run, or as `error` with code `iteration_limit_reached` when there is none. An accepted tool reply there that is empty ends the run as `error` with `iteration_limit_reached`, even after earlier assistant text; a string reply is trimmed first, so whitespace-only counts as empty, while for content blocks only the text blocks count, joined untrimmed, so an array of image blocks only counts as empty and a text block of spaces finishes the run with that text; the doom loop hard stop, which counts calls rather than turns, ends it `finished` with `stoppedByDoomLoop`, which can happen within three failing turns even at the default `hardThreshold` of 5. Message: `Run stopped after 3 consecutive rounds of failed tool calls. Last failure: ` and the last tool result, which starts with a `[stderr]` line only when the call wrote to stderr (a `ToolError` content has none, and an `Error` with an empty message leaves the result empty) ([details](/loopzero/subagents/subagent-tool#when-the-child-fails)) |
 | `invalid_max_iterations` | `ConfigurationError`, as the `cause` of a `build_inputs_failed` run error | not thrown: the child's run ends with status `error`, and the supervisor's model gets it as a tool error | `modifiedMaxSteps` that is not a positive integer: `SendOptions.maxIterations must be a positive integer, got <value>` |
 | `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` | A nonempty `apiKey` together with a `providers.apiKeys` pool holding at least one nonempty key. Only `apiKey` is passed on to a child ([why](/loopzero/subagents/define-subagents#the-childs-key)) |
 | `max_delegation_depth` | `MaxDelegationDepthError` | the subagent tool; `SubAgent.create` when `parentDepth` is already past the limit | A delegation chain longer than `maxDelegationDepth` |
@@ -229,13 +300,15 @@ message. A child's failed run gives `subagent "<name>" run failed:` and the chil
 `invalid_max_iterations` included. An error thrown before the child runs, while creating it (a
 missing key, `missing_model`) or by the depth check (`MaxDelegationDepthError`), keeps its own
 message with no `subagent ... run failed` prefix. The `stderr` field of the run's tool event holds
-the message alone, without the `[stderr]` line.
+the message alone, without the `[stderr]` line. Three such failures in consecutive turns end the
+supervisor's run with `tool_runtime_error`, as in the table.
 
 ## Next
 
 - [Overview](/loopzero/subagents): how a delegation runs and what the child inherits.
 - [Control each delegation](/loopzero/subagents/control-delegation): hooks, forwarded context and
   depth.
+- [Test subagents](/loopzero/subagents/test-subagents): a delegation against a scripted model.
 - [Errors](/loopzero/errors): `ConfigurationError` and the other error classes.
 
 ## Reference

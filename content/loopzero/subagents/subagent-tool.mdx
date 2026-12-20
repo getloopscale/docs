@@ -51,7 +51,7 @@ One run printed:
 ```text
 stock_level ran for A-100
 Status: finished
-Reply:  Yes—A-100 is in stock, with 12 units available.
+Reply:  Yes. A-100 is in stock, with 12 units available.
 ```
 
 The `stock_level` line comes from the child: the supervisor does not have that tool. The reply's
@@ -91,9 +91,16 @@ with a `ConfigurationError`:
 | `tool_missing_name` | `name` is empty | `Custom tool requires a non-empty name` |
 | `tool_invalid_name` | `name` does not match `/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/`: a letter first, then up to 63 letters, digits, `_` or `-` | `Custom tool name "1abc" must match /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/` |
 | `tool_reserved_name` | `name` is `shell`, `memory_search` or `memory_get` (unless the agent withholds that builtin), or starts with `mcp_` | `Custom tool name "shell" collides with a reserved SDK tool name` |
+| `tool_missing_description` | `description` is empty | `Custom tool "worker" requires a non-empty description` |
+| `duplicate_tool_name` | Two entries of the same `tools` array share a name | `Duplicate custom tool name "worker"` |
+
+The duplicate check covers only the `tools` array. A `SubAgent.create` tool and an
+[`agents`](/loopzero/subagents/define-subagents) entry with the same name pass `Agent.create`
+without an error, and the model is offered two tools with that name. A call to it runs the one from
+`tools`. Give them different names.
 
 ```ts title="tool-name.ts"
-// Needs: OPENROUTER_API_KEY. Agent.create checks that a key is present; the block makes no model call
+// Needs: OPENROUTER_API_KEY, an OpenRouter key for the model. Agent.create checks it; the block makes no model call
 import { Agent } from "loopzero-sdk";
 import { SubAgent } from "loopzero-sdk/a2a";
 import { ConfigurationError } from "loopzero-sdk/errors";
@@ -147,8 +154,9 @@ The child's catalog has five parts:
   `~/.loopzero/agents/` (or `$LOOPZERO_HOME/agents/`), when it includes `"user"` or `"all"`. The
   child inherits `settingSources` and loads them as delegation tools of its own, so it can delegate
   further. A `withheldBuiltinTools` entry does not remove them. To keep a child from delegating
-  through file subagents, run the supervisor without `"project"`, `"user"` and `"all"`, or restrict
-  the run with `activeTools` as below.
+  through file subagents, set `local.subagentSources: []` on the supervisor
+  ([details](/loopzero/subagents/subagent-files#narrow-the-levels-with-subagentsources)), run it
+  without `"project"`, `"user"` and `"all"`, or restrict the run with `activeTools` as below.
 - The tools of MCP servers configured in files: `.loopzero/mcp.json` in the working directory when
   the inherited `settingSources` includes `"project"` or `"all"`, and `mcp.json` in the LoopZero
   home folder (`~/.loopzero`, or `LOOPZERO_HOME`) when it includes `"user"` or `"all"`. A child
@@ -283,9 +291,74 @@ Reply:  I couldn’t check whether A-100 is in stock because the inventory looku
 
 The supervisor's run finished, and its model explained the failure in its own words. A child whose
 model call fails, for example with an HTTP 400 from the provider, fails the same way, with the
-provider's error after the prefix. A child that finishes with no text returns `(no response)`.
-When the supervisor's run is cancelled, the child's run is cancelled with it
-([example](/loopzero/subagents/advanced#cancel-a-delegation)).
+provider's error after the prefix. When the supervisor's run is cancelled, the child's run is
+cancelled with it ([example](/loopzero/subagents/advanced#cancel-a-delegation)).
+
+The supervisor's run does not go on forever after failures. When three model turns in a row each
+contain at least one failed tool call, the SDK ends the supervisor's run with status `error`,
+`error.code` `tool_runtime_error` and the message `Run stopped after 3 consecutive rounds of failed
+tool calls. Last failure: ` followed by the last failed tool result. That result starts with a `[stderr]` line only when the call
+wrote to stderr: a plain `Error` with a nonempty message thrown by a handler, an unknown tool or a timeout does.
+A handler that throws `new Error()` with an empty message leaves the result empty, so the message ends at
+`Last failure: `. A handler that throws
+`ToolError` (exported by `loopzero-sdk`) sends its own content with no `[stderr]` line, so
+`new ToolError("clean")` ends the message at `Last failure: clean`, and a `shell` command such as `exit 2`
+that prints nothing leaves the message ending at `Last failure: `. The model
+gets no fourth turn to explain. A failed call is one that threw (a failed delegation included), a call to a tool the agent
+does not have (exit code 127, `Unknown tool <name>`, with ` (not offered by any connected MCP server)` appended when the
+name starts with `mcp_`), a call that ran past `perToolTimeoutMs` (exit
+code 124, `tool execution timed out`), a `shell` command that exited nonzero, or an MCP tool that
+returned an error; nothing has to throw. The count is per turn: one failed call makes the whole turn
+count, whatever the other calls in it did. Three checks come before the count, in this order:
+
+1. A call deferred by a plugin in the turn ends the run with status `deferred`, even when an
+   `endsRun` tool in the same turn succeeded. Answer the pending calls with
+   `agent.send(message, { toolDecisions })` to go on.
+2. An `endsRun` tool in the turn whose result is not an error ends the run as `finished` with that
+   result as the answer, unless a `stop` hook ([file-based hooks](/loopzero/hooks/add-a-file-based-hook)) returns `feedback` with nonempty text, such as a `Stop` command that prints plain text.
+   The feedback reaches the model only when two more conditions hold. No `Stop` command in the same
+   check may deny: a deny drops feedback an earlier command gave, and the run finishes. And the run
+   must have a model call left in its `maxIterations` budget. Feedback on the last permitted call
+   (the grace call after `maxIterations`) still replaces the tool's reply, and the loop ends at the
+   limit (`stoppedAtIterationLimit: true`) without the model seeing it. The answer is then the
+   latest nonempty assistant text of the run, from any turn; with none the run ends as `error`
+   with code `iteration_limit_reached`. An accepted tool reply on that last call works differently:
+   it replaces any earlier text, so an empty reply ends the run as `error` with
+   `iteration_limit_reached` even after the model wrote a draft. A string reply is trimmed first, so a
+   whitespace-only string counts as empty. From a content array only the text blocks count: image
+   blocks are dropped, so an array with only images counts as empty too. The text blocks are joined
+   without trimming, so `[{ type: "text", text: "   " }]` finishes the run with `"   "` as the answer. When both conditions hold,
+   the feedback goes to the model as a user message and the run takes another turn. Feedback is accepted
+   at most twice per run, counted together with stop feedback at a normal finish; after that the
+   `endsRun` result finishes the run. A blocked call has no error flag, so an `endsRun` tool blocked by a
+   whitelist, a plugin or the doom loop window also finishes the run, with the block text (such as
+   `Plugin blocked this tool call: <message>`) as the answer, though its handler never ran.
+3. The doom loop hard stop: `hardThreshold` identical calls in a row end the run as `finished` with
+   `stoppedByDoomLoop: true`, failed or not. With `doomLoop: { softThreshold: 2, hardThreshold: 3 }`,
+   three identical failing calls stop it this way and no `tool_runtime_error` is raised. The doom
+   loop counts calls and the failure limit counts turns, so even the default `hardThreshold` of 5
+   can come first: two identical failing calls in each of two turns and one more in the third make
+   five, and the run ends `finished` with `stoppedByDoomLoop: true`.
+
+A turn with no failed call resets the count. A call blocked by a whitelist, a plugin or the
+doom loop window is not a failure here: its result reaches the model as plain text, so blocked
+calls alone never stop the run this way, even though the run's events report a
+plugin or whitelist block with `exitCode` 126. A supervisor told to
+retry a failing specialist therefore stops after its third failed attempt; check `result.status`
+and `result.error` rather than expecting a written reply. The limit of three is not configurable
+through the public options.
+
+A child that ends with no text returns `(no response)`, with no error. That includes a child whose
+inherited `pre_tool_call` plugin hook returned `{ defer: true }`: the child's run ends deferred, the
+SDK reads only `status === "error"` as a failure, so the supervisor's model gets `(no response)`,
+`onDelegationComplete` sees it as `result` and no `error`, and the child is disposed. With
+`includeToolResults`, the calls the child completed before it deferred follow that text in the
+tool results block, so check whether the result starts with `(no response)` rather than equals it.
+The pending call is not passed up to the supervisor's run, which finishes normally. Approval flows
+that rely on deferring do not work inside a delegation; block the call with `{ block: true, message }`
+instead, or run the specialist yourself with
+[`agentOptionsFromDefinition`](/loopzero/subagents/advanced#building-blocks) and handle its
+deferred run.
 
 ## Next
 

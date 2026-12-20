@@ -16,7 +16,8 @@ const researcher = SubAgent.create({
   description: "Answer a question about our releases.",
   instructions: "You answer release questions with the release_date tool. One sentence.",
   tools: [releaseDates],
-  // Before the child runs: refuse some tasks, cap the others at 3 tool rounds.
+  // Before the child runs: refuse some tasks, cap the others at 3 iterations
+  // (3 model calls plus one grace call, so up to 4 rounds of tool calls).
   onDelegationStart: (ctx) => {
     console.log(`start #${ctx.iteration}: ${ctx.input}`);
     if (/password/i.test(ctx.input)) return { proceed: false, rejectionReason: "Refused: credentials are out of scope." };

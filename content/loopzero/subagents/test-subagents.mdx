@@ -1,0 +1,253 @@
+---
+title: Test subagents
+description: Test a delegation offline with the scripted model server from loopzero-sdk/testing. How the scripted steps are shared between the supervisor and its children, how to check what each model received, and how to test hooks, refusals and a failing child.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test subagents
+
+A delegation that runs a child usually takes three model calls: the supervisor asks for the
+subagent tool, the child answers, and the supervisor writes the reply. A test that calls a real model for each of them is slow,
+costs money and gets different wording every time. `startScriptedModelServer` from
+`loopzero-sdk/testing` replaces the model with a local server that answers from a list you write, so
+the test runs offline and prints the same thing on every run.
+
+The examples on this page use it because it is the subject of the page. The rest of the section calls
+a real model.
+
+## How the steps are shared
+
+A child with no `model` of its own inherits the supervisor's model, so it calls the same server.
+The server has one list of steps and hands them out in the order the calls arrive, whichever agent
+makes them. For one delegation the order is:
+
+1. The supervisor's first call. Script a `toolCalls` step that names the subagent, with
+   `{ input: "<the task>" }` as its input.
+2. The child's calls. One `text` step when the child answers at once, or `toolCalls` steps first
+   when it uses its own tools.
+3. The supervisor's next call, with the tool result in its messages. Script its reply.
+
+The server's `model` points the agent at a local URL, and `apiKey: "test"` is enough for it.
+
+Two cases change the count:
+
+- A delegation refused by `onDelegationStart`, or stopped by the depth check, creates no child: it
+  takes only the supervisor's two calls.
+- A child whose definition or spec sets `model` to a model id calls that model, not the supervisor's
+  server. `model: "inherit"` is the same as leaving it out: the child shares the supervisor's server
+  and steps. Give
+  it the `model` of a second scripted server, or it contacts a real provider during your test. In a
+  run with `agents.worker.model` set to a second server's model, the supervisor's server got two
+  requests and the second server one.
+
+`model.requests` keeps every request in the order the server received it. Each item has the
+`messages` and `tools` the agent sent, so a test can check what each model was given.
+`model.assertConsumed()` throws `UnconsumedModelStepsError` when steps are left over, which catches a
+delegation that did not happen. A call after the last step gets an HTTP 500 with the message
+`no scripted model step left`, so a child that makes it fails with
+`subagent "<name>" run failed: lmstudio API error: server_error (HTTP 500): no scripted model step left`.
+`assertConsumed()` then throws `UnexpectedModelCallError`, such as
+`Unexpected model call 2: the script has only 1 step.` Call it at the end of every test.
+
+## Check what each model received
+
+This example declares a `translator` on a supervisor and runs one delegation against three scripted
+steps. It then prints the tool the supervisor's model was offered, the messages the child's model
+received and the tool result the supervisor got back.
+
+<RunInSandbox example="subagents-delegate" title="Test a delegation" description="startScriptedModelServer + agents" />
+
+<include cwd lang="ts" meta='title="test-delegation.ts"'>examples/subagents-delegate.ts</include>
+
+The server's answers are fixed, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/subagents-delegate.txt</include>
+
+What it proves:
+
+- The subagent tool has one parameter, a required string `input`, described as `Task for the
+  subagent`. The tool description is the definition's `description`.
+- The child's model got the definition's `prompt` as its system message and the task as its only
+  user message. The supervisor's system prompt and the user's message did not reach it.
+- The child's text came back to the supervisor's model as the tool result, word for word.
+- The supervisor's stream showed the delegation as a `running` and a `completed` `tool_call` event.
+
+## Test the delegation hooks
+
+The hooks of [`SubAgent.create`](/loopzero/subagents/control-delegation) are plain functions, so a
+scripted run shows exactly what they do. This example refuses one task, forwards the supervisor's
+user messages with `messageFilter`, returns the child's tool results with `includeToolResults` and
+appends a note with `onDelegationComplete`. The supervisor delegates twice, in two separate turns:
+
+<include cwd lang="ts" meta='title="test-hooks.ts"'>examples/subagents-hooks.ts</include>
+
+<include cwd lang="text">components/example-outputs/subagents-hooks.txt</include>
+
+- The refused call used no step: `onDelegationStart` returned `proceed: false`, no child was created,
+  and the `rejectionReason` was the tool result. `onDelegationComplete` did not run for it.
+- The script has five steps for two delegations because only one child ran. Count one step per model
+  call of every agent that actually runs.
+- The cap of 3 iterations allows the child up to four rounds of tool calls: three calls plus a grace
+  call that still has its tools.
+- `requests[2]` is the child's first call. Its user message starts with `Prior conversation:`, the
+  block `messageFilter` added.
+- The second tool result is the child's answer, then the `<subagent-tool-results>` block, then the
+  `feedback` text, in that order.
+
+## Test a failing child
+
+A step can be an error instead of an answer. Give the child's call an `error` step and the child's
+run ends with status `error`. The supervisor's run goes on, and its model reads the failure as a tool
+result.
+
+```ts title="test-child-failure.ts"
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// Scripted model: the test needs the child's model call to fail with an HTTP 400.
+const model = await startScriptedModelServer({
+  steps: [
+    { toolCalls: [{ name: "translator", input: { input: "good morning" } }] }, // supervisor
+    { error: { status: 400, body: { error: { message: "bad request" } } } }, // translator
+    { text: "The translator is unavailable." }, // supervisor
+  ],
+});
+
+const supervisor = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  agents: { translator: { description: "Translate English to French.", prompt: "You translate to French." } },
+});
+
+const run = await supervisor.send("Translate 'good morning' into French.");
+for await (const event of run.stream()) {
+  if (event.type === "tool_call" && event.status === "error") {
+    console.log("tool error:", (event.result as { stderr: string }).stderr);
+  }
+}
+const result = await run.wait();
+console.log("supervisor's model read:", JSON.stringify(model.requests[2]?.messages.at(-1)?.content));
+console.log("status:", result.status);
+console.log("reply:", result.result);
+
+model.assertConsumed();
+await supervisor.dispose();
+await model.close();
+```
+
+It prints:
+
+```text
+tool error: subagent "translator" run failed: lmstudio API error: invalid_request (HTTP 400): bad request
+supervisor's model read: "[stderr]\nsubagent \"translator\" run failed: lmstudio API error: invalid_request (HTTP 400): bad request"
+status: finished
+reply: The translator is unavailable.
+```
+
+The scripted server speaks the wire format of a local OpenAI-compatible server, so the SDK names it
+`lmstudio` in the error. A tool that throws a plain `Error` with a nonempty message, a failed delegation included, reaches the model after a
+`[stderr]` line; one that throws `new Error()` with an empty message reaches it as an empty result; a `ToolError` reaches it as its own content. A call blocked by an `activeTools` restriction does not: the model reads
+`Tool blocked by fork whitelist: Tool "<name>" not available in this fork context` with no
+`[stderr]` line, while the run's event reports it with `exitCode` 126. Do not recognize every
+failure by the `[stderr]` prefix. Three turns in a row that each have a failed call end the supervisor's
+run with `tool_runtime_error`, so script at most two failing turns in a row when the test expects
+a reply. A failed call is one that threw, a call to an unknown tool, a call past `perToolTimeoutMs`, a
+`shell` command with a nonzero exit or an MCP error result, and one of them makes its whole turn
+count, even next to a blocked call. Three things end the run before that count: a plugin-deferred call
+in the turn (status `deferred`), an `endsRun` tool whose result is not an error, blocked ones included
+(status `finished` with the tool's reply when no `stop` hook gives nonempty `feedback`, a `Stop` command denies, or the run's two feedback turns are used up; accepted feedback gives the model another turn instead. On the last permitted call, the grace call after `maxIterations`, accepted feedback ends the run with `stoppedAtIterationLimit: true`, `finished` with the latest nonempty assistant text of any turn, or `error` with code `iteration_limit_reached` when the run never wrote any. An accepted tool reply there that is an empty string, a whitespace-only string (strings are trimmed) or a content array with no text block (image blocks are dropped) ends the run as `error` with `iteration_limit_reached`, even when an earlier turn wrote text; a content block of spaces is not trimmed and finishes the run. Give the run room for the extra turn, and script a nonempty tool reply, when a test expects `finished` with the tool's reply), and the doom loop hard stop (`finished` with `stoppedByDoomLoop`), so a test with
+`hardThreshold` 3 and three identical failing calls gets no `tool_runtime_error`, and neither does one at the default 5 that scripts two identical failing calls per turn
+([details](/loopzero/subagents/subagent-tool#when-the-child-fails)). A turn whose
+calls were only blocked (by a whitelist or a plugin, though the event carries `exitCode` 126) or
+succeeded resets the count. Script a supervisor step for each of them.
+Script a status of 400 or another one the SDK does not retry. A retryable status such as 503 is
+retried, the retry takes the next step, and the child then answers from it.
+
+## Two delegations in one turn
+
+When one supervisor step asks for two subagents, both children start at the same time and each takes
+the next free step. In a run made for this page the first call took the first step, but the SDK does
+not promise that order. Make such a test independent of it: give the children steps that work for
+either, or find a child's request by its system message instead of by its index:
+
+```text
+const frenchCall = model.requests.find((request) => request.messages[0]?.content === "You translate to French.");
+```
+
+The supervisor's next request carries both tool results, in the order of its tool calls.
+
+## Test without a model at all
+
+Much of what decides a child's setup needs no run:
+
+- [`discoverSubagents`](/loopzero/subagents/subagent-files#read-the-files-from-your-code) reads the
+  subagent files and throws the same errors `Agent.create` does, which makes it a CI check.
+- [`agentOptionsFromDefinition`](/loopzero/subagents/advanced#building-blocks) returns the options a
+  child would get: its tools after the whitelist, its withheld builtins and its system prompt.
+- `effectiveToolNames` from `loopzero-sdk` takes those options and returns the tool names the child
+  would offer its model, builtins included.
+- `Agent.create` checks every `agents` entry and the name, description and schema of every tool in
+  the supervisor's own `tools`, so a test can assert on the `ConfigurationError` it throws.
+
+`Agent.create` does not check the tools inside a `SubAgent.create` spec. The child is created at
+delegation time, so a nested tool with a bad name is found only then: the supervisor's first model
+call has already happened, and its model gets the error as a tool result. A test that needs that
+check calls `Agent.create` with the spec's tools itself.
+
+The [subagent files example](/loopzero/subagents/subagent-files#try-it) shows the first two without
+a key or a server. This one checks a definition's catalog with `effectiveToolNames`, and shows the
+error when it is given a created tool:
+
+```ts title="check-tools.ts"
+import { effectiveToolNames, type CustomTool } from "loopzero-sdk";
+import { agentOptionsFromDefinition, SubAgent } from "loopzero-sdk/a2a";
+import { ConfigurationError } from "loopzero-sdk/errors";
+
+const tool = (name: string): CustomTool => ({
+  name,
+  description: `${name} in the repository.`,
+  inputSchema: { type: "object", properties: { path: { type: "string" } } },
+  handler: async () => "",
+});
+const parent = { model: "openai/gpt-4o-mini", builtinTools: ["shell"] as const, tools: [tool("read_file"), tool("write_file")] };
+
+const reviewer = { description: "Review a change.", prompt: "You review code.", tools: ["read_file"] };
+const helper = { description: "Help with anything.", prompt: "You help." };
+console.log("reviewer:", JSON.stringify(effectiveToolNames(agentOptionsFromDefinition(reviewer, parent))));
+console.log("helper:", JSON.stringify(effectiveToolNames(agentOptionsFromDefinition(helper, parent))));
+
+try {
+  const created = SubAgent.create({ name: "reviewer", description: "Review a change.", instructions: "You review code." });
+  effectiveToolNames(created as never);
+} catch (error) {
+  if (error instanceof ConfigurationError) console.log("created tool:", error.code);
+  else throw error;
+}
+```
+
+It prints:
+
+```text
+reviewer: {"names":["read_file"],"unresolved":[]}
+helper: {"names":["shell","read_file","write_file"],"unresolved":[]}
+created tool: effective_tools_expected_options
+```
+
+The reviewer's whitelist removed `write_file` and the inherited `shell`. The helper has no
+whitelist, so it keeps both. A parent with plugins would add `"plugins"` to `unresolved`. A `SubAgent.create` tool you pass in `tools` is listed. An empty
+`unresolved` still does not cover generated subagent tools: a child whose inherited `local.settingSources`
+reads subagent files, such as `["project"]`, gets those tools at run time, and this function never
+lists them ([details](/loopzero/subagents/advanced#building-blocks)).
+
+## Next
+
+- [Control each delegation](/loopzero/subagents/control-delegation): what each hook receives and
+  returns.
+- [Advanced](/loopzero/subagents/advanced): the errors table.
+- [Delegate to a subagent](/loopzero/subagents/delegate-to-a-subagent): the same delegation against a
+  real model.
+
+## Reference
+
+- [`startScriptedModelServer`](/loopzero/reference/startScriptedModelServer) · [`SubAgent`](/loopzero/reference/SubAgent) · [`AgentDefinition`](/loopzero/reference/AgentDefinition)
