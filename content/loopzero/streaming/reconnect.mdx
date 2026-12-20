@@ -6,8 +6,9 @@ description: Find a run again by its id with Agent.getRun, list an agent's runs 
 # Reconnect to a run
 
 A run does not belong to the code that sent it. The SDK keeps every run attempt of a local agent in
-a registry of the process, by its id, with every event it recorded. Any code in the same process can
-find it with `Agent.getRun(runId)` and read it again. That is what lets a browser that lost its
+a registry of the process, by its id, with every event it recorded. Code in the same process that loads the same copy of the
+SDK can find it with `Agent.getRun(runId)` and read it again. The ESM and CommonJS builds keep
+separate registries: a run created through `import` is `run_not_found` through `require`. That is what lets a browser that lost its
 connection pick up the answer where it left off. Runs sent with a nonempty `modelFallback.models`, `throwOnError`,
 `completionCheck` or a plugin with a `post_assistant_reply` hook are the exception: read [When getRun
 returns another object](#when-getrun-returns-another-object) first.
@@ -66,7 +67,7 @@ Server-sent events have resuming built in. A frame can carry an `id:` line. When
 drops, `EventSource` reconnects on its own and sends the last id it received in a `Last-Event-ID`
 header. If the id is the event's position in `run.events()`, the route knows where to start.
 
-This program serves two routes, starts a run, drops the first connection after the first complete
+This program serves two routes, starts a run, drops the first connection at the first complete
 text frame, and reconnects with the last id it saw. The server keeps the `Run` that `send()`
 returned in a map, so the route also works for agents with the wrapping options; `Agent.getRun` is
 only the fallback:
@@ -116,14 +117,14 @@ const server = createServer(async (req, res) => {
     if (res.destroyed) break; // the client left; the run goes on for its next reconnect
     index += 1;
     if (index <= after) continue;
-    // Every event gets an id, so Last-Event-ID always names a position in run.events().
+    // Every run event gets an id, so Last-Event-ID always names a position in run.events().
     if (event.kind === "delta" && event.update.type === "text-delta") {
       res.write(`id: ${index}\nevent: text\ndata: ${JSON.stringify(event.update.text)}\n\n`);
     } else {
       res.write(`id: ${index}\n\n`);
     }
   }
-  // With throwOnError, wait() rejects when the run fails. Catch it so the client still gets done.
+  // With throwOnError, wait() can reject when the run fails. Catch it so the client still gets done.
   const done = await run.wait().then(
     (result) => ({ status: result.status, error: result.error?.code }),
     (err: unknown) => ({ status: "error", error: (err as { code?: string }).code ?? String(err) }),
@@ -154,7 +155,10 @@ while (!sawText) {
     frames += 1;
     const id = /^id: (\d+)$/m.exec(frame);
     if (id) lastId = id[1];
-    if (frame.includes("event: text")) sawText = true;
+    if (frame.includes("event: text")) {
+      sawText = true;
+      break; // ignore later frames that arrived in the same chunk
+    }
   }
 }
 controller.abort();
@@ -186,9 +190,9 @@ How it differs from the route in [Stream over HTTP](/loopzero/streaming/stream-o
   a frame, and taking the id of a half-read frame would make the server skip that event.
 - The route does not cancel the run when the client leaves. The run finishes with nobody reading,
   and a reconnect gets the rest. To let the user stop it, add a route that calls `run.cancel()`.
-- Each frame has an `id:` with the event's position, also events the browser does not render (a
-  frame with only an id is valid and fires no event), so the id the browser sends back is a
-  position the route can skip to.
+- Each frame for a run event has an `id:` with the event's position, also events the browser does
+  not render (a frame with only an id is valid and fires no event), so the id the browser sends back
+  is a position the route can skip to. The final `done` frame has no id.
 - A dropped connection is seen by `res.destroyed` on the next event, so the loop ends when the run
   writes its next event, not at once.
 
@@ -219,7 +223,7 @@ It prints `2 runs, the last one finished:` and the model's one-word reply.
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `limit` | `number` | all runs | Page size. With a limit, `nextCursor` is set while more runs follow, and absent on the last page |
+| `limit` | `number` | all runs | Page size. With a positive integer limit, `nextCursor` is set while more runs follow, and absent on the last page. `limit: 0` returns `{ items: [] }` with no cursor |
 | `cursor` | `string` | none | The `nextCursor` of the previous page: the id of its last run. Only read when `limit` is set: without `limit`, every run comes back and the cursor is ignored, so pass the same `limit` on every page. A cursor that matches no run starts again at the first run, without an error |
 | `cwd` | `string` | `process.cwd()` | The project whose agent registry on disk is read when this process has not loaded `agentId` yet. An agent created in this process is found whatever `cwd` says |
 | `apiKey` | `string` | none | Accepted and ignored |
@@ -235,13 +239,13 @@ same `id`, but `Agent.getRun(run.id)` returns the inner run, which can disagree 
 | Option | What `send()` returns | What `Agent.getRun(run.id)` returns |
 | --- | --- | --- |
 | `modelFallback` (agent option) with a nonempty `models` array; an empty one adds no wrapper | One run over all attempts. It ends `finished` when a fallback model answers | The first attempt only. When the primary model failed, that is a run that ended `error` (for example `quota_exceeded`), even though `send()` gave a finished answer. `Agent.listRuns` lists each attempt as its own run |
-| `throwOnError: true` (agent option) | A run whose `wait()` rejects on an error | The inner run, whose `wait()` resolves with `status: "error"` |
+| `throwOnError: true` (agent option) | A run whose `wait()` rejects with `RunResult.error.cause` when the run fails and its error has a cause. A failed run whose error has no `cause` still resolves with `status: "error"` | The inner run, whose `wait()` resolves with `status: "error"` |
 | `completionCheck` (send option) | A run whose `wait()` result carries the judge's `completionCheck` verdict | The run without the verdict |
 | A plugin with a `post_assistant_reply` hook | A run whose `wait()` also fires the hook | The same run, whose `wait()` does not fire the hook |
 
 `outputProcessors` do not wrap the run. They run inside the loop, so `Agent.getRun(run.id)` returns
-the object `send()` returned, and both `wait()` calls give the processed reply. The unprocessed
-reply is not kept anywhere.
+the object `send()` returned, and both `wait()` calls give the processed reply. The run's events, conversation and result hold
+only the processed text; the unprocessed reply reaches only your processors and transform hooks.
 
 For runs with a wrapping option, keep the `Run` that `send()` returned in a map by id, as
 `resume.ts` does above, and use `Agent.getRun` only for runs the map does not hold.
