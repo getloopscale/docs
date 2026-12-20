@@ -112,7 +112,8 @@ names `server/context.ts`, a file of a full LoopZero app; with `createLoopZeroHa
 The symlink gives the agent files in the temporary folder a `node_modules` to import
 `loopzero-agents` from. In your app, point `projectRoot` at a folder inside your project, where
 `node_modules` is already reachable, and leave the symlink out. The `package.json` with
-`"type": "module"` matters the same way: without it the handler loads `agents/greeter.ts` as
+`"type": "module"` keeps the agent file an ES module under every loader. The handler tries Node's
+own `import()` first; under the `tsx` loader, a folder without it gets `agents/greeter.ts` loaded as
 CommonJS, and the import of `loopzero-agents` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
 ## What a POST goes through
@@ -123,9 +124,10 @@ model is called:
 1. **CSRF**, set by the `csrf` option. In `strict` mode a request without the header
    `X-LoopZero-Action: 1` (exactly `1`) gets 403 `CSRF_FAILED`. So does one with both an `Origin` and
    a `Host` header whose hosts differ, with the message
-   `CSRF check failed: Origin https://evil.example does not match host app.example.com`. A Node
-   request through `serveNode` always has a `Host` header. A Web `Request` you build yourself, as in
-   the block above, has none, so only the header check applies to it.
+   `CSRF check failed: Origin https://evil.example does not match host app.example.com`. A request
+   without a `Host` header skips the host comparison: `serveNode` passes on the `Host` the client
+   sent and adds none, and a Web `Request` you build yourself, as in the block above, has none, so
+   only the header check applies to it.
 2. **The body.** It must be JSON in one of two shapes. A body that fits neither gets 400
    `BAD_REQUEST` "Request must contain a non-empty message or messages[]." That includes a body that
    is not JSON and a `messages` array whose last item is `null` or has no text.
@@ -162,7 +164,7 @@ model is called:
    | `anthropic/...` | `ANTHROPIC_API_KEY` |
    | `openrouter/...` | `OPENROUTER_API_KEY` |
    | `ollama/...` | None. Reached at `OLLAMA_HOST`, by default `http://localhost:11434` |
-   | A prefix that names a model-provider plugin the agent declares with `.plugins([...])`, by the plugin profile's `name` or one of its `aliases` | The first of the profile's `envVars`, unless its `authType` is `"none"`. Reached at the profile's `baseUrl` |
+   | A prefix that names a model-provider plugin the agent declares with `.plugins([...])`, by the plugin profile's `name` or one of its `aliases` | The first of the profile's `envVars`, when `authType` is not `"none"` and `envVars` is not empty. Reached at the profile's `baseUrl`. A provider added with `registerProvider` under the same prefix wins over the plugin |
    | A prefix added with `registerProvider` from `loopzero/server` | The descriptor's `envKey`, or none when the descriptor has no `envKey` |
    | No prefix | The first provider, in `priority` order (lower first), whose `envKey` is set. The built-in ones are `OPENROUTER_API_KEY` (priority 1), `OPENAI_API_KEY` (2) and `ANTHROPIC_API_KEY` (3). A provider added with `registerProvider` joins this walk at its own `priority`, so one with priority 0 and its key set wins over all three |
 
@@ -179,7 +181,7 @@ load the agent file.
 
 <Callout type="warn" title="Give the model as a string">
   `AgentBuilder.model()` accepts a `{ id, url }` object, but the handler cannot serve such an agent
-  today: every POST gets the 500 above, and the log says `modelId.indexOf is not a function`. Write
+  today: every POST that passes the CSRF, body and policy checks gets the 500 above, and the log says `modelId.indexOf is not a function`. Write
   the model as a `"provider/model"` string in agent files you mount.
 </Callout>
 
@@ -239,8 +241,9 @@ The client handle has `stream(input)`, `send(input)`, `abort()`, `reset()`, `app
 final reply. A failed turn rejects the iterator with the run error. For a response other than 2xx,
 the transport throws `Agent request to <api> failed: <status> <statusText>`, followed by the error
 message from the JSON body when there is one. A stream that ends without its terminal frame fails
-the turn with `AgentStreamInterruptedError` (code `AGENT_STREAM_INTERRUPTED`): the connection
-dropped, and the run may still be going on the server.
+the turn with `AgentStreamInterruptedError` (code `AGENT_STREAM_INTERRUPTED`). The server also ends
+a stream early after an error or a cancel, so the client cannot tell from this error why the stream
+ended or whether the run is still going.
 
 ## Reconnect to a run
 
@@ -284,8 +287,12 @@ shared store was checked in the code only, not run.
 ## Every route it serves
 
 `handler.owns()` answers `true` for all of `<prefix>/`. These are the paths the handler answers
-there. Everything else gets 404 `NOT_FOUND`, except that the two MCP metadata routes also answer
-`OPTIONS` with 204 and CORS headers. The run, approval and thread routes apply the agent's
+there. Everything else gets 404 `NOT_FOUND`, with two exceptions: the two MCP metadata routes also
+answer `OPTIONS` with 204 and CORS headers, and any path that contains `/approve/` goes to the approval handler before the agent name is
+looked up. It answers 405 to a method other than `POST` (`GET /ai/no/approve/z` gets 405), and a
+`POST` to such a path gets an approval answer even for an unknown agent. The CSRF check comes first
+(403 `CSRF_FAILED` under the default `"strict"` policy when the request fails it), then 400
+`BAD_REQUEST` for a malformed path such as `/ai/no/approve/`, then the approval lookup. The run, approval and thread routes apply the agent's
 `policy` the same way as a run.
 
 | Method and path | What it does | Present when |
@@ -317,7 +324,7 @@ createLoopZeroHandler(options: LoopZeroHandlerOptions): LoopZeroHandler
 | `prefix` | `string` | `"/api/agents"` | Agents are served at `<prefix>/<name>`. Must start with `/`, and every part between slashes must be one or more of `A-Z a-z 0-9 . _ ~ -`. So no `/` at the end, no `//` and no spaces. Anything else throws `TypeError` when you call `createLoopZeroHandler` |
 | `agentsDir` | `string` | `"agents"` | The agents folder, relative to `projectRoot` |
 | `csrf` | `"off" \| "warn" \| "strict"` | `"strict"` | `strict` answers 403 `CSRF_FAILED` as described above. `warn` serves a failing request and logs nothing. `off` skips the check. Use `off` only when your server already checks |
-| `subject` | `(request: Request) => RouteSubject \| null \| Promise<RouteSubject \| null>` | Everyone is anonymous | Who is asking, for each agent's `policy`. It is called at most once per request, and only when a policy other than `"public"` needs it, or an agent file whose definition depends on the caller. Concurrent lookups in one request resolve to the same subject. `RouteSubject` is `{ id: string, [claim]: unknown }` |
+| `subject` | `(request: Request) => RouteSubject \| null \| Promise<RouteSubject \| null>` | Everyone is anonymous | Who is asking, for each agent's `policy`. It is called at most once per request, and only when a policy other than `"public"` needs it, an agent file whose definition depends on the caller, a feedback or MCP task route, or an approval that has an owner, which look up the subject even for a `"public"` agent. An approval owned by another subject gets 403 `FORBIDDEN`. Concurrent lookups in one request resolve to the same subject. `RouteSubject` is `{ id: string, [claim]: unknown }` |
 | `baseUrl` | `string` | The request's origin | The public origin used in the URLs of agent cards |
 
 The handler has four more members:

@@ -135,7 +135,8 @@ HTTP 400 {"error":"body is not JSON"}
 ## Where the SDK writes
 
 `local.sessionDir` holds the transcript. The SDK also keeps per-project state: the agent registry
-(`agents/registry.json`) and a note for each run (`memory/sessions/run-<uuid>.md`). That state does
+(`agents/registry.json`) and a note for each run that finished with reply text
+(`memory/sessions/run-<uuid>.md`), unless the agent's `memory.enabled` is `false`. That state does
 not go under `local.cwd` or `local.sessionDir`:
 
 | Set | State directory |
@@ -152,8 +153,9 @@ from `$LOOPZERO_AUTH_HOME/auth.json`, or `~/.loopzero/auth.json` when that varia
 
 The blocks in this section set both variables to their temporary folder, so they leave nothing in
 your home directory. On a server, point `LOOPZERO_STATE_DIR` at a directory that survives restarts
-when you want agents to find their conversations again after a restart: the registry is where
-`Agent.getOrCreate` looks an agent id up.
+when you want agents to be found again after a restart: the registry is where
+`Agent.getOrCreate` looks an agent id up. The conversation itself is the transcript in
+`local.sessionDir`, so put that on persistent storage too.
 
 ## Things to know before you deploy this
 
@@ -225,7 +227,7 @@ resolve with `throwOnError`.
 | Field | Missing when |
 | --- | --- |
 | `result` | The run ended in `error` or `cancelled` before any reply text, or a guardrail blocked the output |
-| `usage`, `cost` | No model call completed: the run failed at the provider (a 401 gives neither), was cancelled before the call, or the only call was cut off mid-stream. In that last case the run can carry partial text with no usage, because the counts arrive with the provider's final frame |
+| `usage`, `cost` | No model call reported token counts: the run failed at the provider (a 401 gives neither), was cancelled before the call, the only call was cut off mid-stream, or the provider's reply carried no usage frame. In the cut-off case the run can carry partial text with no usage, because the counts arrive with the provider's final frame. A cost the provider reports (OpenRouter's `usage.cost`, for example) is used, with `status` `"actual"` or `"estimated"`, when every model call that reported token counts also reported a cost. A call with no token counts is left out of both, so it does not stop the reported cost from being used. If a call reported token counts without a cost, the reported amounts are dropped and the SDK computes the cost instead. For the `codex` and `openai-codex` providers it gives `status: "included"` and `amountUsd: 0`, since the subscription covers the calls. For other providers it uses its price table: when it has no valid price for the model, `cost` is still there, with `status: "unknown"` and `amountUsd` undefined, so check `cost.amountUsd`. A model id of `"auto"` skips that computation, so a run on `"auto"` whose calls reported no cost gives `usage` and no `cost` |
 | `error` | The run did not end in `error` |
 | `error.code` | The failure has no code. `error.cause` is optional in the type, but the SDK fills it with an `UnknownAgentError` wrapper when the failure was not an SDK error |
 
@@ -239,21 +241,21 @@ does not always mean your code cancelled. These fields tell the cases apart:
 
 | Field | Type | Set when |
 | --- | --- | --- |
-| `id` | `string` | Always. `run-<uuid>` |
+| `id` | `string` | Always. `run-<uuid>`, except a run an input guardrail stopped, whose id is a bare UUID |
 | `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | Always |
 | `result` | `string` | The run produced reply text |
 | `error` | `{ message, code?, cause? }` | `status` is `"error"`. See [When a run fails](#when-a-run-fails) |
 | `tripwire` | `{ reason: string, processorId: string }` | A guardrail stopped the run. `status` is then `"cancelled"`, also with `throwOnError: true`. An output guardrail keeps `usage` and `cost` and drops `result`; an input guardrail stops before the model, so there is no `usage` |
 | `deferredToolCalls` | `{ schemaVersion: 1, toolUseId, toolName, input, deferredAt, reason? }[]` | `status` is `"deferred"`: a permission rule held these tool calls back for a person to decide. Resume with `toolDecisions`, below |
-| `stoppedAtIterationLimit` | `boolean` | The model still wanted to call tools when the loop reached `maxIterations` (default 8). With no reply text at that point, the run ends `"error"` with code `iteration_limit_reached` and the message `Run stopped after <n> iteration(s) without producing a reply`, followed by advice to raise `maxIterations`. With some text, it ends `"finished"` and the work is cut short |
+| `stoppedAtIterationLimit` | `boolean` | The loop reached `maxIterations` (default 8) and the last round would have led to another model call, usually because the model still wanted to call tools. See `maxIterations` below. With no reply text at that point, the run ends `"error"` with code `iteration_limit_reached` and the message `Run stopped after <n> iteration(s) without producing a reply`, followed by advice to raise `maxIterations`. With some text, it ends `"finished"` and the work is cut short. The flag is also set when the agent's `budgetTracker` (for example `createCounterBudgetTracker({ maxIterations: 1 })`) refuses the next round with reason `iteration_limit`. That limit is separate from the one in `send()`, and the run ends `"error"`. `result.error` comes from the tracker's `detail`: with `createCounterBudgetTracker` it has code `iteration_limit` and the message `<n> >= maxIterations <m>`. A custom tracker's `detail` string becomes the message as written, and a tracker that returns no `detail` leaves `result.error` unset |
 | `stoppedByDoomLoop` | `boolean` | The doom-loop guard stopped a model that kept calling the same tool without progress. The run ends `"finished"`, and `result` is the guard's explanation, such as ``Detected argument churn: 6 consecutive calls to `ping` with different arguments and no change in the result; stopping to avoid a loop.``, not a model reply |
 | `modelFallbackAttempts` | `{ model, errorCode?, message? }[]` | The agent has `modelFallback` and at least one model failed before this result |
-| `usage`, `cost` | `TokenUsage`, `CostBreakdown` | At least one model call completed. See [Fields that can be missing](#fields-that-can-be-missing) |
+| `usage`, `cost` | `TokenUsage`, `CostBreakdown` | At least one model call reported token counts. See [Fields that can be missing](#fields-that-can-be-missing) |
 | `servedServiceTier` | `string` | The provider named the service tier it served, such as `"default"` or `"priority"` |
-| `completionCheck` | `{ complete, reason, parseFailed }` | You passed `completionCheck` to `send()` and the run finished |
+| `completionCheck` | `{ complete, reason, parseFailed }` | You passed `completionCheck` to `send()`, the run finished with reply text, and you read the result through `wait()` |
 | `model` | `{ id, params?, serviceTier? }` | The model the run used |
 | `durationMs` | `number` | The run's duration |
-| `origin` | `{ kind, from? }`, where `kind` is `"human"`, `"peer"`, `"task-notification"`, `"coordinator"` or `"auto-continuation"` | You passed `origin` to `send()`. It records who triggered the turn and changes nothing else |
+| `origin` | `{ kind: "human" }`, `{ kind: "peer", from: string }`, `{ kind: "task-notification" }`, `{ kind: "coordinator", from?: string }` or `{ kind: "auto-continuation" }` | You passed `origin` to `send()`. It records who triggered the turn and changes nothing else |
 | `git` | `{ branches: { repoUrl, branch?, prUrl? }[] }` | Git information was recorded for the run |
 
 A route that answers 200 only for `finished` still sends a doom-loop explanation or a cut-short
@@ -271,10 +273,10 @@ the client.
 | `context` | `unknown` | None | Given to every tool handler of the run as `ctx.context`, never to the model. See [Conversations and users](/loopzero/server/conversations-and-users#tell-tools-who-is-asking) |
 | `onDelta` | `(args: { update: InteractionUpdate }) => void \| Promise<void>` | None | Called with each piece of the reply. See [Stream the reply](/loopzero/server/stream-responses) |
 | `signal` | `AbortSignal` | None | Aborts the run, for example when the client hangs up |
-| `maxIterations` | `number` | `8` | The most model rounds that call tools in this send. A value that is not a positive integer does not throw from `send()`: the run ends `"error"` with code `build_inputs_failed`, and `result.error.cause` is a `ConfigurationError` with code `invalid_max_iterations` |
+| `maxIterations` | `number` | `8` | The number of model rounds in this send that lead to another model call. After the last one the SDK allows one more model call, and its round ends the run the way it would end any run: a final answer finishes it, a permission rule that holds a call back makes it `"deferred"`, the doom-loop guard stops it with `stoppedByDoomLoop`, a third consecutive round of failed tool calls ends it `"error"` with code `tool_runtime_error`. Only when the round would lead to another model call does the run stop with `stoppedAtIterationLimit`. A round leads to another call when tools ran and none ended the run, when the reply was empty with no tool calls (the SDK asks the model to continue, at most twice per run), or when a stop hook returns non-empty feedback after a final answer or a successful tool with `endsRun: true`. Stop-hook feedback is used at most twice per run; after that it is ignored and the answer finishes the run without the flag. Those rounds use up iterations even when no tool ran, so with `maxIterations: 2` two answers sent back by a stop hook use both. A value that is not a positive integer does not throw from `send()`: the run ends `"error"` with code `build_inputs_failed`, and `result.error.cause` is a `ConfigurationError` with code `invalid_max_iterations` |
 | `activeTools` | `string[]` | Every tool | Only tools with these exact names may run in this send; a call to another is refused. `[]` refuses every tool. Local agents only |
 | `perToolTimeoutMs` | `number` | No limit | Bounds each tool call. A tool that runs longer gets a timeout result (exit code 124), and the run goes on |
-| `toolDecisions` | `{ toolUseId, behavior: "allow" \| "deny", message? }[]` | None | Resumes a `"deferred"` run, also after a restart, since the calls are read from the stored transcript. Give exactly one decision per call in `deferredToolCalls`. `allow` runs the call with its stored input, after the permission rules run again; `deny` answers it with an error. The `message` argument of `send()` is ignored. A missing, repeated or unknown `toolUseId` rejects the send with `ConfigurationError`. Local agents only |
+| `toolDecisions` | `{ toolUseId, behavior: "allow" \| "deny", message? }[]` | None | Resumes a `"deferred"` run, also after a restart, since the calls are read from the stored transcript. Give exactly one decision per call in `deferredToolCalls`. `allow` runs the call with its stored input, after the permission rules run again; `deny` answers it with an error. The `message` argument of `send()` is not added to the conversation, but it still passes through input processors and hooks, which can block the resume, and memory processing. A missing, repeated or unknown `toolUseId` rejects the send with `ConfigurationError`. Local agents only |
 
 `activeTools` is the place to narrow tools per user: pass only the tools the signed-in user may run.
 

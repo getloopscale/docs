@@ -9,7 +9,7 @@ import { Agent, Tool } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 import { z } from "zod";
 
-// The SDK bundles its own zod. Cast so the types line up when your project resolves a different zod.
+// Cast so the types line up when your project's zod types differ from the ones the SDK was built with.
 type ToolInputSchema = Parameters<typeof Tool.create>[0]["inputSchema"];
 
 // Three model turns, used in order: a tool call, the reply after it, then a provider 401.
