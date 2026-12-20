@@ -32,7 +32,8 @@ console.log(`job: ${job.name}, runtime ${job.runtime}, status ${job.status}`);
 const manual = await Cron.run(job.id);
 console.log(`manual run: ${manual.status}`);
 
-// The scheduler fires the job at the start of the next minute. Each fire is a task of kind "cron".
+// The scheduler fires the job at the start of the next minute. A fire the task registry accepts
+// is a task of kind "cron"; if submission fails, the job runs directly and no task records it.
 await Cron.start();
 console.log("scheduler running:", (await Cron.status()).running);
 console.log("waiting for the next minute...");
