@@ -15,11 +15,14 @@ const schema = z.object({
 });
 
 // ---- server/actions/save-note.ts ----
-// `as any` only because this docs repo has two copies of zod installed; in an app with one zod,
-// write `.input(schema)` and `input` is typed for you.
+// `.input()` is typed against the zod that loopzero itself depends on. Usually `.input(schema)`
+// type-checks as is. The cast through `unknown` below is only a workaround for when your editor
+// reports the two zod schema types as incompatible (for example mismatched zod versions).
+type ActionSchema = Parameters<ReturnType<typeof action>["input"]>[0];
 const saveNote = action()
-  .input(schema as any)
-  .handler(async ({ input }: { input: z.infer<typeof schema> }) => {
+  .input(schema as unknown as ActionSchema)
+  .handler(async ({ input: raw }) => {
+    const input = raw as z.infer<typeof schema>;
     // A rule only the server can check: report it on the field, like a schema error.
     if (input.title === "Groceries") {
       throw new ActionInputError([{ path: ["title"], message: "You already have a note called Groceries" }]);
@@ -57,8 +60,8 @@ const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
 };
 const dom = new JSDOM('<!doctype html><div id="root"></div>', { url: "http://localhost/" });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
-// React and react-dom are loaded from where the plugin loads React, so there is one copy of React
-// even in a workspace that has two. In a plain app, `import { act } from "react"` is the same thing.
+// React and react-dom are resolved from the plugin's folder, the same way the plugin resolves them.
+// In a plain app, `import { act } from "react"` is the same thing.
 const requireNearPlugin = createRequire(import.meta.resolve("loopzero-plugin-forms"));
 const { act, createElement: h } = requireNearPlugin("react") as typeof import("react");
 const { createRoot } = requireNearPlugin("react-dom/client") as typeof import("react-dom/client");
@@ -87,8 +90,8 @@ await act(async () => {
   }));
 });
 
-// The form rethrows an error that has no field map out of its submit handler. In a browser that
-// is an "Uncaught (in promise)" in the console; here it is Node's unhandledRejection.
+// The form rethrows an error that has no field map out of its submit handler, and nothing in the
+// package catches it. Here it shows up as Node's unhandledRejection.
 process.on("unhandledRejection", (err) => console.log(`  unhandled rejection: ${(err as Error).name} ${(err as Error).message}`));
 
 function type(name: string, value: string) {
