@@ -37,8 +37,8 @@ const triage = Workflow.create({
 const run = await triage.run({ text: "  I was charged   twice this month " });
 console.log("status:", run.status);
 console.log("output:", run.output);
-// With no key at all, Agent.create above throws before this point. When the model call itself
-// fails (a rejected login, a rate limit), the run record says why.
+// With no key at all, Agent.create above throws AuthenticationError (missing_api_key) before
+// the workflow is built, so there is no run record to read.
 if (run.status === "failed") console.log("why:   ", run.error?.name, run.error?.message);
 for (const step of run.stepResults) {
   const shown = step.kind === "agent" ? "(the model's reply)" : JSON.stringify(step.output);
