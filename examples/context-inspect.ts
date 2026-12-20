@@ -1,4 +1,3 @@
-// Needs: an OpenRouter API key in OPENROUTER_API_KEY (https://openrouter.ai/keys). Agent.create checks for a key even though this example calls no model. The SDK does not read it from the environment by itself, so the code passes it as apiKey.
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,7 +16,8 @@ await writeFile(
 await writeFile(join(cwd, "AGENTS.md"), "Instructions written for other agent tools.\n");
 
 const agent = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
+  // Scripted model: this example only reads files and never calls the model; a key that starts with loopzero_test_ passes the key check without an account.
+  apiKey: "loopzero_test_inspect_context",
   model: { id: "openai/gpt-4o-mini" },
   local: { cwd, settingSources: ["project"] },
   context: { maxTokens: 4_000 },
