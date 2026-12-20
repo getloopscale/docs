@@ -43,6 +43,10 @@ const app = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     } else if (path === "/callback") {
       const { session, returnTo } = await auth.finishSignIn("github", req, res);
       res.writeHead(302, { location: returnTo ?? "/" }).end(`signed in as ${session.login}`);
+    } else if (path === "/logout") {
+      // signOut writes a Set-Cookie that deletes the session cookie.
+      await auth.signOut(res);
+      res.writeHead(302, { location: "/" }).end();
     } else if (path === "/me") {
       const session = await auth.getSession(req);
       res.writeHead(session ? 200 : 401).end(JSON.stringify(session));
@@ -107,6 +111,11 @@ console.log("4. /me ->", me.status, await me.text());
 // The same callback again: the transaction cookie is gone, so it fails.
 const replay = await visit(callbackUrl);
 console.log("5. replayed /callback ->", replay.status, await replay.text());
+
+const out = await visit(`${base}/logout`);
+console.log("6. /logout ->", out.status, "| cookies left:", jar.size);
+const after = await visit(`${base}/me`);
+console.log("7. /me ->", after.status, await after.text());
 
 app.close();
 fakeGitHub.close();

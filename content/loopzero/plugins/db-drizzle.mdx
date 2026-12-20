@@ -99,48 +99,43 @@ What it shows:
 
 This is the runner: for each verb it picks the command, writes the config when the verb needs it,
 and spawns drizzle-kit, or `tsx` for your seed and reset scripts. So that it runs as it is, it first
-creates a sample project in a temporary folder (a schema, a seed script and a reset script) and
-writes the generated config there too. It then runs `generate`, `migrate`, `seed`, `reset` without
-and with `--force`, and `check`, and removes the folder:
+creates a sample SQLite project in a temporary folder (a schema, a seed script and a reset script).
+It then runs `generate`, `migrate`, `seed`, `reset` without and with `--force`, and `check`, and
+removes the folder. Run it from the root of a project that has the packages installed:
 
 ```ts title="db.ts"
-// Needs: a project whose package.json has "type": "module", with drizzle-kit, drizzle-orm, pg and tsx installed, and an empty scratch Postgres database whose URL is in DATABASE_URL (it creates and drops a table)
+// Needs: a project whose package.json has "type": "module", with loopzero-plugin-db-drizzle, drizzle-orm, better-sqlite3, drizzle-kit and tsx installed (see Install, plus pnpm add better-sqlite3 --allow-build=better-sqlite3); run it from that project root
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDbCommands, drizzleDb, renderDrizzleConfig } from "loopzero-plugin-db-drizzle";
 
-// A temporary folder inside the project, so the sample files resolve drizzle-orm from its node_modules.
-const work = mkdtempSync(join(process.cwd(), ".db-demo-"));
+// A sample project in a temporary folder. Its node_modules points at yours, so drizzle-kit, tsx
+// and the scripts resolve their packages from your project.
+const work = mkdtempSync(join(tmpdir(), "db-demo-"));
+symlinkSync(join(process.cwd(), "node_modules"), join(work, "node_modules"), "dir");
 mkdirSync(join(work, "db"));
-// The seed and reset scripts use top-level await, so tsx must run them as ES modules.
 writeFileSync(join(work, "package.json"), JSON.stringify({ type: "module" }));
-writeFileSync(join(work, "db", "schema.ts"), `import { pgTable, serial, text } from "drizzle-orm/pg-core";
-export const notes = pgTable("demo_notes", { id: serial("id").primaryKey(), title: text("title").notNull() });
+writeFileSync(join(work, "db", "schema.ts"), `import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+export const notes = sqliteTable("notes", { id: integer("id").primaryKey(), title: text("title").notNull() });
 `);
-writeFileSync(join(work, "db", "seed.ts"), `import { drizzle } from "drizzle-orm/node-postgres";
-import { notes } from "./schema.ts";
-const db = drizzle(process.env.DATABASE_URL!);
-await db.insert(notes).values({ title: "First note" });
-console.log("seeded demo_notes");
-await db.$client.end();
+writeFileSync(join(work, "db", "seed.ts"), `import Database from "better-sqlite3";
+const db = new Database(process.env.DATABASE_URL!);
+db.prepare("INSERT INTO notes (title) VALUES (?)").run("First note");
+console.log("seeded, notes:", (db.prepare("SELECT count(*) AS n FROM notes").get() as { n: number }).n);
 `);
-writeFileSync(join(work, "db", "reset.ts"), `import { sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-const db = drizzle(process.env.DATABASE_URL!);
-await db.execute(sql\`DROP TABLE IF EXISTS demo_notes; DROP SCHEMA IF EXISTS drizzle CASCADE\`);
-console.log("dropped demo_notes and the migrations journal");
-await db.$client.end();
+writeFileSync(join(work, "db", "reset.ts"), `import Database from "better-sqlite3";
+const db = new Database(process.env.DATABASE_URL!);
+db.exec("DROP TABLE IF EXISTS notes; DROP TABLE IF EXISTS __drizzle_migrations");
+console.log("dropped notes and the migrations journal");
 `);
 
 const { options } = drizzleDb({
-  driver: "postgres",
-  url: process.env.DATABASE_URL,
-  schemaPath: "./db/schema.ts",
-  migrationsPath: "./db/migrations",
+  driver: "sqlite",
+  url: join(work, "app.db"),
   seedScript: "./db/seed.ts",
   resetScript: "./db/reset.ts",
-  configPath: join(work, "drizzle.config.ts"),
 });
 
 function run(verb: string, flags: string[] = []): void {
@@ -150,7 +145,10 @@ function run(verb: string, flags: string[] = []): void {
     console.log(`db ${verb}: refused, it drops data. Run it again with --force.`);
     return;
   }
-  if (command.kind === "drizzle-kit-with-config") writeFileSync(options.configPath, renderDrizzleConfig(options));
+  if (command.kind === "drizzle-kit-with-config") {
+    mkdirSync(join(work, ".loopzero"), { recursive: true });
+    writeFileSync(join(work, options.configPath), renderDrizzleConfig(options));
+  }
   const tool = command.kind === "user-script" ? "tsx" : "drizzle-kit";
   const result = spawnSync("npx", [tool, ...command.buildArgs()], { cwd: work, stdio: "inherit", env: { ...process.env, ...command.env } });
   console.log(`db ${verb}: exit ${result.status}`);
@@ -168,12 +166,31 @@ try {
 }
 ```
 
-Each verb should end with `exit 0`, and the refused `reset` prints its refusal line. This program
-was checked for types only here; it was not run against a database.
+Run with drizzle-kit 0.31.11, it printed these lines between drizzle-kit's own output (the table
+summary, the migration file name and progress lines):
+
+```text
+db generate: exit 0
+db migrate: exit 0
+seeded, notes: 1
+db seed: exit 0
+db reset: refused, it drops data. Run it again with --force.
+dropped notes and the migrations journal
+db reset: exit 0
+db check: exit 0
+```
+
+The run also shows how drizzle-kit resolves paths. `migrate` read the config from
+`./.loopzero/drizzle.config.ts`, and the relative `schema` and `out` paths inside it resolved
+against the folder drizzle-kit was started in, not against the config's folder. So spawn drizzle-kit from
+your project root, which is where the default paths point.
+
+For Postgres, set `driver: "postgres"`, pass the database URL as `url`, add the `pg` driver, and
+write the seed and reset scripts with `drizzle-orm/node-postgres`. That variant was not run here.
 
 In your app, drop the sample files and the temporary folder: point `schemaPath`, `seedScript` and
-`resetScript` at your own files, leave `configPath` at its default (`./.loopzero/drizzle.config.ts`),
-and replace the fixed list of `run(...)` calls with the verb and flags your script is given.
+`resetScript` at your own files, leave `configPath` at its default, and replace the fixed list of
+`run(...)` calls with the verb and flags your script is given.
 
 Things your script owns, because the plugin does not do them:
 
@@ -205,7 +222,9 @@ Things your script owns, because the plugin does not do them:
 | `studioPort` | `number` | `4983` | `--port` for `studio`, and the port in the studio tab URL |
 | `devtoolsTab` | `boolean` | `true` | Kept on `options`. Nothing in the package reads it |
 
-The package never reads `process.env.DATABASE_URL` on its own. Pass the URL as `url`.
+The package never reads `process.env.DATABASE_URL` on its own. Pass the URL as `url`. Only
+`undefined` counts as missing: `url: ""` (an unset variable read with `?? ""`) renders a config and
+puts an empty variable in `command.env` without an error.
 
 ## The commands
 
@@ -273,7 +292,7 @@ All of them are plain `Error`s, thrown synchronously:
 | --- | --- |
 | `renderDrizzleConfig` without `driver` | ``db: cannot write a drizzle config without `driver`. Set it on drizzleDb(...).`` |
 | `renderDrizzleConfig` without `url` | ``db: cannot write a drizzle config without `url`. Set it on drizzleDb(...) or pass DATABASE_URL.`` |
-| `buildArgs()` of `seed` without `seedScript` | ``db seed: no seed script configured. Set `seedScript` on drizzleDb(...) to the path of your seed script. drizzle-kit has no `seed` subcommand, so there is nothing to fall back to.`` |
+| `buildArgs()` of `seed` without `seedScript`, or with `""` | ``db seed: no seed script configured. Set `seedScript` on drizzleDb(...) to the path of your seed script. drizzle-kit has no `seed` subcommand, so there is nothing to fall back to.`` |
 | `buildArgs()` of `reset` without `resetScript` | The same message with `reset` and `resetScript` |
 
 ## Next

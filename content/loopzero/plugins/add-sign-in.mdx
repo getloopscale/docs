@@ -6,12 +6,8 @@ description: GitHub sign-in end to end with loopzero-auth-github and Auth.create
 # Add sign-in to an app
 
 This page adds "Sign in with GitHub" to a Node app. The user clicks a link, signs in on GitHub,
-comes back, and has a session cookie that your routes can read. Google works the same way with
-[`google(...)`](/loopzero/plugins/auth-google) in place of `github(...)`, with one more change:
-`onSignIn` must read Google's profile, not GitHub's. A `GoogleProfile` has `sub` (the stable user
-id) and `email`, and no `id` or `login`, so code that reads `profile.id` would give every Google
-user the same `undefined` id. Key your users on `sub`:
-`const { sub, email } = profile as GoogleProfile; return { userId: "google:" + sub, login: email };`.
+comes back, and has a session cookie that your routes can read. A sign-out link deletes it.
+[Google](#google-instead-of-github) needs two changed lines.
 
 You need three things:
 
@@ -53,6 +49,14 @@ What each step did:
 5. Opening the same callback again failed because the client had applied the deletion header and
    sent no transaction cookie. The server keeps no record of used callbacks: a client that kept the
    old cookie would pass the state check, and the provider decides whether the code still works.
+6. `/logout` called `auth.signOut(res)`, which adds a `Set-Cookie` that deletes `loopzero_session`.
+7. `/me` found no session.
+
+The transaction cookie is deleted only when the callback succeeds. When `finishSignIn` throws for a
+state mismatch, a refused code or an error from your `onSignIn`, it writes no cookie, so the
+transaction cookie stays until its 10 minutes run out. A failure while writing the new session is
+the exception: the old session has been rotated by then, so the response already carries its
+`Set-Cookie` ([details](/loopzero/plugins/auth-create#methods)).
 
 ## Against the real GitHub
 
@@ -68,15 +72,16 @@ export LOOPZERO_OAUTH_TX_SECRET="$(openssl rand -base64 33)"
 ```
 
 This is the same server without the stand-in and without the scripted browser. Open
-`http://localhost:3000/login` in a browser:
+`http://localhost:3000/login` in a browser, then `/logout` to sign out. It was not run against the
+live GitHub for this page; the same code runs against the stand-in above.
 
 ```ts
 // Needs: a GitHub OAuth App, and GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET and LOOPZERO_OAUTH_TX_SECRET in the environment
 // Runs until you stop it.
 import { createServer } from "node:http";
-import { github, type GitHubProfile } from "loopzero-auth-github";
+import { github, GitHubAuthError, type GitHubProfile } from "loopzero-auth-github";
 import { createSessionManager } from "loopzero/server/auth";
-import { Auth, AuthCancelledError } from "loopzero-sdk/server/auth";
+import { Auth, AuthCallbackError, AuthCancelledError } from "loopzero-sdk/server/auth";
 
 type Session = { userId: string; login: string };
 
@@ -105,16 +110,37 @@ createServer(async (req, res) => {
     } else if (path === "/callback") {
       const { returnTo } = await auth.finishSignIn("github", req, res);
       res.writeHead(302, { location: returnTo ?? "/" }).end();
+    } else if (path === "/logout") {
+      await auth.signOut(res);
+      res.writeHead(302, { location: "/" }).end();
     } else {
       const session = await auth.getSession(req);
-      res.end(session ? `Hello, ${session.login}` : "Not signed in. Open /login");
+      res.end(session ? `Hello, ${session.login}. Open /logout to sign out.` : "Not signed in. Open /login");
     }
   } catch (err) {
+    // The user said no on GitHub: not an error, send them back.
     if (err instanceof AuthCancelledError) res.writeHead(302, { location: "/" }).end();
-    else res.writeHead(400).end(`Sign-in failed: ${(err as Error).message}`);
+    // Expired or forged callback: the cure is to start again.
+    else if (err instanceof AuthCallbackError) res.writeHead(400).end(`Please sign in again (${err.code}). Open /login`);
+    // GitHub refused the code or answered badly: log it.
+    else if (err instanceof GitHubAuthError) res.writeHead(502).end(`GitHub sign-in failed: ${err.code}`);
+    else res.writeHead(500).end("Sign-in failed");
   }
 }).listen(3000, () => console.log("Open http://localhost:3000/login"));
 ```
+
+The errors a callback can throw, in the order the checks run:
+
+| Error | `code` | Cause | What to show |
+| --- | --- | --- | --- |
+| `AuthCancelledError` | `user_declined_consent` | The user pressed Cancel on GitHub (`?error=access_denied`) | Your sign-in page again |
+| `AuthCallbackError` | `oauth_provider_error` | GitHub sent another `?error=` | An error page |
+| `AuthCallbackError` | `oauth_transaction_expired` | No transaction cookie, more than 10 minutes passed, or the cookie does not decrypt (another secret) | "Sign in again" |
+| `AuthCallbackError` | `oauth_state_mismatch` | The `state` in the URL is not the one in the cookie | "Sign in again" |
+| `GitHubAuthError` | for example `token_exchange_failed` | GitHub refused the code or the API call failed. See [the GitHub errors](/loopzero/plugins/auth-github#errors) | An error page, and a log line |
+| anything | | Your `onSignIn` threw, or a network error | An error page |
+
+`AuthCancelledError` extends `AuthCallbackError`, so test for it first.
 
 The `__Host-` transaction cookie is set with `Secure` and `Path=/`. Whether a browser stores a
 `Secure` cookie on plain `http` is up to the browser; serve the app over `https` outside local
@@ -183,8 +209,18 @@ export const callback = route()
   })
   .build();
 
-// Call the two handlers the way the server does.
-const call = (built: typeof start | typeof callback, url: string) =>
+// server/routes/auth/logout.ts exports this as GET
+export const logout = route()
+  .policy("public")
+  .handler(() => {
+    const headers = new Headers({ location: "/" });
+    sessions.destroySession(headers);
+    return new Response(null, { status: 302, headers });
+  })
+  .build();
+
+// Call the handlers the way the server does.
+const call = (built: typeof start | typeof callback | typeof logout, url: string) =>
   built.handler({ request: new Request(url), query: undefined, body: undefined, params: undefined, ctx: {} as never });
 
 const res = await call(start, "http://localhost:3000/api/auth/github/start");
@@ -194,25 +230,53 @@ console.log("cookie:", res.headers.getSetCookie()[0].split("=")[0]);
 
 const failed = await call(callback, "http://localhost:3000/api/auth/github/callback?code=x&state=y");
 console.log("callback without the cookie:", failed.status, await failed.text());
+
+const out = await call(logout, "http://localhost:3000/api/auth/logout");
+console.log("logout:", out.status, out.headers.getSetCookie()[0]);
 ```
 
 ```text
 start: 302 https://github.com/login/oauth/authorize
 cookie: __Host-loopzero_oauth_tx
 callback without the cookie: 400 Sign-in failed: OAuth transaction cookie missing or expired (>10min). Please retry sign-in.
+logout: 302 loopzero_session=; HttpOnly; SameSite=Lax; Max-Age=0; Path=/
 ```
 
-Other routes read the session with `sessions.getSession(request)`. LoopZero's route scanner maps a
-file under `server/routes/` to a URL by its path; set `redirectUri` and the callback URL in GitHub
-to the URL your callback route answers at.
+Other routes read the session with `sessions.getSession(request)`. A sign-out route calls
+`sessions.destroySession(headers)` and returns those headers on its response.
+
+LoopZero serves a file under `server/routes/` at `/api/` plus its path, one export per HTTP verb:
+`server/routes/auth/github/callback.ts` answers at `/api/auth/github/callback`. Set `redirectUri`
+and the callback URL registered in GitHub to that URL, on your public origin.
+
+## Google instead of GitHub
+
+Swap the provider and read Google's profile in `onSignIn`. Everything else stays:
+
+```text
+import { google, type GoogleProfile } from "loopzero-auth-google";
+
+providers: [google({ clientId, clientSecret, redirectUri: "http://localhost:3000/callback" })],
+onSignIn: async ({ profile }) => {
+  const { sub, email } = profile as GoogleProfile;
+  return { userId: "google:" + sub, login: email };
+},
+```
+
+and pass `"google"` as the first argument of `auth.startSignIn` and `auth.finishSignIn`. A
+`GoogleProfile` has `sub` and no `id` or `login`, so an `onSignIn` that reads `profile.id` stores
+`undefined` for every Google user. [Google sign-in](/loopzero/plugins/auth-google) runs the flow
+against a local stand-in.
 
 ## Before production
 
 - Set `NODE_ENV=production`, `LOOPZERO_OAUTH_TX_SECRET` and `SESSION_SECRET`, each at least 32
   random bytes. Without the transaction secret, `Auth.create` throws `missing_tx_secret` in
   production and uses a public development secret elsewhere. In production, `createSessionManager`
-  refuses a session secret that looks written by hand.
-- Serve over `https`. The transaction cookie is `Secure`.
+  refuses a session secret that looks written by hand (a placeholder word, few distinct
+  characters, a repeated block). Elsewhere it only prints a warning.
+- Serve over `https`. The transaction cookie is always `Secure`. The session cookie gets `Secure`
+  only when `NODE_ENV` is `production`.
 - Make `onSignIn` find or create your user, keyed on the provider's stable ID: `id` for GitHub,
   `sub` for Google. `Auth.create` gives no guarantee that IDs are unique across providers, so store the ID together
   with the provider name.
@@ -227,4 +291,5 @@ to the URL your callback route answers at.
 
 - [`Auth.create`](/loopzero/plugins/auth-create): every option, method and error of the flow.
 - [GitHub sign-in](/loopzero/plugins/auth-github): scopes, email lookup, Enterprise Server.
+- [Google sign-in](/loopzero/plugins/auth-google): OpenID Connect, ID token checks, the profile.
 - [Magic links](/loopzero/plugins/auth-magic-link): sign-in with only an email address.

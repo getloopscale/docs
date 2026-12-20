@@ -117,8 +117,11 @@ if (checkout.uiMode === "hosted") console.log("send the customer to", checkout.u
 console.log("checkout id:", checkout.id);
 ```
 
-The live gateways were not called while writing this page. The Stripe and AbacatePay behaviour
-described here is read from the package code and its tests.
+The live gateways were not called while writing this page. What the Stripe provider sends was run
+against a local stand-in for Stripe's API ([providers](/loopzero/plugins/payments-providers#stripe)),
+and Stripe webhook verification was run with test signatures
+([webhooks](/loopzero/plugins/payments-webhooks#try-stripe-verification-without-an-account)). The rest
+of the Stripe and AbacatePay behaviour is read from the package code and its tests.
 
 ## Wire the webhook into a LoopZero app
 
@@ -352,8 +355,10 @@ returns `paid`; it does so only when Stripe's `payment_status` is `paid` or `no_
   `payment_intent`, so a charge id (`ch_...`) lands in the payment-intent field and Stripe should
   refuse it (not tested against Stripe); the package's type comment says `ch_...` is accepted, which
   the code does not do. `reason` is stored in the refund's `metadata.reason`, not in Stripe's own `reason` field.
-  A checkout that never charged throws `nothing_to_refund`. `refundPartial` takes `amountInCents`,
-  a positive integer (`invalid_amount` otherwise).
+  A checkout that never charged throws `nothing_to_refund`. When the lookup of a `cs_...` itself
+  fails (an unknown id, a network error), Stripe's own error class comes out, not
+  `PaymentProviderError`, so catch both. `refundPartial` takes `amountInCents`, a positive integer
+  (`invalid_amount` otherwise).
 - **AbacatePay** takes `bill_...` (sent to `/checkouts/refund`) or `pix_char_...`, `char_...`,
   `card_...` (sent to `/transparents/refund`). It has no partial refund.
 
@@ -390,9 +395,11 @@ console.log(formatAmountForDisplay(49.9, "BRL"), formatAmountForDisplay(1500, "J
 
 | Error | `code` | Thrown when |
 | --- | --- | --- |
-| `TypeError` | none | `payments({ providers: {} })` (`payments({ providers }): at least one provider is required. Import one from loopzero-plugin-payments/stripe or /abacatepay.`); `payments()` with no argument fails earlier, with `Cannot read properties of undefined (reading 'providers')`; `provider(key)` or `handleWebhook(key, ...)` with an unknown key; a provider built without `apiKey` or `client` |
-| `PaymentProviderError` | see below | A provider refuses a call or the gateway fails it. Has `provider`, `code` and `cause` |
-| `WebhookSignatureError` | none | A webhook fails verification. `handleWebhook` turns it into `signature_invalid` |
+| `TypeError` | none | `payments({ providers: {} })` (`payments({ providers }): at least one provider is required. Import one from loopzero-plugin-payments/stripe or /abacatepay.`); `payments()` with no argument fails earlier, with `Cannot read properties of undefined (reading 'providers')`; `provider(key)` or `handleWebhook(key, ...)` with an unknown key; `StripeProvider({})` (`StripeProvider requires { client }`, then an em dash, then `a configured Stripe instance`); `AbacatePayProvider` with an empty or missing `apiKey` (`AbacatePayProvider requires { apiKey }`, then an em dash, then `a non-empty AbacatePay API key`); `definePaymentProvider` with a malformed object |
+| `PaymentProviderError` | see below | A provider refuses a call or the gateway fails it. Has `name` (`"PaymentProviderError"`), `provider`, `code` and `cause` |
+| Stripe SDK errors (`StripeInvalidRequestError` and others) | none | `refund` or `cancelSubscription` on Stripe with a `cs_...` reference whose lookup fails. Not wrapped today |
+| `DOMException` `TimeoutError`, `TypeError` | none | AbacatePay: the body arrives after `timeoutMs`, or the API answers the JSON `null` ([details](/loopzero/plugins/payments-providers#abacatepay)) |
+| `WebhookSignatureError` | none | A webhook fails verification. Has `name` and `provider`. `handleWebhook` turns it into `signature_invalid` |
 | `RangeError` | none | `formatAmountForStripe` with an amount it cannot convert |
 
 `PaymentProviderError` codes, with the exact message. `<...>` marks a part filled in at run time,
@@ -423,9 +430,22 @@ and `<cause>` is the message of the error the gateway SDK or `fetch` threw. Wher
 | `missing_webhook_secret` | Stripe | `StripeProvider needs { webhookSecret } to verify webhooks (the whsec_… endpoint secret).` Thrown by `handleWebhook`, not returned |
 | `missing_webhook_secret` | AbacatePay | `AbacatePayProvider needs { webhookSecret } to verify webhooks`, then an em dash, then `the secret you set when creating the webhook, which arrives as the ?webhookSecret= query parameter.` Thrown by `handleWebhook`, not returned |
 | `malformed_webhook_body` | AbacatePay | `Webhook body passed verification but is not valid JSON.` or `AbacatePay webhook body has no id, so it cannot be deduplicated.` |
-| `invalid_event_id` | any (`provider` is `"unknown"`) | `Webhook event has no usable id, so it cannot be deduplicated.` |
+| `invalid_event_id` | any (`provider` is `"unknown"`) | `Webhook event has no usable id, so it cannot be deduplicated.` Thrown when the event id is empty or ends with `:` (for example `order:`), before any handler runs |
 | `network_error` | AbacatePay | `Could not reach AbacatePay at <baseUrl><path>: <cause>` |
 | `upstream_timeout` | AbacatePay | `AbacatePay <path> did not answer within <timeoutMs> ms`. Only before the response headers; a slow body rejects with a `DOMException` `TimeoutError` instead |
+
+`WebhookSignatureError` messages, which `handleWebhook` returns as the `message` of a
+`signature_invalid` result:
+
+| Provider | Message |
+| --- | --- |
+| Stripe | `Missing stripe-signature header`, then an em dash, then `Stripe always sends one, so its absence means the request did not come from Stripe (or a proxy stripped it).` |
+| Stripe | `Webhook signature verification failed: <Stripe SDK message>`, for example `Timestamp outside the tolerance zone` |
+| AbacatePay | `WebhookRequest.url is not a parseable absolute URL: <first 120 characters>` |
+| AbacatePay | ``This request carries no per-merchant secret. AbacatePay sends it as the `x-webhook-secret` header and as a `?webhookSecret=` query parameter``, then an em dash, then `pass the headers, or the request url, or both.` |
+| AbacatePay | `The per-merchant secret does not match the configured webhookSecret.` |
+| AbacatePay | `signatureKey is configured but the request carries no X-Webhook-Signature header.` |
+| AbacatePay | `X-Webhook-Signature does not match an HMAC-SHA256 of the raw body under the configured signatureKey.` |
 
 The Stripe entry point adds its own classes, all plain `Error`s:
 

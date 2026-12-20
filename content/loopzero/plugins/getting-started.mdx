@@ -47,7 +47,7 @@ pnpm add loopzero-plugin-voice loopzero zod
 | Way | What you do | Packages |
 | --- | --- | --- |
 | A sign-in provider | Pass it in `providers` to `Auth.create({ session, providers })`, or call its methods from your routes | `loopzero-auth-github`, `loopzero-auth-google`; `loopzero-auth-magic-link` is called from routes |
-| A config plugin | Put it in `plugins` in `loopzero.config.ts`. The server registers it at startup | `voicePlugin`, `payments`, `stripePayments`, `copilot`, `drizzleDb` (each takes options; `payments`, `copilot` and `drizzleDb` require them) |
+| A config plugin | Put it, or the path of a module that exports it, in `plugins` in `loopzero.config.ts`. The server registers it at startup. [Use the path form](#declare-plugins-so-they-survive-a-deploy) to deploy to Bun, Cloudflare or Deno Deploy | `voicePlugin`, `payments`, `stripePayments`, `copilot`, `drizzleDb` (each takes options; `payments`, `copilot` and `drizzleDb` require them) |
 | Server code you call | Import handlers, stores and providers and call them from your routes, jobs or agents | all capability plugins: canvas's tool and REST handlers, voice's handlers, payments' webhook handling, email's providers, realtime's runtime |
 | React code | Import components and hooks from a `/ui` or `/react` entry point, or from the root for forms | canvas (`/ui`), voice (`/ui`), realtime (`/react`), copilot (`/react`), forms |
 
@@ -124,6 +124,88 @@ VoicePluginConfigError: Missing OPENAI_API_KEY for loopzero-plugin-voice STT (pr
 
 The full server was not booted for this page; the program uses the same plugin runner the server
 builds from `config.plugins`.
+
+## Declare plugins so they survive a deploy
+
+An entry in `plugins` is either a plugin object, as above, or a string: the path of a module whose
+default export is the plugin. Both work on the local server. Only the string survives a build for
+the Bun, Cloudflare and Deno Deploy targets. Those adapters generate an entry file that imports each
+plugin by its path, and a constructed object has no path to import, so the build stops with
+`UnbakeablePluginError`:
+
+```text
+plugins[0] ("loopzero-plugin-voice") cannot be carried to the cloudflare target: it is a constructed plugin, and a closure has no literal a generated entry could hold. Declare it by module specifier instead — plugins: ['./src/plugins/loopzero-plugin-voice.ts'] — so the build can emit a static import for it. Both forms work locally; only the specifier survives a deploy.
+```
+
+So put each plugin in its own module and list the paths. The module builds the plugin with its
+options and exports it as `default`:
+
+```ts title="src/plugins/voice.ts"
+// Needs: an OpenAI account, with its key in OPENAI_API_KEY
+import voicePlugin from "loopzero-plugin-voice";
+
+export default voicePlugin({ tts: { voice: "nova" } });
+```
+
+```ts title="loopzero.config.ts"
+import { config } from "loopzero";
+
+export default config()
+  .set({ plugins: ["./src/plugins/voice.ts"] })
+  .build();
+```
+
+- A path is resolved against the project root (the directory the server starts in), or used as is
+  when absolute. A bare package name such as `"loopzero-plugin-voice"` is resolved as a file in the
+  project root too, so it fails locally; point at your own module that imports the package.
+- The server imports each module at startup, in the declared order, which is also the hook order.
+  A module that fails to import, or has no default export, stops startup with
+  `UnresolvablePluginSpecifierError`: `plugins[<i>] (<path>) could not be loaded: <reason>`, where the
+  reason is the import error or `the module has no default export; a plugin module must \`export default\` its plugin`.
+- `plugins` must be an array. A single plugin without the brackets fails config loading with
+  `LoopZeroConfigError` and the issue `plugins: Invalid input: expected array, received object`.
+
+This program loads a config the way the server does, with `loadConfig` from `loopzero`. It writes
+the files to a temporary directory and uses a plugin module with no imports, so it runs anywhere:
+
+```ts title="plugin-specifiers.ts"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, LoopZeroConfigError } from "loopzero";
+
+const project = mkdtempSync(join(tmpdir(), "plugins-"));
+mkdirSync(join(project, "src/plugins"), { recursive: true });
+writeFileSync(
+  join(project, "src/plugins/request-timer.ts"),
+  `export default { name: "request-timer", register(app: any) { app.decorateRequest("startedAt", 0); } };\n`,
+);
+writeFileSync(join(project, "loopzero.config.ts"), `export default { plugins: ["./src/plugins/request-timer.ts"] };\n`);
+
+const loaded = await loadConfig(project);
+console.log("plugins in the loaded config:", JSON.stringify(loaded.plugins));
+const plugin = (await import(join(project, "src/plugins/request-timer.ts"))).default;
+console.log("what the server registers from it:", plugin.name);
+
+// The same plugin without the brackets.
+const broken = mkdtempSync(join(tmpdir(), "plugins-"));
+writeFileSync(join(broken, "loopzero.config.ts"), `export default { plugins: { name: "request-timer", register() {} } };\n`);
+try {
+  await loadConfig(broken);
+} catch (err) {
+  if (!(err instanceof LoopZeroConfigError)) throw err;
+  for (const issue of err.issues) console.log(`${err.name}: ${issue.field}: ${issue.message}`);
+}
+```
+
+```text
+plugins in the loaded config: ["./src/plugins/request-timer.ts"]
+what the server registers from it: request-timer
+LoopZeroConfigError: plugins: Invalid input: expected array, received object
+```
+
+The config keeps the string as written; the server resolves it when it starts. The deploy builds
+were checked in the adapter code, not run against the platforms.
 
 ## Next
 

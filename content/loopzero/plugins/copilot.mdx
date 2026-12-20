@@ -159,8 +159,8 @@ server.closeAllConnections();
 server.close();
 ```
 
-A run prints the question, `copilot typing: true` (once when the call starts and once more for
-each partial result the model streams, so the lines repeat),
+A run prints the question, one or more `copilot typing: true` lines (one when the call starts and
+one more for each partial result the model streams; the run below got none),
 the copilot's `message` broadcast with a one-sentence answer in the model's words, and
 `copilot typing: false`:
 
@@ -275,16 +275,26 @@ An `execute-tool` trigger calls a function that lives in the page of the person 
 
 1. The page registers the tool by broadcasting `register-tool` with `{ name, description }`.
    `useCopilotTool` does this. The runtime keeps the first 1000 characters of the description, per
-   connection, and forgets them when that connection leaves.
+   connection, and only for tool names its `execute-tool` triggers use. It forgets them when that
+   connection leaves or broadcasts `deregister-tool` with `{ name }`.
 2. When the person's broadcast matches, the model gets the description and the person's `text`,
    both fenced as untrusted, and returns `{ args }`.
 3. The copilot broadcasts `tool-call` with `{ callId, toolName, args, targetConnectionId }`.
    `useCopilotTool` in the target page runs `authorize`, then `handler(args)`, and broadcasts
-   `tool-result` with the same `callId` and `result` or `error`.
+   `tool-result` with the same `callId`, the `toolName`, and `result` or `error`.
 
 When the person who triggered it has not registered the tool, the copilot broadcasts
 `agent-error` with code `copilot_tool_not_registered` and calls no model. The model chooses the
-argument values, so check them in `handler`.
+argument values, so check them in `handler`. The runtime gives `tool-result` no special handling.
+With only the `execute-tool` trigger, nothing reads it: the model never sees what the tool returned,
+and no reply follows the call. A trigger on `broadcast:tool-result` matches it like any other
+broadcast, and since the payload has no `text`, the model's prompt is the whole frame as JSON,
+`result` included, fenced as untrusted. A custom trigger with `action: "suggest"` is different: for
+a `tool-result` frame, which has no `payload.text`, its prompt is only
+`Users are idle. Proactively suggest something useful.`, so use `respond` to pass the result on.
+(With `transcribeWith` set, a frame that carries audio is transcribed first for both actions, and
+the fenced transcript is the prompt.) Add one only when you want a follow-up model call on tool
+results, and keep secrets out of what handlers return.
 
 ## Several copilots in one room
 
@@ -349,6 +359,11 @@ estimate when neither is known. A failed call is not charged. `limits` entries r
 `dailyUsd` or `monthlyUsd` value for the same window. Without `budget`, or with a `budget` that has
 no `perRoom` (it is optional in the type), nothing is checked and `getUsage` returns zeros.
 
+The SDK budget is named after the copilot id and the room id, and lives in a registry of the
+process. Two `CopilotRuntime`s in one process with the same copilot id and room share its spend,
+and the limits are the ones of the first runtime that used it: a second runtime with a lower
+`dailyUsd` is not refused until the first one's limit is reached. A restart resets everything.
+
 ## Voice and canvas
 
 `voice` and `canvas` load their plugin when `activate()` runs, and reject with
@@ -387,9 +402,14 @@ this page do not run them.
 | `registerCopilot(descriptor)` | Adds a copilot. With an id that is already registered it does not replace it reliably today: it starts unregistering the old one without waiting, installs the new one, and the pending unregister then deletes the id, leaving no copilot. To replace one, `await runtime.unregisterCopilot(id)` first |
 | `activate(id)` | Loads voice and canvas when set, joins the room, listens, starts the idle timer. Does nothing when already active. Rejects with `CopilotTriggerError` (`Unknown copilot: <id>`) for an unknown id |
 | `deactivate(id)` | Stops listening, waits for queued work, then leaves the room. The copilot stays registered |
-| `unregisterCopilot(id)` | Leaves the room and forgets the copilot. `false` for an unknown id |
+| `unregisterCopilot(id)` | Leaves the room and forgets the copilot, without waiting for its work: a model call in progress finishes and its reply is not sent, and frames still queued are skipped. `false` for an unknown id |
 | `getUsage(id)` | `{ dailyUsedUsd, monthlyUsedUsd, inFlightUsd }`, or `undefined` for an unknown id |
 | `listCopilotIds()`, `getCopilot(id)` | The registered ids, or one descriptor |
+
+`defineCopilotRealtimeProvider(impl)` checks that `impl` has the six methods a copilot uses
+(`joinRoom`, `leaveRoom`, `broadcast`, `updatePresence`, `getPresence`, `subscribeRoom`), throws
+`TypeError` naming the first one missing (`defineCopilotRealtimeProvider: impl.<method> must be a function`),
+and returns `impl`. Every provider of `loopzero-plugin-realtime` passes as is.
 
 When a call fails, the room gets an `agent-error` with the error message, and the error is logged
 as `[plugin-copilot] queued task failed`. The copilot keeps working on the next frame.
@@ -461,130 +481,17 @@ triggers: [{"on":"broadcast:question","action":"respond"}]
 ```
 
 `ctx.copilot` has `ids`, `get(id)` and `usage(id)`, nothing that changes the runtime. Use
-`plugin.runtime` for that.
+`plugin.runtime` for that. The plugin object is `{ name: "loopzero-plugin-copilot", kind: "copilot", runtime, register }`,
+and `register` only decorates requests under the key `COPILOT_DECORATION_KEY` (`"copilot"`).
 
 ## React
 
-`loopzero-plugin-copilot/react` has a context provider, hooks and a headless chat. Import only
-this subpath in the browser: the main entry imports `loopzero-sdk`.
-
-`CopilotProvider` calls `subscribeRoom`, `getPresence` and `broadcast` on the `provider` you pass.
-In the browser that is an object of yours that reaches the server. This one shares a single
-subscription between all listeners (`useCopilotTool` subscribes too, and each subscription would
-otherwise join the room again), reads the presence snapshot from a route of yours, and posts
-broadcasts to the route from the example above:
-
-```tsx title="SupportRoom.tsx"
-import { useEffect, useState } from "react";
-import { subscribe } from "loopzero-sdk/subscription";
-import type { CopilotRealtimeProvider } from "loopzero-plugin-copilot";
-import { CopilotChat, CopilotProvider, useCopilotTool } from "loopzero-plugin-copilot/react";
-
-type Frame = Parameters<Parameters<CopilotRealtimeProvider["subscribeRoom"]>[1]>[0];
-
-/** One subscription to the room, shared by every listener. */
-function connect(roomId: string, name: string, onJoined: (connectionId: string) => void) {
-  const listeners = new Set<(frame: Frame) => void>();
-  let me: string | null = null;
-  const stop = new AbortController();
-  void (async () => {
-    try {
-      // transport "sse": with "auto" a browser picks WebSocket and never falls back, and this server serves SSE only.
-      for await (const frame of subscribe<unknown, Frame>(`realtime:${roomId}`, { initialPresence: { name } }, { baseUrl: "", transport: "sse", signal: stop.signal })) {
-        if (me === null && frame.type === "joined") onJoined((me = frame.connectionId));
-        for (const listener of listeners) listener(frame);
-      }
-    } catch {
-      // Aborted on unmount.
-    }
-  })();
-  const provider: CopilotRealtimeProvider = {
-    subscribeRoom: (_room, listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    getPresence: async () => (await fetch(`/api/realtime/${roomId}/presence`)).json(),
-    broadcast: async (_room, connectionId, event, payload) => {
-      await fetch(`/api/realtime/${roomId}?connectionId=${connectionId}`, {
-        method: "POST",
-        body: JSON.stringify({ kind: "broadcast", event, payload }),
-      });
-    },
-    // CopilotProvider does not call these; the server joins and leaves for the subscription.
-    joinRoom: async () => {},
-    leaveRoom: async () => {},
-    updatePresence: async () => {},
-  };
-  return { provider, close: () => stop.abort() };
-}
-
-export function SupportRoom({ name }: { name: string }) {
-  const [room, setRoom] = useState<{ provider: CopilotRealtimeProvider; me: string } | null>(null);
-  useEffect(() => {
-    const connection = connect("support", name, (me) => setRoom({ provider: connection.provider, me }));
-    return connection.close;
-  }, [name]);
-  if (room === null) return <p>Joining...</p>;
-  return (
-    <CopilotProvider copilotId="support" roomId="support" provider={room.provider} userConnectionId={room.me}>
-      <ScrollTool />
-      <CopilotChat placeholder="Ask the support bot" />
-    </CopilotProvider>
-  );
-}
-
-function ScrollTool() {
-  useCopilotTool<{ section: string }>({
-    name: "scrollTo",
-    description: "Scroll the page to a section. Args: section (the id of an element).",
-    handler: async ({ section }) => {
-      document.getElementById(section)?.scrollIntoView();
-      return { scrolled: section };
-    },
-  });
-  return null;
-}
-```
-
-Your server then needs `GET /api/realtime/support/presence` returning `realtime.getPresence("support")`,
-and a broadcast schema that accepts `register-tool` and `tool-result` payloads as well as questions
-(`z.record(z.string(), z.json())` accepts any JSON object). This adapter compiles against the published
-types; it has not been run in a browser for this page.
-
-`CopilotProvider` props:
-
-| Prop | Type | Default | What it does |
-| --- | --- | --- | --- |
-| `copilotId` | `string` | required | The copilot this view belongs to. `useCopilotTool` answers only its `tool-call`s |
-| `roomId` | `string` | required | The room |
-| `provider` | `CopilotRealtimeProvider` | required | Used for `subscribeRoom`, `getPresence` (on mount, and again when `provider`, `roomId` or `messageCap` changes) and `broadcast` |
-| `userConnectionId` | `string` | required | The local connection id. Broadcasts are sent under it, and `<CopilotChat />` leaves it out of the participant list |
-| `messageCap` | `number` | `200` | Messages kept; the oldest go first |
-| `usage` | `() => { dailyUsedUsd, monthlyUsedUsd } \| undefined` | none | Read once per function identity, not polled. Pass a new function to refresh |
-
-| Hook | Returns or does |
-| --- | --- |
-| `useCopilot()` | The whole context: `copilotId`, `roomId`, `messages`, `presence`, `isAnyCopilotTyping`, `sendBroadcast`, `subscribe`, `lastError`, `usage`, `userConnectionId`. `subscribe(listener)` adds a listener for the room's raw frames and returns the function that removes it; it is the provider's `subscribeRoom` for this room |
-| `useCopilotMessages()` | Messages built from `question` and `message` broadcasts with a `text`, newest last. `role` is `assistant` for a `copilot:` sender |
-| `useCopilotPresence(localConnectionId?)` | Presence of everyone, without `localConnectionId` when you pass it |
-| `useCopilotTyping()` | `true` while any copilot in the room has `typing: true` |
-| `useCopilotTool({ name, description, handler, authorize? })` | Registers a tool, runs it on a matching `tool-call`, broadcasts `tool-result`. `authorize` returning `false` gives `error: "not authorized"` |
-| `useCopilotReadable({ description, value })` | Broadcasts `register-knowledge` with `{ description, value }` to the whole room, and `deregister-knowledge` on unmount. The runtime keeps no knowledge store, but these are ordinary broadcasts: a trigger on `broadcast:register-knowledge` (an event trigger, or a `custom` filter that matches it) with the action `respond` sends the frame as JSON, value included, to the model as the prompt. With `suggest`, the frame has no `text`, so the model gets the idle prompt instead and never sees the value. With `execute-tool`, the frame JSON is the request the model reads to fill in the tool's arguments |
-
-`lastError` holds the last `agent-error` or `budget-exceeded` as `{ code, message }`. Outside a
-`CopilotProvider` every hook throws `<hook>: must be called inside <CopilotProvider>`.
-
-`<CopilotChat />` renders the participants, the messages, a typing line, a form that broadcasts
-what the user types, the last error and the usage. Its props:
-
-| Prop | Type | Default | What it does |
-| --- | --- | --- | --- |
-| `inputEvent` | `string` | `"question"` | The event the form broadcasts, with `{ text }` |
-| `placeholder` | `string` | `"Ask the copilot…"` | Placeholder of the input |
-| `className` | `string` | `"loopzero-copilot-chat"` | Class of the root `<section>` |
-| `renderMessage` | `(message) => ReactNode` | a bubble | Draw one message |
-| `renderParticipants` | `(presence) => ReactNode` | a list | Draw the participants |
-| `renderTyping` | `(anyTyping) => ReactNode` | `AI is typing…` | Draw the typing line |
+`loopzero-plugin-copilot/react` has `<CopilotProvider>`, the hooks `useCopilot`,
+`useCopilotMessages`, `useCopilotPresence`, `useCopilotTyping`, `useCopilotTool` and
+`useCopilotReadable`, and a headless `<CopilotChat />`. Import only this subpath in the browser: the
+main entry imports `loopzero-sdk`. [Copilot in React](/loopzero/plugins/copilot-react) covers the
+props, the tool round trip, the adapter that connects the provider to your server, and a run of the
+chat in one process.
 
 ## Errors
 
@@ -626,12 +533,11 @@ These reach the room as frames, not as thrown errors:
 
 - `rateLimit` has no effect: three questions with `rateLimit: { tokens: 1, windowMs: 60_000 }`
   make three model calls. Use `budget` to bound spending.
-- `useCopilotReadable` sends app state to everyone in the room. No prompt includes it unless a
-  trigger matches `register-knowledge`. Then a `respond` trigger sends the whole frame, value
-  included, as the prompt; a `suggest` trigger sends a fixed idle prompt instead, because the frame
-  has no `text`. Do not
-  pass secrets to it.
-- Budgets, in-flight holds and copilot state live in the process. A restart resets spend.
+- `useCopilotReadable` sends app state to everyone in the room as an ordinary broadcast; see
+  [Copilot in React](/loopzero/plugins/copilot-react#limits-and-known-issues). Do not pass secrets
+  to it.
+- Budgets, in-flight holds and copilot state live in the process. A restart resets spend, and
+  several server processes each have their own budget.
 - A realtime subscription announces only people who join after you; see
   [Realtime limits](/loopzero/plugins/realtime#limits-and-known-issues). A copilot activated before
   a person joined reaches that person's `RoomProvider` only when its presence next changes, which
@@ -641,6 +547,8 @@ These reach the room as frames, not as thrown errors:
 
 ## Next
 
+- [Copilot in React](/loopzero/plugins/copilot-react): the provider, hooks, tools and chat in the page.
 - [Realtime](/loopzero/plugins/realtime): rooms, frames and serving them.
+- [Budgets](/loopzero/cost/budgets): the SDK budgets a copilot's `budget` builds on.
 - [Voice](/loopzero/plugins/voice) and [Canvas](/loopzero/plugins/canvas): what a copilot can speak and show.
 - [Advanced](/loopzero/plugins/advanced): building blocks and the errors of every plugin.

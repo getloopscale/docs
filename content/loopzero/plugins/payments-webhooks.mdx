@@ -41,6 +41,63 @@ Read the body once, with `await request.text()`, before anything else touches it
 the signature over the exact bytes, and a body that was parsed and serialised again can differ in
 spacing, key order or escapes, so its signature can stop matching.
 
+### Try Stripe verification without an account
+
+Verifying a Stripe webhook is a local HMAC check, and the Stripe SDK can sign a test body. So the
+whole Stripe path, from signature to handler, runs here with no account and no network:
+
+```ts title="stripe-webhook.ts"
+import Stripe from "stripe";
+import { definePaymentWebhook, payments } from "loopzero-plugin-payments";
+import { StripeProvider } from "loopzero-plugin-payments/stripe";
+
+// No call reaches Stripe: verifying a webhook is a local HMAC check, so a placeholder key will do.
+const client = new Stripe("sk_test_placeholder", { apiVersion: "2023-10-16" });
+const plugin = payments({ providers: { stripe: StripeProvider({ client, webhookSecret: "whsec_demo" }) } });
+plugin.registry.register(
+  definePaymentWebhook("checkout.completed", async (event) => {
+    console.log(`  handler: ${event.type} from ${event.providerEventType}, ${event.id}`);
+  }),
+);
+
+// Sign a body the way Stripe does, with the SDK's own test helper.
+const rawBody = JSON.stringify({ id: "evt_1", object: "event", type: "checkout.session.completed", data: { object: { id: "cs_test_1" } } });
+const sign = (payload: string, ageSeconds = 0) =>
+  client.webhooks.generateTestHeaderString({ payload, secret: "whsec_demo", timestamp: Math.floor(Date.now() / 1000) - ageSeconds });
+
+const deliveries: Array<[string, { rawBody: string; headers: Record<string, string> }]> = [
+  ["signed", { rawBody, headers: { "stripe-signature": sign(rawBody) } }],
+  ["same event again", { rawBody, headers: { "stripe-signature": sign(rawBody) } }],
+  ["body changed after signing", { rawBody: rawBody.replace("evt_1", "evt_2"), headers: { "stripe-signature": sign(rawBody) } }],
+  ["signed 10 minutes ago", { rawBody, headers: { "stripe-signature": sign(rawBody, 600) } }],
+  ["no signature header", { rawBody, headers: {} }],
+];
+for (const [label, request] of deliveries) {
+  const result = await plugin.handleWebhook("stripe", request);
+  const detail = result.status === "signature_invalid" ? result.message.split(/[.\u2014\n]/)[0].trim() : `${result.eventId} duplicate=${"duplicate" in result && result.duplicate}`;
+  console.log(`${label}: ${result.status} | ${detail}`);
+}
+```
+
+It prints (with `stripe` 14.25.0):
+
+```text
+  handler: checkout.completed from checkout.session.completed, evt_1
+signed: ok | stripe:evt_1 duplicate=false
+same event again: ok | stripe:evt_1 duplicate=true
+body changed after signing: signature_invalid | Webhook signature verification failed: No signatures found matching the expected signature for payload
+signed 10 minutes ago: signature_invalid | Webhook signature verification failed: Timestamp outside the tolerance zone
+no signature header: signature_invalid | Missing stripe-signature header
+```
+
+- Stripe's SDK refuses a signature whose timestamp is more than 300 seconds old (its default
+  tolerance; the provider passes none of its own). A server clock that is minutes off fails every
+  delivery this way.
+- Stripe's full message for a changed body is several lines long and ends with a link to Stripe's
+  docs. Log it; do not send it back in the response.
+- The provider reads `stripe-signature` or `Stripe-Signature` and no other spelling. Headers from
+  `Object.fromEntries(request.headers)` are lowercase, so they match.
+
 ## Event types
 
 Handlers subscribe to six normalised types. The gateway's own event name stays in
@@ -315,6 +372,51 @@ set process.env.STRIPE_SECRET_KEY.`) when there is no key. Registering the plugi
 `loopzero.config.ts` calls it at once to publish the client on `ctx.stripe`
 (`STRIPE_DECORATION_KEY`), so an app with `stripePayments()` in its config and no key fails at
 startup.
+
+### A Stripe client without the plugin
+
+`createStripeClientGetter(options)` from `loopzero-plugin-payments/stripe` is the lazy client that
+`stripePayments()` uses, for a job, a script or a test that needs the client without a config plugin.
+It takes the resolved options, all four fields required (`undefined` allowed except for `apiVersion`):
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `secretKey` | `string \| undefined` | The key. `get()` throws `StripeSecretKeyMissingError` when it is missing or empty. The getter does not read `STRIPE_SECRET_KEY` |
+| `apiVersion` | `StripeApiVersion` | Must be `'2023-10-16'`; another value makes `get()` throw `StripeApiVersionError` |
+| `webhookSecret` | `string \| undefined` | Not read by the getter |
+| `idempotencyStore` | `IdempotencyStore \| undefined` | Not read by the getter |
+
+It returns `{ get(), dispose() }`. `get()` builds the client on the first call and returns the same
+instance after that. `dispose()` forgets it, so the next `get()` builds a new one; use it between
+tests or after rotating the key. Neither method calls Stripe:
+
+```ts title="stripe-client.ts"
+import { createStripeClientGetter, StripeSecretKeyMissingError } from "loopzero-plugin-payments/stripe";
+
+const client = createStripeClientGetter({
+  secretKey: "sk_test_example",
+  webhookSecret: undefined,
+  apiVersion: "2023-10-16",
+  idempotencyStore: undefined,
+});
+const first = client.get();
+console.log("same instance on the second get:", client.get() === first);
+client.dispose();
+console.log("same instance after dispose:", client.get() === first);
+
+const noKey = createStripeClientGetter({ secretKey: undefined, webhookSecret: undefined, apiVersion: "2023-10-16", idempotencyStore: undefined });
+try {
+  noKey.get();
+} catch (err) {
+  console.log(err instanceof StripeSecretKeyMissingError, (err as Error).message);
+}
+```
+
+```text
+same instance on the second get: true
+same instance after dispose: false
+true Stripe secret key is missing. Pass it to payments({secretKey}) or set process.env.STRIPE_SECRET_KEY.
+```
 
 ### A webhook controller for `loopzero-http`
 

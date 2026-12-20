@@ -55,12 +55,82 @@ const result = await email.send({
 });
 
 console.log(result.provider, result.id);
-// resend re_... (the id Resend assigned)
+// resend <the id Resend assigned>
 ```
 
 `from` is passed to Resend unchanged, so it must be an address on a domain you verified in Resend.
-The live send to Resend is untested here. What the provider hands to the Resend SDK is tested in the
-example below, which replaces the Resend client with a stub.
+The live send to Resend is untested here.
+
+### What reaches Resend's API
+
+This program runs the real `resend` SDK with `fetch` replaced, so you see the HTTP request the
+provider produces and what each kind of failure turns into, with no key and no network:
+
+```ts title="resend-wire.ts"
+// Needs: resend installed (pnpm add resend)
+import { EmailSendError, ResendProvider } from "loopzero-plugin-email";
+
+// Replace fetch so the real Resend SDK runs but nothing leaves the machine. The first call
+// succeeds, the second is refused like Resend refuses a bad address, the third cannot connect.
+const answers = [
+  () => Response.json({ id: "4ef9a417-02e9-4d39-ad75-9611e0fcc33c" }),
+  () => Response.json({ statusCode: 422, name: "validation_error", message: "Invalid `to` field." }, { status: 422 }),
+  () => { throw new TypeError("fetch failed"); },
+];
+globalThis.fetch = async (input, init) => {
+  const headers = new Headers(init?.headers);
+  console.log(init?.method, String(input), "| Idempotency-Key:", headers.get("idempotency-key"));
+  console.log("  body:", init?.body);
+  return answers.shift()!();
+};
+
+const email = ResendProvider({ apiKey: "re_placeholder" });
+const sent = await email.send({
+  from: "Acme <noreply@acme.test>",
+  to: "ada@example.com",
+  cc: ["ops@acme.test"],
+  replyTo: "support@acme.test",
+  subject: "Welcome",
+  html: "<p>Welcome</p>",
+  headers: { "X-Entity-Ref-ID": "order-1001" },
+  idempotencyKey: "welcome:ada",
+});
+console.log("sent:", sent.provider, sent.id);
+
+for (const to of ["not-an-address", "ada@example.com"]) {
+  try {
+    await email.send({ from: "Acme <noreply@acme.test>", to, subject: "Hi", html: "<p>Hi</p>" });
+  } catch (error) {
+    if (!(error instanceof EmailSendError)) throw error;
+    console.log(`${error.name}: ${error.message} | raw.name: ${(error.raw as { name: string }).name}`);
+  }
+}
+```
+
+With `resend` 6.49.0 it prints:
+
+```text
+POST https://api.resend.com/emails | Idempotency-Key: welcome:ada
+  body: {"cc":["ops@acme.test"],"from":"Acme <noreply@acme.test>","headers":{"X-Entity-Ref-ID":"order-1001"},"html":"<p>Welcome</p>","reply_to":"support@acme.test","subject":"Welcome","to":"ada@example.com"}
+sent: resend 4ef9a417-02e9-4d39-ad75-9611e0fcc33c
+POST https://api.resend.com/emails | Idempotency-Key: null
+  body: {"from":"Acme <noreply@acme.test>","html":"<p>Hi</p>","subject":"Hi","to":"not-an-address"}
+EmailSendError: Resend send returned error: Invalid `to` field. | raw.name: validation_error
+POST https://api.resend.com/emails | Idempotency-Key: null
+  body: {"from":"Acme <noreply@acme.test>","html":"<p>Hi</p>","subject":"Hi","to":"ada@example.com"}
+EmailSendError: Resend send returned error: Unable to fetch data. The request could not be resolved. | raw.name: application_error
+```
+
+- `idempotencyKey` travels as the `Idempotency-Key` HTTP header, never in the body. `headers` are
+  headers of the email itself and go in the body. The SDK renames `replyTo` to `reply_to`.
+- A message without `idempotencyKey` is sent with no such header, so a retry of it can be
+  delivered twice.
+- A network failure does not throw out of the SDK: `resend` 6.49.0 answers with an error object
+  named `application_error`, so you get `Resend send returned error: ...`, not `Resend send failed`.
+  The second message appears only when the client itself throws, as a custom `client` can.
+- On success, `result.raw` is the SDK's whole answer: `{ data: { id }, error: null, headers }`.
+
+The package's peer range is `resend >=3.0.0`; only 6.49.0 was run here.
 
 `send` resolves `{ id, provider, raw }`: the message id Resend assigned, `"resend"`, and Resend's
 whole response. It throws [`EmailSendError`](#errors) when Resend refuses the message.
@@ -274,8 +344,8 @@ The token is already stored by then, so it stays valid until it expires. See
 | --- | --- | --- |
 | `ResendProvider({})` | `Error` | `ResendProvider requires either { apiKey } or { client }. Pass process.env.RESEND_API_KEY or a pre-built Resend client.` |
 | `send` with `apiKey`, `resend` not installed | `Error` | ``Resend SDK not installed. Run `pnpm add resend` to use ResendProvider.`` |
-| `send`, Resend answers with an error | `EmailSendError` | `Resend send returned error: <Resend's message>` (`raw` is Resend's error) |
-| `send`, the Resend client throws | `EmailSendError` | `Resend send failed` (`cause` and `raw` are the thrown error) |
+| `send`, Resend answers with an error, or cannot be reached | `EmailSendError` | `Resend send returned error: <Resend's message>` (`raw` and `cause` are Resend's error object, such as `{ name: "validation_error", statusCode: 422, message }`) |
+| `send`, the Resend client throws (a custom `client`; `resend` 6.49.0 reports network failures as an error result instead) | `EmailSendError` | `Resend send failed` (`cause` and `raw` are the thrown error) |
 | `renderReactEmail`, peer missing | `Error` | ``@react-email/render not installed. Run `pnpm add @react-email/render @react-email/components react` to use React Email templates.`` |
 | `defineEmailProvider` | `TypeError` | `defineEmailProvider: provider implementation is required`, `defineEmailProvider: impl.name must be a non-empty string` or `defineEmailProvider: impl.send must be a function` |
 

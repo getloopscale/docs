@@ -69,7 +69,83 @@ What each call does on Stripe:
 | `retrieveCheckout(cs_...)` | `checkout.sessions.retrieve` with `payment_intent.latest_charge` expanded | Takes a checkout session id |
 | `refund` | `refunds.create` | Resolves a `cs_...` to its payment intent first. Any other reference is sent as `payment_intent`, so pass a `pi_...` (a `ch_...` charge id goes into that field too). `reason` goes to `metadata.reason` |
 | `refundPartial` | `refunds.create` with `amount` | `amountInCents` must be a positive integer, at most what is left to refund |
-| `cancelSubscription` | `subscriptions.cancel` | Takes a `sub_...`, or a `cs_...` that it resolves to its subscription (`no_subscription` if there is none). Immediate and irreversible |
+| `cancelSubscription` | `subscriptions.cancel` | Takes a `sub_...`, or a `cs_...` that it resolves to its subscription (`no_subscription` if there is none). Immediate and irreversible. `status` is `cancelled` only when Stripe answers `canceled` |
+| `verifyWebhook` | none, local check | `stripe.webhooks.constructEvent` over `rawBody` and the `stripe-signature` (or `Stripe-Signature`) header. See [webhooks](/loopzero/plugins/payments-webhooks#try-stripe-verification-without-an-account) |
+
+This program points a real Stripe client at a local stand-in for Stripe's API, so it shows the
+request `StripeProvider` sends, with no account:
+
+```ts title="stripe-wire.ts"
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import Stripe from "stripe";
+import { PaymentProviderError } from "loopzero-plugin-payments";
+import { StripeProvider } from "loopzero-plugin-payments/stripe";
+
+// A local stand-in for api.stripe.com: it prints each request and answers two of them.
+const api = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  console.log(`${req.method} ${req.url} | Idempotency-Key: ${req.headers["idempotency-key"] ?? "none"}`);
+  if (body) console.log("  form:", decodeURIComponent(body).split("&").join(" "));
+  res.setHeader("content-type", "application/json");
+  if (req.url === "/v1/checkout/sessions") {
+    res.end(JSON.stringify({ id: "cs_test_1", object: "checkout.session", url: "https://checkout.stripe.com/c/pay/cs_test_1" }));
+    return;
+  }
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "No such checkout.session: 'cs_test_gone'" } }));
+});
+await new Promise<void>((resolve) => api.listen(0, resolve));
+const { port } = api.address() as AddressInfo;
+
+const client = new Stripe("sk_test_placeholder", { apiVersion: "2023-10-16", host: "localhost", port, protocol: "http", maxNetworkRetries: 0 });
+const stripe = StripeProvider({ client });
+
+const checkout = await stripe.createCheckout({
+  items: [{ ref: "price_coffee", quantity: 2 }],
+  currency: "USD",
+  successUrl: "https://shop.example/thanks",
+  cancelUrl: "https://shop.example/cart",
+  customerRef: "cus_123",
+  idempotencyKey: "order-1001",
+  metadata: { orderId: "1001" },
+});
+console.log("result:", checkout.uiMode, checkout.id);
+
+// A cs_ reference is looked up first. When that lookup fails, Stripe's own error comes out.
+try {
+  await stripe.refund({ reference: "cs_test_gone" });
+} catch (error) {
+  console.log("refund:", (error as Error).constructor.name, "| PaymentProviderError:", error instanceof PaymentProviderError);
+}
+try {
+  await stripe.retrieveCheckout("cs_test_gone");
+} catch (error) {
+  console.log("retrieve:", (error as PaymentProviderError).code, "| PaymentProviderError:", error instanceof PaymentProviderError);
+}
+api.close();
+```
+
+It prints (with `stripe` 14.25.0):
+
+```text
+POST /v1/checkout/sessions | Idempotency-Key: order-1001
+  form: mode=payment line_items[0][price]=price_coffee line_items[0][quantity]=2 success_url=https://shop.example/thanks cancel_url=https://shop.example/cart customer=cus_123 currency=usd metadata[orderId]=1001
+result: hosted cs_test_1
+GET /v1/checkout/sessions/cs_test_gone | Idempotency-Key: none
+refund: StripeInvalidRequestError | PaymentProviderError: false
+GET /v1/checkout/sessions/cs_test_gone?expand[0]=payment_intent.latest_charge | Idempotency-Key: none
+retrieve: retrieve_failed | PaymentProviderError: true
+```
+
+- `mode` is always sent, `payment` when you leave it out. `ui_mode` is not sent for a hosted
+  checkout. `currency` is lowercased and `customerRef` becomes `customer`.
+- `idempotencyKey` is the `Idempotency-Key` request header, not a form field.
+- `refund` and `cancelSubscription` look a `cs_...` reference up before they act, and that lookup
+  is not wrapped today: when it fails, Stripe's own error class (here `StripeInvalidRequestError`)
+  comes out instead of `PaymentProviderError` `refund_failed` or `cancel_failed`. Catch both.
+  `retrieveCheckout` wraps the same failure as `retrieve_failed`.
 
 `retrieveCheckout` status on Stripe, first match wins:
 
@@ -352,8 +428,12 @@ What a provider must do for the plugin to work:
 
 - **Throw `WebhookSignatureError` for a request that fails authentication.** `handleWebhook` turns
   that class, and only that class, into `signature_invalid`. Any other error propagates.
-- **Return a non-empty event `id`.** It is the idempotency key; an empty id throws
-  `invalid_event_id`.
+- **Return an event `id` that does not end with a colon.** `handleWebhook` stores it as
+  `<namespace>:<id>` for deduplication, where the namespace is the key you registered the provider
+  under in `providers` (not its `name`; the standalone `processPaymentWebhook` defaults to the
+  event's `provider` instead), and refuses a
+  key that is empty or ends with `:`. So an empty id, and also an id such as `order:`, throws
+  `PaymentProviderError` `invalid_event_id` before any handler runs. An id of `order:1` is fine.
 - **Add a capability by adding the method.** The guards only check that `createPixCharge`,
   `refundPartial` or `cancelSubscription` is a function. `definePaymentProvider` throws `TypeError`
   when `name` is empty, a base method is missing, or `createPixCharge` or `refundPartial` is present

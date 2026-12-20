@@ -228,15 +228,30 @@ Through `Auth.create` you never call it yourself, and `Auth.create` checks the s
 mismatch there surfaces as `oauth_state_mismatch`. When you call the provider directly, the same
 case is the provider's `state_mismatch`.
 
+Then it makes up to three requests. This is what a proxy or an Enterprise Server sees:
+
+| Request | Method and headers | Body or query |
+| --- | --- | --- |
+| `tokenEndpoint` | `POST`, `accept: application/json`, `content-type: application/x-www-form-urlencoded` | `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `client_secret`, and `code_verifier` when the transaction has a verifier |
+| `userinfoEndpoint` | `GET`, `authorization: token <access token>`, `accept: application/vnd.github+json` | none |
+| `userEmailsEndpoint` | the same as `userinfoEndpoint` | none. Only when `/user` has no email and `scopes` has `user:email` |
+
+The provider checks the HTTP status first. A non-`2xx` answer, such as an HTML error page from a
+proxy, throws `GitHubAuthError` with `token_exchange_failed`, `userinfo_fetch_failed` or
+`emails_fetch_failed`, and the status in the message (`GitHub token exchange failed: HTTP 502`). A
+`2xx` answer is read with `response.json()`, so a `2xx` body that is not JSON fails with the
+`SyntaxError` from the parser, not with a `GitHubAuthError`.
+
 ## Errors
 
-The provider throws `GitHubAuthError`, exported from the package, with a `code`:
+The provider throws `GitHubAuthError`, exported from the package. It extends `Error` (not the
+SDK's `LoopZeroAgentError`), has `name` `"GitHubAuthError"` and a `code`:
 
 | `code` | When | Message |
 | --- | --- | --- |
 | `missing_code` | The callback URL has no `code` | `OAuth callback missing code query param` |
 | `state_mismatch` | `state` is missing or differs from `tx.state` | `OAuth state query param does not match transaction state (CSRF guard)` |
-| `token_exchange_failed` | The token endpoint answered with a non-2xx status, or with an `error` field (a used or expired code, a wrong secret, a `redirect_uri` that does not match) | `GitHub token exchange failed: HTTP <status>`, or `GitHub token exchange failed: <error>: <error_description>` |
+| `token_exchange_failed` | The token endpoint answered with a non-2xx status, or with an `error` field (a used or expired code, a wrong secret, a `redirect_uri` that does not match) | `GitHub token exchange failed: HTTP <status>`, or `GitHub token exchange failed: <error>: <error_description>` (just `<error>` when there is no description, for example `GitHub token exchange failed: bad_verification_code`) |
 | `missing_access_token` | The token response has no `access_token` | `GitHub token response did not include access_token` |
 | `userinfo_fetch_failed` | `/user` answered with a non-2xx status, for example a rate limit | `GitHub userinfo fetch failed: HTTP <status>` |
 | `missing_id` | `/user` has no numeric `id` | `GitHub userinfo response missing numeric id field` |
@@ -247,13 +262,31 @@ The provider throws `GitHubAuthError`, exported from the package, with a `code`:
 A network failure other than a timeout, such as a refused connection, is not wrapped: you get the
 `TypeError` from `fetch`.
 
+The program below triggers the two checks that run before any request, then a used code. The
+stand-in token endpoint answers with HTTP 200 and an `error` field, the shape GitHub documents for a
+used or expired code (not checked against the live GitHub).
+
 ```ts
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { github, GitHubAuthError } from "loopzero-auth-github";
 
-const provider = github({ clientId: "Iv1.example", clientSecret: "example-secret", redirectUri: "http://localhost:3000/cb" });
+// A stand-in token endpoint that refuses every code.
+const api = createServer((_req, res) => {
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ error: "bad_verification_code", error_description: "The code passed is incorrect or expired." }));
+});
+await new Promise<void>((resolve) => api.listen(0, resolve));
+
+const provider = github({
+  clientId: "Iv1.example",
+  clientSecret: "example-secret",
+  redirectUri: "http://localhost:3000/cb",
+  tokenEndpoint: `http://localhost:${(api.address() as AddressInfo).port}/token`,
+});
 const tx = { state: "expected", createdAt: Date.now(), expiresAt: Date.now() + 600_000 };
 
-for (const url of ["http://localhost:3000/cb?state=expected", "http://localhost:3000/cb?code=c1&state=forged"]) {
+for (const url of ["http://localhost:3000/cb?state=expected", "http://localhost:3000/cb?code=c1&state=forged", "http://localhost:3000/cb?code=used&state=expected"]) {
   try {
     await provider.handleCallback(new Request(url), tx);
   } catch (err) {
@@ -261,8 +294,13 @@ for (const url of ["http://localhost:3000/cb?state=expected", "http://localhost:
     console.log(err.code, "|", err.message);
   }
 }
-// missing_code | OAuth callback missing code query param
-// state_mismatch | OAuth state query param does not match transaction state (CSRF guard)
+api.close();
+```
+
+```text
+missing_code | OAuth callback missing code query param
+state_mismatch | OAuth state query param does not match transaction state (CSRF guard)
+token_exchange_failed | GitHub token exchange failed: bad_verification_code: The code passed is incorrect or expired.
 ```
 
 ## Next

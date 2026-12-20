@@ -61,6 +61,21 @@ a cookie they store.
 A provider name that is not registered throws `AuthProviderNotFoundError` from `startSignIn*` and
 `finishSignIn*`. `signIn` does not check the name against `providers`.
 
+When the state check, the provider or your `onSignIn` throws, `finishSignIn*` writes no cookie:
+the session cookie is not created and the transaction cookie is not deleted. Writing the session
+comes after that, in two steps for `finishSignIn`: it rotates the session the request already
+carries, then creates the new one. So a failure while creating it, such as an `onSignIn` result that
+`JSON.stringify` cannot serialize (`Do not know how to serialize a BigInt`), throws after the
+response already has a `Set-Cookie` for the rotated old session. Check that `res.headersSent` is
+false and set the status yourself, and do not assume the headers are untouched. Errors from the
+provider and from `onSignIn` reach you unchanged. The GitHub and Google providers turn an HTTP error
+status into their own error code; only a `2xx` answer whose body is not JSON gives the `SyntaxError`
+from the parser.
+
+When the request already carries a valid session, `finishSignIn` and `signIn` send two
+`loopzero_session` `Set-Cookie` lines: the rotated old session, then the new one. Browsers keep
+the last, which is the new session.
+
 ## The session manager
 
 `Auth.create` calls these methods of `session`:
@@ -77,8 +92,10 @@ interface SessionManager<TSession> {
 ```
 
 `createSessionManager(config)` from `loopzero/server/auth` has the four required methods, plus
-`getSessionWithMeta(req)`. It writes an encrypted, `HttpOnly`, `SameSite=Lax` cookie named
-`loopzero_session`. It has neither optional method. For
+`getSessionWithMeta(req)`. It writes an encrypted (AES-256-GCM), `HttpOnly`, `SameSite=Lax`,
+`Path=/` cookie named `loopzero_session`, with `Secure` added only when `NODE_ENV` is
+`production`. The cookie holds the whole session and its expiry; nothing is stored on the server.
+It has neither optional method. For
 `finishSignInWeb`, add `createSessionWeb` from a `createSessionManagerWeb` with the same config:
 
 ```ts
@@ -114,8 +131,19 @@ console.log("finishSignInWeb can write a session:", typeof auth.finishSignInWeb 
 
 The constructor throws a plain `Error` for an empty array, more than five entries, or a short
 secret; the program below prints all three messages. For a single short string the message has no
-`at index <i>`. With `NODE_ENV=production` it also refuses a secret that looks hand-written, such
-as a placeholder, and outside production it only warns.
+`at index <i>`.
+
+It also checks that each secret looks generated. A secret fails when it contains a placeholder
+word (`changeme`, `secret`, `password`, `example`, `placeholder` and others, or `dev`, `test`,
+`key` and similar as a separate word), has fewer than 8 distinct characters, or is one block
+repeated three times or more. With `NODE_ENV=production` the constructor throws a plain `Error`.
+For the secret `changeme-changeme-changeme-changeme-123` the message is:
+
+```text
+Session secret contains placeholder wording (matching /change[-_ ]?me/i); a generated secret contains no words, and NODE_ENV is "production". Generate one with `openssl rand -hex 32` and read it from the environment.
+```
+
+Outside production it prints a `[loopzero] WARNING:` line with `console.warn` and goes on.
 
 ### Rotate the session secret
 
@@ -156,7 +184,8 @@ for (const secret of [[], Array.from({ length: 6 }, () => newSecret), [newSecret
   try {
     createSessionManagerWeb({ secret });
   } catch (err) {
-    console.log("refused:", (err as Error).message);
+    // The second message goes on after an em dash; print the part before it.
+    console.log("refused:", (err as Error).message.split(" \u2014 ")[0]);
   }
 }
 ```
@@ -166,9 +195,12 @@ old cookie, read after rotation: { userId: 'u_42' } { secretIndex: 1, needsReenc
 re-issued cookie: { secretIndex: 0, needsReencrypt: false }
 old cookie, old secret dropped: null
 refused: Session secret must be non-empty (received an empty array)
-refused: Session secret array exceeds maximum of 5 entries — drop the oldest before adding a new one (received 6)
+refused: Session secret array exceeds maximum of 5 entries
 refused: Session secret at index 1 must be at least 32 characters for secure encryption
 ```
+
+The full message for six secrets continues, after an em dash, with `drop the oldest before adding
+a new one (received 6)`.
 
 Drop the old secret once its cookies have expired (`maxAge`) or been re-issued; a cookie still
 encrypted with it then reads as signed out. This is the session cookie. The transaction cookie
@@ -192,9 +224,10 @@ Between `startSignIn` and `finishSignIn`, the flow keeps a transaction in a cook
 | Lifetime | 10 minutes. An older transaction reads as missing |
 | Encryption | AES-256-GCM, with a key derived by HKDF-SHA-256 from the secret below. `LOOPZERO_OAUTH_TX_SALT` sets the HKDF salt (default empty) |
 
-`finishSignIn` adds a header that deletes it, whether the provider was GitHub or Google. A client
-that applied the deletion and opens the callback again sends no cookie, so the call fails with
-`oauth_transaction_expired`. The server keeps no list of used transactions.
+A successful `finishSignIn` adds a header that deletes it, whether the provider was GitHub or
+Google. A client that applied the deletion and opens the callback again sends no cookie, so the
+call fails with `oauth_transaction_expired`. The server keeps no list of used transactions. A
+failed `finishSignIn` leaves the cookie in place until it expires.
 
 The cookie is set with `Secure`. Whether a browser keeps a `Secure` cookie on a plain-`http` host
 is the browser's decision and was not tested here. When the cookie does not come back, a callback
@@ -387,6 +420,49 @@ call `signOut`.
 `signIn`, `signOut` and `getSession` take Node objects. In a Web handler, use the
 `createSessionManagerWeb` methods directly: `createSession(headers, data)`, `destroySession(headers)`
 and `getSession(request)`.
+
+## Other exports
+
+`loopzero-sdk/server/auth` also exports the pieces `Auth.create` is built from, for a flow of your
+own:
+
+| Export | Signature | What it does |
+| --- | --- | --- |
+| `validateReturnTo` | `(returnTo: string \| undefined, baseUrl: URL) => string` | The same-origin check above. Never throws; returns `/` for anything refused |
+| `writeTransactionCookie` | `(headers: Headers, tx: OAuthTransaction, secret: string) => Promise<void>` | Encrypts `tx` into a `__Host-loopzero_oauth_tx` `Set-Cookie` line on `headers`, replacing an earlier one. Throws `AuthSecretTooShortError` under 32 bytes |
+| `readTransactionCookie` | `(request: Request, secret: string) => Promise<OAuthTransaction \| null>` | Decrypts it. `null` when absent, past `expiresAt`, tampered or written with another secret |
+| `clearTransactionCookie` | `(headers: Headers) => void` | Appends a `Set-Cookie` line that deletes it |
+| Types | `AuthOrchestrator`, `AuthProvider`, `AuthResult`, `DefineAuthOptions`, `OAuthTransaction`, `SessionManager` | The shapes on this page. [Advanced](/loopzero/plugins/advanced) writes a provider against `AuthProvider` |
+
+```ts
+import { randomBytes } from "node:crypto";
+import { clearTransactionCookie, readTransactionCookie, writeTransactionCookie } from "loopzero-sdk/server/auth";
+
+const secret = randomBytes(32).toString("base64url");
+const now = Date.now();
+const headers = new Headers();
+await writeTransactionCookie(headers, { state: "s1", returnTo: "/billing", createdAt: now, expiresAt: now + 600_000 }, secret);
+const cookie = headers.getSetCookie()[0].split(";")[0];
+const request = new Request("https://app.example.com/cb", { headers: { cookie } });
+
+const tx = await readTransactionCookie(request, secret);
+console.log("read back:", tx?.state, tx?.returnTo);
+console.log("other secret:", await readTransactionCookie(request, randomBytes(32).toString("base64url")));
+
+clearTransactionCookie(headers);
+console.log("after clear:", headers.getSetCookie());
+```
+
+```text
+read back: s1 /billing
+other secret: null
+after clear: [
+  '__Host-loopzero_oauth_tx=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'
+]
+```
+
+`clearTransactionCookie` replaced the line `writeTransactionCookie` had added, so `headers` holds
+one line for the cookie.
 
 ## Errors
 

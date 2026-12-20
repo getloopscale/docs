@@ -219,16 +219,51 @@ cannot decrypt. `clearTransactionCookie` takes no secret.
 ## Write a config plugin
 
 A plugin in `loopzero.config.ts` is an object with a `name` and a `register(app)` function. When the
-server starts, it registers each plugin once. `app` has two methods:
+server starts, it registers each plugin once, in the order of the array, and waits for a `register`
+that returns a promise. The types come from `loopzero/server`:
+
+```text
+interface LoopZeroPlugin {
+  name: string;                                   // non-empty, unique among the plugins
+  register(app: LoopZeroApp): void | Promise<void>;
+}
+interface LoopZeroApp {
+  addHook(name: "onRequest" | "preHandler" | "onResponse" | "onError", fn: (ctx: PluginContext) => void | Promise<void>): void;
+  decorateRequest<T>(key: string, value: T): void;
+}
+```
+
+`plugins` in the config is typed `readonly unknown[]`, so the compiler does not check each entry. The
+server checks them at startup. `app` has two methods:
 
 | Method | What it does |
 | --- | --- |
 | `app.addHook(name, fn)` | Adds `fn` to one phase. `onRequest` runs first and `preHandler` after validation, both before the handler; `onResponse` after the handler; `onError` only when the request throws. In `onRequest` and `preHandler`, a hook that ends the response stops the remaining hooks of that phase, and a request that ends there skips the handler and `onResponse`. Every `onError` hook runs, even after one has ended the response, and an error thrown inside one is logged and ignored. The server has always sent the response before `onResponse` runs, after a handler and after an error alike, so only the first `onResponse` hook that returns normally runs and the rest are skipped. Register one `onResponse` hook that does all the work |
 | `app.decorateRequest(key, value)` | Puts `value` on the request context of every handler, as `ctx[key]` |
 
-A hook receives `{ request, response, ctx, requestId }`. `request` is a Web `Request` with an absolute
-URL, so match paths with `new URL(ctx.request.url).pathname`. The body is not on it; handlers read
-the parsed body from their own context.
+A hook receives one `PluginContext`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `request` | `Request` | The incoming request: method, headers and an absolute URL, so match paths with `new URL(ctx.request.url).pathname`. `request.url.startsWith("/api")` is never true. The body is not on it; handlers read the parsed body from their own context |
+| `response` | `ServerResponse` from `node:http` | The Node response. Ending it in `onRequest` or `preHandler` answers the request without the handler |
+| `ctx` | `Record<string, unknown>` | The handler's context, with every plugin's decorations already applied. A value a hook sets here is visible to the handler |
+| `requestId` | `string` | The request's ID |
+| `error` | `unknown` | Only in `onError`: what the request threw |
+
+`decorateRequest` stores the value once, at startup, and copies the same reference onto every
+request's `ctx`. A decorated object or array is therefore shared by all requests: put per-request
+state on `ctx` from a hook, as the timer below does, and never mutate a decorated object per request.
+A key that is not a string throws `TypeError` (`decorateRequest: invalid key (expected string, got
+number)...`) from `register`, which stops startup.
+
+<Callout type="warn" title="Do not write a per-request value to a decorated key">
+  In `loopzero` 0.14.1 the server applies the decorations to `ctx` a second time after your
+  `server/middleware`, before `preHandler` and the handler. A value an `onRequest` hook wrote to a
+  decorated key is reset to the decorated value there, so the handler sees the value from startup.
+  Values under other keys survive. Use a key you do not decorate, as `requestStartedAt` below, or set
+  the value in `preHandler`.
+</Callout>
 
 The server builds a `PluginRunner` from `config.plugins` with `createPluginRunnerFromConfig`, which
 you can call too. This program does what the server does at startup and on one request:
@@ -243,9 +278,11 @@ import { createPluginRunnerFromConfig } from "loopzero/server/plugins";
 const requestTimer: LoopZeroPlugin = {
   name: "request-timer",
   register(app) {
-    app.decorateRequest("startedAt", 0);
+    // A value shared by every request: the same on each ctx.
+    app.decorateRequest("timerUnit", "ms");
+    // A value per request: written by a hook, under a key that is not decorated.
     app.addHook("onRequest", (ctx) => {
-      ctx.ctx.startedAt = Date.now();
+      ctx.ctx.requestStartedAt = Date.now();
       console.log("onRequest", new URL(ctx.request.url).pathname);
     });
   },
@@ -262,9 +299,9 @@ runner!.applyDecorations(ctx);
 console.log("decorated:", ctx);
 const response = new ServerResponse(new IncomingMessage(new Socket()));
 await runner!.runOnRequest({ request: new Request("http://localhost:3000/api/hello"), response, ctx, requestId: "r1" });
-console.log("startedAt was set:", (ctx.startedAt as number) > 0);
+console.log("requestStartedAt was set:", (ctx.requestStartedAt as number) > 0);
 
-for (const plugins of [[requestTimer, requestTimer], [{ name: "half-a-plugin" }]]) {
+for (const plugins of [[requestTimer, requestTimer], [{ name: "half-a-plugin" }], [{ name: "", register() {} }]]) {
   try {
     await createPluginRunnerFromConfig(plugins);
   } catch (err) {
@@ -274,17 +311,27 @@ for (const plugins of [[requestTimer, requestTimer], [{ name: "half-a-plugin" }]
 ```
 
 ```text
-decorated: { startedAt: 0 }
+decorated: { timerUnit: 'ms' }
 onRequest /api/hello
-startedAt was set: true
+requestStartedAt was set: true
 DuplicatePluginError: Plugin "request-timer" is already registered.
 InvalidPluginShapeError: plugins[0] is not a valid LoopZeroPlugin: missing "register" function
+InvalidPluginShapeError: plugins[0] is not a valid LoopZeroPlugin: missing "name" string
 ```
+
+`InvalidPluginShapeError` names the index and the reason: `expected an object`, `missing "name"
+string` (an empty name counts as missing) or `missing "register" function`. An empty array gives no
+runner at all (`createPluginRunnerFromConfig` resolves to `undefined`). A plugin passed without the
+brackets never reaches the runner: loading the config fails with `LoopZeroConfigError`
+(`plugins: Invalid input: expected array, received object`). To deploy to Bun, Cloudflare or Deno
+Deploy, put the plugin in its own module with `export default` and list its path in `plugins`; see
+[Declare plugins so they survive a deploy](/loopzero/plugins/getting-started#declare-plugins-so-they-survive-a-deploy).
 
 Two plugins may decorate the same key; the one registered last wins. A plugin cannot add a route:
 an endpoint a plugin package ships is a handler you export from a file in `server/routes/`.
-The full server was not booted for this page (it needs `vite`), so the hook order above comes from
-the runner, not from a live request.
+The full server was not booted for this page (it needs `vite`). The hook order above comes from the
+runner, and the reset of decorated keys from the route code of `loopzero` 0.14.1, run on its own
+with a `server/` folder.
 
 ## Copilot building blocks
 
@@ -403,23 +450,26 @@ its `200`, so there a failure, including a `timeoutMs` `TimeoutError`, reaches w
 | `loopzero/server/auth` | `OidcInsecureEndpointError` | `oidc_insecure_endpoint`, from Google discovery | [Google](/loopzero/plugins/auth-google#errors) |
 | `loopzero-auth-magic-link` | `MagicLinkConfigError` | `invalid_callback_base_url`, `use_start_sign_in` | [Magic links](/loopzero/plugins/auth-magic-link#errors) |
 | `loopzero-auth-magic-link` | `MagicLinkAuthError` | `invalid_email`, `missing_token`, `invalid_or_expired_token` | [Magic links](/loopzero/plugins/auth-magic-link#errors) |
+| `loopzero` (server startup) | `UnresolvablePluginSpecifierError` | a `plugins` path whose module fails to import or has no default export: `plugins[<i>] (<path>) could not be loaded: <reason>`. The class is not exported | [Getting started](/loopzero/plugins/getting-started#declare-plugins-so-they-survive-a-deploy) |
+| `loopzero` (Bun, Cloudflare and Deno Deploy builds) | `UnbakeablePluginError` | a plugin object in `plugins` instead of a module path: `plugins[<i>] ("<name>") cannot be carried to the <target> target: it is a constructed plugin, ...`. The class is not exported | [Getting started](/loopzero/plugins/getting-started#declare-plugins-so-they-survive-a-deploy) |
+| `loopzero` | `LoopZeroConfigError` | `plugins` is not an array: `plugins: Invalid input: expected array, received object` | [above](#write-a-config-plugin) |
 | `loopzero/server/plugins` | `DuplicatePluginError`, `InvalidPluginShapeError` | two plugins with one name; a plugin without `name` or `register`. The module also exports `DuplicateDecorationError`, which the current runtime never throws: two plugins may decorate the same key | [above](#write-a-config-plugin) |
 | `loopzero-plugin-canvas` | `CanvasArtifactValidationError` | an artifact that fails the schema (`issues`); HTTP 400 `INVALID_ARTIFACT` | [Artifacts](/loopzero/plugins/canvas-artifacts) |
 | `loopzero-plugin-canvas` | `CanvasArtifactSecurityError` | `reason`: `svg-script-tag`, `svg-javascript-href`, `html-meta-refresh`, `image-svg-script`, `image-svg-javascript-href`, `image-data-malformed`, `mermaid-script-vector`, `slide-deck-script`, `kind-not-allowed` | [Artifacts](/loopzero/plugins/canvas-artifacts) |
-| `loopzero-plugin-canvas` | `CanvasArtifactNotFoundError`, `CanvasPluginError` | an unknown artifact (HTTP 404 `NOT_FOUND`); store and tool failures (HTTP 500 `CANVAS_PLUGIN_ERROR`) | [Canvas](/loopzero/plugins/canvas) |
+| `loopzero-plugin-canvas` | `CanvasArtifactNotFoundError`, `CanvasPluginError` | an unknown artifact (HTTP 404 `NOT_FOUND`); store and tool failures, such as a duplicate version or an empty `allowedKinds` (HTTP 500 `CANVAS_PLUGIN_ERROR`). The REST handlers also answer `INVALID_BODY` and `INVALID_KIND` (400) and `INTERNAL` (500). A bad SQLite table name throws `TypeError` | [Canvas](/loopzero/plugins/canvas) |
 | `loopzero-plugin-realtime` | `RealtimeRoomNotFoundError`, `RealtimeAuthorizationError`, `RealtimePresenceError`, `RealtimeBroadcastError` (base `RealtimeError`) | `room_not_found`, `authorization_rejected`, `presence_invalid`, `broadcast_invalid` | [Realtime](/loopzero/plugins/realtime) |
 | `loopzero-plugin-realtime` | `RealtimeError` | `yjs_storage_not_declared`, `yjs_provider_unsupported`, `yjs_bytes_undecodable`, `yjs_update_oversized`, `y_awareness_oversized`, `yjs_peer_missing`, `y_protocols_peer_missing` | [Realtime](/loopzero/plugins/realtime) |
 | `loopzero-plugin-copilot` | `CopilotConfigError` | `copilot_config_invalid` (no options object), `copilot_id_invalid`, `copilot_room_invalid`, `copilot_agent_invalid`, `copilot_agent_model_missing`, `copilot_identity_invalid`, `copilot_triggers_empty`, `copilot_trigger_filter_missing`, `copilot_trigger_tool_missing`, `copilot_trigger_idle_invalid`, `plugin-voice_missing`, `plugin-canvas_missing` | [Copilot](/loopzero/plugins/copilot) |
 | `loopzero-plugin-copilot` | `CopilotError` (base of `CopilotConfigError` and `CopilotTriggerError`), and `BudgetExceededError` from `loopzero-sdk` | `budget_per_request_exceeded`, `budget_in_flight_exceeded`, `budget_name_invalid`; `budget_exceeded`. Thrown by `BudgetBridge` when you call it; inside `CopilotRuntime` they become `budget-exceeded` frames | [Copilot](/loopzero/plugins/copilot#errors) |
 | `loopzero-plugin-copilot` | `CopilotTriggerError`; room frames `budget-exceeded` and `agent-error` | `copilot_trigger_failed`; `budget_per_request_exceeded`, `budget_in_flight_exceeded`, `budget_exceeded`; `copilot_tool_not_registered`, `copilot_speech_failed`, `copilot_artifact_rejected` | [Copilot](/loopzero/plugins/copilot) |
-| `loopzero-plugin-voice` | `VoicePluginConfigError`, `VoiceInputError`, `VoiceProviderError` (base `VoicePluginError`) | `INVALID_AUDIO`, `INVALID_BODY`, `INPUT_TOO_LONG`, `INVALID_VOICE`, `INVALID_SPEED`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `UPSTREAM_NETWORK`, `UPSTREAM_PARSE`, `UPSTREAM_EMPTY`. The HTTP handlers also answer `MISSING_AUDIO`, `INVALID_MULTIPART` and `PAYLOAD_TOO_LARGE` as JSON without throwing a class | [Voice](/loopzero/plugins/voice) |
+| `loopzero-plugin-voice` | `VoicePluginConfigError`, `VoiceInputError`, `VoiceProviderError` (base `VoicePluginError`) | `INVALID_AUDIO`, `INVALID_BODY`, `INPUT_TOO_LONG`, `INVALID_VOICE`, `INVALID_SPEED`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `UPSTREAM_NETWORK`, `UPSTREAM_PARSE`, `UPSTREAM_EMPTY`. The controller also answers `MISSING_AUDIO`, `INVALID_MULTIPART` and `PAYLOAD_TOO_LARGE` as JSON without throwing a class. An unknown option value, such as a `voice` name, throws `ZodError` | [Voice](/loopzero/plugins/voice) |
 | `loopzero-plugin-voice/ui` | `VoicePermissionDeniedError`, `VoiceNoDeviceError` | the browser refused the microphone, or has none | [Voice in the browser](/loopzero/plugins/voice-browser) |
 | `loopzero-plugin-payments` | `PaymentProviderError` | `provider`, `code`: `checkout_failed`, `missing_checkout_url`, `missing_client_secret`, `embedded_not_implemented`, `unsupported_currency`, `empty_checkout`, `subscription_requires_single_item`, `retrieve_failed`, `unknown_reference`, `refund_failed`, `nothing_to_refund`, `invalid_amount`, `pix_charge_failed`, `missing_br_code`, `no_subscription`, `cancel_failed`, `missing_webhook_secret`, `malformed_webhook_body`, `invalid_event_id`, `network_error`, `upstream_timeout` | [Payments](/loopzero/plugins/payments#errors) |
 | `loopzero-plugin-payments` | `WebhookSignatureError` | a webhook that fails verification; `handleWebhook` returns `signature_invalid`. An error from the store's `markProcessed` passes through `handleWebhook` unchanged; an error from its `release` is only logged | [Webhooks](/loopzero/plugins/payments-webhooks) |
 | `loopzero-plugin-payments/stripe` | `StripeSignatureError`, `StripeSecretKeyMissingError`, `StripeApiVersionError` (not exported; match `error.name`), `CheckoutSessionMisconfigError` | a missing or bad `stripe-signature`; no secret key; an `apiVersion` other than `2023-10-16`; a session without URL or client secret | [Payments](/loopzero/plugins/payments#errors) |
-| `loopzero-plugin-email` | `EmailSendError` | Resend answered with an error; has `provider` and `raw` | [Email](/loopzero/plugins/email) |
+| `loopzero-plugin-email` | `EmailSendError` | `Resend send returned error: <message>` when Resend refuses, `Resend send failed` when a custom `client` throws; has `provider` and `raw`. A missing key or SDK throws `Error`, a bad `defineEmailProvider` argument `TypeError` | [Email](/loopzero/plugins/email) |
 | `loopzero-plugin-db-drizzle` | `Error` | a config without `driver` or `url`; `seed` or `reset` without a script | [DB (Drizzle)](/loopzero/plugins/db-drizzle) |
-| `loopzero-plugin-forms` | `Error` | a hook outside `<LoopZeroForm>` or `<LoopZeroField>`; multipart without a schema | [Forms](/loopzero/plugins/forms) |
+| `loopzero-plugin-forms` | `Error` | a hook outside `<LoopZeroForm>` or `<LoopZeroField>`; multipart without a schema. Action failures arrive as `ActionInputError` (422 `VALIDATION_ERROR`) or `ActionError` from `loopzero` | [Forms](/loopzero/plugins/forms) |
 
 The auth errors from `loopzero-sdk` extend `LoopZeroAgentError` and carry `isRetryable: false`. The
 provider and plugin errors extend `Error`. Several plugins also throw a plain `TypeError` or `Error`
@@ -433,3 +483,4 @@ returned status.
 - [Add sign-in to an app](/loopzero/plugins/add-sign-in): the common case, end to end.
 - [`Auth.create`](/loopzero/plugins/auth-create): what the orchestrator does with your provider.
 - [Plugins overview](/loopzero/plugins): every plugin and when to use it.
+- [Realtime in React](/loopzero/plugins/realtime-react) and [Copilot in React](/loopzero/plugins/copilot-react): the client side of rooms and copilots.

@@ -36,7 +36,7 @@ The package has three entry points:
 | --- | --- | --- |
 | `loopzero-plugin-voice` | server (the wake-word and recorder exports run in the browser) | `voicePlugin` (default export), `resolveVoiceConfig`, `handleSttRequest`, `handleTtsRequest`, `transcribe`, `synthesize`, the error classes, `createRecorder`, the wake-word functions |
 | `loopzero-plugin-voice/server` | server | `VoiceControllerBase`, `ttsInputSchema` |
-| `loopzero-plugin-voice/ui` | browser | `VoiceRecorderBar`, `useTts`, `TalkOptions`, `VoiceAlert`, `createRecorder` |
+| `loopzero-plugin-voice/ui` | browser | `VoiceRecorderBar`, `useTts`, `TalkOptions`, `TALK_OPTION_VOICES`, `TALK_OPTION_SPEEDS`, `VoiceAlert`, `createRecorder`, and every error class except `VoiceInputError`. No wake-word function: import those from `loopzero-plugin-voice` |
 
 ## Serve the two endpoints
 
@@ -132,12 +132,152 @@ handlers answer `{ error: { code, message } }`. Read both if a client branches o
 
 ### In a LoopZero route
 
-In a LoopZero app the handlers go in route files under `server/routes/`. Text to speech is a JSON
-route that passes `body` to `handleTtsRequest(body, voice.tts)` and returns its `Response`.
-`ttsInputSchema` from `loopzero-plugin-voice/server` is the body schema the controller uses. For
-speech to text, the handler needs the audio as a `Blob` or `{ buffer, mimeType?, filename? }`;
-`VoiceControllerBase.stt(request)` does that parsing when it gets a `Request` whose body has not
-been read yet.
+In a LoopZero app the two endpoints are route files under `server/routes/`, and the plugin
+registers neither. The section of this program marked `server/routes/voice/stt.ts` is that file,
+and the same goes for `tts.ts` and `server/voice.ts`. One program cannot export two constants with
+the same name, so here the handlers are `sttPost` and `ttsPost`. In each route file, write
+`export const POST = ...` instead, and add the imports that the combined program shares between
+sections: both route files need `import { voice } from "../../voice";`, and `tts.ts` also needs
+`import { route } from "loopzero/server/define";`. The comment at the top of each section lists
+them. The server looks up the export named after the HTTP method, and
+a file without an export named `POST` answers `405 METHOD_NOT_ALLOWED` to every POST. The last section serves them the way
+LoopZero's Node server does, with `executeRoute`, so it runs with no key: a stand-in replaces the
+OpenAI API for the demo.
+
+```ts title="voice-routes.ts"
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { executeRoute } from "loopzero/server/http";
+import { compilePattern, matchRoute } from "loopzero/server/scan";
+
+// ---- for this demo only: a key, and a stand-in for the OpenAI API so no request leaves the machine ----
+process.env.OPENAI_API_KEY = "sk-example";
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const url = String(input instanceof Request ? input.url : input);
+  if (url.endsWith("/v1/audio/speech")) return new Response(new Uint8Array(1024));
+  if (url.endsWith("/v1/audio/transcriptions")) {
+    const file = (init?.body as FormData).get("file") as File;
+    return Response.json({ text: `(${file.size} bytes of ${file.name})` });
+  }
+  return realFetch(input, init);
+};
+
+// ---- server/voice.ts: the resolved config both route files import ----
+import { resolveVoiceConfig } from "loopzero-plugin-voice";
+export const voice = resolveVoiceConfig({ tts: { voice: "nova" } });
+
+// ---- server/routes/voice/stt.ts ----
+// In the file, also: import { voice } from "../../voice";
+// and write `export const POST = route()...` in place of `const sttPost = route()...`
+import { handleSttRequest } from "loopzero-plugin-voice";
+import { route } from "loopzero/server/define";
+import { z } from "zod";
+
+// The Node server parses multipart bodies before the handler runs and puts the files in `_files`.
+const upload = z.object({
+  language: z.string().optional(),
+  prompt: z.string().optional(),
+  _files: z.array(z.object({ fieldname: z.string(), filename: z.string(), mimeType: z.string(), buffer: z.instanceof(Buffer) })).default([]),
+});
+const MAX_UPLOAD = 10 * 1024 * 1024; // the Node server's multipart file limit
+
+const sttPost = route()
+  .policy("public") // put your own access rule here
+  .body(upload.optional())
+  .handler(({ body, request }) => {
+    const file = body?._files.find((f) => f.fieldname === "audio");
+    if (!file) return Response.json({ error: { code: "MISSING_AUDIO", message: 'multipart field "audio" is required' } }, { status: 400 });
+    // A longer upload arrives cut to exactly this size, so treat a file of this size as too large.
+    if (file.buffer.byteLength >= MAX_UPLOAD) return Response.json({ error: { code: "PAYLOAD_TOO_LARGE", message: "recording is too long" } }, { status: 413 });
+    return handleSttRequest(
+      { audio: { buffer: file.buffer, mimeType: file.mimeType, filename: file.filename }, language: body?.language, prompt: body?.prompt },
+      voice.stt,
+      { signal: request.signal },
+    );
+  })
+  .build();
+
+// ---- server/routes/voice/tts.ts ----
+// In the file, also: import { voice } from "../../voice";
+// and: import { route } from "loopzero/server/define";
+// and write `export const POST = route()...` in place of `const ttsPost = route()...`
+import { handleTtsRequest } from "loopzero-plugin-voice";
+import { ttsInputSchema } from "loopzero-plugin-voice/server";
+
+const ttsPost = route()
+  .policy("public")
+  .body(ttsInputSchema)
+  .handler(({ body, request }) => handleTtsRequest(body, voice.tts, { signal: request.signal }))
+  .build();
+
+// ---- what the Node server does with those two files: it loads each module and calls its POST export ----
+const files = { "/api/voice/stt": { POST: sttPost }, "/api/voice/tts": { POST: ttsPost } };
+const routes = Object.keys(files).map((routePath) => ({ filePath: `${routePath.slice(5)}.ts`, routePath, ...compilePattern(routePath), methods: ["POST"] }));
+const server = createServer((req, res) => {
+  const match = matchRoute(new URL(req.url ?? "/", "http://localhost").pathname, routes);
+  if (!match) return void res.writeHead(404).end();
+  const mod = files[match.route.routePath as keyof typeof files];
+  void executeRoute({ route: match.route, method: req.method ?? "GET", params: match.params, req, res, loadModule: async () => mod });
+});
+await new Promise<void>((resolve) => server.listen(0, resolve));
+const base = `http://localhost:${(server.address() as AddressInfo).port}/api/voice/`;
+
+// The browser components send this header; LoopZero's CSRF check refuses a POST without it.
+const headers = { "X-LoopZero-Action": "1" };
+async function stt(label: string, size: number) {
+  const form = new FormData();
+  form.append("audio", new Blob([new Uint8Array(size)], { type: "audio/webm" }), "voice.webm");
+  form.append("language", "en");
+  const res = await realFetch(base + "stt", { method: "POST", headers, body: form });
+  const json = await res.json();
+  if (typeof json.durationMs === "number") json.durationMs = "<ms>";
+  console.log(`stt ${label} -> ${res.status} ${JSON.stringify(json)}`);
+}
+await stt("2 KB", 2048);
+await stt("11 MB", 11 * 1024 * 1024);
+
+for (const body of [{ text: "Your table is booked." }, { text: "" }]) {
+  const res = await realFetch(base + "tts", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const shown = res.ok ? `${res.headers.get("content-type")}, ${(await res.arrayBuffer()).byteLength} bytes, voice ${res.headers.get("x-voice-voice")}` : await res.text();
+  console.log(`tts ${JSON.stringify(body)} -> ${res.status} ${shown}`);
+}
+const noHeader = await realFetch(base + "tts", { method: "POST", headers: { "content-type": "application/json" }, body: '{"text":"hi"}' });
+console.log(`tts without the header -> ${noHeader.status} ${await noHeader.text()}`);
+server.close();
+```
+
+```text
+stt 2 KB -> 200 {"transcript":"(2048 bytes of voice.webm)","durationMs":"<ms>"}
+stt 11 MB -> 413 {"error":{"code":"PAYLOAD_TOO_LARGE","message":"recording is too long"}}
+tts {"text":"Your table is booked."} -> 200 audio/mpeg, 1024 bytes, voice nova
+tts {"text":""} -> 400 {"error":{"code":"VALIDATION_ERROR","message":"Invalid request body","issues":[{"origin":"string","code":"too_small","minimum":1,"inclusive":true,"path":["text"],"message":"Too small: expected string to have >=1 characters"}]}}
+{"event":"csrf.warn","method":"POST","path":"/api/voice/tts","reason":"Missing X-LoopZero-Action header","code":"CSRF_STRICT_CUTOVER","docsUrl":"https://getloopscale.com/upgrade/csrf-strict-cutover","warnOnce":true}
+tts without the header -> 403 {"error":{"code":"CSRF_INVALID","message":"Missing X-LoopZero-Action header"}}
+```
+
+- **Use the parsed body, not the request.** LoopZero's Node server reads a multipart body before the
+  handler runs and passes it as `body`: the text fields by name, the files in `body._files` as
+  `{ fieldname, filename, mimeType, buffer, size }`. The `request` the handler gets has nothing left to
+  read, so `VoiceControllerBase.stt(request)` called from a route answers
+  `400 INVALID_MULTIPART` (`expected a multipart/form-data body`). Pass the file to
+  `handleSttRequest` as `{ buffer, mimeType, filename }`, as the route does.
+- **The upload limit is 10 MB here, not 25 MB.** The Node server keeps at most 10 MB
+  (10,485,760 bytes) of each uploaded file. A longer recording is not refused today: it reaches the
+  route cut to its first 10,485,760 bytes, with no error, and Whisper transcribes the first part only.
+  So the route treats a file of exactly that size as too large and answers `413` itself.
+- **Body validation comes from the route.** `.body(ttsInputSchema)` makes LoopZero refuse a bad JSON
+  body with its own `400 VALIDATION_ERROR` envelope before the handler runs, so `handleTtsRequest` only
+  sees a valid `{ text, voice?, speed? }`. A voice outside the six or a text over 4096 characters still
+  passes the schema and gets the plugin's `INVALID_VOICE` or `INPUT_TOO_LONG`.
+- **Both routes need the CSRF header.** A `POST` without `X-LoopZero-Action` gets `403 CSRF_INVALID`.
+  `<VoiceRecorderBar>` and `useTts` send `X-LoopZero-Action: 1` by default.
+- **`request.signal` cancels the STT request only.** For a multipart body the handler's `request`
+  carries a signal that aborts when the client disconnects, so passing it on cancels Whisper too. For a
+  JSON body, as on the TTS route, the Node server rebuilds `request` without that signal today, so a
+  browser that goes away does not cancel the speech request: it runs to the end and is billed.
+- `.policy("public")` keeps the demo short, and lets anyone with the URL spend your provider quota. In
+  the app, write `.policy(({ subject }) => subject !== null)` to let only signed-in users in.
 
 ## Configure the providers
 
@@ -209,6 +349,8 @@ while the request is in flight:
 
 `VoiceControllerBase.stt` also refuses a body larger than 25 MB plus 64 KB of multipart overhead
 with `413 PAYLOAD_TOO_LARGE`, before reading it all.
+Behind a LoopZero route on the Node server, a file is cut at 10 MB before the plugin sees it; see
+[In a LoopZero route](#in-a-loopzero-route).
 
 A speed of exactly `1` is not sent to the provider, which uses `1` by default. The file name sent
 to Whisper depends on the path. `transcribe` takes it from the upload, or from the media type
@@ -229,7 +371,7 @@ TtsInput = { text: string; voice?: string; speed?: number }
 | Option (both handlers) | Type | Default | What it does |
 | --- | --- | --- | --- |
 | `timeoutMs` | `number` | `30000` | Aborts the provider request, body included. Answers `504 UPSTREAM_TIMEOUT` when the response has not started; see Limits for a timeout while the body streams |
-| `signal` | `AbortSignal` | none | Aborting it aborts the provider request too. Pass the client request's signal so a user who leaves does not leave a request running |
+| `signal` | `AbortSignal` | none | Aborting it aborts the provider request too. A LoopZero route's `request.signal` aborts on client disconnect for a multipart body only (see [In a LoopZero route](#in-a-loopzero-route)) |
 | `fetchImpl` | `(url, init) => Promise<Response>` | `globalThis.fetch` | Replaces the HTTP call, for tests or a proxy |
 
 `language` skips language detection, and `prompt` gives Whisper the names and terms it should
@@ -354,7 +496,10 @@ never part of `message`.
 ## Extend the controller
 
 `VoiceControllerBase` from `loopzero-plugin-voice/server` is an abstract class with one required
-member, `config: VoiceConfig`. It never reads the environment itself.
+member, `config: VoiceConfig`. It never reads the environment itself. Its `stt` reads the request body itself, so
+give it a `Request` nobody has read: from your own server, as in
+[Serve the two endpoints](#serve-the-two-endpoints), or from a `loopzero-http` controller. In a
+LoopZero route file the body is already parsed and `stt` answers `400 INVALID_MULTIPART`.
 
 | Member | What it does |
 | --- | --- |

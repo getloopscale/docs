@@ -43,7 +43,7 @@ The package has three entry points:
 | --- | --- | --- |
 | `loopzero-plugin-canvas` | `defineArtifactTool`, the artifact schema and checks, the stores, `createArtifactRouteHandlers`, the error classes | Server |
 | `loopzero-plugin-canvas/server` | `createArtifactBus`, `ArtifactsControllerBase` | Server |
-| `loopzero-plugin-canvas/ui` | `CanvasPanel`, `useCanvas`, `ArtifactRenderer`, one renderer per kind, `OpenInCanvasButton` and helpers | Browser (React) |
+| `loopzero-plugin-canvas/ui` | `CanvasPanel`, `useCanvas`, `ArtifactRenderer`, one renderer per kind, `OpenInCanvasButton` and helpers. It also re-exports the schema, the checks and the error classes, so browser code needs no second import | Browser (React) |
 
 ## How it works
 
@@ -178,6 +178,9 @@ The bus calls each subscriber synchronously, in the order they subscribed. A sub
 is logged with `console.error` (`[plugin-canvas/artifact-bus] handler for conversation "<id>" threw:`)
 and the others still run.
 
+A subscriber has the type `ArtifactBusHandler`, `(artifact: Artifact) => void`. The bus does not
+await it, so a subscriber that returns a promise runs on its own and its rejection is not caught.
+
 | `ArtifactBus` method | What it does |
 | --- | --- |
 | `emit(conversationId, artifact)` | Calls every subscriber of that conversation. Does nothing when there are none |
@@ -223,33 +226,56 @@ export default function CanvasPage() {
 }
 ```
 
-The panel opens itself when the first artifact arrives. [Canvas UI](/loopzero/plugins/canvas-ui)
+The panel opens itself each time `show` adds an artifact, also after the user closed it; pass
+`autoOpen: false` to `useCanvas` to keep it closed. [Canvas UI](/loopzero/plugins/canvas-ui)
 covers every option of `useCanvas`, the panel's props and toolbar, custom renderers and the "Open in
 canvas" button.
 
 ## The tool: `defineArtifactTool`
 
 ```text
-defineArtifactTool(options: DefineArtifactToolOptions): {
+defineArtifactTool(options: DefineArtifactToolOptions): ArtifactToolConfig
+
+ArtifactToolConfig {
   name: string;
   description: string;
   inputSchema: z.ZodTypeAny;   // z.object({ artifact: artifactSchema })
-  handler: (input: unknown, ctx?: { sessionId?: string; ctx?: unknown }) => Promise<ArtifactToolResult>;
+  handler: (input: unknown, ctx?: ArtifactToolHandlerContext) => Promise<ArtifactToolResult>;
 }
+ArtifactToolHandlerContext { sessionId?: string; ctx?: unknown }
+ArtifactToolResult { ok: true; artifactId: string; version: number; artifact: Artifact }
 ```
+
+The returned object is a plain descriptor with no dependency on `loopzero-sdk`. Wrap it with the
+tool constructor of your runtime, as the example does with `Tool.create`. `ctx` in
+`ArtifactToolHandlerContext` is an opaque slot that the handler passes on to `onPublish` untouched.
 
 | Option | Type | Default | What it does |
 | --- | --- | --- | --- |
 | `onPublish` | `(artifact, ctx) => Promise<Artifact>` | required | Saves the artifact and returns the stored copy. Throw on failure, so the agent sees a tool error |
-| `store` | `Pick<ArtifactStore, "get" \| "nextVersion">` | none | When set, an artifact whose `version` is not above the latest stored one gets `nextVersion(id)` before `onPublish` |
-| `allowedKinds` | `readonly ArtifactKind[]` | all 12 kinds | Kinds the tool accepts. Another kind throws `CanvasArtifactSecurityError` with reason `kind-not-allowed`. An empty list throws `CanvasPluginError` when the tool is built |
+| `store` | `VersionSource`, which is `Pick<ArtifactStore, "get" \| "nextVersion">` | none | When set, an artifact whose `version` is not above the latest stored one gets `nextVersion(id)` before `onPublish`. A `version` above the latest is kept, so an agent that sends `version: 5` for a new id stores version 5 |
+| `allowedKinds` | `readonly ArtifactKind[]` | all 12 kinds | Kinds the tool accepts. Another kind throws `CanvasArtifactSecurityError` with reason `kind-not-allowed`. An empty list throws `CanvasPluginError` when the tool is built, with a message that starts `defineArtifactTool: allowedKinds was empty` |
 | `name` | `string` | `"publish_artifact"` | The tool name the model sees |
-| `description` | `string` | generated | The tool description. The default names the allowed kinds and how to revise an artifact |
+| `description` | `string` | generated | The tool description. The default is below |
+
+The default description, with `store` set and `allowedKinds: ["markdown"]`:
+
+```text
+Publish a rendered artifact into the side canvas surface so the user can see it inline. Allowed kinds: markdown. Always provide a short human-readable title. The envelope `id` should be stable across versions of the same artifact. Re-publishing the same id increments version.
+```
+
+Without `store`, the last sentence is "To revise an artifact, publish the same id with a higher
+`version`."
 
 The handler:
 
 - accepts `{ artifact: {...} }` and also a bare artifact, because models send both. The input
-  schema the model sees is the wrapped form.
+  schema the model sees is the wrapped form, and it always describes all 12 kinds: `allowedKinds`
+  narrows what the handler accepts and the default description, not `inputSchema`.
+- runs its checks in this order: the schema, then `allowedKinds`, then `enforceArtifactSecurity`.
+  A schema failure throws `CanvasArtifactValidationError` with the bare message
+  `Artifact rejected by schema` (unlike `validateArtifact`, the message lists no issues); read
+  `issues` for the paths.
 - fills `version` (1) and `createdAt` (the current time as an ISO string) when the agent leaves them
   out.
 - copies `ctx.sessionId` onto the artifact only when the artifact has no `sessionId`. A
@@ -290,7 +316,8 @@ Both stores implement `ArtifactStore`. Each `insert` adds a version; nothing is 
 | `limit` | `number` | `200` | Maximum rows |
 
 `createInMemoryArtifactStore()` keeps everything in a `Map`: it is lost on restart and not shared
-between processes. Deleting an id that does not exist, with no version, does nothing there.
+between processes. Deleting an id that does not exist, with no version, does nothing there. It
+returns `createdAt` as it was given, so a number stays a number; the SQLite store returns a string.
 
 Versions are not separated by session: an id has one version history, whatever `sessionId` each
 version carries. When one id has versions in two sessions, `list({ sessionId, mode: "latest" })`
@@ -355,10 +382,19 @@ with the driver's error as `cause`.
 | `getVersions(request, { id })` | `GET /artifacts/:id/versions` | `200 { versions }` |
 | `remove(request, { id, version? })` | `DELETE /artifacts/:id` and `/artifacts/:id/versions/:v` | `204` |
 
-- `create` versions like the tool with `store`: an existing id gets the next version.
+- `create` keeps the posted `version` when the id is new or the version is higher than the latest
+  stored one. Otherwise it stores the artifact as the next version, latest plus one. Posting
+  versions 1, 8 and 3 for one id stores versions 1, 8 and 9.
 - `onAfterInsert(artifact)` runs after a successful insert. If it throws, the error is logged
   (`[plugin-canvas] onAfterInsert side-effect failed:`) and the response is still `201`.
-- `list` ignores an `offset` below 0 and a `limit` outside 1 to 1000, and uses the defaults.
+- `list` reads the query parameter `session`, not `sessionId`. It ignores an `offset` below 0, a
+  `limit` of 0 or less or above 1000, a value that is not a number and a `mode` other than `latest`
+  or `all`, and uses the defaults for them (offset 0, limit 200, `latest`). It keeps a fraction:
+  with the in-memory store, `limit=0.5` returns no artifacts and `limit=1.5` returns one.
+- `getVersions` answers 404 when the id has no versions.
+- `remove` with no version on an id that does not exist answers `204` with the in-memory store and
+  `404` with the SQLite store, because the stores differ there (see [Store artifacts](#store-artifacts)).
+- Every JSON response has `Content-Type: application/json; charset=utf-8`.
 
 Errors come back as `{ error: { code, message } }`:
 
@@ -367,7 +403,7 @@ Errors come back as `{ error: { code, message } }`:
 | 400 | `INVALID_BODY` | `create` got a body that is not JSON (`Body is not valid JSON.`). A body that is the JSON value `null` gets no response: `create` rejects with `TypeError: Cannot read properties of null (reading 'artifact')`, so catch errors around the handlers |
 | 400 | `INVALID_ARTIFACT` | The artifact failed the schema. The message starts `Artifact rejected by schema:` |
 | 400 | the security `reason`, such as `svg-script-tag` | The artifact failed a [security check](/loopzero/plugins/canvas-artifacts#security-checks) |
-| 400 | `INVALID_KIND` | `list` got an unknown `kind` |
+| 400 | `INVALID_KIND` | `list` got an unknown `kind` (`Invalid artifact kind "<kind>". Valid kinds: markdown, code, ...`) |
 | 404 | `NOT_FOUND` | No artifact, or no such version (`Artifact "<id>" not found.`) |
 | 500 | `CANVAS_PLUGIN_ERROR` | Another canvas error, such as a duplicate version. The message is `Internal Server Error` |
 | 500 | `INTERNAL` | Any other error |
@@ -404,6 +440,18 @@ console.log("list:", listed.status, body.artifacts.map((a) => a.id));
 
 `create` takes the parsed body as its second argument and rebuilds the request from it, because the
 framework has already read the original request's body.
+
+## Exported types
+
+| Type | Entry point | What it is |
+| --- | --- | --- |
+| `Artifact`, `ArtifactKind` | `.`, `/ui` | One artifact, and the union of the 12 kind names. See [Artifacts](/loopzero/plugins/canvas-artifacts) |
+| `DefineArtifactToolOptions`, `ArtifactToolConfig`, `ArtifactToolHandlerContext`, `ArtifactToolResult` | `.` | The options, return value, context and result of `defineArtifactTool` |
+| `VersionSource` | `.` | `Pick<ArtifactStore, "get" \| "nextVersion">`, what the tool's `store` option needs |
+| `ArtifactStore`, `ArtifactListFilter` | `.` | The store interface and the `list` filter. Implement `ArtifactStore` to keep artifacts in your own database |
+| `SqliteDb`, `CreateSqliteArtifactStoreOptions` | `.` | The driver shape and options of `createSqliteArtifactStore` |
+| `ArtifactRouteHandlerOptions`, `ArtifactRouteHandlers` | `.` | The options and the five handlers of `createArtifactRouteHandlers` |
+| `ArtifactBus`, `ArtifactBusHandler` | `/server` | The bus and one subscriber |
 
 ## Next
 
