@@ -208,7 +208,7 @@ a new one (received 6)`.
 
 Drop the old secret once its cookies have expired (`maxAge`) or been re-issued; a cookie still
 encrypted with it then reads as signed out. This is the session cookie. The transaction cookie
-below has no such fallback.
+below follows the same list only when your manager's `getCookieSecret()` returns it.
 
 Without `createSessionWeb`, `finishSignInWeb` throws `AuthConfigError` `session_web_unsupported`. It
 finds out only after the provider has exchanged the code, so the user's sign-in attempt is spent.
@@ -243,8 +243,10 @@ with a non-empty `?error=` is checked first and fails with `user_declined_consen
 
 `Auth.create` picks the secret once, when it is called, in this order:
 
-1. `session.getCookieSecret()`, when your manager has it. From an array, only the first entry is
-   used.
+1. `session.getCookieSecret()`, when your manager has it. From an array, the first entry
+   encrypts new transactions, and every non-empty entry is tried when a callback is read. When
+   the first entry is empty or missing, the whole array is ignored, older entries included, and
+   the secret comes from the next step.
 2. The `LOOPZERO_OAUTH_TX_SECRET` environment variable.
 3. With `NODE_ENV=production`: none. `Auth.create` throws `AuthConfigError` `missing_tx_secret`.
 4. Otherwise a development secret that is written in the package, so it protects nothing.
@@ -282,11 +284,22 @@ try {
 // short secret, at the first sign-in: OAuth transaction secret must be at least 32 bytes (got 9). Generate a fresh value with: openssl rand -base64 33
 ```
 
-Changing the secret invalidates the transactions in flight, which is at most 10 minutes of sign-ins.
-The `SessionManager` type says the other entries of a `getCookieSecret()` array still decrypt
-cookies written before a rotation; in the published loopzero-sdk (0.17.0) `Auth.create` only uses
-the first entry, and such a callback fails with
-`oauth_transaction_expired`.
+To rotate it without breaking sign-ins in flight, have `getCookieSecret()` return
+`[newSecret, oldSecret]`: callbacks started under the old secret still succeed. The first entry
+must be the non-empty new secret; `["", oldSecret]` drops the old secret too. Once the old secret
+is removed, a transaction encrypted with it reads as missing and the callback fails with
+`oauth_transaction_expired`; that is at most 10 minutes of sign-ins. `Auth.create` picks the
+secrets when it runs and keeps them, so a changed list or environment variable takes effect only for
+an orchestrator you create after the change, which in practice means a restart. While picking, it can
+call `getCookieSecret()` twice: once when the result is an array with a non-empty first entry, twice
+when it returns a string, nothing, or an array starting with `""`. Return the same value on every
+call. Only the second call decides: if it returns `""`, nothing, or an array starting with `""`,
+`Auth.create` falls back to `LOOPZERO_OAUTH_TX_SECRET`, then to the development secret, and in
+production throws `missing_tx_secret`, even when the first call returned a valid secret. A secret from
+`LOOPZERO_OAUTH_TX_SECRET` is a single string with no list of older ones, so once a new
+orchestrator uses a new value, transactions started under the old value fail. The
+`createSessionManager` from `loopzero/server/auth` has no `getCookieSecret`, so with it the
+environment variable is the source.
 
 ## Where the user lands
 
@@ -434,7 +447,7 @@ own:
 | --- | --- | --- |
 | `validateReturnTo` | `(returnTo: string \| undefined, baseUrl: URL) => string` | The same-origin check above. Never throws; returns `/` for anything refused |
 | `writeTransactionCookie` | `(headers: Headers, tx: OAuthTransaction, secret: string) => Promise<void>` | Encrypts `tx` into a `__Host-loopzero_oauth_tx` `Set-Cookie` line on `headers`, replacing an earlier one. Throws `AuthSecretTooShortError` under 32 bytes |
-| `readTransactionCookie` | `(request: Request, secret: string) => Promise<OAuthTransaction \| null>` | Decrypts it. `null` when absent, past `expiresAt`, tampered or written with another secret |
+| `readTransactionCookie` | `(request: Request, secret: string \| readonly string[]) => Promise<OAuthTransaction \| null>` | Decrypts it, trying each secret of an array in order. `null` when absent, past `expiresAt`, tampered or written with none of the secrets |
 | `clearTransactionCookie` | `(headers: Headers) => void` | Appends a `Set-Cookie` line that deletes it |
 | Types | `AuthOrchestrator`, `AuthProvider`, `AuthResult`, `DefineAuthOptions`, `OAuthTransaction`, `SessionManager` | The shapes on this page. [Advanced](/loopzero/plugins/advanced) writes a provider against `AuthProvider` |
 
@@ -451,7 +464,9 @@ const request = new Request("https://app.example.com/cb", { headers: { cookie } 
 
 const tx = await readTransactionCookie(request, secret);
 console.log("read back:", tx?.state, tx?.returnTo);
-console.log("other secret:", await readTransactionCookie(request, randomBytes(32).toString("base64url")));
+const newSecret = randomBytes(32).toString("base64url");
+console.log("other secret:", await readTransactionCookie(request, newSecret));
+console.log("rotation list:", (await readTransactionCookie(request, [newSecret, secret]))?.state);
 
 clearTransactionCookie(headers);
 console.log("after clear:", headers.getSetCookie());
@@ -460,6 +475,7 @@ console.log("after clear:", headers.getSetCookie());
 ```text
 read back: s1 /billing
 other secret: null
+rotation list: s1
 after clear: [
   '__Host-loopzero_oauth_tx=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT'
 ]
@@ -489,7 +505,7 @@ table shows the parts before and after it.
 | `AuthCancelledError` | `user_declined_consent` | The callback has `?error=access_denied`: the user said no. Subclass of `AuthCallbackError`, with `errorDescription` | the provider's `error_description`, or `User declined consent at provider` |
 
 The `AuthCallbackError` type comment also lists `oauth_token_exchange_failed`,
-`oauth_userinfo_failed` and `oauth_missing_code_or_state`. The `Auth.create` code in the published loopzero-sdk (0.17.0) throws none of them. `oauth_token_exchange_failed` does come from the SDK's model-provider
+`oauth_userinfo_failed` and `oauth_missing_code_or_state`. The `Auth.create` code in the published loopzero-sdk (0.18.1) throws none of them. `oauth_token_exchange_failed` does come from the SDK's model-provider
 device login (the `loopzero-sdk/auth` export), which has nothing to do with app sign-in. Failures
 inside the provider come out as the provider's own error, such as `GitHubAuthError`
 `token_exchange_failed`. Catch `AuthCancelledError` first to show "sign-in cancelled" rather than an
