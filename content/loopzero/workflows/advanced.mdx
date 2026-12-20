@@ -41,8 +41,9 @@ list and map `describe()` over it.
 
 `cloneWorkflow(workflow, { id })` returns a new committed workflow with the same steps, whose `name`
 is `id`. The clone has its own run lock and its own name in snapshots, so `listRuns()`, `resume()`
-and `recover()` treat it as a different workflow: a run suspended by the original cannot be resumed
-on the clone (`WorkflowResumeWorkflowMismatchError`).
+and `recover()` treat it as a different workflow. Resuming compares workflow names only: a run
+suspended by the original, resumed on a clone with another name, throws
+`WorkflowResumeWorkflowMismatchError`, while a clone given the original's own name resumes it.
 
 ```ts
 import { Workflow, cloneWorkflow, fn } from "loopzero-sdk/workflow";
@@ -94,8 +95,10 @@ the parent's.
 ## Run on your own engine
 
 `startWorkflowCursor` and `advanceWorkflow` run a committed workflow one top-level step per call,
-for an engine that stores the run itself, such as a job queue with retries and timers. The SDK
-writes nothing: you store the cursor between calls, and the workflow's own `persistence` is not used.
+for an engine that stores the run itself, such as a job queue with retries and timers. You store the
+cursor between calls, and the workflow's own `persistence` is not used. A `workflowStep` child still
+runs with its own `persistence`: a child that suspends writes its snapshot to its store, and the
+cursor run fails with `WorkflowNestedError`.
 The cursor is a plain object that holds the run's input, step outputs, state and compensation values
 as they are, with no JSON check. It is JSON only when they are: a step that returns a `BigInt` runs,
 and then `JSON.stringify(cursor)` throws `Do not know how to serialize a BigInt`.
@@ -169,9 +172,10 @@ Store the whole `WorkflowCursor` and pass it back unchanged:
   later step and ends the run with the saved output. That output is still checked against the
   workflow's `outputSchema`: it ends `completed` when it passes, and `failed` with
   `WorkflowOutputError` when a skipped step was the one that turned it into the declared shape.
-  Otherwise the next step receives
-  the payload when you pass one (checked by that step's `payloadSchema`, if any) and the saved output
-  when you pass none. So a replacement that turns an approval step into a plain `.suspend()` with
+  Otherwise the step's `payloadSchema`, if any, checks the payload, even when you pass none, and
+  the next step receives the payload when you pass one and the saved output when you pass none. So
+  the saved output is used only when the step has no `payloadSchema` or one that accepts
+  `undefined`; with `z.string()`, a call without `payload` throws `WorkflowResumePayloadError`. So a replacement that turns an approval step into a plain `.suspend()` with
   the same ID hands `{ approved: true }` to the next step. If it has no step with that ID, it throws
   `WorkflowResumeStepNotFoundError`. When you change a workflow
   that has advanced cursors in flight, keep the ID of every step a cursor may point at. A payload the suspended step refuses, by its decision or its `payloadSchema`, throws
@@ -253,7 +257,7 @@ run, or a `"collect"` parallel step that completes with the branch error in its 
 | `ConfigurationError` | `invalid_concurrency` | `run.error` | A fractional `concurrency` above `1` and below the count on `parallel` or `foreach`: `async-semaphore: permits must be a positive integer, got <n>` |
 | `ZodError` | none | thrown by `Workflow.create()`, `fn`, `agentStep` | A `name` or `description` of the wrong type or length, a `persistence.backend` other than `memory`, `json` or `store`, a `json` backend without `dir`, a `dir` that is not a string with any backend, a `durability` other than `"suspend"` or `"step"`; a bad retry policy. The message lists the Zod issues. The three `persistence` checks in the `ConfigurationError` row above are the only other ones. `keepHistory` is not type-checked: a value other than `true` counts as off. The store is not checked either: `backend: "store"` with `store: null` or `store: {}` is accepted, and a run that never needs the store completes |
 | `WorkflowDuplicateStepIdError` | `workflow_duplicate_step_id` | thrown by `.commit()` | `Duplicate step id "<id>" in workflow.` |
-| `WorkflowAlreadyRunningError` | `workflow_already_running` | thrown by `run()`, `stream().result`, `resume()` | The `runId` is already running, or another worker holds its lease: `Workflow "<name>" run "<runId>" already in-flight.` |
+| `WorkflowAlreadyRunningError` | `workflow_already_running` | thrown by `run()`, `stream().result`, `resume()` | The run ID is already running on the same committed workflow in this loaded copy of the SDK, or another worker holds its lease. The in-memory check is keyed by the committed workflow and the run ID, and every `.commit()` gets its own key: a second compilation of the same steps under the same name does not see the first one's run and can run or resume the same run ID at the same time. Only a store with leases guards across compilations, and only with `durability: "step"`: under `"suspend"` the store's leases are not used. `resume()` checks in this order. With `"step"` durability and a store with leases, it claims the lease first, so a lease another worker holds throws this error even when no snapshot exists. Then it loads the snapshot, and with none it throws `WorkflowSnapshotNotFoundError`. Under `"suspend"` it deletes the snapshot next, and only then checks the in-memory run IDs. A snapshot can be visible before the run that wrote it has finished, since a suspending run saves its snapshot before it lets go of the run ID. The in-memory check runs only after `resume()` has awaited the snapshot load and, under `"suspend"`, the delete, so a `resume()` started in that window has no fixed outcome. With the same committed workflow, it throws this error if the original run still holds the run ID when the check runs, and under `"suspend"` the snapshot is already deleted by then, so the run can no longer be resumed; if the original run has let go by then, the resume succeeds. With another compilation, the check never sees the original run. Wait for `run()` to return before you call `resume()`. Message `Workflow "<name>" run "<runId>" already in-flight.` |
 | `InvalidTaskIdError` | `invalid_task_id` | thrown by `run()` with `task`, after the steps ran | `invalid task id: <id>`, where `<id>` is your `task.id` or `wf-<runId>` |
 | `WorkflowSnapshotNotFoundError` | `workflow_snapshot_not_found` | thrown by `resume()`, `rerunFrom()`, `WorkflowSet.resume()` | No snapshot or history for the run ID: `No snapshot found for runId "<runId>". Configure persistence to enable resume.` |
 | `WorkflowResumeStepNotFoundError` | `workflow_resume_step_not_found` | thrown by `resume()`, `rerunFrom()` | `Cannot resume: step "<id>" not found in workflow "<name>". The Workflow definition diverged from the snapshot.` |
@@ -273,7 +277,7 @@ run, or a `"collect"` parallel step that completes with the branch error in its 
 | `AggregateError` | none | `run.error` | Items of a `foreach` failed: `foreach "<id>" had <n> failure(s)` |
 | `WorkflowMaxIterationsExceededError` | `workflow_max_iterations_exceeded` | `run.error` | `Step "<id>" exceeded max iterations (<n>).` |
 | `WorkflowNestedError` | `workflow_nested_failed` | `run.error` | `Nested workflow "<child>" (step "<id>") ended with status "<status>"`, then ` — nested suspend/resume is not supported in v1 (use a top-level suspend)` when the child suspended, then `: <name>: <message>` of the child's error when it has one |
-| `WorkflowCompensateNotImplementedError` | `workflow_compensate_not_implemented` | `run.error` from `branch` and `dowhile`. In `foreach` and a `"fail-fast"` `parallel`, `run.error` is the `AggregateError` or `WorkflowParallelError`, whose message only counts failures. In a `"collect"` `parallel` the run completes, and the branch's entry is `{ ok: false, error }` with `error.name` `"Error"` and the message `parallel branch <n> step "<id>" failed: ` followed by this one | `Step "<id>" defines compensate, but compensation works only on top-level steps, not inside parallel, branch, foreach or dowhile. Move the step to the top level or implement rollback manually.` |
+| `WorkflowCompensateNotImplementedError` | `workflow_compensate_not_implemented` | `run.error` from `branch` and `dowhile`. In `foreach` and a `"fail-fast"` `parallel`, `run.error` is the `AggregateError` or `WorkflowParallelError`, whose message only counts failures. In a `"collect"` `parallel` the parallel step completes, and the branch's entry is `{ ok: false, error }` with `error.name` `"Error"` and the message `parallel branch <n> step "<id>" failed: ` followed by this one | `Step "<id>" defines compensate, but compensation works only on top-level steps, not inside parallel, branch, foreach or dowhile. Move the step to the top level or implement rollback manually.` |
 | `WorkflowNotSerializableError` | `workflow_not_serializable` | `run.error` | With the `memory` and `json` backends: `Workflow snapshot at step "<id>" failed to serialize as JSON: <reason>. Persisted snapshots support only JSON-serializable values (no BigInt, no circular refs, no class instances with cycles).` |
 | `WorkflowLeaseLostError` | `workflow_lease_lost` | `run.error` | `This worker no longer holds workflow run "<runId>"; another one may be continuing it.` |
 | `UnsupportedRunOperationError` | `unsupported_run_operation` | `run.error` | `Workflow agent steps not supported on CloudAgent yet (D244). agent="<agentId>", step="<id>"` |

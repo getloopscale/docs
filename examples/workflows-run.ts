@@ -37,7 +37,8 @@ const triage = Workflow.create({
 const run = await triage.run({ text: "  I was charged   twice this month " });
 console.log("status:", run.status);
 console.log("output:", run.output);
-// When the model call fails (no key, a rejected login, a rate limit), the run record says why.
+// With no key at all, Agent.create above throws before this point. When the model call itself
+// fails (a rejected login, a rate limit), the run record says why.
 if (run.status === "failed") console.log("why:   ", run.error?.name, run.error?.message);
 for (const step of run.stepResults) {
   const shown = step.kind === "agent" ? "(the model's reply)" : JSON.stringify(step.output);
