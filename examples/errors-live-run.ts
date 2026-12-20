@@ -3,7 +3,11 @@ import { Agent, UnknownAgentError, type CustomTool } from "loopzero-sdk";
 // A tool the model must call before it answers. Order B-2002 never finishes syncing,
 // so the model keeps calling the tool and runs out of turns.
 // A plain CustomTool takes a JSON Schema, so this example needs no zod.
-// The SDK does not check the arguments against it: the handler gets them as the model sent them.
+// Before the handler runs, the SDK parses arguments sent as a JSON string and tries to convert a
+// string property to the top-level type the schema names, only when the string fits: "3" becomes 3,
+// "1e3" stays a string, "true"/"false" become booleans, JSON text becomes an array or object.
+// The handler can still get values that do not match the schema, so check them.
+// orderId is a string in the schema, so it reaches the handler as the model sent it.
 const lookupOrder: CustomTool = {
   name: "lookup_order",
   description: "Look up an order by its ID and return its status.",
