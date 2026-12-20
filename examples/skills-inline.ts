@@ -7,7 +7,7 @@ const shipSkill = Skill.create({
 });
 
 const agent = await Agent.create({
-  // Nothing below calls the model, so the key is never sent. It must still be at least 16 characters.
+  // Nothing below calls the model, so the key is never sent. It still has to pass the shape check: 16+ characters and "sk-" for openai/ models.
   apiKey: "sk-or-v1-never-sent",
   model: { id: "openai/gpt-4o-mini" },
   skills: { inline: [shipSkill] },
