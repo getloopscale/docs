@@ -1,14 +1,13 @@
-import { Agent, Tool } from "loopzero-sdk";
-import { z } from "zod";
+import { Agent, type CustomTool } from "loopzero-sdk";
 
 const events: string[] = [];
 
-const clock = Tool.create({
+const clock: CustomTool = {
   name: "get_time",
   description: "Return the current time in a city.",
-  inputSchema: z.object({ city: z.string() }),
-  handler: ({ city }) => `12:00 in ${city}`,
-});
+  inputSchema: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+  handler: (input) => `12:00 in ${(input as { city: string }).city}`,
+};
 
 const agent = await Agent.create({
   apiKey: process.env.OPENROUTER_API_KEY,

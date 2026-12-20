@@ -1,4 +1,10 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, type PluginContext } from "loopzero-sdk";
+
+// Keep the SDK's registry and session files in a fresh temporary directory.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-plugin-lifecycle-state-"));
 
 // No model is called: this shows when register runs, which needs no send.
 // The model id names a local Ollama model, which needs no key; Agent.create does not contact it.

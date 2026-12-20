@@ -5,7 +5,9 @@ import { Agent } from "loopzero-sdk";
 
 // No model is called: onBeforeCreate and onBeforeSend run before any request leaves the process.
 // The model id names a local Ollama model, which needs no key; it is never contacted.
-// A fresh temporary working directory, so the agent registry is new on every run.
+// Keep the SDK's registry and session files in a fresh temporary directory, so the agentId below
+// is free on every run and nothing is written under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-tool-callbacks-state-"));
 const cwd = mkdtempSync(join(tmpdir(), "hooks-tool-callbacks-"));
 const blocked = new Set(["user-42"]);
 const sendsLeft = new Map<string, number>([["ticket-7", 0]]);

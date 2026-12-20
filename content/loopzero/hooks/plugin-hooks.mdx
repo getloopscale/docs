@@ -8,7 +8,14 @@ description: The ten hook points a plugin can attach to with ctx.on, what each h
 A plugin attaches hooks in `register(ctx)`, which runs once when the agent is created:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin } from "loopzero-sdk";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 const audit = Plugin.create({
   kind: "general",
@@ -38,6 +45,67 @@ and the reply. The [lifecycle example](#see-the-order) below shows every hook fi
 | `register` | `(ctx: PluginContext) => void \| Promise<void>` | Called once per agent, during `Agent.create`. Attach every hook here: the public agent type has no method to add a plugin or a hook later. |
 
 `Plugin.create` returns its argument unchanged and only helps TypeScript infer the type.
+
+## Attach plugins to an agent
+
+`AgentOptions.plugins` takes one of two forms:
+
+| Form | Type | What the agent does with it |
+| --- | --- | --- |
+| An array | `readonly Plugin[]` | Registers each code plugin, in array order |
+| A settings object | `PluginsSettings`: `{ enabled?: string[]; code?: readonly Plugin[] }` | Registers the plugins in `code`, in order, exactly as the array form does. `enabled` holds plugin names: a cloud agent sends them to the platform, and a local agent registers no hook from a name |
+
+Use the object when your options already carry named plugins and you add a hook in code: keep
+`enabled` and put the hook in `code`. `mergeAgentOptions` builds the same object when it merges an
+array layer with a settings layer:
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Plugin, mergeAgentOptions, type PluginsSettings } from "loopzero-sdk";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
+
+const audit = Plugin.create({
+  kind: "general",
+  name: "audit",
+  version: "1.0.0",
+  register(ctx) {
+    console.log("register: audit");
+    ctx.on("post_tool_call", (call) => console.log("tool ran:", call.name));
+  },
+});
+
+// Settings the application already has: plugin names, for a cloud agent.
+const shared: PluginsSettings = { enabled: ["demo"] };
+
+// Keep the names and add the code plugin.
+const plugins: PluginsSettings = { ...shared, code: [...(shared.code ?? []), audit] };
+console.log("enabled:", plugins.enabled, "code:", plugins.code?.map((p) => p.name));
+
+// The same result from two option layers.
+const merged = mergeAgentOptions({ plugins: shared }, { plugins: [audit] });
+const mergedPlugins = merged.plugins as PluginsSettings;
+console.log("merged enabled:", mergedPlugins.enabled, "code:", mergedPlugins.code?.map((p) => p.name));
+
+const agent = await Agent.create({ model: { id: "openai/gpt-4o-mini" }, plugins });
+await agent.dispose();
+```
+
+It prints:
+
+```text
+enabled: [ 'demo' ] code: [ 'audit' ]
+merged enabled: [ 'demo' ] code: [ 'audit' ]
+register: audit
+```
+
+`register` ran once, during `Agent.create`, for the plugin in `code`. A cloud agent ignores `code`
+and every other code plugin, see
+[Hooks and other agents](/loopzero/hooks/advanced#hooks-and-other-agents).
 
 ## The hook points
 
@@ -77,8 +145,15 @@ order is the one shown. When that response also has text, one more `transform_ll
 between the first `post_llm_call` and `pre_tool_call`.
 
 ```ts title="hook-order.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 const order: string[] = [];
 const seen = (name: string) => () => void order.push(name);
@@ -164,8 +239,8 @@ keeps.
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `name` | `string` | The tool about to run. A name the model wrote in another case, such as `CRM_LOOKUP`, is already repaired to the registered `crm_lookup` |
-| `args` | `Record<string, unknown>` | The model's arguments after the SDK's [repair step](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs) (a JSON string parsed, `"12"` turned into `12` for a number field), not yet validated by the tool's schema |
+| `name` | `string` | The tool about to run. A name the model wrote in another case, such as `CRM_LOOKUP`, is usually already repaired to the registered `crm_lookup`. See [When a name is not repaired](#when-a-name-is-not-repaired) |
+| `args` | `Record<string, unknown>` | The model's arguments after the SDK's [repair step](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs) (a JSON string parsed, `"12"` turned into `12` for a number field), not yet validated by the tool's schema. It is the object the SDK goes on to use, not a copy: see below |
 | `agentId` | `string` | The agent's ID |
 | `runId` | `string` | The run's ID |
 | `toolUseId` | `string?` | The model's ID for this call, the same as on the tool result |
@@ -179,6 +254,30 @@ keeps.
 | `undefined`, or nothing | The call goes on to the next check |
 | `{ block: true, message }` | The tool does not run. The model reads `Plugin blocked this tool call: <message>`. Later handlers are not called |
 | `{ defer: true, reason? }` | The call is held; the run ends with status `deferred`. A block from a later handler still wins. See [Ask a person first](/loopzero/tools/control-tool-calls#ask-a-person-first) |
+
+### When a name is not repaired
+
+The SDK changes the case of a tool name only when the repair is safe. It keeps the name as the model
+wrote it when:
+
+- no registered tool, or more than one, has that name ignoring case, such as `crm_lookup` and
+  `CRM_Lookup` both registered;
+- the one match is a tool from an MCP server;
+- the name starts with `mcp_` in any case.
+
+Then `pre_tool_call` receives the model's spelling, the SDK finds no tool of that name, and the call
+fails as `Unknown tool <name>` unless a check refuses it first. A guard that compares `call.name`
+with the registered name lets such a call pass, which is safe here because the call cannot run
+anything. A guard that matches tool names by a prefix or a pattern should compare without case.
+
+### `args` is not a copy
+
+The SDK passes the arguments object itself. When a handler changes `call.args` in place, the tool
+validates and runs the changed arguments, a file `PreToolUse` command receives them, and, when the
+repair step changed nothing, `transform_tool_result` sees them in `toolCalls`. In a scripted run, a
+handler that set `call.args.city = "Paris"` on a call the model made with `Oslo` made the tool run
+for Paris. This is not a declared way to rewrite arguments: do not change `call.args`, and copy it
+before you keep it.
 
 A handler that throws ends the run with status `error`, code `agent_loop_failed`. With
 `throwOnError: true`, `wait()` rejects instead, with your error when it is already an SDK error and
@@ -221,16 +320,36 @@ The context is a `ToolResultTransformContext`:
 | --- | --- | --- |
 | `agentId` | `string` | The agent |
 | `runId` | `string` | The run |
-| `toolCalls` | `readonly ToolCallSummary[]` | `{ id, name, args }` for each call of the step, in call order. `id` equals the `toolUseId` of its result |
+| `toolCalls` | `readonly ToolCallSummary[]` | `{ id, name, args }` for each call of the step that has a result, in call order. A call deferred in that step is left out; it comes in the one transform that runs for all the calls of the resume. `id` equals the `toolUseId` of its result |
 
-On an ordinary step, `toolCalls` holds the calls as the model wrote them, before the repair step.
-When the model writes `CRM_LOOKUP`, the SDK runs `crm_lookup` but `toolCalls` says `CRM_LOOKUP`, so
-compare names without case. When a person resumes deferred calls, `toolCalls` holds the calls as
-they were stored at the defer, which is after the repair step. This hook replaces the text of results from one tool:
+On an ordinary step, `toolCalls` holds the model's calls before the repair step: when the model
+writes `CRM_LOOKUP`, the SDK runs `crm_lookup` but `toolCalls` says `CRM_LOOKUP`, so compare names
+without case. It is not a frozen record of what the model sent. The repair step copies only what it
+changes: a name repair keeps the same `args` object, and a type coercion such as `"12"` to `12`
+copies only the top level, so nested objects are shared. A change a handler makes to `call.args` in
+place (see [`args` is not a copy](#args-is-not-a-copy)) can therefore show in `toolCalls`, even
+after a repair. On a resume of deferred calls, the SDK runs the repair step again, so whether a
+resumed `pre_tool_call` handler's in-place change shows in `toolCalls` depends on that repair: when
+it coerces a value, the handler gets a new top-level object and `toolCalls` keeps the stored
+values; when it changes nothing, the change shows. A call the person denies never reaches the
+resumed `pre_tool_call` handlers. No hook is guaranteed an untouched copy of the
+model's arguments, and even the first `pre_tool_call` handler receives them after the repair step,
+so a string `"12"` the model sent for a `number` field is already `12` there. For an audit, copy
+`call.args` with `structuredClone` in the `pre_tool_call` handler of the plugin listed first, which
+runs before the others, and do not rely on `toolCalls` for the arguments.
+
+This hook replaces the text of results from one tool:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 type ToolResultPart = { type: "tool_result"; toolUseId: string; content: unknown; isError?: true };
 
@@ -272,6 +391,24 @@ The model reads `[email]` in place of the address; the address never reaches it 
 The hook changes only the tool result. It does not check the model's reply, so the reply usually
 mentions a hidden or redacted email, but its wording is the model's own. To enforce rules on the
 reply text, use `transform_llm_output` or an output [guardrail](/loopzero/guardrails).
+
+### The built-in tool result guard
+
+For emails and phone numbers you may not need a hook. `SendOptions.toolResultGuard` (also
+settable for every send in `AgentOptions.sendDefaults`) takes `ToolResultGuardOptions`:
+
+| Field | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `redactPii` | `boolean` | off | Replaces email addresses and phone numbers in the text of each tool result with `[REDACTED]`. The phone pattern is ten digits in groups of 3, 3 and 4, such as `555-123-4567`, with an optional prefix of one to three digits. The match must start and end at a word boundary, so a standalone run of 10 to 13 digits, such as an order number `1234567890123`, is replaced too, while digits glued to letters, such as `ID1234567890123` or `1234567890A`, are left as they are. Whether a leading `+` survives depends on the character before it: `+1 555-123-4567` after a space becomes `+[REDACTED]`, but `tel+1 555-123-4567` becomes `tel[REDACTED]`. The pattern allows an opening `(`, but the match still needs a word boundary at its start: `(555) 123-4567` after a space becomes `([REDACTED]`, while `tel(555) 123-4567` becomes `tel[REDACTED]` and `1 (555) 123-4567` becomes `[REDACTED]`. The word boundary counts only ASCII letters, digits and `_`, so digits after a letter such as `é` (`é1234567890`) are replaced. Other groupings, such as `+47 22 33 44 55`, are left as they are |
+| `delimit` | `boolean` | off | Wraps the text of each tool result in `<untrusted-tool-output>` tags, and adds one line to the system prompt that explains the tags |
+
+The guard runs first, then `transform_tool_result`, so your transform receives the guarded text.
+`post_tool_call`, `onToolEnd` and a `PostToolUse` command run before the guard and see the original.
+In a scripted run with both options on and a tool that returned `Paris ada@example.com`,
+`post_tool_call` saw that text and `transform_tool_result` received
+`<untrusted-tool-output>\nParis [REDACTED]\n</untrusted-tool-output>`. A transform that matches on
+the raw text must allow for the tags, and one that looks for addresses no longer finds them. Image
+blocks pass through the guard unchanged.
 
 The hook also receives results of refused calls. Handlers are chained: each receives what the
 previous one returned. Any value other than `undefined`, `null` included, replaces the current one,
@@ -427,8 +564,15 @@ The skipped failures are reported only to a diagnostics sink. Without one, nothi
 one while you develop a plugin:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool, setDiagnosticsSink } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 setDiagnosticsSink((message) => process.stdout.write(`diagnostic: ${message}`));
 
@@ -471,4 +615,5 @@ installed.
 - [Block a tool call](/loopzero/hooks/block-a-tool-call): `pre_tool_call` end to end.
 - [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle): callbacks that need no
   plugin.
-- [Advanced](/loopzero/hooks/advanced): typed handlers and the errors table.
+- [Advanced](/loopzero/hooks/advanced): typed handlers, `runPreToolCall`, `guardTools` and the
+  errors table.

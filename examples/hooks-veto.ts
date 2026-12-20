@@ -1,5 +1,9 @@
 import { posix } from "node:path";
-import { Plugin, type PluginContext, type PreToolCallContext, type PreToolCallDecision } from "loopzero-sdk";
+import { Plugin, guardTools, runPreToolCall, type CustomTool } from "loopzero-sdk";
+import { ToolCallBlockedError } from "loopzero-sdk/errors";
+
+// No model is called: runPreToolCall and guardTools run the pre_tool_call chain of the plugins
+// the same way the agent loop does, so a policy can be tested, or enforced on tools your own code calls.
 
 // The guard from "Block a tool call": deletes are allowed under tmp/ only.
 const protectData = Plugin.create({
@@ -17,20 +21,44 @@ const protectData = Plugin.create({
   },
 });
 
-// No model is called: register the plugin on a context that only records handlers, then call the
-// pre_tool_call handler with the arguments a model could send. A quick unit test for a policy.
-type PreToolCall = (call: PreToolCallContext) => PreToolCallDecision | undefined;
-let handler: PreToolCall | undefined;
-const recorder = {
-  on: (name: string, fn: PreToolCall) => {
-    if (name === "pre_tool_call") handler = fn;
-    return () => undefined;
+// A second plugin: a person must approve deleting a database file.
+const holdDatabases = Plugin.create({
+  kind: "general",
+  name: "hold-databases",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) =>
+      call.name === "delete_file" && String(call.args.path).endsWith(".db")
+        ? { defer: true, reason: "A person must approve deleting a database file." }
+        : undefined,
+    );
   },
-} as unknown as PluginContext;
-await protectData.register?.(recorder);
+});
 
-const paths = ["tmp/cache.json", "data/customers.db", "tmp/../data/customers.db", "tmp\\..\\data\\customers.db"];
+const plugins = [protectData, holdDatabases];
+
+console.log("runPreToolCall:");
+const paths = ["tmp/cache.json", "data/customers.db", "tmp/../data/customers.db", "tmp\\..\\data\\customers.db", "tmp/old.db"];
 for (const path of paths) {
-  const decision = handler?.({ name: "delete_file", args: { path }, agentId: "test", runId: "test" });
-  console.log(`${path.padEnd(28)} ${decision === undefined ? "allowed" : `blocked: ${decision.message}`}`);
+  const decision = await runPreToolCall(plugins, { name: "delete_file", args: { path }, agentId: "test", runId: "test" });
+  console.log(`  ${path.padEnd(26)} ${decision === undefined ? "allowed" : JSON.stringify(decision)}`);
+}
+
+// guardTools wraps a tool so its handler runs the same chain first.
+const deleteFile: CustomTool = {
+  name: "delete_file",
+  description: "Delete a file in the workspace.",
+  inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+  handler: (input) => `deleted ${String(input.path)}`,
+};
+const [guarded] = guardTools([deleteFile], plugins, { agentId: "my-app" });
+
+console.log("\nguardTools:");
+for (const path of ["tmp/cache.json", "data/customers.db", "tmp/old.db"]) {
+  try {
+    console.log(`  ${path.padEnd(18)} ${await guarded.handler({ path })}`);
+  } catch (error) {
+    if (!(error instanceof ToolCallBlockedError)) throw error;
+    console.log(`  ${path.padEnd(18)} ${error.name}: ${error.message}`);
+  }
 }

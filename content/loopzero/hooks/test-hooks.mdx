@@ -1,0 +1,165 @@
+---
+title: Test hooks
+description: Check plugin hooks, file-based hook commands and Stop feedback in a test, with a scripted model server that makes the same tool calls on every run and records what the agent sent back.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test hooks
+
+A hook is policy, so it deserves a test that runs on every commit. A real model makes a test slow
+and flaky: it may call the tool you want to refuse, call it twice, or not call it at all. Test
+hooks at three levels, from the cheapest to the most complete:
+
+| Level | What it checks | Model | Where |
+| --- | --- | --- | --- |
+| The handler alone | A `pre_tool_call` decision for given arguments | None | [Block a tool call](/loopzero/hooks/block-a-tool-call#test-the-policy-without-a-model) |
+| The command alone | What a `hooks.json` script prints for a given payload | None | [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook#test-the-command-without-a-model) |
+| A whole run | The order of refusals, what the model reads back, how many model calls a `Stop` hook causes | Scripted | This page |
+
+The whole-run test uses `startScriptedModelServer` from `loopzero-sdk/testing`. It starts a local
+server that speaks the OpenAI chat wire format and answers each model request with the next
+scripted step: text, tool calls or an HTTP error. The agent runs its real loop against it, so every
+hook, callback and refusal check runs as in production.
+
+## A whole run with scripted tool calls
+
+The model below asks for five tool calls in one step. The plugin under test is the `protect-data`
+guard from [Block a tool call](/loopzero/hooks/block-a-tool-call). It refuses two deletes, one of
+them the `tmp/../data/customers.db` path that a plain `startsWith("tmp/")` check would let
+through. A `PreToolUse` command from the project's `hooks.json` refuses one write, and the other
+two calls run. The test
+then reads the tool results from the second model request, which is exactly what a real model
+would have read.
+
+<RunInSandbox example="hooks-scripted-run" title="Test hooks with a scripted model" description="A plugin veto and a file hook veto in one run, with no model key" />
+
+<include cwd lang="ts" meta='title="hooks-scripted-run.ts"'>examples/hooks-scripted-run.ts</include>
+
+It prints the same on every run:
+
+<include cwd lang="text">components/example-outputs/hooks-scripted-run.txt</include>
+
+What it shows:
+
+- Every call reached `pre_tool_call`, but only the two allowed calls reached `onToolStart`. The
+  traversal path was refused like the plain one. A
+  refused call fires none of the tool callbacks.
+- The plugin decides before the file hook. A call a plugin blocks never reaches a `PreToolUse`
+  command, and the matcher `^write_file$` keeps the command away from every delete anyway.
+- `permission_denied` carries `source: "plugin"` or `source: "file_hook"` and your message without
+  the prefix. The model reads the prefixed text: `Plugin blocked this tool call: ` or
+  `Hook denied this tool call: `.
+- `.env.local` reached the hook. Paths such as `.envrc` or `.npmrc` would not: the SDK's
+  protected-path floor refuses them before any hook runs.
+- `model.requests[1]` is the second request the agent sent. Its `tool` messages hold the results in
+  call order.
+
+## Pieces of the scripted server
+
+| Name | What it does |
+| --- | --- |
+| `startScriptedModelServer({ steps, wire? })` | Starts the server on a free loopback port. `wire` is `"openai"` (default) or `"ollama"` |
+| A step `{ text }` | The model answers with this text and no tool call |
+| A step `{ toolCalls: [{ name, input, id? }], text? }` | The model asks for these tool calls, in one step. `id` is ignored on the `"ollama"` wire |
+| A step `{ error: { status, body?, retryAfterSeconds? } }` | The request fails with this HTTP status |
+| `server.model` | Pass it as `model` to `Agent.create`. The server needs no key. The examples pass `apiKey: "test"`, a placeholder the server ignores |
+| `server.requests` | Every request body received, in order. `messages` holds `{ role, content }` |
+| `server.assertConsumed()` | Throws `UnconsumedModelStepsError` when steps are left, or the first `UnexpectedModelCallError` when the agent asked for more steps than you scripted. Both errors are exported from `loopzero-sdk/testing`, see below |
+| `server.close()` | Stops the server |
+
+A request with no step left is answered with HTTP 500, so the run usually ends with an error, and
+`assertConsumed()` reports it.
+
+| Error | `code` | Field | Message |
+| --- | --- | --- | --- |
+| `UnexpectedModelCallError` | `unexpected_model_call` | `callIndex: number`, the one-based number of the request that had no step | `Unexpected model call <callIndex>: the script has only <n> steps.` (`1 step.` for one) |
+| `UnconsumedModelStepsError` | `unconsumed_model_steps` | `remaining: number`, how many steps were never requested | `<remaining> scripted model steps remain unconsumed.` (`1 scripted model step remain unconsumed.` for one) |
+
+Read `callIndex` to find the request the agent made beyond your script, then look at
+`server.requests[callIndex - 1]` to see what it sent. Read `remaining` to see how many of your steps
+were never used, which usually means a hook ended the run early.
+
+## Count the extra model calls of a `Stop` hook
+
+A `Stop` command that prints feedback sends the model another prompt. The SDK does this at most
+twice per run. A test pins that down by scripting three answers and counting requests:
+
+```ts title="stop-hook.test.ts"
+// Scripted model: the test counts the model calls a Stop hook causes, which a real model cannot make repeatable.
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [{ text: "first answer" }, { text: "second answer" }, { text: "third answer" }],
+});
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "stop-hook-state-"));
+
+// A Stop command that always asks for more.
+const project = mkdtempSync(join(tmpdir(), "stop-hook-"));
+mkdirSync(join(project, ".loopzero"));
+writeFileSync(
+  join(project, ".loopzero", "hooks.json"),
+  JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo 'Cite the file you changed.'" }] }] } }),
+);
+
+const agent = await Agent.create({
+  apiKey: "test",
+  model: model.model,
+  local: { cwd: project, settingSources: ["project"] },
+});
+const result = await (await agent.send("Fix the typo.")).wait();
+
+console.log("status:", result.status);
+console.log("result:", result.result);
+console.log("model calls:", model.requests.length);
+const lastUserMessages = model.requests.at(-1)?.messages.filter((m) => m.role === "user").map((m) => m.content);
+console.log("user messages in the last request:", lastUserMessages);
+
+model.assertConsumed();
+await agent.dispose();
+await model.close();
+```
+
+```text
+status: finished
+result: third answer
+model calls: 3
+user messages in the last request: [
+  'Fix the typo.',
+  'Cite the file you changed.',
+  'Cite the file you changed.'
+]
+```
+
+The hook asked three times. The first two feedbacks became user messages and new model calls; the
+third was ignored and the third answer stayed the result. See
+[`Stop` can re-prompt](/loopzero/hooks/add-a-file-based-hook#stop-can-re-prompt).
+
+## Tips
+
+- **Keep state out of your home folder.** A local agent writes its registry and session summaries
+  under `~/.loopzero/projects/...`. Set `LOOPZERO_STATE_DIR` to a temporary directory before
+  `Agent.create`, as the examples do, so tests do not share state or collide on an `agentId`.
+- **Sort what parallel calls record.** The calls of one step can run at the same time, so their
+  hooks and callbacks fire in any order. Sort, or key by `callId` or `toolUseId`, before you compare.
+- **Wait for what nothing waits for.** A `PostToolUse` command starts as soon as its tool call has
+  finished, while the run goes on: it can still be running when the next model call is made or
+  when the run ends. A `post_assistant_reply` handler starts when the run's result is ready. The run
+  waits for neither. Poll for their effect, such as a line in an audit file, with a time limit.
+- **Read failures from a diagnostics sink.** A plugin hook that throws (other than `pre_tool_call`)
+  is skipped and reported only to the sink. Call `setDiagnosticsSink` in the test and fail on
+  `hook failed` lines. See [See hook failures](/loopzero/hooks/advanced#see-hook-failures).
+- **Use a real model for wording.** The scripted server proves what your hooks do. It cannot show
+  how a real model reacts to a refusal message; check that by hand with a real model.
+
+## Next
+
+- [Block a tool call](/loopzero/hooks/block-a-tool-call): the guard plugin this page tests, and
+  `runPreToolCall` to test a chain of plugins without an agent.
+- [Add a file-based hook](/loopzero/hooks/add-a-file-based-hook): the `hooks.json` format and the
+  payload a command reads.
+- [Advanced](/loopzero/hooks/advanced): the order of refusals and the errors table.

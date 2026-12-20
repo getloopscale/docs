@@ -11,8 +11,15 @@ description: Typed hook handlers and reusable plugin factories, the order in whi
 type it with `TypedHookHandler`:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool, type TypedHookHandler } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 const logCall: TypedHookHandler<"post_tool_call"> = (call) => {
   console.log("tool:", call.name, "exit", call.result.exitCode);
@@ -82,8 +89,15 @@ The context types are exported by name too: `PreToolCallContext`, `PostToolCallC
 Return the plugin from a function to ship a hook that takes options, as the SDK's own plugins do:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, Tool, type GeneralPlugin } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 export function denyTools(names: readonly string[], reason = "This tool is disabled here."): GeneralPlugin {
   const denied = new Set(names);
@@ -133,6 +147,20 @@ This program passes one plugin to two agents and calls no model. `register` runs
 
 <include cwd lang="text">components/example-outputs/hooks-plugin-lifecycle.txt</include>
 
+## Run the chain outside an agent
+
+Two exports run plugins' `pre_tool_call` handlers without an agent or a model:
+
+- `runPreToolCall(plugins, ctx)` returns the decision of the whole chain for one call: the first
+  block, else the first defer, else `undefined`.
+- `guardTools(tools, plugins, { agentId, runId?, permissionMode? })` wraps `CustomTool` objects so
+  each handler runs the chain first, and rejects with `ToolCallBlockedError` on a block or a defer.
+
+Use the first to test several plugins together, and the second to apply the same policy to tools
+your application calls itself. Outside the agent loop a defer refuses the call; nothing holds it for
+a person. [Block a tool call](/loopzero/hooks/block-a-tool-call#test-the-policy-without-a-model)
+has a runnable example and the option tables.
+
 ## The order of refusals
 
 Before a tool runs, the SDK asks these in order. The first that refuses decides, the tool does not
@@ -140,10 +168,26 @@ run, and none of the tool callbacks fire.
 
 | Order | Check | The model reads | `permission_denied` `source` |
 | --- | --- | --- | --- |
+| 0 | The repeat window of `SendOptions.doomLoop`, only when the send sets `window` and `windowRepeatLimit` | ``Blocked: `<tool>` was already called <n> times with identical arguments in the last <window> calls. Try something different.`` | None: no event is sent |
 | 1 | A fork's `allowedTools`, or `SendOptions.activeTools` | `Tool blocked by fork whitelist: <reason>` | `fork_whitelist` |
 | 2 | The permission floor: protected and critical paths, in every permission mode | The floor's reason | `floor` |
 | 3 | Plugin `pre_tool_call` handlers, including a [permissions](/loopzero/permissions) plugin | `Plugin blocked this tool call: <message>` | `plugin` |
 | 4 | File `PreToolUse` commands | `Hook denied this tool call: <reason>` | `file_hook` |
+
+Step 0 runs for all the calls of a model step before any of them is dispatched. It counts calls with
+the same tool name, as the model wrote it, and the same arguments, over the last `window` calls of
+the run, refused ones included. A call already seen `windowRepeatLimit` times is refused there: it
+reaches no `pre_tool_call` handler, no `PreToolUse` command and no callback, and sends no
+`permission_denied` event. It still appears in `transform_tool_result`, which can read and
+rewrite its refusal text. In a scripted run with two identical `get_time` calls in one step and
+`doomLoop: { window: 4, windowRepeatLimit: 1 }`, `pre_tool_call` fired once and no
+`permission_denied` event came. So counting `permission_denied` events or `pre_tool_call`
+invocations does not count every refused call; read the results in `transform_tool_result` too.
+Its `toolCalls` leaves out a call deferred in that step: a deferred call reaches the transform only
+when a person resumes it, and never if nobody resumes it. A resume runs one transform for all the
+calls it resumes, allowed and denied, in one `toolCalls` list. Both values
+must be positive integers and set together, or `send()` rejects with `ConfigurationError`
+`invalid_doom_loop` (see [errors](#errors) for the two messages).
 
 None of these results is marked as an error. At step 3 a `{ defer: true }` decision does not stop
 the other plugins: the SDK keeps asking them, and a later `{ block: true }` wins over the defer.
@@ -168,7 +212,14 @@ dropped:
 - a leftover `.loopzero/hooks/*.md` folder, which is no longer read.
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Agent, Plugin, setDiagnosticsSink } from "loopzero-sdk";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 // Send SDK diagnostics to your own log. Here they are printed.
 setDiagnosticsSink((message) => console.log("diagnostic:", message.trimEnd()));
@@ -206,8 +257,10 @@ would otherwise disappear unnoticed: an event name the SDK does not fire, and
 
 ## Hooks and other agents
 
-- **Code plugins are per agent.** Pass them to each agent that needs them. A cloud agent ignores
-  them: its payload carries only plugin names from `plugins: { enabled: [...] }`. This was read from
+- **Code plugins are per agent.** Pass them to each agent that needs them, in `plugins` as an
+  array or in `plugins: { enabled, code }` next to named plugins (see
+  [Attach plugins to an agent](/loopzero/hooks/plugin-hooks#attach-plugins-to-an-agent)). A cloud
+  agent ignores them: its payload carries only plugin names from `plugins: { enabled: [...] }`. This was read from
   the code, not tested against the platform.
 - **File hooks are per working directory.** A local agent with project settings on reads the hook
   files of its own `cwd`. It reads none when the operator's managed settings declare
@@ -229,7 +282,7 @@ would otherwise disappear unnoticed: an event name the SDK does not fire, and
 
 | Code | Thrown by | Cause |
 | --- | --- | --- |
-| `hook_denied` | `agent.send()` | A file `UserPromptSubmit` command denied. Message `preRun hook denied execution: <reason>` |
+| `hook_denied` | `agent.send()` | A file `UserPromptSubmit` command denied. Message `preRun hook denied execution: <reason>`, with the reason as in [How a command decides](/loopzero/hooks/add-a-file-based-hook#how-a-command-decides), or `unspecified` when a JSON denial has no reason |
 | `agent_loop_failed` | On `result.error` | A `pre_tool_call` handler threw, or a file `PreToolUse` or `Stop` command printed JSON `null`; the run ended with status `error`. A `UserPromptSubmit` command that prints `null` makes `send()` reject with a `TypeError` instead, and from `PostToolUse` it is ignored |
 | `hooks_json_invalid` | `Agent.create` | A hook file is not JSON, or its structure is wrong |
 | `hooks_unsupported_type` | `Agent.create` | A command's `type` is not `"command"` |
@@ -238,9 +291,15 @@ would otherwise disappear unnoticed: an event name the SDK does not fire, and
 | `hooks_read_error` | `Agent.create` | A hook file exists but cannot be read |
 | `hook_fingerprint_invalid` | `fingerprintHookGate` | A listed fingerprint is not 64 hex characters |
 | `programmatic_hooks_rejected` | `Agent.create` | A top-level `hooks` option; the gate belongs in `local.hooks` |
+| `invalid_doom_loop` | `agent.send()` | Only one of the two is set: ``doomLoop.window and doomLoop.windowRepeatLimit must be set together (missing <window or windowRepeatLimit>).`` Or one is not a positive integer: ``doomLoop.<window or windowRepeatLimit> must be a positive integer (received <value>).`` |
 
 All are `ConfigurationError` from `loopzero-sdk/errors`, except `agent_loop_failed`, which is the
-`code` of `result.error`. With `throwOnError: true`, `wait()` rejects with `result.error.cause`:
+`code` of `result.error`. Two more errors have no code: a tool wrapped with `guardTools` rejects
+with `ToolCallBlockedError` (message `Plugin blocked this tool call: <message>`) when a plugin
+blocks or defers, and an approval gate's `approve` that throws for a `UserPromptSubmit` command
+makes `send()` reject with that error unchanged. For `PreToolUse` and `Stop` the same failure ends
+the run with `agent_loop_failed`, and for `PostToolUse` it is swallowed (see
+[Approve hook commands](/loopzero/hooks/approve-hook-commands#when-the-gate-fails)). With `throwOnError: true`, `wait()` rejects with `result.error.cause`:
 an `UnknownAgentError` with code `agent_loop_failed` when the hook threw a plain `Error`, or the
 thrown error unchanged when it is already an SDK error, such as a `ConfigurationError` with your
 own code. Catch `LoopZeroAgentError` there, not one code. Errors thrown by `onBeforeCreate` and `onBeforeSend` reach the caller
@@ -250,11 +309,15 @@ This program gives a project a `UserPromptSubmit` command that refuses every pro
 the refusal:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 import { ConfigurationError } from "loopzero-sdk/errors";
+
+// Keep the SDK's registry and session files in a temporary directory, not under your home folder.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-state-"));
 
 // A project whose UserPromptSubmit command exits 1: that is a denial, with stderr as the reason.
 const project = mkdtempSync(join(tmpdir(), "hooks-denied-"));
@@ -291,4 +354,5 @@ It prints `Refused by the project's policy: preRun hook denied execution: Prompt
 
 - [Plugin hooks](/loopzero/hooks/plugin-hooks): what each hook receives and returns.
 - [Approve hook commands](/loopzero/hooks/approve-hook-commands): control which shell commands run.
+- [Test hooks](/loopzero/hooks/test-hooks): check hooks in a test with a scripted model.
 - [Permissions](/loopzero/permissions): rule-based tool gating built on `pre_tool_call`.

@@ -9,32 +9,89 @@ A hook is code that runs at a fixed point of an agent run: before a tool call, a
 answers, when the run ends. Use hooks to log what the agent does, refuse a tool call, rewrite a tool
 result before the model reads it, or add context to a prompt.
 
-LoopZero has three kinds, and they differ in who writes them and what they can change:
+LoopZero has three kinds, and they differ in who writes them and what they can change. This
+program uses all three: a shell command from the project's `.loopzero/hooks.json` logs the prompt,
+a plugin hook refuses `delete_file`, and an agent callback reports each tool that ran.
 
-```ts
-import { Agent, Plugin } from "loopzero-sdk";
+```ts title="three-kinds.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY (or pass apiKey to Agent.create).
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
 
+// Keep the SDK's own state files in a temporary directory.
+process.env.LOOPZERO_STATE_DIR = mkdtempSync(join(tmpdir(), "hooks-overview-state-"));
+
+// File-based hook: the project logs every prompt with a shell command.
+const project = mkdtempSync(join(tmpdir(), "hooks-overview-"));
+mkdirSync(join(project, ".loopzero"));
+writeFileSync(
+  join(project, ".loopzero", "hooks.json"),
+  JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt received >> prompts.log" }] }] } }),
+);
+
+// Plugin hook: can refuse a call.
 const guard = Plugin.create({
   kind: "general",
   name: "guard",
   version: "1.0.0",
   register(ctx) {
-    // Plugin hook: can refuse the call.
     ctx.on("pre_tool_call", (call) =>
       call.name === "delete_file" ? { block: true, message: "Deleting files is not allowed." } : undefined,
     );
   },
 });
 
+const tools = [
+  Tool.create({
+    name: "read_file",
+    description: "Read a file.",
+    inputSchema: z.object({ path: z.string() }),
+    handler: ({ path }) => `contents of ${path}: buy milk`,
+  }),
+  Tool.create({
+    name: "delete_file",
+    description: "Delete a file.",
+    inputSchema: z.object({ path: z.string() }),
+    handler: ({ path }) => `deleted ${path}`,
+  }),
+];
+
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "Use the tools for every file request. Do not retry a refused call.",
+  tools,
   plugins: [guard],
   // Agent callback: observes only.
-  onToolEnd: ({ toolName, durationMs }) => console.log(`${toolName} took ${durationMs} ms`),
-  // File-based hooks: shell commands from .loopzero/hooks.json in cwd.
-  local: { cwd: process.cwd(), settingSources: ["project"] },
+  onToolEnd: ({ toolName }) => console.log(`onToolEnd: ${toolName} ran`),
+  local: { cwd: project, settingSources: ["project"] }, // turns .loopzero/hooks.json on
 });
+
+const run = await agent.send("Read notes.txt, then delete it.", {
+  onRunEvent: (event) => {
+    if (event.type === "permission_denied") console.log(`refused by ${event.source}: ${event.toolName}`);
+  },
+});
+const result = await run.wait();
+console.log("prompts.log:", readFileSync(join(project, "prompts.log"), "utf8").trim());
+console.log("status:", result.status);
+await agent.dispose();
 ```
+
+When the model reads the file and then tries to delete it, it prints:
+
+```text
+onToolEnd: read_file ran
+refused by plugin: delete_file
+prompts.log: prompt received
+status: finished
+```
+
+The refused call fires no `onToolEnd`, and the run goes on: the model reads the refusal as a tool
+result and answers. A model can also stop after the read; then the `refused by plugin` line is
+missing.
 
 ## Which kind to use
 
@@ -89,7 +146,12 @@ can run in parallel, so the tool hooks of different calls can overlap.
    `ctx.injectMessage` are added before the user's message.
 5. For each model call: `pre_llm_call`, the call, `post_llm_call`. Text the model returned goes
    through `transform_llm_output`.
-6. For each tool call the model makes, in this order: the tool list of a fork or of `activeTools`,
+6. When the send sets a repeat window (`SendOptions.doomLoop` with `window` and
+   `windowRepeatLimit`, off by default), a call that repeats an identical earlier call too often is
+   refused first: it reaches none of the checks below, no `pre_tool_call` or `PreToolUse` hook
+   and no tool callback, and no `permission_denied` event is sent. Its refusal text still reaches
+   `transform_tool_result` in step 7. See [the order of refusals](/loopzero/hooks/advanced#the-order-of-refusals).
+   For each other tool call the model makes, in this order: the tool list of a fork or of `activeTools`,
    the permission floor, plugin `pre_tool_call`, file `PreToolUse`. The first one that refuses wins and the tool does not run. Otherwise
    `onToolStart`, argument validation then the handler, `onToolEnd` or `onToolError`, plugin `post_tool_call`, and file
    `PostToolUse` in the background.
@@ -124,5 +186,6 @@ The [plugin lifecycle example](/loopzero/hooks/plugin-hooks#see-the-order) print
   `.loopzero/hooks.json`.
 - [Approve hook commands](/loopzero/hooks/approve-hook-commands): decide which project commands may
   run.
+- [Test hooks](/loopzero/hooks/test-hooks): run hooks in a test against a scripted model.
 - [Advanced](/loopzero/hooks/advanced): typed handlers, the order of vetoes, diagnostics and every
   error code.
