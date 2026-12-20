@@ -1,0 +1,144 @@
+---
+title: Test a personality
+description: See the exact system prompt, messages and tools a personality produces, and assert in a test that a personality's tool list holds, with a scripted local model and no API key.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test a personality
+
+A personality changes the request the agent sends: the system prompt, one message in the conversation
+and the tool list. A real model only tells you about these indirectly, in words that change from run
+to run. The scripted model server from `loopzero-sdk/testing` records every request it receives and
+answers from a script, so you can read the request itself and assert on it. It needs no key and no
+outside model service. It is a local HTTP server on `127.0.0.1`, so the test must be allowed to open a
+port and connect to it.
+
+## See the request
+
+The example below gives an agent a base prompt and two tools, `lookup_order` and `refund_order`, and
+a personality `read-only` whose file allows only `lookup_order`. It sends one message before the
+switch, one after `usePersonality("read-only")` and one after `usePersonality("none")`, then prints
+each request the server recorded: every message with its role, then the names of the tools offered.
+
+<RunInSandbox example="personalities-request" title="Test a personality" description="The request the model receives before, during and after a personality" />
+
+<include cwd lang="ts" meta='title="personalities-request.ts"'>examples/personalities-request.ts</include>
+
+The server answers the same way every time, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/personalities-request.txt</include>
+
+## What it shows
+
+- **The body comes after your prompt.** In the second request the system message is the base prompt,
+  a blank line, then the body of `read-only.md`. Nothing else in the file reaches the model.
+- **The switch adds one user message.** `[persona switched to read-only]` sits in the history before
+  the message you sent next, and `[persona cleared]` after the clear. Both stay in the conversation.
+- **The `tools` list is applied to the request.** Under `read-only`, `refund_order` is not in the
+  request at all. After the clear, both tools are back.
+- **The history survives both switches.** The third request still holds the first question and the
+  first answer.
+
+`server.requests[i].messages` holds the messages as sent on the OpenAI chat wire, which the scripted
+server speaks, so the system prompt is one string. Anthropic models get the same text split into
+blocks ([the system prompt](/loopzero/personalities/prompt-and-tools#the-system-prompt)).
+
+## Assert that a tool stays out of reach
+
+The `tools` list holds even when the model asks for a tool it was not offered. The test below
+scripts a model that calls `refund_order` while `read-only` is active. The SDK does not run the
+handler: the call ends with an error, the model gets the tool result `[stderr]\nUnknown tool refund_order`
+(`[stderr]`, a newline, then the message), and the run goes on to its next turn.
+
+```ts title="read-only.test.ts"
+// Scripted model: the test needs a model that calls a tool the personality removed, which a real model will not do on demand.
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Tool } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+import { z } from "zod";
+
+const cwd = await mkdtemp(join(tmpdir(), "read-only-test-"));
+process.env.HOME = await mkdtemp(join(tmpdir(), "home-")); // ignore personalities in your real home folder
+await mkdir(join(cwd, ".loopzero", "personalities"), { recursive: true });
+await writeFile(
+  join(cwd, ".loopzero", "personalities", "read-only.md"),
+  "---\nname: read-only\ntools: [lookup_order]\n---\nYou may look orders up. You may not change them.\n",
+);
+
+let refunds = 0;
+const lookupOrder = Tool.create({
+  name: "lookup_order",
+  description: "Look up an order by its number.",
+  inputSchema: z.object({ order: z.number() }),
+  handler: ({ order }) => JSON.stringify({ order, status: "shipped" }),
+});
+const refundOrder = Tool.create({
+  name: "refund_order",
+  description: "Refund an order by its number.",
+  inputSchema: z.object({ order: z.number() }),
+  handler: ({ order }) => {
+    refunds++;
+    return `order ${order} refunded`;
+  },
+});
+
+// Turn 1: the model asks for refund_order anyway. Turn 2: it answers in text.
+const server = await startScriptedModelServer({
+  steps: [{ toolCalls: [{ name: "refund_order", input: { order: 7 } }] }, { text: "I cannot refund orders." }],
+});
+const agent = await Agent.create({
+  model: server.model,
+  tools: [lookupOrder, refundOrder],
+  local: { cwd, sessionDir: join(cwd, "sessions") },
+});
+
+try {
+  await agent.usePersonality?.("read-only");
+  const result = await (await agent.send("Refund order 7.")).wait();
+
+  const offered = (server.requests[0].tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+  assert.deepEqual(offered, ["lookup_order"]);
+  assert.equal(refunds, 0);
+  const toolResult = server.requests[1].messages.find((m) => m.role === "tool");
+  assert.match(String(toolResult?.content), /Unknown tool refund_order/);
+  assert.equal(result.status, "finished");
+  server.assertConsumed();
+  console.log("ok: refund_order was not offered and did not run");
+} finally {
+  await agent.dispose?.();
+  await server.close();
+}
+```
+
+It prints `ok: refund_order was not offered and did not run`. If a change to the file or to your
+tools breaks the rule, an `assert` throws and the process exits with an error, which fails a CI job.
+
+Use the same pattern for the other parts of a personality:
+
+| To check | Read |
+| --- | --- |
+| The body reached the model | `server.requests[i].messages[0].content` ends with the body |
+| The switch message is in the history | a `user` message `[persona switched to <name>]` |
+| The tools offered | `server.requests[i].tools`, each entry's `function.name` |
+| A tool call was refused | the `tool` message after the call, whose text contains `Unknown tool <name>` |
+
+## What this does not test
+
+- **The files on disk.** A test that writes its own personality file proves the SDK's behaviour, not
+  your files. To check the files you ship, call `usePersonality("none")` on a throwaway agent, as in
+  [Check the files at startup](/loopzero/personalities/write-a-personality#check-the-files-at-startup).
+- **How a real model follows the body.** Whether a model actually writes like a pirate or refuses a
+  refund in words is a matter for an [eval](/loopzero/evals), run against the real model.
+
+## Next
+
+- [What a personality changes](/loopzero/personalities/prompt-and-tools): the order of the system
+  prompt parts and every rule of the tools list.
+- [Write a personality](/loopzero/personalities/write-a-personality): the file format and a startup
+  check for your files.
+- [See and test the final prompt](/loopzero/prompts/test-the-final-prompt): the same server, for
+  every block of the system prompt.
