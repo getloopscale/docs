@@ -42,6 +42,9 @@ import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
 
 const dir = mkdtempSync(join(tmpdir(), "server-conversations-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
 
 // What the signed-in user may see. A real app reads this from its database.
 const accounts = new Map([["u_1", { name: "Ada", plan: "pro" }], ["u_2", { name: "Lin", plan: "free" }]]);
@@ -153,8 +156,16 @@ tools see. Keep the default `"followup"` when `context` carries identity or perm
 
 ## Requests for the same conversation
 
-Two requests that lease the same key get the same agent. The second `send()` waits for the first
-turn and runs after it (`queueMode: "followup"`, the default). Both requests get their own reply.
+Two requests that lease the same key get the same agent, as long as the
+[live-agent registry](#bound-memory-with-the-live-agent-registry) caches it. The second `send()`
+waits for the first turn and runs after it (`queueMode: "followup"`, the default). Both requests
+get their own reply.
+
+With `Agent.registry.configure({ maxAgents: 0 })` the registry caches nothing, and that guarantee
+is gone. Each lease asks the registry again, and it shares an agent only between builds that
+overlap in time. A request that leases a key while another request holds it gets the same agent
+id but a second agent instance, with its own queue, so its turn does not wait for the other. Keep
+`maxAgents` above the number of conversations you serve at the same time.
 With `"steer"` or `"collect"` the second request can get the first request's `Run` back, and both
 answer with the same reply; the
 [queue modes table](/loopzero/server/serve-an-agent-over-http#things-to-know-before-you-deploy-this)
@@ -167,9 +178,61 @@ lists when.
 | `open` | `(key, context) => AgentOptions \| Promise<AgentOptions>` | | Builds the options for the agent of `key` when it opens. Required unless `agent` is given |
 | `agent` | `({ key, agentId, context }) => SDKAgent \| Promise<SDKAgent>` | | Builds the agent yourself instead of `Agent.lease`. Concurrent leases of one key share one call. The pool disposes what it returns |
 | `idleMs` | `number` | No idle sweep | Retires an agent no request holds after this many ms without use |
-| `maxOpen` | `number` | No bound | Retires the least recently used agent no request holds when more are open. When every agent is held, the pool keeps them all and goes over `maxOpen`. It reports this once as a diagnostic, which is silent unless a diagnostics sink is configured |
+| `maxOpen` | `number` | No bound | Retires the least recently used agent no request holds when more are open. The pool checks only when a lease is taken. When every agent is held at that moment, the pool keeps them all and goes over `maxOpen`, and it reports this once as a diagnostic, which is silent unless a diagnostics sink is configured. Releasing leases does not bring the count down: after a burst, the pool stays over `maxOpen` until the next `lease()` of any key, or until the idle sweep of `idleMs` retires agents |
 | `generations` | `GenerationStore` | `memoryGenerations()` | Where the generation of each key is kept. The default forgets them when the process exits. `jsonGenerations(file)` keeps them in a JSON file. See [Reset and restarts](#reset-and-restarts) |
 | `agentId` | `(key, generation) => string` | `` `${key}-g${generation}` `` | The agent id for a key. Ids must be unique |
+
+The block below shows when `maxOpen` takes effect, and what `maxAgents: 0` does to two leases of
+one key:
+
+```ts title="pool-limits.ts"
+// Needs: an api key for the model in OPENAI_API_KEY or LOOPZERO_API_KEY. Any key of the right shape works: this block opens agents and sends no message, so no model is called
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "server-pool-limits-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
+const open = () => ({ apiKey: process.env.OPENAI_API_KEY, model: { id: "openai/gpt-4o-mini" }, local: { cwd: dir, sessionDir: dir } });
+
+// maxOpen: 1, with two conversations held at once.
+const pool = Agent.sessionPool({ open, maxOpen: 1 });
+const x = await pool.lease("x");
+const y = await pool.lease("y");
+x.release();
+y.release();
+console.log("after both releases:", pool.heldIds().join(", "));
+(await pool.lease("y")).release();
+await new Promise((resolve) => setTimeout(resolve, 100)); // the retired agent is disposed in the background
+console.log("after the next lease:", pool.heldIds().join(", "));
+await pool.disposeAll();
+
+// maxAgents: 0, with one conversation leased twice at once.
+Agent.registry.configure({ maxAgents: 0 });
+const uncached = Agent.sessionPool({ open });
+const a = await uncached.lease("abc");
+const b = await uncached.lease("abc");
+console.log("same id:", a.agentId === b.agentId, "same agent:", a.agent === b.agent);
+a.release();
+b.release();
+await uncached.disposeAll();
+await a.agent.dispose();
+await b.agent.dispose();
+```
+
+It prints:
+
+```text
+after both releases: x-g0, y-g0
+after the next lease: y-g0
+same id: true same agent: false
+```
+
+The pool keeps only the last of the two instances. `disposeAll()` disposes that one and leaves the
+other open today, which is why the block disposes both itself.
 
 The `context` argument of `open` and `agent` is the second argument of `pool.lease(key, context)`.
 It is a different thing from the `context` of `send()`.
@@ -208,6 +271,9 @@ import { join } from "node:path";
 import { Agent, jsonGenerations, memoryGenerations, type GenerationStore } from "loopzero-sdk";
 
 const dir = mkdtempSync(join(tmpdir(), "server-generations-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
 const open = () => ({
   apiKey: process.env.OPENAI_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
@@ -307,8 +373,9 @@ Two behaviours surprise people:
 - **`onEvict` is replaced on every `configure()` call.** `configure({ maxAgents: 200 })` without
   `onEvict` removes a listener you set earlier. The numeric options left out keep their values.
 
-`Agent.getOrCreate` calls for one id that overlap share one build, with or without the cache, so
-two concurrent requests never get two agents for one id.
+`Agent.getOrCreate` calls for one id that overlap share one build, with or without the cache. A
+call that starts after the build finished gets the cached agent. With `maxAgents: 0` there is
+none, so it builds a second agent for the same id while the first is still in use.
 
 Negative numbers are clamped, not rejected: to 0 for `maxAgents` and `idleTimeoutMs`, and to 1000 ms
 for `sweepIntervalMs`.
@@ -318,6 +385,7 @@ for `sweepIntervalMs`.
 - [Sign users in with OAuth](/loopzero/server/auth): where the user id in the key comes from.
 - [Stream the reply](/loopzero/server/stream-responses): the streaming version of the handler.
 - [Sessions](/loopzero/sessions): where conversations are stored and how to resume one.
+- [Test your server](/loopzero/server/test-your-server): check that a tool sees the right user, with a scripted model.
 - [Advanced](/loopzero/server/advanced): building blocks and every error code.
 
 ## Reference

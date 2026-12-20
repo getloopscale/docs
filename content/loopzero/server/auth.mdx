@@ -104,11 +104,26 @@ interface SessionManager<TSession> {
 | `createSessionWeb` | `finishSignInWeb` | Append the session `Set-Cookie` to `headers`. Optional; must issue a fresh session id, because the Web flow does not call `rotateSession` |
 | `getCookieSecret` | `Auth.create` | Optional. The secret that encrypts the transaction cookie. With an array, the first entry is used |
 
-You can write a manager over any store. `createSessionManager(config)` from
-`loopzero/server/auth` is a ready one that keeps the session encrypted in the cookie itself; it has
-neither `createSessionWeb` nor `getCookieSecret`. Its `rotateSession` decrypts the old cookie and
-writes a fresh encrypted copy. It keeps no server-side record, so a copy of the old cookie stays
-valid until its `maxAge` runs out.
+You can write a manager over any store. `loopzero/server/auth` has two ready ones that keep the
+session encrypted in the cookie itself, with the same options:
+
+| Function | For | Methods |
+| --- | --- | --- |
+| `createSessionManager(config)` | Node `IncomingMessage` and `ServerResponse` | `getSession(req)`, `getSessionWithMeta(req)`, `createSession(res, data)`, `destroySession(res)`, `rotateSession(req, res)` |
+| `createSessionManagerWeb(config)` | Web `Request`, writing `Set-Cookie` into a `Headers` | `getSession(request)`, `getSessionWithMeta(request)`, `createSession(headers, data)`, `destroySession(headers)`, `rotateSession(request, headers)` |
+
+The Node one fits `Auth.create` as it is. It has neither `createSessionWeb` nor `getCookieSecret`.
+The Web one does not fit on its own, because its methods take a `Request` and `Headers`: wire its
+`createSession` in as `createSessionWeb`, as [Web Request and Response](#web-request-and-response)
+shows. `rotateSession` decrypts the old cookie and writes a fresh encrypted copy. Neither keeps a
+server-side record, so a copy of the old cookie stays valid until its `maxAge` runs out.
+
+`getSessionWithMeta` returns `{ data, meta }`. `meta.secretIndex` is the index of the secret that
+decrypted the cookie, and `meta.needsReencrypt` is `true` when that was not the first one and the session has not expired. An expired cookie gives `data: null` and `needsReencrypt: false`, even when an old secret decrypted it, so check `needsReencrypt` rather than `secretIndex`. After
+you rotate the secret, `rotateIfNeeded(manager, req, res)` and `rotateIfNeededWeb(manager, request,
+headers)` read the session and, when `needsReencrypt` is set, write the cookie again with the newest
+secret. Both return the session, or `null`. Call one on each request, so active users move to the
+new secret before you drop the old one.
 
 ### `createSessionManager` options
 
@@ -184,6 +199,7 @@ accept both, as the GitHub and Google providers do.
 
 ```ts title="github-sign-in.ts"
 // Needs: a GitHub OAuth app whose callback URL is https://<your-host>/auth/github/callback, HTTPS in front of this server, and GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, PUBLIC_URL, and SESSION_SECRET and LOOPZERO_OAUTH_TX_SECRET each set to the output of openssl rand -hex 32
+// Runs until you stop it.
 import { createServer, type ServerResponse } from "node:http";
 import { github, type GitHubProfile } from "loopzero-auth-github";
 import { createSessionManager } from "loopzero/server/auth";
@@ -331,10 +347,14 @@ keeps them.
 ## Web Request and Response
 
 For a server that works with Web `Request` and `Response`, use `startSignInWeb` and
-`finishSignInWeb`. This program runs both halves with a stand-in provider and no network:
+`finishSignInWeb`. `finishSignInWeb` writes the session through the manager's `createSessionWeb`.
+This program connects `createSessionManagerWeb` to it, runs both halves of the flow with a
+stand-in provider and no network, reads the session on a later request, and moves a cookie written
+with an old secret to the new one:
 
 ```ts title="web-flow.ts"
 import { randomBytes } from "node:crypto";
+import { createSessionManager, createSessionManagerWeb, rotateIfNeededWeb } from "loopzero/server/auth";
 import { Auth, type AuthProvider, type SessionManager } from "loopzero-sdk/server/auth";
 
 interface AppSession {
@@ -348,16 +368,22 @@ const provider: AuthProvider<{ id: number }, "demo"> = {
   handleCallback: async () => ({ providerName: "demo", profile: { id: 7 } }),
 };
 
-const secret = randomBytes(32).toString("hex");
+// Session secrets, newest first. In production read them from the environment.
+const oldSecret = randomBytes(32).toString("hex");
+const newSecret = randomBytes(32).toString("hex");
+const config = { secret: [newSecret, oldSecret], cookieName: "app_session" };
+const web = createSessionManagerWeb<AppSession>(config);
+const node = createSessionManager<AppSession>(config);
+
+// Auth.create takes the SDK's SessionManager: the Node methods, plus createSessionWeb for finishSignInWeb.
+const txSecret = randomBytes(32).toString("hex");
 const session: SessionManager<AppSession> = {
-  getSession: async () => null,
-  createSession: async () => {},
-  destroySession: () => {},
-  rotateSession: async () => null,
-  createSessionWeb: async (headers, data) => {
-    headers.append("Set-Cookie", `sid=${encodeURIComponent(JSON.stringify(data))}; HttpOnly; Secure; SameSite=Lax; Path=/`);
-  },
-  getCookieSecret: () => secret,
+  getSession: (req) => node.getSession(req),
+  createSession: (res, data) => node.createSession(res, data),
+  destroySession: (res) => node.destroySession(res),
+  rotateSession: (req, res) => node.rotateSession(req, res),
+  createSessionWeb: (headers, data) => web.createSession(headers, data),
+  getCookieSecret: () => txSecret,
 };
 
 const auth = Auth.create<AppSession>({
@@ -381,7 +407,21 @@ const callback = new Request(`${origin}/auth/demo/callback?code=abc&state=${stat
 const headers = new Headers();
 const result = await auth.finishSignInWeb("demo", callback, headers);
 console.log(result);
-for (const line of headers.getSetCookie()) console.log(line);
+for (const line of headers.getSetCookie()) console.log(line.replace(/^app_session=[^;]+;/, "app_session=<encrypted>;"));
+
+// A later request reads the session cookie with the Web manager.
+const sessionCookie = headers.getSetCookie().find((line) => line.startsWith("app_session="))!.split(";")[0];
+console.log(await web.getSessionWithMeta(new Request(`${origin}/me`, { headers: { cookie: sessionCookie } })));
+
+// A cookie written before the secret rotation decrypts with the old secret and needs re-encryption.
+const before = new Headers();
+await createSessionManagerWeb<AppSession>({ secret: oldSecret, cookieName: "app_session" }).createSession(before, { userId: "demo:8" });
+const oldRequest = new Request(`${origin}/me`, { headers: { cookie: before.getSetCookie()[0].split(";")[0] } });
+console.log((await web.getSessionWithMeta(oldRequest)).meta);
+const response = new Headers();
+console.log(await rotateIfNeededWeb(web, oldRequest, response), "rewritten:", response.getSetCookie().length);
+const rotated = new Request(`${origin}/me`, { headers: { cookie: response.getSetCookie()[0].split(";")[0] } });
+console.log((await web.getSessionWithMeta(rotated)).meta);
 ```
 
 It prints:
@@ -390,19 +430,29 @@ It prints:
 302 https://idp.example.com/authorize
 __Host-loopzero_oauth_tx=<encrypted>; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600
 { session: { userId: 'demo:7' }, returnTo: '/settings?tab=keys' }
-sid=%7B%22userId%22%3A%22demo%3A7%22%7D; HttpOnly; Secure; SameSite=Lax; Path=/
+app_session=<encrypted>; HttpOnly; SameSite=Lax; Max-Age=604800; Path=/
 __Host-loopzero_oauth_tx=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT
+{
+  data: { userId: 'demo:7' },
+  meta: { secretIndex: 0, needsReencrypt: false }
+}
+{ secretIndex: 1, needsReencrypt: true }
+{ userId: 'demo:8' } rewritten: 1
+{ secretIndex: 0, needsReencrypt: false }
 ```
 
 Build your `Response` with the `headers` you passed, so both `Set-Cookie` lines reach the browser.
+The session cookie has no `Secure` here because `NODE_ENV` is not `production`. The transaction
+cookie always has it.
 
 `finishSignInWeb` checks for `createSessionWeb` only after the provider has exchanged the code. A
 session manager without it fails with `AuthConfigError` code `session_web_unsupported` at the first
 real sign-in, and that authorization code is spent. Check your manager has the method before you
 deploy.
 
-There is no Web version of `getSession`, `signIn` or `signOut`. Call your session manager directly
-for those.
+There is no Web version of `getSession`, `signIn` or `signOut` on `auth`. With
+`createSessionManagerWeb`, call `web.getSession(request)` to read the session and
+`web.destroySession(headers)` to sign out.
 
 ## Errors
 

@@ -1,0 +1,307 @@
+---
+title: Test your server
+description: Test an agent route with no model and no key using startScriptedModelServer from loopzero-sdk/testing, check what the model and the tools were sent, script provider failures and rate limits, and test a mounted LoopZero app agent and its client.
+---
+
+import { RunInSandbox } from '@/components/run-in-sandbox';
+
+# Test your server
+
+A route that calls a real model is slow to test, costs money and never answers the same way twice.
+`startScriptedModelServer` from `loopzero-sdk/testing` starts a local server that speaks a
+provider's wire protocol and answers each model call with the next step of a script: a reply, a tool
+call, or an HTTP error. You point the agent at it and test your route as a client would, with exact
+answers to assert on.
+
+Use it for what your code does around the model: status codes, validation, who the tools think is
+asking, what happens when the provider fails. It does not tell you whether a real model picks the
+right tool or writes a good answer.
+
+## Test a route end to end
+
+The program below is a route and its test in one file. The route keeps one agent per user and gives
+a tool the user's id through the send `context`. The test sends three requests and checks what the
+model and the tool were sent:
+
+<RunInSandbox example="server-test-route" title="Test an agent route" description="startScriptedModelServer + node:http route" />
+
+<include cwd lang="ts" meta='title="server-test-route.ts"'>examples/server-test-route.ts</include>
+
+The scripted answers are fixed, so this is the exact output:
+
+<include cwd lang="text">components/example-outputs/server-test-route.txt</include>
+
+What it shows:
+
+1. **A tool call and its reply.** The first request uses two scripted steps: the model calls
+   `my_account`, then answers. The tool read `u_1` from `ctx.context`, and the user id appears in
+   none of the request bodies the model server received: `model.requests` holds every body, so you
+   can assert on exactly what left your process.
+2. **Validation before the model.** The empty message gets a 400, and the model call count stays at
+   2. A test like this proves a bad request costs nothing.
+3. **A provider failure.** The third step answers HTTP 401. The run ends with `status: "error"` and
+   `result.error.code` `auth_failed`, and the route maps it to a 502. The step's `body` is what the
+   provider would send, here an OpenAI-style error object.
+4. **The script was used up.** `model.assertConsumed()` throws when the route made fewer model calls
+   than scripted, or more.
+
+The agent needs no key. The scripted server's model id on the `"openai"` wire is
+`lmstudio/fake-model`, and the `lmstudio` provider takes none, so `Agent.create` asks for no key.
+The `apiKey: "test"` in the example changes nothing: the scripted server ignores any key it gets.
+
+The example sets `LOOPZERO_STATE_DIR` and `LOOPZERO_HOME` to the temporary folder before it opens an
+agent. Without them, the SDK writes the agent registry and run notes under `~/.loopzero`, whatever
+`local.cwd` and `local.sessionDir` say. See
+[Where the SDK writes](/loopzero/server/serve-an-agent-over-http#where-the-sdk-writes).
+
+## Script options
+
+```text
+startScriptedModelServer(options: { steps: readonly ScriptedStep[]; wire?: "openai" | "ollama" }): Promise<ScriptedModelServer>
+```
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `steps` | `ScriptedStep[]` | Required | One step per model call, used in order |
+| `wire` | `"openai" \| "ollama"` | `"openai"` | `"openai"` answers `POST /v1/chat/completions`: as SSE when the request body has `"stream": true`, otherwise as one JSON `chat.completion` object. `"ollama"` answers `POST /api/chat` as NDJSON. Any other method or path gets 404 and is not recorded |
+
+Each step is one of three shapes:
+
+| Step | What the model call gets |
+| --- | --- |
+| `{ text }` | A reply with that text |
+| `{ toolCalls: [{ name, input, id? }], text? }` | A reply that calls those tools, with optional text beside them. `id` is ignored on the `"ollama"` wire |
+| `{ error: { status, body?, retryAfterSeconds? } }` | An HTTP error with that status. `body` is sent as JSON, by default `{ error: { message: "scripted error <status>" } }`. `retryAfterSeconds` sets the `Retry-After` header |
+
+The server it returns:
+
+| Member | What it is |
+| --- | --- |
+| `model` | `{ id, url }` to pass as the agent's `model`. The id is `lmstudio/fake-model` on the `"openai"` wire and `ollama/fake-model` on the `"ollama"` wire |
+| `url` | `http://127.0.0.1:<port>`. It listens on loopback only, on a port the system picks |
+| `requests` | Every request received, in order, as `FakeModelRequest`: `messages`, `tools`, `model`, `stream`, and the whole parsed `body`. A request whose body is not a JSON object is recorded as `{ messages: [], body: {}, error }` |
+| `assertConsumed()` | Throws `UnexpectedModelCallError` (code `unexpected_model_call`) when a call came after the last step, otherwise `UnconsumedModelStepsError` (code `unconsumed_model_steps`, message `<n> scripted model steps remain unconsumed.`, or `1 scripted model step remain unconsumed.`, and the count in `remaining`) when steps are left |
+| `close()` | Stops the server |
+
+A call that comes after the last step is answered with HTTP 500 and the body
+`{ error: { message: "no scripted model step left" } }`, so the run in progress fails. The error is
+only thrown later, by `assertConsumed()`, with the message
+`Unexpected model call 3: the script has only 2 steps.` Call `assertConsumed()` at the end of every
+test, or an extra model call goes unnoticed.
+
+A request body that is not JSON, or JSON that is not an object, gets 400 with
+`{ "error": "<reason>" }` and uses no step. The reason is `invalid JSON: <parser message>` or
+`request body is not a JSON object`, and it is also the `error` field of the recorded request. So
+`requests.length` counts such requests while `assertConsumed()` does not. Filter on `error` when
+you count model calls:
+
+```ts title="bad-request-body.ts"
+// Scripted model: this block shows how the scripted server records a body it cannot read.
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({ steps: [{ text: "one" }] });
+const endpoint = `${model.url}/v1/chat/completions`;
+
+const bad = await fetch(endpoint, { method: "POST", body: "{not json" });
+console.log(bad.status, await bad.text());
+const good = await fetch(endpoint, { method: "POST", body: JSON.stringify({ stream: false, messages: [{ role: "user", content: "hi" }] }) });
+console.log(good.status, good.headers.get("content-type"), (await good.json()).choices[0].message.content);
+
+console.log("recorded:", model.requests.length, "with an error:", model.requests.filter((request) => request.error !== undefined).length);
+model.assertConsumed();
+console.log("every step used");
+await model.close();
+```
+
+It prints:
+
+```text
+400 {"error":"invalid JSON: Expected property name or '}' in JSON at position 1 (line 1 column 2)"}
+200 application/json one
+recorded: 2 with an error: 1
+every step used
+```
+
+The parser message comes from Node and can change between Node versions.
+
+`startFakeModelServer(options?)` from the same module is the simpler cousin. It answers every call
+with the same reply, records requests the same way, and has no script and no `assertConsumed()`:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `reply` | `string \| (request: FakeModelRequest) => string` | `"ok"` | The text of every reply, or a function of the request that returns it |
+| `wire` | `"openai" \| "ollama"` | `"openai"` | As for `startScriptedModelServer` |
+| `host` | `string` | `"127.0.0.1"` | The address to listen on. Only a loopback address is accepted: `127.x.x.x`, `::1` or `localhost`. Anything else throws `startFakeModelServer: host must be a loopback address, got "<host>"` |
+
+## Test a rate limit
+
+A real provider cannot be made to rate limit you on demand. A script can. Here the first request
+meets one 429 and then a reply; the second meets three 429s in a row:
+
+```ts title="rate-limit.ts"
+// Scripted model: this block tests how a route behaves under rate limits, which a real provider cannot be made to do on demand.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [
+    { error: { status: 429, retryAfterSeconds: 1 } },
+    { text: "Back after the rate limit." },
+    { error: { status: 429 } },
+    { error: { status: 429 } },
+    { error: { status: 429 } },
+  ],
+});
+const dir = mkdtempSync(join(tmpdir(), "server-test-429-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
+const agent = await Agent.create({ apiKey: "test", model: model.model, local: { cwd: dir, sessionDir: dir } });
+
+async function chat(request: Request): Promise<Response> {
+  const { message } = (await request.json()) as { message: string };
+  const result = await (await agent.send(message)).wait();
+  if (result.status !== "finished") {
+    return Response.json({ error: result.error?.code ?? "run_failed" }, { status: result.error?.code === "rate_limit" ? 429 : 502 });
+  }
+  return Response.json({ reply: result.result });
+}
+
+const started = Date.now();
+for (const message of ["First question", "Second question"]) {
+  const response = await chat(new Request("http://localhost/chat", { method: "POST", body: JSON.stringify({ message }) }));
+  console.log(`${message}: ${response.status} ${JSON.stringify(await response.json())}`);
+  if (message === "First question") console.log("  waited for Retry-After:", Date.now() - started >= 1000);
+}
+console.log("model calls:", model.requests.length);
+model.assertConsumed();
+await agent.dispose();
+await model.close();
+```
+
+It prints:
+
+```text
+First question: 200 {"reply":"Back after the rate limit."}
+  waited for Retry-After: true
+Second question: 429 {"error":"rate_limit"}
+model calls: 5
+```
+
+The SDK tries a model call that gets a 429 up to three times in all before the run fails, and waits
+for the `Retry-After` the provider sends (here 1 second). Without the header the wait is random and
+under a second. Your route only sees the result: a reply, or `status: "error"` with code
+`rate_limit` once the tries are spent. [When a run fails](/loopzero/server/serve-an-agent-over-http#when-a-run-fails)
+has the details.
+
+## Test a mounted agent
+
+[`createLoopZeroHandler`](/loopzero/server/mount-app-agents) reads the model credential from the
+environment by provider, so the scripted server is reached on the `"ollama"` wire: the handler asks
+no key for an `ollama/...` model and calls it at `OLLAMA_HOST`. The agent file takes the scripted
+server's model id. The block below reads one reply as raw frames, replays the end of that run, and
+reads a second reply through the framework's client:
+
+```ts title="mounted-agent.ts"
+// Scripted model: this block tests a mounted agent offline, so the model's replies are fixed in advance.
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createAgentClient, HttpTransport } from "loopzero/client/core";
+import { createLoopZeroHandler } from "loopzero/server/handler";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+// The ollama wire: the handler reads its address from OLLAMA_HOST and asks no key for it.
+const model = await startScriptedModelServer({ wire: "ollama", steps: [{ text: "Hello Ada, welcome in." }, { text: "Hello again, Ada." }] });
+process.env.OLLAMA_HOST = model.url;
+
+// An app folder with one agent file that uses the scripted model.
+const projectRoot = mkdtempSync(join(tmpdir(), "server-test-mounted-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(projectRoot, ".state");
+process.env.LOOPZERO_HOME = join(projectRoot, ".home");
+mkdirSync(join(projectRoot, "agents"));
+writeFileSync(join(projectRoot, "package.json"), JSON.stringify({ type: "module" }));
+const entry = fileURLToPath(import.meta.resolve("loopzero-agents"));
+symlinkSync(entry.slice(0, entry.lastIndexOf("/node_modules/") + "/node_modules".length), join(projectRoot, "node_modules"), "dir");
+writeFileSync(
+  join(projectRoot, "agents", "greeter.ts"),
+  [
+    'import { AgentBuilder } from "loopzero-agents";',
+    'export const policy = "public";',
+    `export default AgentBuilder.create().model(${JSON.stringify(model.model.id)}).system("Greet whoever writes.").build();`,
+  ].join("\n"),
+);
+const handler = createLoopZeroHandler({ projectRoot, prefix: "/ai" });
+
+// 1. The raw response: a server-sent event stream.
+const response = await handler(
+  new Request("https://app.example.com/ai/greeter", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-LoopZero-Action": "1" },
+    body: JSON.stringify({ message: "Hi, I am Ada." }),
+  }),
+);
+const runId = response.headers.get("x-loopzero-run-id");
+console.log(response.status, response.headers.get("content-type"));
+console.log("run id header:", runId?.replace(/[0-9a-f-]{36}$/, "<uuid>"));
+function frames(body: string): string[] {
+  return body.split("\n\n").filter(Boolean).map((frame) => {
+    const id = /^id: (\d+)$/m.exec(frame)?.[1];
+    const data = /^data: (.*)$/m.exec(frame)?.[1] ?? "";
+    return data === "[DONE]" ? data : `${id} ${JSON.parse(data).type}`;
+  });
+}
+for (const frame of frames(await response.text())) console.log("  frame:", frame);
+
+// 2. Replay the run after frame 2, as a client that lost the connection would.
+const replay = await handler(new Request(`https://app.example.com/ai/greeter/runs/${runId}/stream`, { headers: { "Last-Event-ID": "2" } }));
+console.log("replay:", replay.status, frames(await replay.text()).join(", "));
+const unknown = await handler(new Request("https://app.example.com/ai/greeter/runs/run-unknown/stream"));
+console.log("unknown run:", unknown.status, await unknown.text());
+
+// 3. The same endpoint through the framework's client, with the handler as its fetch.
+const client = createAgentClient<string>(
+  new HttpTransport({ api: "https://app.example.com/ai/greeter", fetch: (input, init) => handler(new Request(input, init)) }),
+);
+let last;
+for await (const message of client.stream("Hi again.")) last = message;
+console.log("client got:", last?.role, JSON.stringify(last?.parts));
+console.log("usage keys:", Object.keys((last?.metadata as { usage?: object } | undefined)?.usage ?? {}).join(", "));
+
+model.assertConsumed();
+await model.close();
+```
+
+It prints, after one `[loopzero]` line on the console that says which provider the handler resolved
+and from which address:
+
+```text
+200 text/event-stream
+run id header: run-<uuid>
+  frame: 0 start
+  frame: 1 text-start
+  frame: 2 text-delta
+  frame: 3 text-end
+  frame: 4 finish
+  frame: [DONE]
+replay: 200 3 text-end, 4 finish, [DONE]
+unknown run: 404 {"error":{"code":"RUN_NOT_FOUND","message":"Unknown run 'run-unknown'."}}
+client got: assistant [{"type":"text","text":"Hello again, Ada.","state":"done"}]
+usage keys: inputTokens, outputTokens, totalTokens, reasoningTokens, cacheReadTokens, cacheWriteTokens
+```
+
+The replay with `Last-Event-ID: 2` starts after frame 2 and ends with `[DONE]`, because the run has
+ended. It used no scripted step: the frames come from the handler's memory. The `fetch` option of
+`HttpTransport` lets the test call the handler directly, with no port. The client sent the
+`X-LoopZero-Action` header itself: the strict CSRF check passed.
+
+## Next
+
+- [Serve an agent over HTTP](/loopzero/server/serve-an-agent-over-http): the route these tests exercise, against a real model.
+- [Mount a LoopZero app's agents](/loopzero/server/mount-app-agents): the handler and its checks.
+- [Advanced](/loopzero/server/advanced#errors): every error code of this section.

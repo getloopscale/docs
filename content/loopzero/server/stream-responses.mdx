@@ -24,6 +24,9 @@ import { join } from "node:path";
 import { Agent } from "loopzero-sdk";
 
 const dir = mkdtempSync(join(tmpdir(), "server-stream-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
 const agent = await Agent.create({
   apiKey: process.env.OPENAI_API_KEY,
   model: { id: "openai/gpt-4o-mini" },
@@ -116,7 +119,12 @@ aborts a run still in progress.
 
 How it fits together:
 
-- `onDelta` is a `send()` option. The SDK calls it with `{ update }` for each piece of the run.
+- `onDelta` is a `send()` option. The SDK calls it with `{ update }` for each piece of the run,
+  and does not await what it returns. An `async` callback that awaits a slow client does not hold
+  the run back: `run.wait()` can resolve, and your handler can end the response, while callbacks
+  are still waiting. Write with `res.write()` inside a synchronous callback, as the example does;
+  Node buffers what the client has not read yet. If the callback must await, keep its promises and
+  await them all before you end the response.
   Text usually arrives as the provider streams it, with two exceptions. When the agent has output
   processors, text deltas are held back and delivered after processing, possibly as one piece. When a
   provider route sets `extractToolCallsFromContent: true` and the request has tools, text that could
@@ -177,20 +185,97 @@ Which of the five arrive depends on the provider and on what the run does. In a 
 ChatGPT provider that called one tool, `onDelta` received `tool-call-started`, `tool-call-completed`,
 then the `text-delta` pieces.
 
-## `onDelta` or `run.stream()`
+## `onDelta`, `run.stream()` or `run.events()`
 
-`run.stream()` is an async generator over the run's messages: `system`, `user`, `tool_call`,
-`assistant` and the others of `SDKMessage`. An `assistant` message holds a whole reply, not a piece
-of one, when the model call ends normally. When the call stops early, what you get depends on how. An abort through the `send()` signal
-usually gives an `assistant` message with the text `[aborted]`, and can still give the whole reply
-when the provider's finish reason arrived before the abort was seen. `run.cancel()` ends the run at
-once and drops every `assistant` message the SDK records after the cancel, even for a reply that has already reached its finish
-reason. An `assistant` message the SDK recorded before the cancel is kept, and `run.stream()` still yields it
-even when you start reading only after the cancel. When the call fails mid-stream, the partial text received so far can arrive as an `assistant`
-message (after the output processors, if the agent has any), or no `assistant` message arrives at
-all. Do not rely on one shape. Use it to forward tool calls and complete messages, for example to a log or a chat transcript
-UI that renders whole bubbles. Use `onDelta` for typing-style output. You can use both on the same
-run. The [streaming section](/loopzero/streaming) covers `SDKMessage` in full.
+A `Run` gives you three views of the same run:
+
+| View | What it yields | Use it for |
+| --- | --- | --- |
+| `onDelta` | Pieces only: reply text, reasoning, tool calls starting and ending | Typing-style output, nothing else |
+| `run.stream()` | Whole messages only: `system`, `user`, `tool_call`, `assistant` and the others of `SDKMessage` | A log or a transcript UI that renders whole bubbles |
+| `run.events()` | Both, in the order they happened, from one source | A server that sends live text and the complete messages on one connection |
+
+Do not combine `onDelta` with `run.stream()` to get both. The two do not tell you how their items
+interleave, and the `assistant` message repeats text the deltas already carried, so a client gets
+the reply twice. `run.events()` yields `RunTimelineEvent` items:
+
+```text
+type RunTimelineEvent =
+  | { kind: "message"; message: SDKMessage; textAlreadyStreamed?: boolean }
+  | { kind: "delta"; update: InteractionUpdate };
+```
+
+`textAlreadyStreamed` is `true` on a message whose text already arrived as `text-delta` events, so
+skip that text and keep the rest of the message, such as its tool calls. It is absent on a message
+with no text. When it is `false`, no delta carried the message's text, so send it. Like `run.stream()`, `events()` can be called
+after the run ended and starts from the first event.
+
+```ts title="events.ts"
+// Needs: an OpenAI API key in OPENAI_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+
+const dir = mkdtempSync(join(tmpdir(), "server-events-"));
+// Keep the SDK's registry and run notes in the temporary folder too, not under ~/.loopzero.
+process.env.LOOPZERO_STATE_DIR = join(dir, "state");
+process.env.LOOPZERO_HOME = join(dir, "home");
+const agent = await Agent.create({
+  apiKey: process.env.OPENAI_API_KEY,
+  model: { id: "openai/gpt-4o-mini" },
+  systemPrompt: "You are a concise assistant.",
+  local: { cwd: dir, sessionDir: dir },
+});
+
+// What a server would send to its client, one entry per frame.
+const frames: string[] = [];
+let text = "";
+const run = await agent.send("Name three rivers in Europe, comma separated.");
+for await (const event of run.events()) {
+  if (event.kind === "delta") {
+    if (event.update.type === "text-delta") {
+      text += event.update.text;
+      if (frames.at(-1) !== "text") frames.push("text");
+    }
+    continue;
+  }
+  const { message } = event;
+  if (message.type === "assistant") {
+    // The text already went out as deltas: send the message without it.
+    frames.push(event.textAlreadyStreamed ? "assistant (text skipped)" : "assistant (with text)");
+  } else {
+    frames.push(message.type);
+  }
+}
+console.log("frames:", frames.join(", "));
+console.log("text:", text);
+console.log("same as the result:", text === (await run.wait()).result);
+await agent.dispose();
+```
+
+A run against a real model printed this. The rivers are the model's choice:
+
+```text
+frames: system, user, text, assistant (text skipped)
+text: Danube, Rhine, Seine
+same as the result: true
+```
+
+The `text` frames stand for every `text-delta` in a row. Each text piece arrived once, and the
+complete `assistant` message came after them, marked as already streamed.
+
+More about `run.stream()`. An `assistant` message holds a whole reply, not a piece of one, when the
+model call ends normally. When the call stops early, what you get depends on how. An abort through
+the `send()` signal usually gives an `assistant` message with the text `[aborted]`, and can still
+give the whole reply when the provider's finish reason arrived before the abort was seen.
+`run.cancel()` ends the run at once and drops every `assistant` message the SDK records after the
+cancel, even for a reply that has already reached its finish reason. An `assistant` message the SDK
+recorded before the cancel is kept, and `run.stream()` still yields it even when you start reading
+only after the cancel. When the call fails mid-stream, the partial text received so far can arrive
+as an `assistant` message (after the output processors, if the agent has any), or no `assistant`
+message arrives at all. Do not rely on one shape. The [streaming section](/loopzero/streaming)
+covers `SDKMessage` in full.
 
 ## Stop the run
 
@@ -206,8 +291,10 @@ for, a reply nobody reads.
 
 ## When the client must resume
 
-SSE over a plain route has no memory: a client that reconnects starts over. [Subscriptions](/loopzero/subscriptions)
-give you typed frames with event ids over SSE or WebSocket, and their client remembers the last id.
+SSE over a plain route has no memory: a client that reconnects starts over. Agents served by
+`createLoopZeroHandler` do keep each run's frames and replay them; see
+[Reconnect to a run](/loopzero/server/mount-app-agents#reconnect-to-a-run). For your own route,
+[Subscriptions](/loopzero/subscriptions) give you typed frames with event ids over SSE or WebSocket, and their client remembers the last id.
 Resuming is still your code's job. On reconnect the built-in client adds that id as `lastEventId`
 to the subscription input, but only when the input is an object that is not an array (a class instance counts); a string,
 number, `null` or array input is sent unchanged, so no cursor arrives. The server validates the
