@@ -29,6 +29,9 @@ one because the profile's `authType` is `oauth_device_code`.
    next 60 seconds, it refreshes it with the stored refresh token and writes the new one back. It
    sets `Authorization`, and `ChatGPT-Account-Id` when the stored login has an `account_id`.
    A login that expires in the middle of a turn is refreshed without rebuilding the agent.
+   When the backend answers HTTP 401 to a token that has not expired yet, the provider renews the
+   login once and sends the request again; if another process has already written a different
+   token to the file, it uses that one instead of renewing.
 3. Requests go to `https://chatgpt.com/backend-api/codex/responses` in the Responses protocol, with
    the header `originator: loopzero`.
 
@@ -95,32 +98,42 @@ openai-chatgpt/gpt-6-luna
 openai-chatgpt/gpt-5.6-luna
 ```
 
-This list is a snapshot of the models the ChatGPT backend accepted on 2026-12-16, in the backend's
-order, as shipped in `loopzero-sdk` 0.10.1 and unchanged in 0.16.0. The SDK does not check ids against it: any other id the
-backend accepts works when you pass it by hand, and a listed id stops working when the backend
-retires it. Read the list from code with `getProviderProfile("openai-chatgpt")?.fallbackModels`.
+This list is a snapshot: the models the ChatGPT backend listed and accepted on 2026-12-16, in the
+backend's order. It shipped in `loopzero-sdk` 0.10.1 and is the same in the version on npm today. It is
+not a limit. The SDK does not check an id against it, so any other id the backend accepts works when
+you pass it by hand, and a listed id stops working once the backend retires it. Read the list from code
+with `getProviderProfile("openai-chatgpt")?.fallbackModels`.
 
-An id the backend does not serve ends the run with `status: "error"`. The code depends on the
-backend's answer: an error code containing `model_not_found`, `model_unavailable` or `invalid_model`
-gives `model_unavailable`, and a plain HTTP 400 gives `invalid_request`. On 2026-12-17 a retired id
-gave `model_unavailable`:
+An id the backend does not serve still reaches it, and the run ends with `status: "error"`. The code
+depends on the backend's answer: an error code containing `model_not_found`, `model_unavailable` or
+`invalid_model` gives `model_unavailable`, and a plain HTTP 400 gives `invalid_request`. This program
+tries a listed id and `gpt-5.4`, which the backend has retired:
 
-```ts title="retired.ts"
+```ts title="ids.ts"
 // Needs: a ChatGPT login stored as in "Log in" above
 import { Agent } from "loopzero-sdk";
+import { getProviderProfile } from "loopzero-sdk/providers";
 
-const agent = await Agent.create({ model: "openai-chatgpt/gpt-5.4" });
-const result = await (await agent.send("Reply with one word: ok")).wait();
-console.log(result.status, result.error?.code ?? "");
-console.log(result.error?.message ?? result.result);
-await agent.dispose();
+console.log("listed:", getProviderProfile("openai-chatgpt")?.fallbackModels?.length, "ids");
+
+// One listed name and one the backend has retired.
+for (const name of ["gpt-6-luna", "gpt-5.4"]) {
+  const agent = await Agent.create({ model: `openai-chatgpt/${name}` });
+  const result = await (await agent.send("Reply with one word: ok")).wait();
+  console.log(`${name}: ${result.status} ${result.error?.code ?? ""}`);
+  console.log(`  ${result.error?.message ?? result.result}`);
+  await agent.dispose();
+}
 ```
 
-On 2026-12-17 it printed:
+On 2026-12-20 it printed:
 
 ```text
-error model_unavailable
-openai-chatgpt API error: model_unavailable (HTTP 400): The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.
+listed: 9 ids
+gpt-6-luna: finished
+  ok
+gpt-5.4: error model_unavailable
+  openai-chatgpt API error: model_unavailable (HTTP 400): The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.
 ```
 
 ## What the provider supports
@@ -128,7 +141,7 @@ openai-chatgpt API error: model_unavailable (HTTP 400): The 'gpt-5.4' model is n
 | Feature | On `openai-chatgpt` |
 | --- | --- |
 | Tools, streaming, system prompts | Yes, as on any provider |
-| Reasoning effort, `params: [{ id: "thinking", value: "low" }]` | Accepted. The encrypted reasoning of a turn is carried between its model calls, so the model does not reason again from scratch at each tool step |
+| Reasoning effort, `params: [{ id: "thinking", value: "low" }]` | Accepted, with reasoning summaries requested so the run shows the model's reasoning. The encrypted reasoning of a turn is carried between its model calls, so the model does not reason again from scratch at each tool step. When the backend refuses the effort for a model and lists the ones it offers in single quotes, the SDK resends with the nearest one ([Model settings](/loopzero/providers-models/model-settings#reasoning-effort)) |
 | `serviceTier` | `"default"` only. `"flex"` or `"priority"` ends the run with `service_tier_unsupported` before any request |
 | Offline catalog | No entry for the ids listed above. `resolveModelCapabilities` returns the conservative defaults (4,096 tokens, no tools) and `getModelInfo` returns `undefined`. The agent does not consult these to decide what to send, so tools still work. For compaction it budgets 95% of a 128,000-token window (121,600 tokens), or 95% of `model.contextWindow` when you set it to a positive number. A larger value is capped at 10,000,000 tokens first; zero or a negative value is ignored. The catalog treats `openai-chatgpt` as an alias of `openai`, so an id it knows under `openai` resolves: `getModelInfo("openai-chatgpt/gpt-4o-mini")` returns GPT-4o mini, and `LoopZero.models.capabilities("openai-chatgpt")` returns OpenAI's provider entry |
 | Cost | `result.cost.status` is `"unknown"`: the catalog has no price for these ids |
@@ -175,6 +188,9 @@ A credential file that exists can still fail the run:
 | The file is not valid JSON, or does not match the expected shape | absent | `CredentialError`: `<path> is not valid JSON. Expected:  {"provider": "<name>", "api_key": "..."}`, or `<path>: <reason> [<field>]`, where `<field>` is the first field that does not match, or `root` when the whole value is wrong (for example a file that holds `null`) | Log in again, or fix the file |
 | The file exists but cannot be read | absent | `CredentialError`: `cannot read <path>: <reason>` | Fix the file's owner or mode |
 | The access token expired and the file has no refresh token | `oauth_refresh_token_missing` | `AuthCallbackError`: `the openai oauth credential expired and has no refresh token; sign in again` | Log in again |
+| The access token expired and renewing it failed, before any request to the backend | `oauth_token_exchange_failed` | `AuthCallbackError`: `token endpoint returned HTTP <status>`, or `token endpoint request failed: <reason>` when the token endpoint could not be reached | Retry later if the token endpoint was unreachable; on HTTP 400 or 401, log in again |
+| The backend answered HTTP 401 to a token that looked valid, and renewing it failed | `oauth_sign_in_again` | `AuthenticationError`: `openai-chatgpt: the ChatGPT backend rejected the stored sign-in and renewing it failed; sign in again: run the OpenAI device login (e.g. "/login openai").` The renewal's own error is the cause's `cause` | Log in again |
+| The backend answered HTTP 401 to the renewed token too | `oauth_sign_in_again` | `AuthenticationError`: `openai-chatgpt: the ChatGPT backend rejected the stored sign-in and rejected the renewed one too; sign in again: run the OpenAI device login (e.g. "/login openai").` | Log in again |
 | The file can be read by group or others (mode such as `0644`) | absent | `CredentialError`: `<path> is readable by other users (mode 644). A credential file must not be. Fix it with:  chmod 600 <path>` | Run the `chmod` it names |
 | The folder can be written by group or others | absent | `CredentialError`: `<dir> is writable by other users (mode 777), so the credential file inside it can be replaced. Fix it with:  chmod 700 <dir>` | Run the `chmod` it names |
 

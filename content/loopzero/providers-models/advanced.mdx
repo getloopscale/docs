@@ -68,7 +68,7 @@ an OAuth provider of your own or to inspect a login.
 | Export | What it does |
 | --- | --- |
 | `providerFromApiKeyPrefix(key)` | The provider a key's prefix belongs to: `sk-or-` openrouter, `sk-ant-` anthropic, `sk-bf-` bifrost, `nt_live_` neon, `sk-` openai; `undefined` otherwise |
-| `resolveCredential({ provider, store, env?, oauth?, deps? })` | Reads the stored credential for `provider` and, given an OAuth config, refreshes it when it expires within 60 seconds. `undefined` when nothing is stored. `env` defaults to `{}`, not `process.env`: pass `env: process.env` or the store's `homeEnvVar` (such as `LOOPZERO_AUTH_HOME`) is not read and a relocated login resolves as absent. `deps: { fetch?, now? }` replaces the refresh request's `fetch` and the clock |
+| `resolveCredential({ provider, store, env?, oauth?, deps?, rejectedAccess? })` | Reads the stored credential for `provider` and, given an OAuth config, refreshes it when it expires within 60 seconds. `undefined` when nothing is stored. `env` defaults to `{}`, not `process.env`: pass `env: process.env` or the store's `homeEnvVar` (such as `LOOPZERO_AUTH_HOME`) is not read and a relocated login resolves as absent. `deps: { fetch?, now? }` replaces the refresh request's `fetch` and the clock. `rejectedAccess` is an access token your provider just answered HTTP 401 to; see [Recover from a 401](#recover-from-a-401) |
 | `resolveProviderCredential({ env, model?, store?, providers?, pinnedEnvVar? })` | Picks a provider and its key before you create an agent. See [Pick a credential](#pick-a-credential) |
 | `DEFAULT_PROVIDER_CANDIDATES` | The order `resolveProviderCredential` tries for a bare model id: `openrouter` (`OPENROUTER_API_KEY`), `anthropic` (`ANTHROPIC_API_KEY`), `openai` (`OPENAI_API_KEY`) |
 | `ProviderCredentialError` | What `resolveProviderCredential` throws; a `ConfigurationError` with one of four codes |
@@ -95,6 +95,22 @@ sk-proj-abc        openai
 gsk_abc            (unknown)
 ```
 
+### Recover from a 401
+
+A provider can revoke an access token before the expiry stored with it. When your `transform.fetch`
+gets HTTP 401, call `resolveCredential` again with `rejectedAccess` set to the token that was
+refused, then retry the request once with the token it returns:
+
+- If the stored access token equals `rejectedAccess`, it is refreshed with the refresh token even
+  though its expiry is still ahead, and the new tokens are written back.
+- If the stored token is different and not about to expire, another process already renewed it, and
+  that token is returned without a refresh request.
+- Refreshes of one credential file run under a file lock and are shared within the process, so
+  concurrent callers send one refresh request.
+
+The `openai-chatgpt` provider does exactly this, and ends the run with `oauth_sign_in_again` when the
+renewal fails or the renewed token gets a 401 too ([Use a ChatGPT login](/loopzero/providers-models/chatgpt-login#when-it-fails)).
+
 ### Pick a credential
 
 `resolveProviderCredential` answers "which provider, and which key?" from an environment map you
@@ -108,7 +124,14 @@ the `model` and `apiKey` you then pass to `Agent.create`. Its rules, in order:
    the model id, as in `groq/llama-3.3-70b`, to fix it. The name must be a registered provider:
    `madeup/foo` with a populated variable still throws `pinned_credential_missing`.
 2. The model names a provider: use that provider's key, from `env` and then from `store`. It never
-   falls back to another provider.
+   falls back to another provider. It reads fewer variables than agent routing does: it skips any
+   variable that is another provider's first variable, and any variable from the provider's profile
+   whose name does not end in `_API_KEY`, `_KEY`, `_TOKEN` or `_SECRET` (or start with
+   `AWS_BEARER_TOKEN_`). The `envVar` of an entry you pass in `providers` is read whatever its name:
+   `{ name: "openai", envVar: "SPECIAL", priority: 1 }` with `SPECIAL` set resolves an OpenAI key from `SPECIAL`. So with only
+   `OPENAI_API_KEY` set, `openrouter/x` and `helicone/x` throw `model_provider_without_credential`
+   naming only `OPENROUTER_API_KEY` or `HELICONE_API_KEY`, although both profiles list
+   `OPENAI_API_KEY` and a run on them can use it.
 3. A bare model id or none: the first of `providers` (default `DEFAULT_PROVIDER_CANDIDATES`), lowest
    `priority` first, that has a key.
 4. A key whose prefix proves another vendor than the provider it was found for is refused.
@@ -196,6 +219,19 @@ masked); any other shape, such as a top-level `message`, adds nothing. For examp
 reads `openai API error: quota_exceeded (HTTP 402)`. The table names the OpenAI-compatible mapping;
 Anthropic, Bedrock and Vertex have their own mappers.
 
+The `anthropic` mapper differs in three ways. Its message is `Anthropic API error: <code> (HTTP <status>)`
+with no provider text after it. On HTTP 400 it searches the whole body text, not an error code:
+`prompt is too long`, `<n> tokens > <m> maximum`, or `context` with `too long`, `too_long` or
+`length` gives `context_too_long`; `filtered`, `content policy` or `content_policy` gives
+`content_filtered`; anything else `invalid_request`. The search is case-insensitive. And an HTTP 404 gives `model_unavailable` only when `error.type` is
+`not_found_error` and `error.message` starts with `model`. An intercepted HTTP 400 whose body held only
+`error.message: "prompt is too long: 200 tokens > 100 maximum"` ended with `context_too_long` and the
+message `Anthropic API error: context_too_long (HTTP 400)`. The provider's body is kept as a string in
+`result.error.cause.metadata.raw`, for every mapper: secrets masked, cut at 2,048 characters with
+`…` added. An empty response body gives `raw: ""`; a body that parses to JSON `null` leaves `raw` out. The SDK keeps no other copy, so the end of a longer
+response cannot be recovered from the error; log the response in a custom profile's `transform.fetch` when
+you need all of it.
+
 The short code and the class are chosen separately. `result.error.code` comes from the body's
 `error.code` (or `error.type`) first: one containing `context_length`, `content_filter`,
 `model_not_found`, `insufficient_quota` or `quota_exceeded` (and their variants) sets
@@ -212,7 +248,7 @@ on retrying, and on `result.error.code` to explain the failure.
 | Code | Class | Where | Cause and message |
 | --- | --- | --- | --- |
 | `missing_api_key` | `AuthenticationError` | `Agent.create` | A provider that takes a key, and no `apiKey` (an empty one counts as none), `LOOPZERO_API_KEY` or `providers.apiKeys` pool under the id's provider. The message starts `Missing API key` and tells you to set `LOOPZERO_API_KEY` or pass `apiKey` to `Agent.create()`. When `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` is set, it adds that the variable is not read automatically; other provider variables get no such hint |
-| `malformed_api_key` | `AuthenticationError` | `Agent.create` | A whitespace-only key: `API key contains only whitespace.` For a built-in provider that takes a key, also `API key must be at least 4 chars (got N).` for 1 to 3 characters, `API key must be at least 16 chars (got N).`, `API key contains embedded whitespace.` or `API key for provider "openai" expected to start with "sk-".` |
+| `malformed_api_key` | `AuthenticationError` | `Agent.create` | A whitespace-only key: `API key contains only whitespace.` The full check runs when the key will go to a built-in provider whose registered `authType` is not `"none"`, which includes `openai-chatgpt`, `bedrock` and `vertex`: `API key must be at least 4 chars (got N).` for 1 to 3 characters, `API key must be at least 16 chars (got N).`, `API key contains embedded whitespace.` or `API key for provider "openai" expected to start with "sk-".` (`sk-ant-` for `anthropic`, `sk-or-` for `openrouter`). The key checked is `apiKey`, else `LOOPZERO_API_KEY`, else the first non-empty key of the pool under the id's prefix. No full check for the key `local`, a `loopzero_test_` key, any key while `LOOPZERO_API_BASE_URL` is set, a local server, your own provider name or an id without a known prefix |
 | `credential_pool_ambiguous` | `ConfigurationError` | `Agent.create` | `apiKey` and a non-empty `providers.apiKeys` given together: ``Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.`` |
 | `invalid_model_selection` | `ConfigurationError` | `Agent.create`, `send` | `model` is a blank string: `model must be a non-empty "provider/model" id string or a ModelSelection object` |
 | `invalid_model_param` | `ConfigurationError` | `Agent.create`, `send` | A `thinking` param with an empty value: `model.params "thinking" needs a non-empty reasoning effort (for example "low" or "high"); leave the param out to request no reasoning` |
@@ -234,6 +270,8 @@ on retrying, and on `result.error.code` to explain the failure.
 | `unknown` | `UnknownAgentError`, cause code `<provider>_unknown` | run | Any other HTTP status without a recognised body code, such as a 404 without `No endpoints found` |
 | `missing_credential` | `AuthenticationError` | run | `openai-chatgpt` with neither a stored login nor a stored `openai` API-key record. The message starts `openai-chatgpt: no ChatGPT credential found` and asks you to run the OpenAI device login |
 | `oauth_refresh_token_missing` | `AuthCallbackError` | run | An expired login with no refresh token: `the openai oauth credential expired and has no refresh token; sign in again` |
+| `oauth_token_exchange_failed` | `AuthCallbackError` | run | An expired login whose refresh failed before any request: `token endpoint returned HTTP <status>`, or `token endpoint request failed: <reason>` |
+| `oauth_sign_in_again` | `AuthenticationError` | run | `openai-chatgpt` got HTTP 401 for a login that looked valid, and renewing it failed or the renewed token got 401 too: `openai-chatgpt: the ChatGPT backend rejected the stored sign-in and renewing it failed; sign in again: ...`, or `... and rejected the renewed one too; sign in again: ...` |
 | `transport_failure` | `NetworkError` | run | The request could not be sent or answered (connection refused, DNS, reset): `<provider> transport failure on <path>: <reason>` |
 | `response_headers_timeout` | `NetworkError` | run | No response headers within 30 s, before any stream starts: `no response headers within 30000ms — upstream stalled` |
 | `network` | `ConfigurationError` | run; `cause.code` is `ollama_unreachable` | Ollama is not reachable |
@@ -243,8 +281,12 @@ on retrying, and on `result.error.code` to explain the failure.
 | `stream_truncated` | `NetworkError` | run | The stream ended without a finish event: `SSE stream truncated (no finish_reason / [DONE])` on chat completions, `Anthropic SSE stream truncated (no stop_reason)`, `Responses API stream truncated (no response.completed / [DONE])` |
 | `model_fallback_exhausted` | `ModelFallbackExhaustedError` | run | Every model of `modelFallback` failed before output: `Every model failed before producing output: <model> (<code>), ...` |
 
-`isTransientError(error)` from `loopzero-sdk` is `true` for the retryable ones (`NetworkError`,
-`RateLimitError`) and `false` for configuration and authentication errors.
+`isTransientError(error)` from `loopzero-sdk` returns the error's `isRetryable` flag: `true` for
+`NetworkError` and `RateLimitError`, `false` for configuration and authentication errors. The SDK's
+own retry is narrower. It also skips `CredentialPoolExhaustedError`, a `NetworkError` with code
+`circuit_open` and a `RateLimitError` from an HTTP 402, yet `isTransientError` returned `true` for the
+first two. When you retry in your own code, check for those three first, or an exhausted pool or an
+open circuit gets retried at once.
 
 The bundle also holds a `NetworkError` `fallback_empty_chain` (`FallbackLlmClient has no providers
 configured`), which a run does not reach: the fallback client is built only for a chain of two or more

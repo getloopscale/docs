@@ -120,7 +120,7 @@ a refused connection or unknown host (`ECONNREFUSED`, `ENOTFOUND`) becomes `Conf
 OpenAI-compatible client, so its HTTP 402 ends the run with `quota_exceeded`.
 
 ```ts title="fallback-provider.ts"
-// Needs: OPENAI_API_KEY and OPENROUTER_API_KEY set
+// Needs: an OpenAI key in OPENAI_API_KEY, and an OpenRouter account with its key in OPENROUTER_API_KEY
 import { Agent, setDiagnosticsSink } from "loopzero-sdk";
 
 setDiagnosticsSink((message) => process.stderr.write(`${message}\n`));
@@ -145,7 +145,9 @@ await agent.dispose();
 
 With both keys set, stderr shows the retries against port 9 and a line saying the first provider
 failed and the run is falling back, then the program prints `finished` and the reply from
-OpenRouter.
+OpenRouter. This pair of vendors is untested live here. The same chain with a route to an LM Studio
+that is not running and `fallback: ["openai-chatgpt"]` ran for real, and its diagnostic lines are on
+[Advanced](/loopzero/providers-models/advanced#diagnostics).
 
 Rules to know:
 
@@ -164,6 +166,18 @@ Rules to know:
   `result.error.cause.code` `provider_unresolved`. When one is left, it gets
   the model name computed for the first provider today, not the one it expects. Give each provider
   a key, or write the id for the provider you have.
+- The whole chain is built before the first request, once per `send()`. A provider that is skipped
+  (no key, unknown name) costs nothing, but a fallback provider whose client cannot be built ends
+  the run before the first provider is asked: a provider with no default endpoint, such as `neon`,
+  with its key set but no endpoint variable (`provider_base_url_missing`), a custom profile with
+  `apiMode: "bedrock"` (`transport_unavailable`), or an OAuth profile with no credential source. With
+  a working `lmstudio` model and `fallback: ["neon"]` plus `NEON_AI_GATEWAY_TOKEN`, a run made zero
+  requests and ended with `build_inputs_failed`, cause `provider_base_url_missing`. A fallback with
+  two or more keys in `apiKeys` is the exception: its pool builds the client only when it is asked,
+  so the same missing endpoint fails then, after the first provider has failed. A profile with
+  `authType: "none"` ignores `apiKeys` and gets no pool, so its client is built up front as above:
+  a keyless custom `apiMode: "bedrock"` fallback still ends the run with `transport_unavailable`. Run one send after
+  you change `fallback`.
 - A name that is not a registered provider is skipped with a diagnostic.
 - The diagnostic line about falling back names the transport client: `openai` for most
   chat-completions providers (LM Studio included), `ollama`, `meta`, `anthropic` or
@@ -236,7 +250,10 @@ It prints `finished` and the reply, whichever key served it.
   ends today; a `Retry-After: 0` or none rests the key for an hour, so the pool runs out
   ([Advanced](/loopzero/providers-models/advanced#resilience)). Cancel it with `run.cancel()`.
 - `apiKey` and `apiKeys` for the model's provider together throw `ConfigurationError`
-  `credential_pool_ambiguous`. A pool also satisfies the key check of `Agent.create`.
+  `credential_pool_ambiguous`. A pool also satisfies the key check of `Agent.create`, under the
+  id's prefix written in lowercase, and its first non-empty key must have the shape of the id's
+  provider: an `sk-or-` key that works as `apiKey` with an `anthropic/` id fails `Agent.create` in
+  `apiKeys.anthropic` ([Where the key comes from](/loopzero/providers-models/model-ids#where-the-key-comes-from)).
 
 | Strategy | Picks, within one send |
 | --- | --- |
@@ -253,33 +270,35 @@ and the user message appears once in the conversation. An `onRunEvent` callback 
 so it still gets events such as `rate_limit` from a failed attempt.
 
 ```ts title="model-fallback.ts"
-// Needs: OPENROUTER_API_KEY set to an OpenRouter key
+// Needs: a ChatGPT login (see Use a ChatGPT login)
 import { Agent } from "loopzero-sdk";
 
 const agent = await Agent.create({
-  apiKey: process.env.OPENROUTER_API_KEY,
-  // The url stands in for an outage of the first model's endpoint.
-  model: { id: "openai/gpt-4o-mini", url: "http://127.0.0.1:9/api" },
-  modelFallback: { models: ["anthropic/claude-sonnet-4-6"] },
+  // The url stands in for an outage of the first model's endpoint: Node's fetch refuses port 9.
+  model: { id: "openai-chatgpt/gpt-6-luna", url: "http://127.0.0.1:9" },
+  modelFallback: { models: ["openai-chatgpt/gpt-6-sol"] },
 });
 const result = await (await agent.send("Reply with one word: up")).wait();
 console.log("status:  ", result.status);
 console.log("model:   ", result.model?.id);
 console.log("attempts:", JSON.stringify(result.modelFallbackAttempts));
+console.log("agent:   ", agent.model?.id);
 await agent.dispose();
 ```
 
-It prints `status: finished`, the fallback model's id, and one failed attempt:
+It prints `status:   finished`, the fallback model's id, one failed attempt, and the agent's own
+model, which did not change:
 
 ```text
-attempts: [{"model":"openai/gpt-4o-mini","errorCode":"transport_failure","message":"openrouter transport failure on /v1/chat/completions: fetch failed"}]
+attempts: [{"model":"openai-chatgpt/gpt-6-luna","errorCode":"transport_failure","message":"openai-chatgpt transport failure on /responses: fetch failed"}]
+agent:    openai-chatgpt/gpt-6-luna
 ```
 
-The message names the provider the first attempt used. Its path always reads
-`/v1/chat/completions` on a chat-completions provider, whatever the real path was: here the request
-went to `/api/v1/chat/completions`. Both models go through
-OpenRouter here because the key is an OpenRouter key; to fall back across vendors that each need
-their own key, put the keys in `providers.apiKeys` by provider name instead of `apiKey`.
+The fallback model is a plain string, so it has no `url` and reaches the provider's own endpoint.
+The message names the provider the failed attempt used and the path its transport posts to. On a
+chat-completions provider that path always reads `/v1/chat/completions`, whatever the real path
+was. To fall back across vendors that each need their own key, put the keys in `providers.apiKeys`
+by provider name instead of `apiKey`.
 
 | Field | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -306,6 +325,10 @@ reads `Every model failed before producing output: <model> (<code>), ...`.
 
 `providers.fallback` and `modelFallback` work together: each attempt of `modelFallback` goes through
 its own provider chain first.
+
+On a [cloud agent](/loopzero/cloud), only `routes` (as `{ provider, model? }`) and `fallback` are sent
+to the service. `apiKeys`, `credentialPoolStrategy`, `extractToolCallsFromContent` and `modelFallback`
+are dropped ([Model settings](/loopzero/providers-models/model-settings#on-a-cloud-agent)).
 
 ## Approve Muse tool requests
 
