@@ -82,19 +82,15 @@ message  assistant             textAlreadyStreamed: true
 Like `stream()`, every call to `events()` starts at the first event, a `break` ends only your loop,
 and a failed run ends with a `status` message with `status: "ERROR"`.
 
-With a key that starts
-with `loopzero_test_`, the SDK uses its fixture runtime instead: `onDelta` and `onStep` are never
-called, no request reaches your model server, and the run plays a canned script picked by words in
-the prompt. For most prompts `stream()` has `system`, `user` and `assistant` and `events()` yields
-nothing. The prompt `failing-tool` ends the run in `error`, and then `events()` yields one
-`status: "ERROR"` message. Scripts are matched in a fixed order and the first match wins, so a prompt
-that contains `failing-tool` and also matches an earlier script, such as `Run npm run slow failing-tool`,
-plays that one instead.
+A key that starts with `loopzero_test_` selects the SDK's fixture runtime, which plays canned
+scripts and never calls `onDelta` or `onStep`; its `events()` stays empty. [Test streaming
+code](/loopzero/streaming/test-streaming#the-fixture-runtime) lists its scripts, and shows the
+scripted model server, which fills `events()` as a provider does.
 
 ## Update types
 
 `InteractionUpdate` is a union of fifteen types. A local agent sends five of them. The others are
-declared in the type, and no code in `loopzero-sdk` 0.17.0 sends them; do not wait for them.
+declared in the type, and no code in `loopzero-sdk` 0.18.1 sends them; do not wait for them.
 
 | `type` | Fields | Sent by a local run |
 | --- | --- | --- |
@@ -155,8 +151,82 @@ Details of the five that arrive:
   provider can still send reasoning after the answer started: those `thinking-delta` updates arrive
   after `thinking-completed`, and no second `thinking-completed` follows. Keep appending them
   instead of closing the reasoning panel for good. Afterwards the run records a `thinking` message
-  with the whole reasoning text. This path was read in the SDK's code; the programs on this page
-  do not print reasoning.
+  with the whole reasoning text. [Show reasoning](#show-reasoning) has a program that prints it.
+
+## Show reasoning
+
+To ask a model for reasoning, pass a reasoning effort in the model's `params` as
+`{ id: "thinking", value }`, such as `"low"` or `"high"`. An empty value throws `ConfigurationError`
+with code `invalid_model_param` when the agent is created. The reasoning then arrives as
+`thinking-delta` updates before the answer. Leaving the param out does not turn reasoning updates
+off: when a provider sends reasoning on its own (an OpenAI-compatible server that returns
+`reasoning` or `reasoning_content`, for example), the SDK streams it the same way, so a UI must
+handle `thinking-delta` for every model:
+
+```ts title="reasoning.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { Agent } from "loopzero-sdk";
+
+// The "thinking" param asks the model for reasoning at the given effort.
+const agent = await Agent.create({
+  model: { id: "openai-chatgpt/gpt-6-luna", params: [{ id: "thinking", value: "high" }] },
+  local: { cwd: process.cwd() },
+});
+const run = await agent.send(
+  "A farmer has 17 sheep. All but 9 run away, then he buys twice as many as remain and sells 5. How many sheep does he have? Answer with the number only.",
+);
+
+let open = "";
+for await (const event of run.events()) {
+  if (event.kind === "delta") {
+    const update = event.update;
+    if (update.type === "thinking-delta" || update.type === "text-delta") {
+      const label = update.type === "thinking-delta" ? "[reasoning] " : "[answer] ";
+      if (open !== label) process.stdout.write(`${open ? "\n" : ""}${label}`);
+      open = label;
+      process.stdout.write(update.text);
+    }
+    if (update.type === "thinking-completed") {
+      console.log(`\n[reasoning closed after ${update.thinkingDurationMs} ms]`);
+      open = "";
+    }
+  } else if (event.message.type === "thinking") {
+    console.log(`\n[thinking message, ${event.message.text.length} characters]`);
+    open = "";
+  }
+}
+const result = await run.wait();
+console.log(`reasoning tokens: ${result.usage?.reasoningTokens ?? "not reported"}`);
+await agent.dispose();
+```
+
+Two runs for this page printed the same shape:
+
+```text
+[reasoning] **Calculating the total**
+[reasoning closed after 0 ms]
+[answer] 22
+[thinking message, 25 characters]
+reasoning tokens: 44
+```
+
+What to expect:
+
+- On a ChatGPT login, the reasoning that streams is the provider's summary of it, here a short
+  title, while `usage.reasoningTokens` counts all of the reasoning. Do not expect the reasoning text
+  to explain every step.
+- The `thinking` message comes after the answer's text deltas and before the `assistant` message of
+  the same reply, because the run records it when the reply ends.
+- `thinkingDurationMs` is the time from the first reasoning chunk to the last one before
+  `thinking-completed`, not the time the model spent thinking. Reasoning that arrives after
+  `thinking-completed` is added to the text of the `thinking` message but not to the duration, and
+  the `thinking` message carries the same number. A summary that arrives in one chunk gives `0`.
+- With `"low"` and an easy question, a run for this page streamed no reasoning at all, so a UI must
+  work when no `thinking-delta` comes.
+- `onStep` never receives reasoning. `run.conversation()` has it as a `thinkingMessage` step before
+  the `assistantMessage`.
+
+[Reasoning](/loopzero/reasoning) covers the other ways to make an agent think.
 
 ## `onDelta` and `onStep`
 
@@ -221,7 +291,7 @@ the next model request, and the `assistantMessage` step comes after the last del
 | --- | --- | --- |
 | `assistantMessage` | `{ text }` | A reply with text is complete |
 | `toolCall` | `{ callId, name, args }` | After the tools of a reply ran, one per call, in the model's order |
-| `toolResult` | `{ callId, name, result, isError }` | Right after its `toolCall`. `result` is a string: what the model received, after `toolResultGuard`, when that is text. When the model received content blocks, `result` is their JSON text |
+| `toolResult` | `{ callId, name, result, isError }` | Right after its `toolCall` in the same run, except for a deferred call, whose result comes in a later run (see [Deferred calls across runs](#deferred-calls-across-runs)).  `result` is a string: what the model received, after `toolResultGuard`, when that is text. When the model received content blocks, `result` is their JSON text |
 
 `onStep` never receives `thinkingMessage`, though `run.conversation()` includes it. Its `callId` is the
 provider's id for the call, which differs from the `callId` of `onDelta` and `run.events()`. Its
@@ -232,6 +302,58 @@ the repaired name and arguments, and it comes after the steps of every call that
 model asked for it first. A call refused by
 a permission check gets a `toolResult` with `isError: false` and the refusal text as `result`, so
 `isError` alone does not catch a denial: listen for `permission_denied` too.
+
+### Deferred calls across runs
+
+A deferred call is answered in a later `send()` with `toolDecisions`, one `{ toolUseId, behavior:
+"allow" | "deny", message? }` per call in `RunResult.deferredToolCalls`. Each held call there is
+`{ schemaVersion: 1, toolUseId, toolName, input, deferredAt, reason? }`. Its `toolUseId` is the
+provider's id, the same value as the `callId` of the deferred run's `toolCall` step. That is the
+only key that links the two runs: the `call_id` of `tool_call` messages is the SDK's own and is new
+in each run.
+
+What the resuming run streams, from scripted runs for this page:
+
+| Decision | `stream()` / `events()` of the new run | `onStep` of the new run |
+| --- | --- | --- |
+| `allow` | `system`, `user`, then the call runs: `tool_call` `running`, `tool-call-started`, `tool-call-completed`, `tool_call` `completed`, then the model's reply | `toolResult` with the stored `callId`, then `assistantMessage` |
+| `deny` | `system`, `user`, then the model's reply. No `tool_call` message and no tool delta | `toolResult` with the stored `callId`, `isError: true` and the decision's `message`, or `denied: <toolName>` without one, then `assistantMessage` |
+
+An `allow` is not a promise that the call runs. The permission floors, deny rules and the
+`pre_tool_call` hooks check the call again; the approval only answers the `ask`. The first check
+that blocks the call ends the checks: after a permission floor veto no hook runs, and after a hook
+blocks it the later hooks do not run. Two more outcomes
+came out of scripted runs for this page:
+
+| What happens to the approved call | `stream()` of the new run | `onStep` of the new run |
+| --- | --- | --- |
+| A hook or rule blocks it | `system`, `user`, `tool_call` `running`, `tool_call` `error`, then the model's reply | `toolResult` with `isError: false` and the refusal text, such as `Plugin blocked this tool call: <message>` |
+| A hook defers it again | `system`, `user`, `tool_call` `running`, then the model's reply. The run does not stop a second time | `toolResult` with `isError: true` and `<toolName> was deferred again; a resumed call cannot be deferred` |
+
+A wrong set of decisions never starts a run: `send()` itself rejects with `ConfigurationError`.
+Catch that rejection, because there is no `Run` to stream. Only the calls of the agent's latest
+assistant turn can be resumed. A `send()` without `toolDecisions` after a deferred run moves the
+conversation on and leaves the held calls unanswered for good: they never get a `toolResult`, and
+resuming them later rejects.
+
+| Code | Message |
+| --- | --- |
+| `no_deferred_tool_calls` | `There is no deferred tool call to resume.` The latest turn has no held call: the calls were resumed already, or a later ordinary `send()` left them behind |
+| `tool_decision_unknown` | `No deferred tool call has toolUseId "<id>".` The id is not held in the latest turn: a typo, or a call that was resumed or left behind while a newer call now waits |
+| `tool_decision_duplicate` | `Two decisions for toolUseId "<id>".` |
+| `tool_decision_invalid` | `Decision for "<id>" must be "allow" or "deny".` |
+| `tool_decision_missing` | `Missing decision for deferred tool call(s): <ids>.` |
+
+[Ask a person](/loopzero/permissions/ask-a-person#errors) lists the rest of the resume errors.
+
+So a renderer that shows approval requests keeps them by `toolUseId` across runs. Close one when an
+`onStep` `toolResult` with that `callId` arrives (it is the only signal for a denied call), show
+its `result` text rather than "approved", and
+never assume a `toolResult` follows its `toolCall` in the same run. A rejected resume never means
+the approval was granted or denied. When the agent runs on without decisions, or a newer run
+defers other calls, mark every open request that has no `toolResult` and is not in the newest
+`deferredToolCalls` as expired. The resuming run still streams
+a `user` message, though the `message` argument of `send()` is ignored on a resume.
 
 ### Slow and failing callbacks
 

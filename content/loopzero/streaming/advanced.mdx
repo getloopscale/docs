@@ -1,6 +1,6 @@
 ---
 title: Advanced
-description: Stream across continuation rounds with streamToCompletion, runtime events beside the stream, steering a run while it streams, model fallback, cloud agents, diagnostics, and the errors table.
+description: Stream across continuation rounds with streamToCompletion, runtime events beside the stream, steering a run while it streams, model fallback, cloud agents, reading the finished turn with run.conversation(), diagnostics, and the errors table.
 ---
 
 # Advanced streaming
@@ -92,7 +92,7 @@ the conversation, such as files the tools write, and give `maxIterations` enough
 | `continuationPrompt` | `string` | `"Continue from where you left off and finish the task. If it is already complete, give the final answer."` | The message sent for each continuation round |
 | `onTruncated` | `(event: { round: number }) => void \| Promise<void>` | none | Called after a round that hit the step limit, before the next one. `round` starts at 0 |
 | `signal` | `AbortSignal` | none | Checked between rounds. Once aborted, no new round starts |
-| `sendOptions` | `SendOptions` | none | Passed to each `send()`, for example `maxIterations` or `onDelta` |
+| `sendOptions` | `SendOptions` | none | Passed to each `send()`, for example `maxIterations` or `onDelta`. On every continuation round after the first, `origin` is replaced by `{ kind: "auto-continuation" }`, so code that filters or attributes runs by `origin` sees your value only on round 0 |
 
 The generator's return value is the result. A `for await` loop drops it, so read it with
 `next()` as above:
@@ -209,6 +209,26 @@ afterwards. `queueMode` changes that on a local agent:
 A steered message reaches the model, and the stream you are reading does not show it as a `user`
 message. If your UI shows what the user typed, add it yourself.
 
+What a joined message keeps:
+
+- **Options.** A `send()` that is steered into the running turn, or added to an open `"collect"`
+  batch, returns a `Run` that already exists. Its own options, such as `onDelta`, `onStep`,
+  `onRunEvent` or `signal`, are not used: that run keeps the options of the `send()` that started
+  it, and a collect batch keeps those of its first message. Attach callbacks to the first `send()`,
+  or read the returned run with `events()`.
+- **Images.** Only text can be steered. A `"steer"` message with images runs as a followup turn
+  instead, with its own `Run` and its own options. A `"collect"` message keeps its images in the
+  batch.
+- **No running turn.** `"steer"` with no turn running, or a `"steer"` the running turn no longer
+  accepts, runs as an ordinary followup turn.
+
+When the running turn fails during its setup, before its `Run` exists (an input processor that
+throws, for example), the first `send()` rejects with that error. A message steered in during that
+setup is not lost: it runs as a followup turn, and its own `send()` resolves to that turn's `Run`.
+A check for this page, with an input processor that threw after 300 ms and a steered message sent
+50 ms after the first, printed the first send's rejection and then a `finished` run for the steered
+text.
+
 ## Model fallback
 
 With `modelFallback: { models: [...] }` on the agent, a turn whose model fails before it produces any
@@ -260,13 +280,96 @@ On a cloud agent:
 - `run.events()` yields only the closing `status: "ERROR"` message of a failed run, and nothing for
   a run that succeeds. Use `run.stream()`.
 - `onDelta` and `onStep` are not called. There are no token deltas.
-- `cancel()` aborts the connection to the platform.
+- `cancel()` aborts the connection to the platform. It is the only way to stop a cloud run: the
+  `signal` option of `send()` is not passed to the cloud run, so aborting it changes nothing. A
+  `loopzero_test_` cloud run started with an already aborted signal still streamed to `FINISHED`.
 - `streamToCompletion` throws `UnsupportedRunOperationError`.
 
 With a `loopzero_test_` key the SDK simulates a cloud run without a network call. Its stream is
 `system`, `user`, `status: CREATING`, `status: RUNNING`, `assistant`, `status: FINISHED`, and
 `events()` yields nothing. Everything else in this section was read in the SDK's code and has not
 been tested against the real platform.
+
+## Read the finished turn with conversation()
+
+`run.conversation()` returns the run's steps grouped into turns. A local run fills it when the loop
+ends, so call it after `wait()`. Called while the run streams, it resolves to an empty array, even
+after tool calls have finished. The array it returns is the run's own array, which the SDK fills in
+place at the end, so do not keep a reference from an early call and treat it as final. With
+a nonempty `modelFallback.models`, `conversation()` does not resolve early: it waits for the whole fallback run to end
+and then returns the turns of the attempt that answered. An empty `models` array turns fallback off,
+so the run behaves as without it. Do not await it inside a streaming loop.
+
+```ts title="conversation.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { Agent, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+const getStock = Tool.create({
+  name: "get_stock",
+  description: "Units in stock for a product.",
+  inputSchema: z.object({ sku: z.string() }),
+  handler: async ({ sku }) => `${sku}: 14 units`,
+});
+const agent = await Agent.create({
+  model: "openai-chatgpt/gpt-6-luna",
+  tools: [getStock],
+  local: { cwd: process.cwd() },
+});
+const run = await agent.send("How many units of SKU A-100 are in stock? Use get_stock.");
+
+for await (const event of run.events()) {
+  if (event.kind === "message" && event.message.type === "tool_call" && event.message.status === "completed") {
+    console.log(`while streaming, after the tool call: ${(await run.conversation()).length} turns`);
+  }
+}
+await run.wait();
+
+const turns = await run.conversation();
+console.log(`after wait(): ${turns.length} turns`);
+for (const turn of turns) {
+  if (turn.type === "shellConversationTurn") {
+    console.log(`shell: ${turn.turn.shellCommand?.command} -> exit ${turn.turn.shellOutput?.exitCode}`);
+    continue;
+  }
+  for (const step of turn.turn.steps) {
+    if (step.type === "toolCall") console.log(`  toolCall ${step.message.name} ${JSON.stringify(step.message.args)}`);
+    else if (step.type === "toolResult") console.log(`  toolResult ${JSON.stringify(step.message.result)} isError=${step.message.isError}`);
+    else if (step.type === "thinkingMessage") console.log(`  thinkingMessage (${step.message.text.length} characters)`);
+    else console.log(`  assistantMessage (${step.message.text.length} characters)`);
+  }
+}
+await agent.dispose();
+```
+
+A run for this page printed (the length of the reply varies):
+
+```text
+while streaming, after the tool call: 0 turns
+after wait(): 2 turns
+  toolCall get_stock {"sku":"A-100"}
+  toolResult "A-100: 14 units" isError=false
+  assistantMessage (41 characters)
+```
+
+The shape of the result:
+
+| Type | Fields | What it holds |
+| --- | --- | --- |
+| `ConversationTurn` | `{ type: "agentConversationTurn"; turn: AgentConversationTurn }` or `{ type: "shellConversationTurn"; turn: ShellConversationTurn }` | One group of steps |
+| `AgentConversationTurn` | `userMessage?: UserMessage`, `steps: ConversationStep[]` | A local run does not set `userMessage`: read the prompt from the `user` message of the stream |
+| `ShellConversationTurn` | `shellCommand?: { command, workingDirectory? }`, `shellOutput?: { stdout, stderr, exitCode }` | Only the fixture runtime (a `loopzero_test_` key) produces this type. Handle it so the `switch` is complete |
+| `ConversationStep` | `assistantMessage` (`{ text }`), `toolCall` (`{ callId, name, args }`), `toolResult` (`{ callId, name, result, isError }`), `thinkingMessage` (`{ text, thinkingDurationMs?, signature? }`) | The same steps `onStep` receives, plus reasoning |
+
+A local run adds one `agentConversationTurn` for each round of tool calls (the calls and their
+results), one for each reply with text (its `thinkingMessage`, if any, then the `assistantMessage`),
+one for a round that only reasoned before calling tools, and one for the results of resumed
+deferred calls. A turn is neither a model request nor a user message: one model reply with text
+and a tool call gives two turns (the `assistantMessage`, then the `toolCall` with its `toolResult`),
+so do not count requests with `conversation().length`. `usage.requests` on the `wait()` result is
+no exact count either: it lists only requests that reported token counts, and it is absent when
+fewer than two did, so a request that failed or returned no usage is missing from it. Match a `toolResult` to its `toolCall`
+by `callId`. A deferred call has a `toolCall` step and no `toolResult` in this run.
 
 ## Check what a run supports
 
@@ -333,22 +436,28 @@ again.
 | Code | Where you see it | Message or cause |
 | --- | --- | --- |
 | `iteration_limit_reached` | `RunResult.error.code`, `ERROR` status message | The rounds ran out and the run has no final text (also when the last replies were empty, with no tool call). `stoppedAtIterationLimit` is not always `true` with it: an empty reply after the two nudges leaves it unset, unless a `Stop` hook gives feedback. The message has two parts joined by a space, the em dash character U+2014 and a space: `Run stopped after <n> iteration(s) without producing a reply`, then ``the model was still calling tools when the budget ran out. Raise `SendOptions.maxIterations` (default 8), or inspect `RunResult.stoppedAtIterationLimit` to continue the run.`` Match on the code, not the text |
-| `build_inputs_failed` | `RunResult.error.code` | An option checked while the run builds its inputs was invalid, such as `maxIterations: 0`. `error.cause.code` names it (`invalid_max_iterations`). Some options are checked before the run exists: an invalid `doomLoop.window` or `doomLoop.windowRepeatLimit` makes `send()` reject with a `ConfigurationError` (`invalid_doom_loop`) and returns no `Run`. An invalid `softThreshold`, `hardThreshold` or `churnThreshold` is checked later: `send()` returns a `Run` that ends with status `error`, code `agent_loop_failed` and `error.cause.code` `invalid_doom_loop_threshold` |
+| `build_inputs_failed` | `RunResult.error.code` | An option checked while the run builds its inputs was invalid, such as `maxIterations: 0`. `error.cause.code` names it (`invalid_max_iterations`). Some options are checked before the run exists: `doomLoop.window` and `doomLoop.windowRepeatLimit` must be set together and be positive integers, or `send()` rejects with a `ConfigurationError` code `invalid_doom_loop` and returns no `Run` |
 | `invalid_max_iterations` | `RunResult.error.cause.code` | `SendOptions.maxIterations must be a positive integer, got 0` |
 | `tool_runtime_error` | `RunResult.error.code`, `ERROR` status message | `Run stopped after 3 consecutive rounds of failed tool calls. Last failure: <text>` |
-| `agent_loop_failed` | `RunResult.error.code` | The agent loop threw an error the SDK did not classify |
+| `invalid_doom_loop` | Rejection of `send()`, class `ConfigurationError` | `doomLoop.window and doomLoop.windowRepeatLimit must be set together (missing <name>).`, or `doomLoop.<name> must be a positive integer (received <value>).` |
+| `agent_loop_failed` | `RunResult.error.code` | The agent loop threw an error the SDK did not classify. An invalid `doomLoop.softThreshold` or `hardThreshold` ends here too, with `error.cause.code` `invalid_doom_loop_threshold` and the cause message `doomLoop.<name> must be a positive integer (received <value>).` |
+| `mcp_init_failed` | `RunResult.error.code` | `MCP server <name> failed to initialize: <reason>`. Only on a run that ends in `error`: the first error recorded wins, so it hides a model error that came after it |
 | `model_fallback_exhausted` | `RunResult.error.code` | `Every model failed before producing output: <model> (<code>), …` |
 | `cloud_run_http_error` | `RunResult.error.code` on a cloud agent | `Cloud Run endpoint returned <status>: <body>` |
 | `cloud_run_unknown_status` | `RunResult.error.code` on a cloud agent | `Cloud Run stream reported an unrecognised status "<token>"; expected one of <list> (case-insensitive)`. The list is uppercase for a `status` event and lowercase for the `result` event; see [Cloud agents](#cloud-agents) |
 | `cloud_base_url_missing` | Thrown by `send()` on a cloud agent | `A cloud agent needs LOOPZERO_API_BASE_URL, the address of the service that runs it. Only a loopzero_test_ key gets a simulated run without it.` |
-| `cloud_runtime_pre_release` | Rejection of `listArtifacts()` and `downloadArtifact()` on a cloud agent without a `loopzero_test_` key | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` (`downloadArtifact()` has its own wording) |
+| `cloud_runtime_pre_release` | Rejection of `listArtifacts()` and `downloadArtifact()` on a cloud agent without a `loopzero_test_` key, and of `Agent.getRun(id, { runtime: "cloud", agentId })` with any key | `Cloud runtime is pre-release. listArtifacts() will return real artifacts when LoopScale PaaS ships; today it is only available in fixture mode (loopzero_test_* keys).` (`downloadArtifact()` and `getRun()` have their own wording, which starts with the same first sentence) |
 | `artifact_path_traversal` | Rejection of `downloadArtifact(path)` on a cloud agent, checked before fixture mode | `Artifact path must stay inside the workspace: <path>` |
 | `unknown_artifact` | Rejection of `downloadArtifact(path)` in fixture mode for a valid path other than `dist/report.txt`. Class `UnknownAgentError` | `Artifact <path> not found` |
 | `unsupported_run_operation` | Class `UnsupportedRunOperationError`. Thrown by `streamToCompletion` on a cloud agent, and by `downloadArtifact()` on a local agent | `Agent.streamToCompletion() is not supported on cloud agents. Cloud runtime manages continuation server-side. Use a local agent.` from `streamToCompletion`; `Artifacts are not supported for local agents` from `downloadArtifact()` |
-| A provider code, such as `invalid_request` | `RunResult.error.code` | The model provider answered with an error |
+| `run_not_found` | Rejection of `Agent.getRun(runId)`. Class `UnknownAgentError` | `Run <id> is not in this process's registry. It may have been disposed, persisted in a previous process, or never created.` See [Reconnect to a run](/loopzero/streaming/reconnect) |
+| `unknown_agent` | Rejection of `Agent.listRuns(agentId)`. Class `UnknownAgentError` | `Agent <id> not found` |
+| `invalid_model_param` | Thrown by `Agent.create` | A `thinking` param with an empty value. See [Show reasoning](/loopzero/streaming/token-deltas#show-reasoning) |
+| `unexpected_model_call`, `unconsumed_model_steps` | Thrown by `assertConsumed()` of the scripted model server | The script was too short or too long. See [Test streaming code](/loopzero/streaming/test-streaming#the-server-object) |
+| A provider code, such as `invalid_request` | `RunResult.error.code` | The model provider answered with an error, and no MCP server failed to start before it |
 
 A failed MCP server shows up as the `mcp_server_failed` run event, not as an error code, on a run
-that finishes. [Outcomes without an error code](/loopzero/streaming/stop-and-errors#outcomes-without-an-error-code)
+that finishes. On a run that fails, it shows up as `mcp_init_failed` in place of the real cause. [Outcomes without an error code](/loopzero/streaming/stop-and-errors#outcomes-without-an-error-code)
 lists the other cases to check for.
 
 With `throwOnError: true`, `run.wait()` rejects with `RunResult.error.cause` instead of resolving,
@@ -361,6 +470,9 @@ when the run has an `error`. `run.stream()` and `run.events()` never throw for a
 ## Next
 
 - [Overview](/loopzero/streaming): the ways to read a run and when to use each.
+- [Reconnect to a run](/loopzero/streaming/reconnect): find a run again by its id.
+- [Test streaming code](/loopzero/streaming/test-streaming): every behavior on this page, testable
+  with a scripted model.
 - [Subscribe to run events](/loopzero/observability/subscribe-to-run-events): `onRunEvent` in a
   runnable example.
 - [Structured output](/loopzero/structured-output): stream a typed object with `Agent.streamObject`.

@@ -1,0 +1,309 @@
+---
+title: Reconnect to a run
+description: Find a run again by its id with Agent.getRun, list an agent's runs with Agent.listRuns, resume a dropped stream from the event the client last saw, and what does not survive a restart.
+---
+
+# Reconnect to a run
+
+A run does not belong to the code that sent it. The SDK keeps every run attempt of a local agent in
+a registry of the process, by its id, with every event it recorded. Any code in the same process can
+find it with `Agent.getRun(runId)` and read it again. That is what lets a browser that lost its
+connection pick up the answer where it left off. Runs sent with a nonempty `modelFallback.models`, `throwOnError`,
+`completionCheck` or a plugin with a `post_assistant_reply` hook are the exception: read [When getRun
+returns another object](#when-getrun-returns-another-object) first.
+
+```ts title="pick-up.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna", local: { cwd: process.cwd() } });
+const run = await agent.send("Name five rivers of Europe, one per line.");
+
+// The first reader stops after three events, like a client whose connection drops.
+const first: string[] = [];
+for await (const event of run.events()) {
+  first.push(event.kind === "delta" ? event.update.type : event.message.type);
+  if (first.length === 3) break;
+}
+console.log(`first reader: ${first.join(", ")}`);
+
+// Later, a second reader has only the run id and the number of events already delivered.
+const again = await Agent.getRun(run.id);
+let index = 0;
+let last = "";
+for await (const event of again.events()) {
+  index += 1;
+  if (index <= first.length) continue; // already delivered
+  last = event.kind === "delta" ? event.update.type : event.message.type;
+}
+console.log(`second reader: ${index - first.length} more events, the last one ${last}`);
+console.log(`same Run object: ${again === run}, status: ${(await again.wait()).status}`);
+await agent.dispose();
+```
+
+A run for this page printed:
+
+```text
+first reader: system, user, text-delta
+second reader: 14 more events, the last one assistant
+same Run object: true, status: finished
+```
+
+The number of events depends on how many pieces the model sent its reply in.
+
+## What it shows
+
+- `Agent.getRun(runId)` is a static method. It needs no agent object, only the id. For this agent,
+  which sets none of the wrapping options, it returns the same `Run` object that `send()` returned.
+- `run.events()` and `run.stream()` start at the first event on every call. A reader that resumes
+  counts the events it skips. The position of an event never changes, because the run only appends.
+- The `break` of the first reader did not stop the run. The second reader got the rest of the
+  reply and the final `assistant` message.
+
+## Resume a stream over HTTP
+
+Server-sent events have resuming built in. A frame can carry an `id:` line. When the connection
+drops, `EventSource` reconnects on its own and sends the last id it received in a `Last-Event-ID`
+header. If the id is the event's position in `run.events()`, the route knows where to start.
+
+This program serves two routes, starts a run, drops the first connection after the first complete
+text frame, and reconnects with the last id it saw. The server keeps the `Run` that `send()`
+returned in a map, so the route also works for agents with the wrapping options; `Agent.getRun` is
+only the fallback:
+
+```ts title="resume.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Agent, type Run } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna", local: { cwd: process.cwd() } });
+// The Run objects send() returned, by id. With nonempty modelFallback models, throwOnError, completionCheck or a
+// post_assistant_reply plugin these are wrappers that Agent.getRun cannot give back.
+const runs = new Map<string, Run>();
+
+// POST /runs?q=... starts a run and answers with its id. GET /runs/<id> streams it as server-sent
+// events, starting after the event named in the Last-Event-ID header.
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  if (req.method === "POST" && url.pathname === "/runs") {
+    const run = await agent.send(url.searchParams.get("q") ?? "");
+    runs.set(run.id, run);
+    res.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ runId: run.id }));
+    return;
+  }
+  const match = /^\/runs\/([^/]+)$/.exec(url.pathname);
+  if (req.method !== "GET" || !match) {
+    res.writeHead(404).end();
+    return;
+  }
+  const runId = decodeURIComponent(match[1]);
+  let run = runs.get(runId);
+  if (!run) {
+    try {
+      run = await Agent.getRun(runId);
+    } catch {
+      res.writeHead(404).end(); // run_not_found: another process, or the server restarted
+      return;
+    }
+  }
+  const after = Number(req.headers["last-event-id"] ?? 0);
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  res.flushHeaders();
+
+  let index = 0;
+  for await (const event of run.events()) {
+    if (res.destroyed) break; // the client left; the run goes on for its next reconnect
+    index += 1;
+    if (index <= after) continue;
+    // Every event gets an id, so Last-Event-ID always names a position in run.events().
+    if (event.kind === "delta" && event.update.type === "text-delta") {
+      res.write(`id: ${index}\nevent: text\ndata: ${JSON.stringify(event.update.text)}\n\n`);
+    } else {
+      res.write(`id: ${index}\n\n`);
+    }
+  }
+  // With throwOnError, wait() rejects when the run fails. Catch it so the client still gets done.
+  const done = await run.wait().then(
+    (result) => ({ status: result.status, error: result.error?.code }),
+    (err: unknown) => ({ status: "error", error: (err as { code?: string }).code ?? String(err) }),
+  );
+  if (!res.destroyed) res.end(`event: done\ndata: ${JSON.stringify(done)}\n\n`);
+});
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+// The client starts a run, reads until the first complete text frame, and drops the connection.
+const question = encodeURIComponent("Name five rivers of Europe, one per line.");
+const { runId } = await (await fetch(`${base}/runs?q=${question}`, { method: "POST" })).json();
+const controller = new AbortController();
+const first = await fetch(`${base}/runs/${runId}`, { signal: controller.signal });
+const reader = first.body!.pipeThrough(new TextDecoderStream()).getReader();
+let buffer = "";
+let frames = 0;
+let lastId = "0";
+let sawText = false;
+while (!sawText) {
+  const { value, done } = await reader.read();
+  if (done) break; // the run ended before any text: nothing left to resume
+  buffer += value;
+  // Only a frame followed by a blank line is complete. The rest of the buffer waits for more bytes.
+  const parts = buffer.split("\n\n");
+  buffer = parts.pop()!;
+  for (const frame of parts) {
+    frames += 1;
+    const id = /^id: (\d+)$/m.exec(frame);
+    if (id) lastId = id[1];
+    if (frame.includes("event: text")) sawText = true;
+  }
+}
+controller.abort();
+console.log(`first connection: ${frames} frames, last id ${lastId}`);
+
+// It reconnects with the last id it saw, as EventSource does by itself.
+const second = await fetch(`${base}/runs/${runId}`, { headers: { "last-event-id": lastId } });
+const body = await second.text();
+const ids = [...body.matchAll(/^id: (\d+)$/gm)].map((m) => Number(m[1]));
+console.log(`second connection: ids ${ids[0]} to ${ids.at(-1)}`);
+console.log(`last frame: ${body.trim().split("\n\n").at(-1)!.replace("\n", " | ")}`);
+
+server.close();
+await agent.dispose();
+```
+
+A run for this page printed:
+
+```text
+first connection: 3 frames, last id 3
+second connection: ids 4 to 17
+last frame: event: done | data: {"status":"finished"}
+```
+
+How it differs from the route in [Stream over HTTP](/loopzero/streaming/stream-over-http):
+
+- Starting a run and reading it are two requests. The client holds the run id, so it can come back.
+- The client takes the last id only from complete frames. A network chunk can end in the middle of
+  a frame, and taking the id of a half-read frame would make the server skip that event.
+- The route does not cancel the run when the client leaves. The run finishes with nobody reading,
+  and a reconnect gets the rest. To let the user stop it, add a route that calls `run.cancel()`.
+- Each frame has an `id:` with the event's position, also events the browser does not render (a
+  frame with only an id is valid and fires no event), so the id the browser sends back is a
+  position the route can skip to.
+- A dropped connection is seen by `res.destroyed` on the next event, so the loop ends when the run
+  writes its next event, not at once.
+
+In a browser, ``new EventSource(`/runs/${runId}`)`` does the reconnecting. Close it on `done`, or it
+reconnects after the server ends the response and receives only the `done` frame again.
+
+## List an agent's runs
+
+`Agent.listRuns(agentId)` returns the runs this process holds for one agent, oldest first, as
+`{ items, nextCursor? }`. Use it to find a run when the client lost its id too, for example the
+last run of a user's agent:
+
+```ts title="last-run.ts"
+// Needs: a ChatGPT login for openai-chatgpt/gpt-6-luna (see Providers and models, Use a ChatGPT login)
+import { Agent } from "loopzero-sdk";
+
+const agent = await Agent.create({ model: "openai-chatgpt/gpt-6-luna", local: { cwd: process.cwd() } });
+await (await agent.send("Reply with one word: one")).wait();
+await (await agent.send("Reply with one word: two")).wait();
+
+const { items } = await Agent.listRuns(agent.agentId);
+const lastRun = items.at(-1)!;
+console.log(`${items.length} runs, the last one ${lastRun.status}: ${(await lastRun.wait()).result}`);
+await agent.dispose();
+```
+
+It prints `2 runs, the last one finished:` and the model's one-word reply.
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `limit` | `number` | all runs | Page size. With a limit, `nextCursor` is set while more runs follow, and absent on the last page |
+| `cursor` | `string` | none | The `nextCursor` of the previous page: the id of its last run. Only read when `limit` is set: without `limit`, every run comes back and the cursor is ignored, so pass the same `limit` on every page. A cursor that matches no run starts again at the first run, without an error |
+| `cwd` | `string` | `process.cwd()` | The project whose agent registry on disk is read when this process has not loaded `agentId` yet. An agent created in this process is found whatever `cwd` says |
+| `apiKey` | `string` | none | Accepted and ignored |
+
+`listRuns` checks that the agent exists in the agent registry first, and rejects with
+`UnknownAgentError` code `unknown_agent` (`Agent <id> not found`) when it does not.
+
+## When getRun returns another object
+
+Some options make `send()` return a wrapper around the run the loop registered. The wrapper has the
+same `id`, but `Agent.getRun(run.id)` returns the inner run, which can disagree with it:
+
+| Option | What `send()` returns | What `Agent.getRun(run.id)` returns |
+| --- | --- | --- |
+| `modelFallback` (agent option) with a nonempty `models` array; an empty one adds no wrapper | One run over all attempts. It ends `finished` when a fallback model answers | The first attempt only. When the primary model failed, that is a run that ended `error` (for example `quota_exceeded`), even though `send()` gave a finished answer. `Agent.listRuns` lists each attempt as its own run |
+| `throwOnError: true` (agent option) | A run whose `wait()` rejects on an error | The inner run, whose `wait()` resolves with `status: "error"` |
+| `completionCheck` (send option) | A run whose `wait()` result carries the judge's `completionCheck` verdict | The run without the verdict |
+| A plugin with a `post_assistant_reply` hook | A run whose `wait()` also fires the hook | The same run, whose `wait()` does not fire the hook |
+
+`outputProcessors` do not wrap the run. They run inside the loop, so `Agent.getRun(run.id)` returns
+the object `send()` returned, and both `wait()` calls give the processed reply. The unprocessed
+reply is not kept anywhere.
+
+For runs with a wrapping option, keep the `Run` that `send()` returned in a map by id, as
+`resume.ts` does above, and use `Agent.getRun` only for runs the map does not hold.
+
+## What the registry keeps, and for how long
+
+| Question | Answer in `loopzero-sdk` 0.18.1 |
+| --- | --- |
+| Which runs? | Every run attempt a local agent starts in this process, including a run that ended `error`, `cancelled` or `deferred`, and a run an input guardrail blocked. Each `modelFallback` attempt is a separate entry |
+| What of each run? | The registered `Run` object with every event: what `stream()`, `events()`, `wait()` and `conversation()` return. With the options in the table above, this is the inner run, not the wrapper `send()` returned |
+| How long? | Until the process exits. `agent.dispose()` does not remove its runs: `Agent.getRun` still finds them after it |
+| Across processes? | No. A second server process, or the same one after a restart, gets `run_not_found` |
+| Cloud agents? | `Agent.getRun(id, { runtime: "cloud", agentId })` rejects with `ConfigurationError` code `cloud_runtime_pre_release`. Not tested against a real platform |
+
+Because the SDK never removes a run, a server that runs for weeks holds the events of every run it
+started, and memory grows with them. There is no option to remove a run from the registry today.
+Plan restarts for long-lived processes, or move a long conversation to a fresh process.
+
+A run that is no longer in the registry can still be read as a conversation:
+`Agent.transcript(agentId)` reads what the agent stored on disk. It returns the turns, not the
+events, so it cannot resume a live stream. See [Sessions](/loopzero/sessions).
+
+### A run id the process does not know
+
+`Agent.getRun` rejects with `UnknownAgentError` and code `run_not_found` when the id is not in this
+process's registry:
+
+```ts title="unknown-run.ts"
+import { Agent } from "loopzero-sdk";
+import { UnknownAgentError } from "loopzero-sdk/errors";
+
+try {
+  await Agent.getRun("run-from-yesterday");
+} catch (error) {
+  if (error instanceof UnknownAgentError && error.code === "run_not_found") console.log(error.message);
+  else throw error;
+}
+```
+
+It prints:
+
+```text
+Run run-from-yesterday is not in this process's registry. It may have been disposed, persisted in a previous process, or never created.
+```
+
+The message says the run may have been disposed, but disposing the agent does not remove its runs.
+In a server, answer this case with `404` and let the client start a new run.
+
+## Several servers
+
+The registry lives in one process. Behind a load balancer, a reconnect that lands on another
+instance gets `run_not_found`. Route every request for a run to the process that started it, for
+example with sticky sessions keyed on the run id, or keep one process per conversation.
+
+## Reference
+
+- [`Run`](/loopzero/reference/Run) · [`GetRunOptions`](/loopzero/reference/GetRunOptions) · [`ListRunsOptions`](/loopzero/reference/ListRunsOptions) · [`ListResult`](/loopzero/reference/ListResult)
+
+## Next
+
+- [Stream over HTTP](/loopzero/streaming/stream-over-http): the single-request route, which cancels
+  the run when the client leaves.
+- [Stop a run and handle errors](/loopzero/streaming/stop-and-errors): cancel a run you found again.
+- [Test streaming code](/loopzero/streaming/test-streaming): run these routes against a scripted
+  model in a test.

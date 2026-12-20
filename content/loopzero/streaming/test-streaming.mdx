@@ -1,0 +1,192 @@
+---
+title: Test streaming code
+description: Test a renderer, a Stop button or an SSE route with no model key, using startScriptedModelServer from loopzero-sdk/testing. Every step type, how each one streams, retries, assertConsumed and its errors, and the fixture runtime.
+---
+
+# Test streaming code
+
+Code that reads a run needs tests that give the same output every time. A real model words its
+answer differently on each run and needs a key. `startScriptedModelServer` from
+`loopzero-sdk/testing` starts a local HTTP server that speaks a provider's wire protocol and answers
+each model request with the next step of a list you write. The agent runs its real loop against it:
+tools run, deltas stream and errors take the same path as with a provider.
+
+| | Scripted model server | Fixture runtime (`loopzero_test_` key) |
+| --- | --- | --- |
+| What answers | Your list of steps, over HTTP on `127.0.0.1` | A canned script the SDK picks by words in the prompt |
+| Agent loop, tools, retries | The real ones | Not run |
+| `run.events()`, `onDelta`, `onStep` | Filled as with a provider | `events()` empty except a failed run's `ERROR` message; `onDelta` and `onStep` never called |
+| Use it for | Tests of streaming code | Checking that code compiles and starts, with no network |
+
+## A test of a renderer
+
+This example tests a function that turns a run into the lines a terminal prints. The first case has
+the model write a sentence, call a tool and answer. The second has the provider refuse the request
+with HTTP 400. Each case starts its own server, so the steps of one never leak into the other.
+
+<include cwd lang="ts" meta='title="streaming-test.ts"'>examples/streaming-test.ts</include>
+
+It prints the same lines on every run:
+
+<include cwd lang="text">components/example-outputs/streaming-test.txt</include>
+
+The `lmstudio` in the error text is the provider the SDK uses for the scripted server's model,
+`lmstudio/fake-model` on the default wire. A test that compares the error text compares this name
+too; compare `error.code` instead.
+
+## Steps
+
+`startScriptedModelServer({ steps, wire? })` takes the list of steps. Each model request takes the
+next one, in order, whatever the request holds.
+
+| Step | What the agent receives | How it streams |
+| --- | --- | --- |
+| `{ text }` | A reply with that text | One `text-delta` with the whole text, then the `assistant` message |
+| `{ toolCalls: [{ name, input, id? }], text? }` | A reply that calls those tools, with optional text before them | The text as one `text-delta`, if there is text, then the tool calls run. Without text, no `text-delta` and no `assistant` message |
+| `{ error: { status, body?, retryAfterSeconds? } }` | An HTTP error with that status. `body` defaults to `{ error: { message: "scripted error <status>" } }`, and `retryAfterSeconds` sets a `Retry-After` header | No delta. What follows depends on the status, see below |
+
+`wire` is `"openai"` (default), which answers `POST /v1/chat/completions` as server-sent events, or
+`"ollama"`, which answers `POST /api/chat` as NDJSON. On the `"ollama"` wire the `id` of a tool call
+is ignored and the model id is `ollama/fake-model`.
+
+Because a step's text arrives in one piece, a test cannot check how a renderer joins many small
+deltas. Feed it deltas by hand for that, or test it against a real model and compare the shape.
+
+### Error steps and retries
+
+The SDK retries some errors, and each retry takes another step. The runs behind this table used the
+scripted server on the default `"openai"` wire. On the `"ollama"` wire a 400 ends with the same
+`error.code`, `invalid_request`, but `error.cause.code` is `ollama_invalid_request` and the message
+is `ollama API error: invalid_request (HTTP 400): scripted error 400`:
+
+| Status | What the SDK does | Steps used |
+| --- | --- | --- |
+| `400` | No retry. The run ends `error` with code `invalid_request` and a `ConfigurationError` as `cause` | 1 |
+| `500`, `503` | Retries twice. A third failure ends the run `error` with code `server_error` and a `NetworkError` as `cause` | Up to 3 |
+| `429` with `retryAfterSeconds: 1` | Waits the second, sends again, and calls `onRunEvent` with `{ type: "rate_limit", attempt: 1, retryAfterMs: 1000 }` | 2 when the next step succeeds |
+
+So a run that should recover from one outage needs the error step and then the good one:
+
+```ts title="retries.ts"
+// Scripted model: this block shows how the scripted server's error steps meet the SDK's retries.
+import { Agent } from "loopzero-sdk";
+import { startScriptedModelServer } from "loopzero-sdk/testing";
+
+const model = await startScriptedModelServer({
+  steps: [{ error: { status: 503 } }, { error: { status: 503 } }, { text: "Back online." }],
+});
+const agent = await Agent.create({ apiKey: "test", model: model.model, local: { cwd: process.cwd() } });
+
+const run = await agent.send("Hello");
+const result = await run.wait();
+console.log(`status=${result.status} result=${result.result} requests=${model.requests.length}`);
+model.assertConsumed();
+
+// One more send finds no step left. The server answers HTTP 500, which the SDK retries too.
+const extra = await agent.send("Hello again");
+console.log(`status=${(await extra.wait()).status} requests=${model.requests.length}`);
+try {
+  model.assertConsumed();
+} catch (error) {
+  console.log(`${(error as Error).name}: ${(error as Error).message}`);
+}
+await agent.dispose();
+await model.close();
+```
+
+It prints:
+
+```text
+status=finished result=Back online. requests=3
+status=error requests=6
+UnexpectedModelCallError: Unexpected model call 4: the script has only 3 steps.
+```
+
+## The server object
+
+| Member | Type | What it does |
+| --- | --- | --- |
+| `model` | `ModelSelection` | `{ id: "lmstudio/fake-model", url }`, or `{ id: "ollama/fake-model", url }` with `wire: "ollama"`. Pass it as the agent's `model` |
+| `url` | `string` | `http://127.0.0.1:<port>`. The port is chosen by the system |
+| `requests` | `readonly FakeModelRequest[]` | Every request body received, in order: `model`, `stream`, `messages`, `tools`, and the whole parsed JSON as `body`. Check what the agent sent, such as the tool results in the second request |
+| `assertConsumed()` | `() => void` | Throws when the run did not use the script exactly, see below. Returns nothing when it did |
+| `close()` | `() => Promise<void>` | Stops the server. Call it after `agent.dispose()` |
+
+`assertConsumed()` throws one of two errors, both `LoopZeroAgentError` subclasses exported from
+`loopzero-sdk/testing`:
+
+| Class | `code` | Message | When |
+| --- | --- | --- | --- |
+| `UnexpectedModelCallError` | `unexpected_model_call` | `Unexpected model call <n>: the script has only <m> step(s).`, with `step` for one step | A request came after the last step. The server answered it with HTTP 500. `callIndex` holds `<n>` |
+| `UnconsumedModelStepsError` | `unconsumed_model_steps` | `<n> scripted model step(s) remain unconsumed.` | The run ended with steps never requested. `remaining` holds the count |
+
+A request with no step left does not fail the test by itself: the SDK retries the HTTP 500 and the
+run ends `error`. Call `assertConsumed()` at the end of each test so a script that is too short or
+too long is caught.
+
+A run on `server.model` also sends a `compaction_fallback` run event, because the SDK has no
+context window for the fake model and falls back to a default one. Ignore it in assertions on
+`onRunEvent`, or give the model a window, `{ ...server.model, contextWindow: 32000 }`, and the
+event is not sent.
+
+## More scripted programs
+
+### Stream a response
+
+The program of [Stream a response](/loopzero/streaming/stream-a-response), with a sentence before
+the tool call:
+
+<include cwd lang="ts" meta='title="streaming-events.ts"'>examples/streaming-events.ts</include>
+
+<include cwd lang="text">components/example-outputs/streaming-events.txt</include>
+
+### Press Stop while a tool runs
+
+The program of [Stop a run](/loopzero/streaming/stop-and-errors#stop-a-run). The run sends one model
+request, because it was cancelled before the tool's result could go back to the model, so the
+second step stays unused and the program does not call `assertConsumed()`. The cancelled run records
+only the `running` `tool_call` message, whose `result` is `undefined`.
+
+<include cwd lang="ts" meta='title="streaming-stop.ts"'>examples/streaming-stop.ts</include>
+
+<include cwd lang="text">components/example-outputs/streaming-stop.txt</include>
+
+### An SSE route
+
+The route of [Stream over HTTP](/loopzero/streaming/stream-over-http). The client reads the body
+as a stream and prints each frame once it is complete. The test checks the frames and their order,
+not their timing: the network and the client can join several frames into one chunk, so this test
+cannot tell whether the route buffers. The step's text is one content frame, so there is one `text` frame:
+
+<include cwd lang="ts" meta='title="streaming-sse.ts"'>examples/streaming-sse.ts</include>
+
+<include cwd lang="text">components/example-outputs/streaming-sse.txt</include>
+
+## The fixture runtime
+
+An agent whose key starts with `loopzero_test_` never calls a model, and never sends a request to a
+scripted server either. It plays a canned script chosen by words in the prompt:
+
+| Prompt | `stream()` | `events()` | Status |
+| --- | --- | --- | --- |
+| Most prompts, such as `Hello` | `system`, `user`, `assistant` | nothing | `finished` |
+| `Run two shell commands` | `system`, `user`, four `tool_call`, `assistant` | nothing | `finished` |
+| `Use shell to inspect src/index.js, then answer` | `system`, `user`, `thinking`, one `tool_call` (`completed`, with no `running` before it), `assistant`, `task`, `request` | nothing | `finished` |
+| `failing-tool` | `system`, `user`, `assistant`, `status: "ERROR"` with no text | the `ERROR` message only | `error` |
+
+The SDK checks the scripts in a fixed order and plays the first that matches, so a prompt that
+names two plays the one checked first: `Run npm run slow failing-tool` plays the slow script, while
+`Run two shell commands failing-tool` ends in `error`. `onDelta` and `onStep` are never called. Use
+it to check that code builds and starts. Use the scripted server to test what it streams.
+
+## Reference
+
+- [`startScriptedModelServer`](/loopzero/reference/startScriptedModelServer) · [`ScriptedStep`](/loopzero/reference/ScriptedStep) · [`ScriptedModelServer`](/loopzero/reference/ScriptedModelServer) · [`FakeModelRequest`](/loopzero/reference/FakeModelRequest) · [`UnexpectedModelCallError`](/loopzero/reference/UnexpectedModelCallError) · [`UnconsumedModelStepsError`](/loopzero/reference/UnconsumedModelStepsError)
+
+## Next
+
+- [Token deltas and callbacks](/loopzero/streaming/token-deltas): what a renderer receives from a
+  real model.
+- [Reconnect to a run](/loopzero/streaming/reconnect): a route that resumes a stream, to test the
+  same way.
+- [Advanced](/loopzero/streaming/advanced): the errors table.

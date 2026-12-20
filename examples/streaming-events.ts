@@ -1,6 +1,5 @@
-import { Agent, Tool } from "loopzero-sdk";
+import { Agent, type CustomTool } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
-import { z } from "zod";
 
 // A local stand-in for the model: it answers with text and a tool call, then with the final text.
 // No API key and no network call to a provider.
@@ -12,12 +11,13 @@ const model = await startScriptedModelServer({
   ],
 });
 
-const getForecast = Tool.create({
+// A tool as a plain object with a JSON Schema for its input.
+const getForecast: CustomTool = {
   name: "get_forecast",
   description: "Tomorrow's forecast for a city.",
-  inputSchema: z.object({ city: z.string() }),
-  handler: async ({ city }) => `${city}: sunny, 24 °C`,
-});
+  inputSchema: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+  handler: async ({ city }) => `${String(city)}: sunny, 24 °C`,
+};
 
 const agent = await Agent.create({
   apiKey: "test",

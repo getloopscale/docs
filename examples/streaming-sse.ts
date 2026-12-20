@@ -51,7 +51,14 @@ const { port } = server.address() as AddressInfo;
 // The client side. In a browser, `new EventSource("/chat?q=...")` reads the same frames.
 const response = await fetch(`http://127.0.0.1:${port}/chat?q=${encodeURIComponent("Say hello")}`);
 console.log(`content-type: ${response.headers.get("content-type")}`);
-process.stdout.write(await response.text());
+// Print each frame as soon as it is complete, instead of waiting for the whole body.
+let buffer = "";
+for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
+  buffer += chunk;
+  const frames = buffer.split("\n\n");
+  buffer = frames.pop()!; // an incomplete frame waits for the next chunk
+  for (const frame of frames) process.stdout.write(`${frame}\n\n`);
+}
 
 server.close();
 await agent.dispose();

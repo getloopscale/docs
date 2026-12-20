@@ -19,6 +19,14 @@ and all three end a run that is still working with `status: "cancelled"`. They d
 | `signal` option of `send()` | Your code already has an `AbortSignal`, such as a request's | While a tool runs: its second `tool_call` message with `status: "error"`, exit code `124` and `stderr` `tool execution aborted`. While the model writes: an `assistant` message whose only text is `[aborted]`, in place of the partial reply |
 | `await agent.dispose()` | You are shutting the agent down | The same as `signal`: dispose aborts a signal that every run of the agent listens to |
 
+None of the three is a timeout. To bound each tool call instead of the whole run, set
+`perToolTimeoutMs` on `send()` or in `sendDefaults`: a call that runs longer ends with exit code
+`124` and the run goes on. There is no default. See [Tool calls](/loopzero/streaming/messages#tool-calls).
+
+These are the rules for a local agent. On a cloud agent only `run.cancel()` stops the run: the
+cloud run ignores the `signal` option of `send()`. When you wire a request's signal to a cloud run,
+call `run.cancel()` from its `abort` listener. See [Cloud agents](/loopzero/streaming/advanced#cloud-agents).
+
 In each case a cancelled run resolves `wait()` with `status: "cancelled"`, no `result` and no
 `error`. After `cancel()` there is no `usage`. After `signal` or `dispose()`, `usage` holds the
 tokens of model requests that completed before the stop.
@@ -116,19 +124,11 @@ What it shows:
   returns a function that removes the listener.
 - `cancel()` on a run that already ended does nothing: the status and the result stay as they were.
 
-### Run it with no model key
+### Test the Stop button
 
-The same program runs against `startScriptedModelServer` from `loopzero-sdk/testing`, which plays
-the model with a fixed list of replies. It needs no key, so it suits a test of your Stop button.
-The run sends one model request, because it was cancelled before the tool's result could go back
-to the model. The cancelled run records only the `running` `tool_call` message, whose `result` is
-`undefined`.
-
-<include cwd lang="ts" meta='title="streaming-stop.ts"'>examples/streaming-stop.ts</include>
-
-Recorded output:
-
-<include cwd lang="text">components/example-outputs/streaming-stop.txt</include>
+[Test streaming code](/loopzero/streaming/test-streaming#press-stop-while-a-tool-runs) has the same
+program against a scripted model. It needs no key, prints the same lines on every run, and shows
+that the cancelled run sent one model request.
 
 A `signal` that fires while the model writes leaves a different trace. This program aborts on the
 first text delta:
@@ -236,15 +236,23 @@ Errors you will meet while streaming:
 | --- | --- |
 | `iteration_limit_reached` | The rounds (`maxIterations` and the extra one) ran out and the run has no final text. The model was still calling tools, or its replies came back empty. `result.stoppedAtIterationLimit` is `true` when the last round asked for another (a tool call, or an empty reply the SDK nudged; it nudges at most twice). An empty reply after both nudges leaves the flag unset unless a `Stop` hook gives feedback, so do not infer the flag from this code. [Continue the run](/loopzero/streaming/advanced#stream-across-continuation-rounds) |
 | `tool_runtime_error` | Three batches of tool results in a row each held a failed call. The count goes up on each round whose tool results include an error and goes back to 0 only on a round whose tool results all succeeded; a round with no tool call leaves it as it is, so failed, no tool, failed, failed also stops the run. The message is `Run stopped after 3 consecutive rounds of failed tool calls. Last failure: <text>`, where `<text>` is the tool result of the last failed call, such as `[stderr]` and the handler's error message on the next line. The run ends before the model sees that third failure, so no model request follows it. The limit applies with `doomLoop: false` too |
-| `build_inputs_failed` | An option checked while the run builds its inputs was invalid, such as `maxIterations: 0`. The stream holds only the `ERROR` message, and `error.cause.code` names the option (`invalid_max_iterations`). Some options are checked earlier and produce no run at all: an invalid `doomLoop.window` or `doomLoop.windowRepeatLimit` makes `send()` reject with a `ConfigurationError` (`invalid_doom_loop`), so wrap `send()` in `try`/`catch` too |
-| `agent_loop_failed` | The agent loop threw an error the SDK did not classify. An invalid `doomLoop.softThreshold`, `hardThreshold` or `churnThreshold` also ends here, not in a rejected `send()`: the stream holds `system`, `user` and `ERROR`, and `error.cause.code` is `invalid_doom_loop_threshold` |
-| A provider code, such as `model_unavailable` | The model provider answered with an error |
+| `build_inputs_failed` | An option checked while the run builds its inputs was invalid, such as `maxIterations: 0`. The stream holds only the `ERROR` message, and `error.cause.code` names the option (`invalid_max_iterations`). Some options are checked earlier and produce no run at all: `doomLoop.window` and `doomLoop.windowRepeatLimit` must be set together and be positive integers, or `send()` rejects with a `ConfigurationError` code `invalid_doom_loop` (`doomLoop.window and doomLoop.windowRepeatLimit must be set together (missing <name>).` or `doomLoop.<name> must be a positive integer (received <value>).`), so wrap `send()` in `try`/`catch` too |
+| `agent_loop_failed` | The agent loop threw an error the SDK did not classify. An invalid `doomLoop.softThreshold` or `hardThreshold` (not a positive integer) also ends here, not in a rejected `send()`: the stream holds `system`, `user` and `ERROR`, `error.cause.code` is `invalid_doom_loop_threshold`, and the cause's message is `doomLoop.<name> must be a positive integer (received <value>).` |
+| A provider code, such as `model_unavailable` | The model provider answered with an error, unless an MCP server failed to start earlier in the same run (next paragraph) |
+| `mcp_init_failed` | An MCP server failed to start, and the run then ended in `error` for another reason. The first error recorded wins, so when the model request fails after the MCP failure, `error.code` is `mcp_init_failed` and the provider's code is not in `RunResult` |
 
 An MCP server that fails to start does not fail the run. The run goes on without that server's
 tools, `onRunEvent` receives `mcp_server_failed` with the server's name, and a run that then
 finishes has no `error`. The SDK records the failure as `mcp_init_failed`, but `RunResult.error` is
 set only on a run whose status is `error`, so checking `error.code` does not detect it. Watch
 `mcp_server_failed` instead.
+
+The recorded failure matters when the run fails later. A run keeps the first error it records, so
+when an MCP server fails to start and the model request then fails too, the run ends with
+`error.code` `mcp_init_failed` and the message `MCP server <name> failed to initialize: <reason>`,
+and the model's error is lost. A check for this page with a missing MCP command and a model that
+answered HTTP 400 ended that way. When you see `mcp_init_failed`, fix the MCP server and run again
+to see whether the model request also fails.
 
 ### Outcomes without an error code
 
@@ -303,7 +311,7 @@ from `onRunEvent` still fires, so listen for it if you need to know.
 
 ## Read the result
 
-`await run.wait()` resolves with a `RunResult`. These are its fields in `loopzero-sdk` 0.17.0:
+`await run.wait()` resolves with a `RunResult`. These are its fields in `loopzero-sdk` 0.18.1:
 
 | Field | Type | Set when |
 | --- | --- | --- |
@@ -311,7 +319,7 @@ from `onRunEvent` still fires, so listen for it if you need to know.
 | `status` | `"finished" \| "error" \| "cancelled" \| "deferred"` | Always |
 | `result` | `string` | The final text, when there is one. On a cut-off run, the text written before the cut |
 | `error` | `{ message: string; code?: string; cause?: LoopZeroAgentError }` | Most `error` runs. Absent on every other status |
-| `deferredToolCalls` | `readonly DeferredToolCall[]` | `status` is `"deferred"`: each held call's `toolUseId`, `toolName`, `input`, `deferredAt` and `reason?` |
+| `deferredToolCalls` | `readonly DeferredToolCall[]` | `status` is `"deferred"`: each held call's `schemaVersion` (`1`), `toolUseId`, `toolName`, `input`, `deferredAt` and `reason?`. Answer them with `send(message, { toolDecisions })`. A wrong set of decisions makes that `send()` reject with `ConfigurationError` instead of starting a run; see [Deferred calls across runs](/loopzero/streaming/token-deltas#deferred-calls-across-runs) |
 | `tripwire` | `{ reason: string; processorId: string }` | A guardrail processor called `abort()`. `status` is `"cancelled"` |
 | `stoppedAtIterationLimit` | `boolean` | The loop ran out of rounds while the last round asked for another: the model called a tool, its reply was empty and the SDK nudged it (at most twice per run), or a `Stop` hook printed feedback (at most twice per run). With a `Stop` hook it can be `true` on a `finished` run whose `result` is a complete answer and that called no tool. It does not prove a tool was called |
 | `stoppedByDoomLoop` | `boolean` | The doom-loop guard stopped the run: `hardThreshold` (default 5) identical calls in a row, same tool and same arguments, or six calls in a row to one tool with different arguments and the same result (`DoomLoopThresholds` has no field for this count). The status is usually `"finished"`, but the guard's stopping message goes through your output processors, and one that calls `abort()` on it ends the run `"cancelled"` with the flag still set |
@@ -332,10 +340,14 @@ starts at the first event, so:
 
 - two readers of the same run (a UI and a logger) each get every event;
 - a reader that attaches late, or after `wait()`, gets the whole run;
-- a page reload in a server that kept the `Run` object can stream the run again from the start.
+- a page reload can stream the run again from the start. `Agent.getRun(run.id)` finds the run in
+  the SDK's registry of the process. With a nonempty `modelFallback.models`, `throwOnError`, `completionCheck` or a
+  `post_assistant_reply` plugin hook it returns the inner run, not the object `send()` returned, so keep that object
+  yourself ([details](/loopzero/streaming/reconnect#when-getrun-returns-another-object)).
 
-The run keeps its events in memory, in the process that sent the message. To show a past
-conversation after a restart, read it with `Agent.transcript(agentId)`; see
+The run keeps its events in memory, in the process that sent the message. [Reconnect to a
+run](/loopzero/streaming/reconnect) shows how to resume a stream by its id and what the registry
+keeps. To show a past conversation after a restart, read it with `Agent.transcript(agentId)`; see
 [Sessions](/loopzero/sessions).
 
 ## Reference

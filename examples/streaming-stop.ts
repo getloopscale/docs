@@ -1,6 +1,5 @@
-import { Agent, Tool } from "loopzero-sdk";
+import { Agent, type CustomTool } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
-import { z } from "zod";
 
 // The model asks for a slow tool. We cancel the run while the tool is still working.
 // Scripted model: this example must run with no model key, so a local server plays the model.
@@ -12,10 +11,11 @@ const model = await startScriptedModelServer({
 let markStarted!: () => void;
 const started = new Promise<void>((resolve) => (markStarted = resolve));
 
-const buildReport = Tool.create({
+// A tool as a plain object with a JSON Schema for its input.
+const buildReport: CustomTool = {
   name: "build_report",
   description: "Build the quarterly report. Takes a while.",
-  inputSchema: z.object({ quarter: z.string() }),
+  inputSchema: { type: "object", properties: { quarter: { type: "string" } }, required: ["quarter"] },
   handler: (_input, ctx) =>
     new Promise<string>((resolve) => {
       const timer = setTimeout(() => resolve("report ready"), 10_000);
@@ -30,7 +30,7 @@ const buildReport = Tool.create({
       console.log("[handler] working");
       markStarted();
     }),
-});
+};
 
 const agent = await Agent.create({
   apiKey: "test",
