@@ -4,8 +4,8 @@ import { join, posix } from "node:path";
 import { Agent, Plugin, type CustomTool } from "loopzero-sdk";
 import { startScriptedModelServer } from "loopzero-sdk/testing";
 
-// Scripted model: a hook test needs the model to make the same tool calls on every run, and needs
-// to read the exact tool results the agent sent back, which only a local server records.
+// Scripted model: a hook test needs the model to make the same tool calls on every run. The local
+// server also records each HTTP request, so the test can read the tool results the model received.
 const model = await startScriptedModelServer({
   steps: [
     {

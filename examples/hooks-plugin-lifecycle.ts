@@ -19,7 +19,7 @@ const tracer = Plugin.create({
     contexts.push(ctx);
     const off = ctx.on("post_tool_call", (call) => console.log("tool ran:", call.name));
     handlers++;
-    console.log(`register #${contexts.length}: ctx.on returned a ${typeof off} disposer`);
+    console.log(`register #${contexts.length}: ctx.on returned a ${typeof off}`);
   },
 });
 
