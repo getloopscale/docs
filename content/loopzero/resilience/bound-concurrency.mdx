@@ -14,8 +14,9 @@ in flight at the same time:
 | --- | --- |
 | A list of inputs, and you want a result for each | `mapWithConcurrency(items, limit, fn)` |
 | Calls from several places in your code that share one limit | `Semaphore.create(limit)` |
+| A list of prompts, each answered by a fresh agent | [`Agent.batch(prompts, options)`](#run-many-prompts-with-agentbatch) from `loopzero-sdk` |
 
-Both work inside one Node process. They do not coordinate across processes or machines.
+All three work inside one Node process. They do not coordinate across processes or machines.
 
 <RunInSandbox example="resilience-concurrency" title="Bound concurrency" description="mapWithConcurrency and Semaphore" />
 
@@ -194,13 +195,127 @@ console.log(answers.join("\n"));
 ```
 
 It prints one line per city, in the order of `cities`, each with the country the model named.
+If one run throws, the whole map rejects, as described above. `Agent.batch` below keeps going instead.
+
+## Run many prompts with `Agent.batch`
+
+`Agent.batch` is the same pattern built into the SDK: each prompt gets a fresh agent (create, send,
+wait, dispose), at most `concurrency` of them at once, and a failure stays with its own prompt. It
+never rejects because one prompt failed.
+
+```ts
+// Needs: an OpenAI API key in OPENAI_API_KEY.
+import { Agent } from "loopzero-sdk";
+
+const cities = ["Lisbon", "Oslo", "Hanoi"];
+
+const results = await Agent.batch(
+  cities.map((city) => ({ prompt: `In which country is ${city}? Reply with the country only.`, metadata: { city } })),
+  {
+    apiKey: process.env.OPENAI_API_KEY,
+    model: { id: "openai/gpt-4o-mini" },
+    concurrency: 2,
+    onProgress: (p) => console.log(`progress: ${p.completed}/${p.total} done, ${p.failed} failed`),
+  },
+);
+
+for (const item of results) {
+  if (!item.ok) console.log(`${item.metadata?.city}: threw ${item.error.code ?? item.error.name}`);
+  else if (item.result.status !== "finished") console.log(`${item.metadata?.city}: run ended with ${item.result.error?.code}`);
+  else console.log(`${item.metadata?.city}: ${item.result.result}`);
+}
+```
+
+It prints three progress lines, `progress: 1/3 done, 0 failed` to `progress: 3/3 done, 0 failed`,
+then one line per city in the order of `cities`, each with the country the model named.
+
+`Agent.batch(prompts, options)` takes strings or `{ prompt, systemPrompt?, metadata? }` items, and
+every `Agent.create` option. These are its own:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `concurrency` | `number` | `4` | The most agents at once, capped at the number of prompts. A positive integer, else `ConfigurationError` with code `invalid_concurrency` and nothing runs. An empty prompt list returns `[]` before any check, so it cannot validate the option. The slot is held until `onResult` returns |
+| `onResult` | `(result) => void \| Promise<void>` | none | Called once per prompt as it ends. An error it throws does not fail the batch. It is reported on the diagnostics channel, which is silent until you install a sink with `setDiagnosticsSink` |
+| `onProgress` | `(progress: BatchProgress) => void` | none | Called after each prompt, once its `onResult` has returned. See the fields below |
+| `filter` | `(result: BatchResult) => boolean` | none | Applied to the results at the end. Return `false` to drop one. `onResult` and `onProgress` still saw every result |
+| `signal` | `AbortSignal` | none | Once aborted, prompts that have not started end with `ok: false`. Prompts already running finish. See the error codes below |
+| `task` | `true \| { id?: string, meta?: Record<string, unknown> }` | none | Registers the whole batch as one task of kind `batch`. The id defaults to `b-<uuid>`, and `meta` gets `total` added |
+
+An item (`BatchItem`) has these fields:
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `prompt` | `string` | The prompt. A plain string in the list is short for `{ prompt }` |
+| `systemPrompt` | `string`, optional | Replaces the batch's `systemPrompt` for this prompt only |
+| `metadata` | `Record<string, unknown>`, optional | Copied by reference to the result. Do not change the object while the batch runs |
+
+A result (`BatchResult`) is a union on `ok`:
+
+| Field | Type | What it holds |
+| --- | --- | --- |
+| `ok` | `boolean` | `true` when nothing threw; check it before reading `result` or `error` |
+| `index` | `number` | The position in the prompt list. The returned array is in prompt order |
+| `prompt` | `string` | The prompt text |
+| `result` | `RunResult` | Only when `ok` is `true` |
+| `error` | `LoopZeroAgentError` | Only when `ok` is `false`. Anything thrown that is not a `LoopZeroAgentError` is wrapped in one with code `unknown` |
+| `metadata` | `Record<string, unknown>`, optional | The item's `metadata`. The key is absent when the item had none |
+| `durationMs` | `number` | Time from `Agent.create` until the run ended or threw. `0` for a prompt skipped after an abort |
+
+`onProgress` gets a `BatchProgress`:
+
+| Field | Type | What it counts |
+| --- | --- | --- |
+| `total` | `number` | Prompts in the batch |
+| `completed` | `number` | Results with `ok: true` so far, including runs that ended with `status: "error"` |
+| `failed` | `number` | Results with `ok: false` so far, aborted prompts included |
+| `inFlight` | `number` | Concurrency slots in use right now. Read after this prompt released its slot, so the prompt that fired the callback is not counted |
+| `pending` | `number` | Prompts waiting for a slot, not counting the ones in `inFlight` |
+
+Each callback fires after its prompt's slot is released, and a queued prompt may already have taken
+that slot, so `inFlight` and `pending` are a snapshot of that moment.
+
+The prompts that have ended are `completed + failed`. A batch aborted before it started, with two
+prompts, reports `completed: 0, failed: 2`.
+
+After an abort, a skipped prompt's `error` is the signal's `reason` itself when that is a
+`LoopZeroAgentError`, with its own code. A reason of `new NetworkError("example", { code: "network_error" })`
+gives `network_error`, not `aborted`. Any other `Error` reason gives code `aborted` with the reason's
+message. `controller.abort()` with no argument sets an `AbortError` as the reason, so it gives code
+`aborted` with `This operation was aborted`. A reason that is not an `Error`, such as a string,
+gives code `aborted` with `Batch aborted via AbortSignal`. So do not count
+skipped prompts by the code alone; a skipped prompt also has `durationMs: 0`.
+
+With `task`, the batch's promise can also reject as a whole, separate from any prompt's result. It
+rejects with a `LoopZeroAgentError` with code `batch_task_failed` when the batch work throws, for
+example from `filter` (message `Batch task <id> failed: <message>`), `batch_task_cancelled` when the
+task is cancelled (`Batch task <id> was cancelled`, then `: <reason>` when there is one), and
+`batch_task_no_terminal_event` if the task ends with no terminal event. Wrap such a call in
+`try`/`catch`.
+
+<Callout type="warn" title="ok: true does not mean the run succeeded">
+  `ok` is `false` only when something threw: `Agent.create` failed, the run threw because you set
+  `throwOnError: true`, or the batch was aborted. A run that failed at the model, for example after
+  three refused connections, is `ok: true` with `result.status` equal to `"error"`. Check
+  `result.status` as the example does, or pass `throwOnError: true` so that such a run becomes
+  `ok: false` with the typed error (a `NetworkError` with code `transport_failure` in that case).
+</Callout>
+
+With two or more keys for a provider in `providers.apiKeys`, the batch builds one key pool and every
+agent in it shares that pool, so a key the pool marks exhausted rests for all prompts of the batch. A
+single 429 does not mark the key: the pool retries, with `fill_first` on the same key. Two prompts
+run one after the other against the replies 429, success, success sent all three requests with the
+first key.
+Outside a batch, each `send()` builds its pool again (see [Key pools](/loopzero/resilience/model-failures#key-pools)).
+A prompt that is an empty string throws `ConfigurationError` with code `invalid_batch_item` before
+anything runs. [Run many prompts](/loopzero/agents/advanced#run-many-prompts) covers the rest of `Agent.batch`.
 
 ## Next
 
 - [Retry a flaky call](/loopzero/resilience/retry-a-flaky-call): retry what fails inside each job.
 - [Circuit breaker](/loopzero/resilience/circuit-breaker): stop calling a service that is down.
 - [Advanced](/loopzero/resilience/advanced): the semaphore, the breaker and `Retry.run` together.
+- [Run many prompts](/loopzero/agents/advanced#run-many-prompts): `Agent.batch` in the agents section.
 
 ## Reference
 
-- [`Semaphore`](/loopzero/reference/Semaphore) · [`AsyncSemaphore`](/loopzero/reference/AsyncSemaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency)
+- [`Semaphore`](/loopzero/reference/Semaphore) · [`AsyncSemaphore`](/loopzero/reference/AsyncSemaphore) · [`mapWithConcurrency`](/loopzero/reference/mapWithConcurrency) · [`BatchOptions`](/loopzero/reference/BatchOptions) · [`BatchResult`](/loopzero/reference/BatchResult)

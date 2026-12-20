@@ -180,10 +180,12 @@ The pool options live in `providers` (`ProviderRoutingSettings`):
 
 | Field | Type | Default | What it does |
 | --- | --- | --- | --- |
-| `routes` | `ProviderRoute[]` | required | `{ capability, provider, model? }` rules. The provider of the first route in the list serves the model, whatever that route's `capability` says, so put the `"chat"` route first |
+| `routes` | `ProviderRoute[]` | required | `{ capability, provider, model?, extractToolCallsFromContent? }` rules. The provider of the first route in the list serves the model, whatever that route's `capability` says, so put the `"chat"` route first |
+| `routes[0].extractToolCallsFromContent` | `boolean` | `false` | When `true`, a chat completion that has no native tool calls has its assistant text scanned for tool calls written as `<function=...>` blocks, and the calls it finds run as real tool calls. An unclosed block is left as text. Only the first route's value is read, and it applies to every provider of the chain |
 | `fallback` | `string[]` | none | Providers to try in order when the routed one fails. See [Provider fallback](#provider-fallback) |
-| `apiKeys` | `Record<string, string[]>` | none | Keys per provider. Empty strings are dropped. Two or more keys make a pool; one key is used as a plain key. A local provider that needs no key, such as `lmstudio`, `ollama` or `llamacpp`, ignores its list and logs a warning |
+| `apiKeys` | `Record<string, string[]>` | none | Keys per provider. Empty strings are dropped. Two or more keys make a pool; one key is used as a plain key. The count is taken before duplicates are removed, so the same key listed twice makes a pool, with its breaker, that holds one key: it gives no extra quota and no second key to rotate to. A local provider that needs no key, such as `lmstudio`, `ollama` or `llamacpp`, ignores its list and logs a warning |
 | `credentialPoolStrategy` | `Record<string, "fill_first" \| "round_robin" \| "least_used" \| "random">` | `"fill_first"` per provider | How the pool picks a key for each request. Read only for a provider with two or more keys |
+| `muse.onApproval` | `(request: { id: string; tool: string; input: Record<string, unknown> }) => boolean \| Promise<boolean>` | none: every request is denied | For a `meta/<model>` model, which runs turns through the Muse Code CLI: decides each tool-permission request. Return `true` to allow (untested live) |
 
 The strategies: `"fill_first"` uses the first healthy key until it is exhausted, `"round_robin"`
 takes the next healthy key on every pick, `"least_used"` the healthy key with the fewest picks, and
@@ -227,87 +229,67 @@ key in `apiKeys`, throws `ConfigurationError` with code `credential_pool_ambiguo
 Ambiguous credential configuration: use either `apiKey: '...'` (single-key, simplest) OR `apiKeys: { provider: [...] }` (multi-key pool), not both.
 ```
 
-`Agent.create` checks the shape of one key only: `apiKey`, or else the `LOOPZERO_API_KEY`
-environment variable, or else the first non-empty key in `apiKeys` for the model's provider. When
-`LOOPZERO_API_KEY` is set, it is the key checked, and no pool key is checked at all. When the model id names a built-in provider that takes an API key, that key
-must be at least 16 characters with no whitespace, and for three providers it must start with their
-prefix: `sk-` for `openai`, `sk-ant-` for `anthropic` and `sk-or-` for `openrouter`.
+`Agent.create` checks the shape of one key only. It is `apiKey`, else the `LOOPZERO_API_KEY`
+environment variable, else the first non-empty key in `apiKeys` for the model's provider. The other
+keys of a pool are never checked: the pool drops empty strings and anything that is not a string,
+and sends every other key as it is when it picks it. So `openai: ["bad", "sk-…"]` is refused and
+`openai: ["sk-…", "bad"]` is accepted, and fails only when the pool picks `bad`.
 
-At run time the request goes to the provider of the first route in `providers.routes` when there
-is one. A pool follows the route by name: the SDK reads `apiKeys[<route's provider>]`, not the pool
-of the model's provider, so `anthropic/...` with a first route to `openai` sends the first key of
-`apiKeys.openai`. With no `apiKeys.openai`, the SDK sends your `apiKey` or `LOOPZERO_API_KEY` to
-the routed provider whatever its prefix: `anthropic/...` with a first route to `openai`, keys only
-in `apiKeys.anthropic` and an `sk-ant-` `LOOPZERO_API_KEY` sends that `sk-ant-` key to
-`api.openai.com`, even when `OPENAI_API_KEY` is set. Only with neither does it take
-`OPENAI_API_KEY` from the environment, and it still tries each provider in `providers.fallback`,
-so the request can go out with a credential meant for another vendor, or to the fallback provider.
-The request and the key go to the model's `url` when it has one, else to `OPENAI_API_BASE_URL`
-when that is set, else to `api.openai.com`. Only when none of
-them yields a client does the run end with `result.error.code`
-`build_inputs_failed`, message `No provider client could be resolved (primary=openai). Set OPENAI_API_KEY.`,
-and its `cause` is a `ConfigurationError` with code `provider_unresolved`. Give the routed provider
-its own keys.
-An `apiKey` or `LOOPZERO_API_KEY` joins the pool of the provider the request goes to only when
-`apiKeys` has no list or an empty list for that provider. If it has a list, the pool's keys are sent and the
-single key is not used for that provider. A list of only empty strings, such as `openai: [""]`, also
-blocks the single key: the empty strings are dropped after that check, so the SDK falls back to
-`OPENAI_API_KEY`, and it still builds every provider in `providers.fallback`. When `OPENAI_API_KEY`
-is set, OpenAI stays first in the chain and the request goes to OpenAI's endpoint with that
-environment key, even when a fallback provider has its own key. That endpoint is the model's `url`
-when it has one, else `OPENAI_API_BASE_URL` when it is set, else `api.openai.com`; whichever wins
-gets the request and the key.
-Without `OPENAI_API_KEY`, the request goes to the first fallback provider that can build a client.
-That includes providers that need no key: with `fallback: ["bifrost", "openrouter"]` and a key only
-for OpenRouter, the first request goes to Bifrost (`http://localhost:8080/openai` by default) with
-`Authorization: Bearer bifrost`. The run ends with
-`provider_unresolved` only when no provider in the chain yields a client. The single key is not used for that provider even when its prefix chose the provider: `anthropic/...`
-with an `sk-or-` `LOOPZERO_API_KEY`, no route and two keys in `apiKeys.openrouter` sends a pool key
-to `openrouter.ai`.
-Without a route, when the model id names no known provider (a bare id such as `gpt-4o-mini`),
-the prefix of the `apiKey` or `LOOPZERO_API_KEY` picks the provider: `gpt-4o-mini` with an `sk-or-`
-key goes to `openrouter.ai`, an `sk-ant-` key to Anthropic, an `sk-bf-` key to Bifrost, an
-`nt_live_` key to Neon, and any other `sk-` key to OpenAI. The prefix only picks the provider.
-Bifrost authenticates with nothing, so the SDK sends `Authorization: Bearer bifrost` and your key
-is not sent. The request goes to the model's `url` when it has one, else to `BIFROST_BASE_URL` when
-that environment variable is set (which can be a remote gateway), else to
-`http://localhost:8080/openai`. Neon has no default
-endpoint: without `NEON_AI_GATEWAY_BASE_URL` or the model's `url`, no request is made and the run ends
-with `build_inputs_failed`, whose cause is a `ConfigurationError` with code `provider_base_url_missing`.
-When the model id names a provider, a key that starts with `sk-ant-` or `sk-or-` picks
-the vendor its prefix names only when the model's provider is a hosted built-in provider that
-authenticates with an API key, and, as above, is sent there when that vendor has no pool.
-So `anthropic/...` with an `sk-or-` `apiKey` sends it to
-`openrouter.ai`. A provider with another kind of authentication, such as `bedrock` (AWS bearer
-token), keeps the key: `bedrock/...` with an `sk-or-` key sends it to Bedrock. HTTP providers that
-authenticate with nothing, such as `ollama`, `bifrost`, `lmstudio` and `llamacpp`, stay the provider
-but never receive the key: they send the provider name as the bearer instead (`Bearer ollama`,
-`Bearer lmstudio`). `meta` (alias `muse`) also takes no key, but it runs a local CLI over stdio with
-its own sign-in and sends no bearer at all. Every other provider that authenticates with a key
-receives it. The prefix of a key in `providers.apiKeys` never changes where it goes.
-Passing the check does not prove the key goes to the provider it was checked for. When the model id
-names no provider (a bare id such as `gpt-4o-mini`), there is no length or prefix check at all; only
-an empty or whitespace-only key is refused, so a 7-character `sk-or-x` passes `Agent.create` and
-fails only at request time. When the model id names a provider, an `sk-ant-` or `sk-or-` key that picks its vendor as described above is checked
-as that vendor's key when there is no first route or the first route goes to that vendor; every
-other key, including `sk-bf-` and `nt_live_` keys, is checked as the model provider's key. So
-`anthropic/...` with an `sk-bf-` key and no route is refused with `malformed_api_key`. And `openai/...`
-with a plain `sk-` key and a first route to `anthropic` passes and sends the key to
-`api.anthropic.com`, and `anthropic/...` with two `sk-or-` keys in `apiKeys.anthropic` and no route
-passes and sends the first one to `api.anthropic.com`. The same pool with a first route to
-`anthropic` is refused with `malformed_api_key`, message
-`API key for provider "anthropic" expected to start with "sk-ant-".`
-Keep the key's vendor, the model's provider and the first route the same.
-`anthropic/...` or `openrouter/...` with a plain `sk-` key and no route is refused, and so is
-`anthropic/...` with a plain `sk-` key and a first route to `openai`. A key that fails these checks makes `Agent.create` throw
-`AuthenticationError` with code `malformed_api_key`. These checks are skipped
-for a key that starts with `loopzero_test_`, for the key `local`, for a provider added by a plugin,
-and when `LOOPZERO_API_BASE_URL` is set to a non-empty value (an empty one counts as unset, so
-the checks still run). An empty key counts as no key, so the next source is
-used; with no key at all, a provider that needs one throws `AuthenticationError` with code
-`missing_api_key`. A key of only whitespace throws `malformed_api_key`. The other
-keys of a pool are not checked: the pool drops empty entries and anything that is not a string, and
-sends every other key as it is when it picks that key.
+| The checked key | `Agent.create` throws |
+| --- | --- |
+| None at all, for a provider that needs one | `AuthenticationError`, `missing_api_key` |
+| Only whitespace | `AuthenticationError`, `malformed_api_key`: `API key contains only whitespace.` |
+| Shorter than 4 characters | `AuthenticationError`, `malformed_api_key`: `API key must be at least 4 chars (got <n>).` |
+| 4 to 15 characters | `AuthenticationError`, `malformed_api_key`: `API key must be at least 16 chars (got <n>).` |
+| Whitespace inside | `AuthenticationError`, `malformed_api_key`: `API key contains embedded whitespace.` |
+| The wrong prefix for the provider the key is checked against (see below): `openai` wants `sk-`, `anthropic` wants `sk-ant-`, `openrouter` wants `sk-or-` | `AuthenticationError`, `malformed_api_key`: `API key for provider "anthropic" expected to start with "sk-ant-".` |
+
+The whitespace-only check always runs. The other rows apply when the key goes to a built-in
+provider that takes an API key. A bare model id such as `gpt-4o-mini` gets no length or prefix
+check, so `sk-or-x` passes and fails only at request time. They are also skipped for a key that
+starts with `loopzero_test_`, for the key `local`, for a provider added by a plugin, and when
+`LOOPZERO_API_BASE_URL` is set to a non-empty value.
+
+The provider the key goes to is not always the model's. A single key (`apiKey` or
+`LOOPZERO_API_KEY`) that starts with `sk-ant-` or `sk-or-` sends the request to Anthropic or
+OpenRouter when the model id names a built-in hosted provider that takes an API key, unless
+`providers.routes[0]` names another provider, and the prefix check then passes.
+`anthropic/claude-sonnet-4-6` with an `sk-or-` key goes to OpenRouter, and
+`openrouter/openai/gpt-4o-mini` with an `sk-ant-` key goes to Anthropic. A local provider keeps its
+request: `ollama/llama3` with an `sk-or-` key still goes to `localhost:11434`, and
+`lmstudio/<model>` to `localhost:1234`.
+
+The prefix check looks at the same rule for the key it checks, which can be the first key of
+`providers.apiKeys[<model's provider>]`, while the redirect only follows the single key. So a pool
+key can pass the check for one vendor and be sent to another: `anthropic/<model>` with
+`routes: []` and `apiKeys.anthropic: ["sk-or-…"]` passes `Agent.create`, and the request goes to
+`api.anthropic.com` with the OpenRouter key. Nothing is thrown and no diagnostic is written, even
+with a sink installed by `setDiagnosticsSink`: the SDK warns only when the provider it routes to
+differs from the one in the model id, and here both are `anthropic`. Check pool keys yourself. A plain `sk-` key for an `anthropic/...` model is refused with the
+message above.
+
+### Which key goes where
+
+Passing the check does not prove the key reaches the provider it was checked for. Three rules
+decide where keys go at run time:
+
+- The request goes to the provider of the first route in `providers.routes`, and the pool used is
+  `apiKeys[<that provider>]`, not the pool of the model's provider. `anthropic/...` with a first
+  route to `openai` sends the first key of `apiKeys.openai`.
+- `apiKey` or `LOOPZERO_API_KEY` is used for that provider only when `apiKeys` has no list for it
+  or an empty list (`[]`). The length is taken before empty strings are dropped, so `[""]` counts as
+  a list: the single key is not used, and with no other credential the run ends with
+  `status: "error"` and code `build_inputs_failed`. When the routed provider has neither, the SDK can send your single key to it whatever its prefix,
+  or fall back to `OPENAI_API_KEY` and to the providers in `providers.fallback`.
+- The prefix of a key in `providers.apiKeys` never changes where it is sent. The prefix of a single
+  `apiKey` can, as described above.
+- `Agent.create` looks for a key under the model's provider, not the route's. `anthropic/...` with a
+  first route to `openai` and only `apiKeys.openai` throws `AuthenticationError` with code
+  `missing_api_key` before any request. Also give `apiKeys.anthropic` a key, or set `LOOPZERO_API_KEY`.
+
+Keep the key's vendor, the model's provider and the first route the same, and give every provider in
+`providers.fallback` its own keys. [Routing and fallback](/loopzero/providers-models/routing-and-fallback)
+covers how the SDK picks a provider.
 
 ### The pool's circuit breaker
 
@@ -354,7 +336,9 @@ throws a `ConfigurationError` when its client is built, before any request.
 Which model id each provider receives: when the id's prefix names that provider, the provider gets
 the id without the prefix; otherwise it gets the full id. With the model `openai/gpt-4o-mini`, a route
 to `openrouter` and `fallback: ["openai"]`, OpenRouter receives `openai/gpt-4o-mini` and OpenAI
-receives `gpt-4o-mini`. To switch to a model with another name, use model fallback.
+receives `gpt-4o-mini`. This holds only when two or more providers joined the chain. When only one
+did, it receives the id in the first route's form: if OpenRouter has no key, OpenAI alone receives
+`openai/gpt-4o-mini` and answers with an error. To switch to a model with another name, use model fallback.
 
 ## Model fallback
 
@@ -430,8 +414,11 @@ The fallback list is tried only after the primary's own retries. The SDK does no
 Any other error that ends the run before output falls over, an `UnknownAgentError` included: a 402
 or a 404 whose code is not `model_unavailable` moves on to the next model.
 
-When every model fails, the run ends with code `model_fallback_exhausted`, and `result.error.cause` is a
-`ModelFallbackExhaustedError` whose `attempts` lists every model:
+When every model fails and falls over, the run ends with code `model_fallback_exhausted`, and
+`result.error.cause` is a `ModelFallbackExhaustedError` whose `attempts` lists every model. A
+`ConfigurationError` on a fallback model stops the chain there: a 402 from the primary and then a
+400 from the fallback end the run with code `invalid_request`, and `modelFallbackAttempts` lists only
+the primary. Check `status` and the code, not only `model_fallback_exhausted`:
 
 ```ts
 // Needs: OPENAI_API_KEY set to a dummy key with no spaces, such as sk-dummy0000000000000000. No request reaches OpenAI.
