@@ -28,7 +28,7 @@ const summary = await editor.request(
   { timeoutMs: 120_000 },
 );
 
-// The model's wording changes from run to run; these checks do not.
+// The model's wording changes from run to run, so these checks can print false on some runs.
 console.log("reply is text:", typeof summary === "string" && summary.length > 0);
 console.log("reply mentions Thursday:", /thursday/i.test(String(summary)));
 
