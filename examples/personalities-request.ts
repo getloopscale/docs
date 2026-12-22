@@ -34,7 +34,7 @@ const refundOrder = Tool.create({
   handler: (input) => `order ${(input as { order: number }).order} refunded`,
 });
 
-// A local model server that answers three turns and records every request.
+// A local model server that answers three turns and records each POST to its chat completions path.
 const server = await startScriptedModelServer({ steps: [{ text: "one" }, { text: "two" }, { text: "three" }] });
 
 const agent = await Agent.create({
