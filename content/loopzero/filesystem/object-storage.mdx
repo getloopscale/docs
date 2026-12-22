@@ -1,0 +1,137 @@
+---
+title: Object storage backends
+description: Keep an agent's files in Amazon S3 or an S3-compatible server, Google Cloud Storage or Azure Blob Storage with the loopzero-fs packages. Options, how paths and directories map to objects, conditional writes, and what was tested.
+---
+
+# Object storage backends
+
+Each package here is a `FilesystemBackend`, so the file tools from `loopzero-sdk-tools` work on it as
+they do on a `LocalFilesystem` ([File tools on a backend](/loopzero/filesystem/tools-on-a-backend)).
+
+| Package | Class | Store | Tested against |
+| --- | --- | --- | --- |
+| `loopzero-fs-s3` | `S3Filesystem` | Amazon S3 or an S3-compatible server | `rustfs/rustfs:1.1.0` |
+| `loopzero-fs-gcs` | `GcsFilesystem` | Google Cloud Storage | `fsouza/fake-gcs-server` |
+| `loopzero-fs-azure-blob` | `AzureBlobFilesystem` | Azure Blob Storage | Azurite |
+
+Not tested live: Amazon S3, Google Cloud Storage and Azure Blob Storage themselves. These pages
+were checked against the local servers in the last column, with no cloud account.
+
+## Use a backend
+
+```bash
+npm install loopzero-fs-s3 loopzero-sdk-tools
+```
+
+```ts title="s3-files.ts"
+// Needs: an S3-compatible server at S3_ENDPOINT with the bucket agent-files, and its keys in S3_ACCESS_KEY and S3_SECRET_KEY
+import { S3Filesystem } from "loopzero-fs-s3";
+import { createReadFileTool, createWriteFileTool } from "loopzero-sdk-tools";
+
+const filesystem = new S3Filesystem({
+  bucket: "agent-files",
+  prefix: "tenants/acme/",
+  clientConfig: {
+    endpoint: process.env.S3_ENDPOINT,
+    region: "us-east-1",
+    forcePathStyle: true,
+    credentials: { accessKeyId: process.env.S3_ACCESS_KEY!, secretAccessKey: process.env.S3_SECRET_KEY! },
+  },
+});
+
+await filesystem.writeFile("notes/today.md", "hello");
+console.log(await filesystem.readFile("notes/today.md"));
+
+// The same backend under the file tools an agent calls.
+const tools = [
+  createReadFileTool({ projectRoot: "/", filesystem }),
+  createWriteFileTool({ projectRoot: "/", filesystem }),
+];
+await filesystem.dispose();
+```
+
+It prints `hello`. For Amazon S3 itself, leave out `endpoint` and `forcePathStyle` and let the AWS
+SDK find the credentials.
+
+```ts title="gcs-and-azure.ts"
+// Needs: a Cloud Storage bucket and an Azure container named agent-files, with credentials for each
+import { GcsFilesystem } from "loopzero-fs-gcs";
+import { AzureBlobFilesystem } from "loopzero-fs-azure-blob";
+
+const gcs = new GcsFilesystem({ bucket: "agent-files", prefix: "tenants/acme/" });
+const azure = new AzureBlobFilesystem({
+  container: "agent-files",
+  prefix: "tenants/acme/",
+  connectionString: process.env.AZURE_STORAGE_CONNECTION_STRING,
+});
+```
+
+`GcsFilesystem` takes credentials from the usual Google sources (Application Default Credentials).
+Against a local emulator such as fake-gcs-server, give `storageOptions` an `apiEndpoint` and an
+`authClient` that sends no credentials, such as `new PassThroughClient()` from
+`google-auth-library`. Without it the client looks for Application Default Credentials, and with none on the host it
+can fail with `Could not load the default credentials`.
+
+## Options
+
+Every backend takes:
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `prefix` | `string` | none | Put before every path to make the object name. The backend cannot reach outside it |
+| `readOnly` | `boolean` | `false` | Refuse every write to a valid path with `FilesystemReadOnlyError`. A path outside the prefix still raises `FilesystemSecurityError` first |
+
+And the client for its store:
+
+| Backend | Your own client | Configuration for a client it creates |
+| --- | --- | --- |
+| `S3Filesystem` | `client`: `S3Client` | `clientConfig`: `S3ClientConfig` |
+| `GcsFilesystem` | `storage`: `Storage` | `storageOptions`: `StorageOptions` |
+| `AzureBlobFilesystem` | `serviceClient`: `BlobServiceClient` | `connectionString` |
+
+`bucket` (S3, Cloud Storage) or `container` (Azure) is required. It has to exist: the backends
+never create or delete buckets or containers. `S3Filesystem.dispose()` destroys an S3 client it created and leaves
+one you passed open. `GcsFilesystem` and `AzureBlobFilesystem` have no `dispose()`.
+
+## How paths map to objects
+
+- A path is the object name `<prefix><path>`, after the path is normalized. A prefix loses its
+  leading `/` and gets a trailing `/`, so `tenants/acme` and `/tenants/acme/` are the same prefix. A path that leaves the prefix, such as `../x`, raises
+  `FilesystemSecurityError`.
+- Directories are name prefixes. Writing `a/b/c.txt` makes `a` and `a/b` directories, and an empty
+  directory cannot exist.
+- `rename` copies and then deletes the source, so it is not atomic.
+- A write to a path that is already a directory is accepted: after `a/b.txt` exists,
+  `writeFile("a", ...)` succeeds and `a` is then a file and a directory. `LocalFilesystem` refuses
+  the same write. This is tracked in
+  [loopzero-sdk#211](https://github.com/getloopscale/loopzero-sdk/issues/211).
+
+## Conditional writes
+
+Each write stores its time in milliseconds in the object's metadata, so every backend reports the
+time of a write the same way. A write with `expectedMtime` to an object that exists compares against that
+time and is then sent as a conditional write on the version that check saw. A time that does not
+match, or a version that changed in between, raises `StaleFileError`. If the object does not exist when the write checks, the write is not
+conditional. This is the guard behind
+[Read before write](/loopzero/filesystem/read-before-write#the-backend-guard-expectedmtime).
+
+| Backend | Conditional write | Metadata key |
+| --- | --- | --- |
+| `S3Filesystem` | `If-Match` on the ETag | `x-amz-meta-loopzero-mtime` |
+| `GcsFilesystem` | `ifGenerationMatch` | `loopzero-mtime` |
+| `AzureBlobFilesystem` | `If-Match` on the ETag | `loopzeromtime` |
+
+An S3-compatible server has to support `If-Match` on `PutObject` for this guard, as Amazon S3 does.
+
+## Write your own
+
+The three packages build on `ObjectStoreFilesystem` from `loopzero-sdk/filesystem`. A client for
+another object store implements five calls (`head`, `get`, `put`, `delete`, `list`), and the base
+class turns them into a `FilesystemBackend`. Check it with `filesystemBackendConformanceCases` from
+`loopzero-sdk/testing`, as on [Advanced](/loopzero/filesystem/advanced#write-your-own-backend).
+
+## Next
+
+- [File tools on a backend](/loopzero/filesystem/tools-on-a-backend): what each tool calls on the
+  backend.
+- [Per-request filesystems](/loopzero/filesystem/per-request-filesystems): one prefix per tenant.

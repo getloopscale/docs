@@ -1,0 +1,155 @@
+---
+title: Vector stores
+description: Store passages with their embeddings and search them by cosine similarity, in memory, LanceDB, PostgreSQL, Redis or Valkey, MongoDB, Qdrant, Chroma, Weaviate, OpenSearch or Elasticsearch. The VectorStore contract, what every store does the same way, and how to write one.
+---
+
+# Vector stores
+
+A `VectorStore` keeps records (an id, a vector, a text and metadata) in named indexes and returns the
+closest ones to a query vector. You bring the embeddings: the store never calls a model.
+[`loopzero-rag`](https://www.npmjs.com/package/loopzero-rag) splits documents into passages and
+reranks what a store returns.
+
+| Store | From | Search | Tested against |
+| --- | --- | --- | --- |
+| `createInMemoryVectorStore()` | `loopzero-rag` | Exact | In process |
+| `createLanceVectorStore({ uri })` | `loopzero-rag/lancedb`, with `@lancedb/lancedb` | Exact | A directory on disk |
+| `PostgresVectorStore` | `loopzero-storage-postgres` | HNSW up to 4,000 dimensions (`halfvec` above 2,000), exact above that or with `vectorIndex: "exact"` | `pgvector/pgvector:pg17` |
+| `RedisVectorStore` | `loopzero-storage-redis` | HNSW | `redis:8.4`, `valkey/valkey-bundle:8.1` |
+| `MongoVectorStore` | `loopzero-storage-mongodb` | Exact | `mongo:8.0` |
+| `QdrantVectorStore` | `loopzero-vector-qdrant` | Chosen by Qdrant: HNSW, or a full scan for few candidates | `qdrant/qdrant:v1.21.0` |
+| `ChromaVectorStore` | `loopzero-vector-chroma` | HNSW | `chromadb/chroma` |
+| `WeaviateVectorStore` | `loopzero-vector-weaviate`, with `weaviate-client` | HNSW | Weaviate 1.41.3 |
+| `OpenSearchVectorStore` | `loopzero-vector-opensearch` | HNSW (Lucene) | `opensearchproject/opensearch:3.10.1` |
+| `ElasticsearchVectorStore` | `loopzero-vector-elasticsearch` | HNSW | `docker.elastic.co/elasticsearch/elasticsearch:9.2.0` |
+
+HNSW is approximate: a query can miss a record an exact search would return. The exact stores read
+every record the filter keeps, so their cost grows with the index; measure with your own data before
+you pick one for a large index.
+`MongoVectorStore` runs on a plain MongoDB server and does not use Atlas Vector Search.
+
+## Use a store
+
+```ts title="vectors.ts"
+// Needs: Qdrant at QDRANT_URL
+import { QdrantVectorStore } from "loopzero-vector-qdrant";
+
+const store = new QdrantVectorStore({ clientParams: { url: process.env.QDRANT_URL } });
+
+await store.upsert("docs", [
+  { id: "intro", vector: [0.1, 0.9, 0.2], text: "LoopZero runs agents.", metadata: { lang: "en" } },
+  { id: "tools", vector: [0.8, 0.1, 0.3], text: "Tools are functions the model calls.", metadata: { lang: "en" } },
+]);
+const matches = await store.query("docs", { vector: [0.1, 0.8, 0.3], limit: 1, filter: { lang: "en" } });
+console.log(matches.map(({ id, score }) => `${id} ${score.toFixed(3)}`));
+await store.deleteIndex("docs");
+```
+
+It prints `[ 'intro 0.990' ]`. Every store in the table takes the same `upsert`, `query`, `delete`
+and `deleteIndex` calls, so changing stores means changing the import and the constructor:
+
+```ts title="other-vector-stores.ts"
+// Needs: a running server for each store below
+import weaviate from "weaviate-client";
+import { RedisVectorStore } from "loopzero-storage-redis";
+import { MongoVectorStore } from "loopzero-storage-mongodb";
+import { PostgresVectorStore } from "loopzero-storage-postgres";
+import { ChromaVectorStore } from "loopzero-vector-chroma";
+import { WeaviateVectorStore } from "loopzero-vector-weaviate";
+import { OpenSearchVectorStore } from "loopzero-vector-opensearch";
+import { ElasticsearchVectorStore } from "loopzero-vector-elasticsearch";
+
+const redis = new RedisVectorStore({ url: "redis://localhost:6379" });
+const mongo = new MongoVectorStore({ url: "mongodb://localhost:27017" });
+const postgres = new PostgresVectorStore({ connectionString: process.env.DATABASE_URL });
+const chroma = new ChromaVectorStore({ clientArgs: { host: "localhost", port: 8000 } });
+const weaviateStore = new WeaviateVectorStore({ client: weaviate.connectToLocal() });
+const opensearch = new OpenSearchVectorStore({ clientOptions: { node: "http://localhost:9200" } });
+const elasticsearch = new ElasticsearchVectorStore({ clientOptions: { node: "http://localhost:9200" } });
+```
+
+`RedisVectorStore` needs a server with the query engine: Redis 8, Redis Stack, or Valkey with Valkey
+Search (the `valkey/valkey-bundle` image has it).
+
+## What every store does the same way
+
+- **Scores are the cosine similarity**, from -1 to 1 up to floating point rounding (LanceDB can
+  return `1.0000001` for an identical vector), higher is closer. Very large or very small components can
+  overflow or underflow and give a wrong score: the in-memory store scores `[1e100]` or `[1e-100]`
+  against itself as 0 instead of 1. Engines that report a distance or
+  `(1 + cosine) / 2` are converted, so a score means the same in every store.
+- **The first batch that succeeds sets the index's dimension**, unless an earlier failed batch
+  already set it: some stores keep the dimension of a batch that failed before any record was
+  written. A vector of another length, or one with a value
+  that is not a finite number, rejects with `ConfigurationError` (`vector_dimension_mismatch`) and
+  no record of that batch is written. Redis and MongoDB keep it even for a first batch they
+  rejected, and Qdrant when a later step of that batch failed. When a batch has the same id twice, the last record wins; the in-memory store,
+  LanceDB and PostgreSQL check every record, and the other stores check only the ones they keep.
+- **A zero vector is refused.** It has no direction, so it has no cosine. A zero vector of the
+  index's dimension makes `upsert` reject the whole batch and `query` reject, both with
+  `ConfigurationError` (`vector_zero`); one of another length fails the dimension check first. A query on an index that
+  does not exist, and in several stores a query whose filter has an empty list, returns no matches
+  before the vector is checked.
+- **Index names are not limited to what the engine accepts.** `x`, `Docs` and `docs`, `a:b`, `a/b`,
+  `a b`, `ünï`, `../up` and a 200-character name each got their own index on every store. The
+  in-memory store, PostgreSQL and MongoDB use the name as it is. Redis always hashes it and Weaviate
+  always adds a prefix and a hash. LanceDB, Qdrant, Chroma, OpenSearch and Elasticsearch keep a name
+  that fits their own naming and length rules and map any other to a hash, after a readable part when it fits, and today that
+  mapped name is shared: in LanceDB, `a/b` and `a-b-c14cddc033f6` are the same index
+  ([loopzero-sdk#219](https://github.com/getloopscale/loopzero-sdk/issues/219)). Do not use a name
+  that looks like another name's mapped form.
+- **A filter matches every key it has**, a list matches any of its values, and a value matches only
+  a value of the same type: the number `1` does not match the string `"1"`. Filtered queries still
+  return up to `limit` matches.
+- **`query` returns up to 10 matches** when you give no `limit` (`DEFAULT_VECTOR_QUERY_LIMIT`). An index
+  that does not exist has none, and `delete` and `deleteIndex` ignore what is not there.
+
+## Errors
+
+A failed call to a server store rejects with the store's error, which has `isRetryable`, true when
+the store recognizes the failure as transient, such as a refused connection. Some setup failures,
+such as a missing TLS file, and some failures to decode a response reach you unwrapped, and LanceDB passes its own errors through without
+`isRetryable`.
+
+| Store | Error |
+| --- | --- |
+| Qdrant, Chroma, Weaviate, OpenSearch, Elasticsearch | `VectorStoreError` (`vector_store_failed`), with `backend`, `operation`, `index`, `cause` and, `refusedIds` when Elasticsearch, OpenSearch or Weaviate refused part of a batch (such an error is not retryable) |
+| Redis and Valkey | `RedisStorageError` |
+| MongoDB | `MongoStorageError` |
+
+Qdrant, Chroma, Weaviate, OpenSearch and Elasticsearch share `isTransientFailure(error)` from
+`loopzero-sdk`: it looks at the error and up to
+four nested `cause`s for a socket error code such as `ECONNREFUSED`, a `ConnectionError`,
+`TimeoutError` or `NoLivingConnectionsError`, or HTTP 408, 429, 500, 502, 503 or 504. Chroma and
+Weaviate add rules of their own, and Redis, MongoDB and PostgreSQL have their own rules.
+
+## Write your own
+
+`loopzero-sdk` exports what the stores above share:
+
+| Export | What it does |
+| --- | --- |
+| `checkVectorDimension(index, expected, vector)` | Throws `vector_dimension_mismatch` or `vector_zero`. Call it for every record and for the query vector |
+| `vectorIndexName(index, { prefix, minLength, maxLength, keep })` | The engine name for an index: kept when the prefixed name matches `keep` and fits the length bounds, otherwise a hash, after a readable part when one fits the length. A prefix that makes a name `keep` refuses throws `ConfigurationError` (`vector_index_prefix_invalid`) |
+| `vectorStoreCall(backend, operation, index, fn, isRetryable?)` | Runs `fn` and wraps a failure in `VectorStoreError`; a `LoopZeroAgentError` passes through unchanged |
+| `vectorMetadataPairs`, `vectorFilterPairs` | Metadata and filters as typed pairs, for engines that filter on a list of strings |
+| `cosineFrom`, `lastRecordPerId`, `DEFAULT_VECTOR_QUERY_LIMIT` | Small helpers the stores use |
+
+Check the store with `vectorStoreConformanceCases` from `loopzero-sdk/testing`. The cases have no
+runner, so wrap each in your runner's `it`. With Vitest (`npm install -D vitest`):
+
+```ts title="vector-store.test.ts"
+import { it } from "vitest";
+import { createInMemoryVectorStore } from "loopzero-rag";
+import { vectorStoreConformanceCases } from "loopzero-sdk/testing";
+
+for (const c of vectorStoreConformanceCases({ create: async () => createInMemoryVectorStore() })) {
+  it(c.name, c.run);
+}
+```
+
+## Next
+
+- [Database session stores](/loopzero/sessions/database-session-stores): the session stores in the
+  same packages.
+- [Memory](/loopzero/memory): facts an agent remembers between runs.

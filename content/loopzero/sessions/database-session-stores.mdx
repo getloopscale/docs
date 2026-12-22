@@ -1,0 +1,207 @@
+---
+title: Database session stores
+description: Keep sessions in Redis or Valkey, MongoDB, MySQL, DynamoDB or ClickHouse with the loopzero-storage packages. Options, how each store writes a batch, which stores have the single-writer lease, and their errors.
+---
+
+# Database session stores
+
+Each package here is a `SessionStore` you pass as `local.sessionStore`, like the stores on
+[Session stores](/loopzero/sessions/session-stores). The agent writes the same records whichever
+store you pick. The stores differ in the single-writer lease and in `forkRecords`, as the table shows.
+
+| Package | Class | Single-writer lease | `forkRecords` | Tested against |
+| --- | --- | --- | --- | --- |
+| `loopzero-storage-redis` | `RedisSessionStore` | Key with an expiry, renewed | Yes | `redis:8.4`, `valkey/valkey-bundle:8.1` |
+| `loopzero-storage-mongodb` | `MongoSessionStore` | Document with an expiry, renewed | Yes | `mongo:8.0` |
+| `loopzero-storage-mysql` | `MysqlSessionStore` | Named lock (`GET_LOCK`) on its own connection | Yes | `mysql:8.4` |
+| `loopzero-storage-dynamodb` | `DynamoSessionStore` | Item with an expiry, renewed | Yes | `amazon/dynamodb-local` |
+| `loopzero-storage-clickhouse` | `ClickHouseSessionStore` | None | No | `clickhouse/clickhouse-server:25.8` |
+
+The last column names the container images these pages were checked against. DynamoDB was checked
+against DynamoDB Local only, not against DynamoDB in an AWS account, and MongoDB against a plain
+server, not Atlas.
+
+PostgreSQL has its own section on [Session stores](/loopzero/sessions/session-stores#postgressessionstore).
+
+## Use a store
+
+```bash
+npm install loopzero-storage-redis
+```
+
+```ts title="redis-sessions.ts"
+// Needs: Redis 8 or Valkey at REDIS_URL, and LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "loopzero-sdk";
+import { RedisSessionStore } from "loopzero-storage-redis";
+
+const sessionStore = new RedisSessionStore({ url: process.env.REDIS_URL });
+
+// A fresh cwd for the registry; memory off, so no run summary is written to disk.
+const cwd = mkdtempSync(join(tmpdir(), "work-"));
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  agentId: "ticket-12",
+  memory: { enabled: false },
+  local: { cwd, sessionStore },
+});
+await (await agent.send("The printer on floor 3 is jammed.")).wait();
+await agent.dispose();
+
+console.log("records:", (await sessionStore.readRecords("ticket-12")).length);
+await sessionStore.dispose();
+```
+
+Starting from an empty session, a turn with one message and one reply writes two records, so it
+prints `records: 2` after the first run and `records: 4` after the second. Tool calls add records. The records stay in Redis, so another host can continue the
+conversation with `Agent.resume("ticket-12", { model, local: { sessionStore } })` and a store on the
+same Redis
+([Resume on another host](/loopzero/sessions/session-stores#resume-on-another-host)).
+
+The other stores take the same place in `local.sessionStore`:
+
+```ts title="other-stores.ts"
+// Needs: a running server for each store below
+import { MongoSessionStore } from "loopzero-storage-mongodb";
+import { MysqlSessionStore } from "loopzero-storage-mysql";
+import { DynamoSessionStore } from "loopzero-storage-dynamodb";
+import { ClickHouseSessionStore } from "loopzero-storage-clickhouse";
+
+const mongo = new MongoSessionStore({ url: "mongodb://localhost:27017" });
+const mysql = new MysqlSessionStore({ url: process.env.MYSQL_URL });
+const dynamo = new DynamoSessionStore({ tableName: "agent_sessions", clientConfig: { region: "us-east-1" } });
+const clickhouse = new ClickHouseSessionStore({
+  clientConfig: { url: "http://localhost:8123", username: "default", password: process.env.CLICKHOUSE_PASSWORD },
+});
+```
+
+Every store closes on `dispose()` the client or pool it created. A client or pool you pass in stays
+open.
+
+## Redis and Valkey
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `url` | `string` | none | `redis://` or `rediss://` URL. The store creates the client and closes it on `dispose()` |
+| `clientOptions` | `RedisClientOptions` from `redis` | none | Options for that client. `url`, when you give it, wins over `clientOptions.url` |
+| `client` | a client from `createClient()` | none | A client you created. The store connects it if it is not open and never closes it |
+| `keyPrefix` | `string` | `"loopzero:"` | Put before every key the store writes |
+| `lease` | `{ ttlMs?: number, renewEveryMs?: number }` | 30 s, renewed every third of `ttlMs`, rounded down to a whole millisecond (10 s) | How the single-writer lease expires and renews. `renewEveryMs` must be below `ttlMs` |
+
+- Each agent's records are a Redis list of their JSON. An append is one `RPUSH`, so a batch lands
+  whole or not at all.
+- The keys are `<keyPrefix>session:records:<agentId>`, `...session:owner:<agentId>` and
+  `...session:lease:<agentId>`.
+- Sessions need no search module. The vector store in the same package does
+  ([Vector stores](/loopzero/vector-stores)).
+- A client the store creates retries a lost connection 20 times over about 17 seconds. Calls already
+  sent fail at once when the connection drops. With the client's offline queue on, as it is by
+  default, calls not sent yet wait until it reconnects or gives up. Set `clientOptions.socket.reconnectStrategy` to change that.
+
+## MongoDB
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `url` | `string` | none | `mongodb://` or `mongodb+srv://` URL. The store creates the client and closes it on `dispose()` |
+| `clientOptions` | `MongoClientOptions` | none | Options for that client |
+| `client` | `MongoClient` | none | A client you created. The store connects it on first use and never closes it |
+| `database` | `string` | `"loopzero"` | The database |
+| `collectionPrefix` | `string` | `"loopzero_"` | Put before every collection name |
+| `lease` | `{ ttlMs?: number, renewEveryMs?: number }` | 30 s, renewed every third of `ttlMs`, rounded down to a whole millisecond (10 s) | How the single-writer lease expires and renews. `renewEveryMs` must be below `ttlMs` |
+
+- Each append is one document holding the batch, numbered by a counter per agent, so no replica set
+  or transaction is needed. A batch is one document, so it has MongoDB's 16 MiB document limit.
+- The lease expiry is compared with the server's clock.
+- The collections are `session_batches`, `session_heads`, `session_owners` and `session_leases`,
+  after `collectionPrefix`.
+- `forkRecords` copies into an id that was never written.
+
+## MySQL
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `url` | `string` | none | `mysql://user:password@host:port/database`. The store creates a pool and ends it on `dispose()` |
+| `poolOptions` | `PoolOptions` from `mysql2/promise` | none | Options for that pool, merged over `url` |
+| `pool` | `Pool` from `mysql2/promise` | none | A pool you created. The store never ends it |
+| `tablePrefix` | `string` | `"loopzero_"` | Put before every table name. Letters, digits and `_` |
+
+- The first call creates three InnoDB tables, `session_records`, `session_heads` and
+  `session_owners`, in `utf8mb4` with the `utf8mb4_bin` collation. Agent
+  and owner ids are up to 512 characters.
+- An append is one transaction that first locks the agent's row, so two hosts appending to one agent
+  never interleave inside a batch.
+- The lease is a named lock held on a connection of its own. It ends with that connection, so a
+  process that crashes never leaves a session locked. It has no `lease` option.
+
+## DynamoDB
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `clientConfig` | `DynamoDBClientConfig` | none | Region, credentials and endpoint for a client the store creates and destroys on `dispose()` |
+| `client` | `DynamoDBClient` | none | A client you created. The store never destroys it |
+| `tableName` | `string` | `"loopzero_sessions"` | The table. One table holds every agent |
+| `createTable` | `boolean` | `false` | Create the table, on demand billing, when the first call finds it missing |
+| `lease` | `{ ttlMs?: number, renewEveryMs?: number }` | 30 s, renewed every third of `ttlMs`, rounded down to a whole millisecond (10 s) | How the single-writer lease expires and renews. `renewEveryMs` must be below `ttlMs` |
+
+- The table has partition key `pk` and sort key `sk`, both strings. Create it with your
+  infrastructure code; `createTable: true` is for local work and tests.
+- An append writes the batch as binary chunks of up to 350 KB, then a marker item. A read keeps only
+  batches with a marker, so a batch is seen whole or not at all. The batch is built in memory, so
+  its size is bounded by the host's memory. Reads are strongly
+  consistent.
+- DynamoDB gives no server time, so the lease expiry uses the hosts' clocks. Keep them in sync.
+
+Not tested live: DynamoDB in an AWS account. These checks ran against DynamoDB Local.
+
+## ClickHouse
+
+| Option | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `clientConfig` | `ClickHouseClientConfigOptions` | none | Configuration, such as `{ url }`, for a client the store creates and closes on `dispose()` |
+| `client` | `ClickHouseClient` | none | A client you created with `@clickhouse/client`. The store never closes it |
+| `tablePrefix` | `string` | `"loopzero_"` | Put before every table name. Letters, digits and `_` |
+
+- The first call creates `session_records` (MergeTree) and `session_owners` (ReplacingMergeTree).
+- An append is one `INSERT` of the batch, stamped with the server's clock. Batches read back in the
+  order of that time, and records inside a batch keep their order. Two batches with the same time
+  come back in an arbitrary order.
+- ClickHouse has no conditional write and no lock, so this store has no lease (`acquire`,
+  `release`) and no `forkRecords`. Run one writer per session, or pick another store when several
+  hosts may write the same session.
+
+## The lease
+
+`acquire` and `release` are the single-writer lease. The agent asks for it when it opens a session on a
+store that has it, and a second store that asks for a held agent gets `SessionBusyError`, which the
+agent passes on. With any other failure to take the lease, the agent goes on without it and sends a diagnostic to
+the diagnostics sink, if you set one. With the stores that renew an
+expiry, a holder that dies stops renewing and the session is free once the expiry passes.
+
+The lease protects the agents that ask for it. A store that calls `appendRecords` directly, without
+`acquire`, still writes, as it does with `PostgresSessionStore`.
+
+## Errors
+
+Each store wraps the driver failures it recognizes in its own error, with the driver's error as
+`cause`:
+`RedisStorageError`, `MongoStorageError`, `MysqlStorageError`, `DynamoStorageError` and
+`ClickHouseStorageError`. Each has `operation`, the store call that failed, and `isRetryable`,
+which is true for the failures the store recognizes as transient: a lost or refused connection, a
+MongoDB server selection failure, DynamoDB throttling. Other errors, such as `SessionBusyError` or a missing TLS file, can reach you
+unwrapped.
+
+A read that cannot reach the server rejects with that error instead of returning an empty history,
+so `Agent.resume` fails during an outage. Retry the resume in a new process: today, when the read
+that fails is the history read itself, a later `Agent.resume` with the same agent id and the same
+`cwd` in the same process can skip the history and answer without it
+([loopzero-sdk#220](https://github.com/getloopscale/loopzero-sdk/issues/220)).
+
+## Next
+
+- [Session stores](/loopzero/sessions/session-stores): the built-in stores, PostgreSQL, and writing
+  your own.
+- [Fork, own and protect sessions](/loopzero/sessions/fork-and-own): `forkRecords` and owners.
+- [Vector stores](/loopzero/vector-stores): the vector stores in `loopzero-storage-redis` and
+  `loopzero-storage-mongodb`.
