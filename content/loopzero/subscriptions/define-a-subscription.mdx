@@ -25,7 +25,7 @@ Subscription.create<TInput, TOutput>(options: {
 | `input` | Zod schema (any object with `safeParse` and `parse`) | required | Validates the client's input before the handler runs. The handler gets the parsed value |
 | `output` | Zod schema | required | Describes each frame, for your types and readers. Nothing checks frames against it |
 | `handler` | `async function*` | required | Produces the stream. Each `yield` sends one frame; `return` ends the stream |
-| `name` | `string` | none | Kept on the descriptor. The server ignores it: it serves the subscription under the key you mount it with, or under a name derived from the file |
+| `name` | `string` | none | The name to serve it under when it is loaded from a file, by `scanSubscriptions` or a manifest. It wins over the name derived from the path and over the manifest entry's `name`. An empty string makes both throw `subscription_descriptor_invalid`. With the `subscriptions` option of `mountSubscriptions` the key is the name and this is ignored |
 
 `Subscription.create` checks the shape and throws a `TypeError` when it is wrong:
 
@@ -83,11 +83,8 @@ frame: { symbol: 'AAPL', price: 100 }
 frame: { symbol: 'AAPL', price: 101 }
 ```
 
-Dropping unknown keys matters for resuming: when the input is a plain object (not `null`, an array
-or a primitive), the `subscribe` client adds its resume token to it as `input.lastEventId` on a
-reconnect, so a `z.object` that does not declare `lastEventId` removes it, a
-`z.looseObject` keeps it, and a `z.strictObject` refuses the reconnect. See
-[Resume after a reconnect](/loopzero/subscriptions/resume-after-a-reconnect).
+The client sends the same input on every reconnect. The resume token travels beside it and
+reaches the handler as `ctx.lastEventId`, so the schema does not need a field for it.
 
 Over SSE the input travels as JSON in the query string. An SSE request with no `input` parameter
 gives the schema `null`.
@@ -98,10 +95,10 @@ The second argument of the handler, `ctx`, describes the connection:
 
 | Field | Type | What it is |
 | --- | --- | --- |
-| `signal` | `AbortSignal` | Aborts when the client disconnects or stops, when a WebSocket client sends `unsubscribe`, and when you call `ctx.disconnect()` |
-| `lastEventId` | `string \| undefined` | The resume token from a `Last-Event-ID` request header (SSE) or a `lastEventId` field of the WebSocket subscribe message. The `subscribe` client sends a header only when you put `Last-Event-ID` in its `headers` option, and then the same value on every reconnect. Without that it is `undefined`. The token then reaches the handler only as `input.lastEventId`, and only when the input is an object the schema keeps that field on. For `null`, an array or a primitive input, the client sends no token at all |
+| `signal` | `AbortSignal` | Aborts when the client disconnects or stops, when a WebSocket client sends `unsubscribe`, when you call `ctx.disconnect()`, and when the server calls `mounted.close()` |
+| `lastEventId` | `string \| undefined` | The resume token: a `Last-Event-ID` request header over SSE, or the `lastEventId` field of the WebSocket subscribe message. The `subscribe` client sends the last tracked id it received on each reconnect, on both transports. `undefined` when the request carries no token. A first request can carry one too (a saved cursor in a `Last-Event-ID` header or in your own subscribe message), so its presence does not tell a reconnect from a first request |
 | `connectionId` | `string` | A random UUID. Over SSE every request gets a new one. Over WebSocket it names the socket, which can carry several subscriptions |
-| `disconnect(code?, reason?)` | `function` | Aborts `ctx.signal`. Over WebSocket it also closes the socket with that close code and reason. Over SSE the response stays open, so stop yielding after you call it |
+| `disconnect(code?, reason?)` | `function` | Aborts `ctx.signal` and ends this stream. Frames yielded after the call are not sent. Over SSE the response ends without an end frame, and the `subscribe` client's loop ends without an error. Over WebSocket the socket closes with that code and reason. With no code, `1000`, or a code from 4000 to 4999, the client's loop ends. Any other code, such as `1011`, is an unexpected close for the client: it reconnects, and once its retries are used up it throws `SubscriptionDisconnectError` with `closeCode` set (when the last attempt closed the same way) and `closeReason` only for a non-empty reason |
 | `tracked(id, payload)` | `function` | Calls the `tracked` export with the same arguments and returns its result: marks a frame with a resume token |
 
 `ctx` carries no request headers, cookies or user. Check who the caller is before the request reaches
@@ -112,21 +109,22 @@ the subscription, as [Serve subscriptions](/loopzero/subscriptions/serve-subscri
 The server sends each yielded value with `JSON.stringify`, and the client reads it with `JSON.parse`.
 For a plain JSON-friendly value that means the client gets `JSON.parse(JSON.stringify(value))`:
 a `Date` arrives as a string, a `Map` as `{}`. A value that `JSON.stringify` throws on, such as a
-`BigInt` or an object with a cycle, is never delivered. Over SSE the server sends an error frame in
-its place, such as `Do not know how to serialize a BigInt`. With `maxReconnectAttempts: 0` the client
-throws `sse_server_error` at once. With a positive limit it reconnects, and throws `sse_server_error`
-only when it uses up the limit without receiving a frame. The client resets its retry count after
-every frame it delivers, so with `maxReconnectAttempts` above 0 a handler that yields a good frame
-before the bad one reconnects forever and delivers the good frame again on each connection. Over WebSocket the server's send loop rejects with an unhandled rejection,
-which stops a Node process that has no `unhandledRejection` handler, and the client receives no
-frame. Some values need care:
+`BigInt` or an object with a cycle, is never delivered:
+
+- Over SSE the response ends after the frames before it, with no error frame and no end frame. The
+  `subscribe` client's loop ends as if the stream had finished: no error, no reconnect. The handler
+  is closed at that point, so its `finally` blocks run.
+- Over WebSocket the server's send loop rejects with an unhandled rejection, which stops a Node
+  process that has no `unhandledRejection` handler. The client receives no more frames.
+
+Some values need care:
 
 | The handler yields | The client receives |
 | --- | --- |
 | A plain value, such as `{ price: 101 }` | The value. No resume token |
 | `tracked("7", payload)` or `ctx.tracked("7", payload)` | `payload`, and the client remembers `"7"` as its resume token |
 | A two-item array whose first item is a string, such as `["admin", "editor"]` | Only `"editor"`: any such array is read as a tracked frame. Wrap arrays in an object |
-| `undefined` | Nothing over SSE: the frame is dropped |
+| `undefined` | Over SSE a `message` event with no data, which the `subscribe` client skips. Over WebSocket the client yields `undefined` |
 
 ```ts
 import { createServer } from "node:http";
@@ -171,10 +169,10 @@ server.closeAllConnections();
 
 `tracked(id, payload)` throws `TypeError: tracked(): id must be a non-empty string` for an empty or
 non-string `id`. Over SSE an `id` that contains a carriage return (`\r`), a line feed (`\n`) or a
-NUL character cannot be written: the server throws `TypeError: encodeSseChunk: id must not contain
-CR, LF or NULL`, the stream ends with an error frame instead of that frame, and the client
-reconnects ([Rules for ids](/loopzero/subscriptions/resume-after-a-reconnect#rules-for-ids)). Keep
-ids to letters, digits and punctuation.
+NUL character cannot be written: the server's encoder throws `TypeError: encodeSseChunk: id must not
+contain CR, LF or NULL`, and the response ends like it does for a `BigInt` above, with no error frame.
+The client's loop ends and it does not reconnect ([Rules for ids](/loopzero/subscriptions/resume-after-a-reconnect#rules-for-ids)).
+Keep ids to letters, digits and punctuation.
 
 ## End, fail and stop
 
@@ -182,7 +180,7 @@ ids to letters, digits and punctuation.
 | --- | --- | --- |
 | `return`, or the loop ends | An end frame | Its loop ends |
 | `throw` | An error frame with the message. Over WebSocket it also carries the `code` of a `LoopZeroAgentError` you throw, such as a `SubscriptionError` | Reconnects and runs the handler again, then throws once its retries are used up |
-| Its client leaves | Nothing | `ctx.signal` aborts. The handler keeps running until it checks the signal |
+| Its client leaves | Nothing | `ctx.signal` aborts. The SDK stops reading the handler: at its next `yield` the generator is closed and its `finally` blocks run. Work it is awaiting goes on until it settles |
 
 Throwing is for failures a retry can fix, such as a lost database connection. For an end the client
 should not retry, `return`. The client starts counting its attempts again after every frame it receives, so with
@@ -190,7 +188,7 @@ should not retry, `return`. The client starts counting its attempts again after 
 is retried without limit. With `maxReconnectAttempts: 0` the first throw is final.
 
 A handler that waits must wait on something the signal can interrupt, or it keeps a timer or a query
-running for a client that is gone:
+running for a client that is gone until that wait ends:
 
 ```ts
 import { createServer } from "node:http";

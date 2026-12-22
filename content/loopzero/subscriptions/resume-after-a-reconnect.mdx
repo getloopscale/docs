@@ -1,6 +1,6 @@
 ---
 title: Resume after a reconnect
-description: Mark frames with tracked ids so a client that reconnects continues where it stopped, how the id travels back for each kind of client, the input schema it needs, and what resuming does not do.
+description: Mark frames with tracked ids so a client that reconnects continues where it stopped, how the id travels back for each kind of client, continuing in a new session, and what resuming does not do.
 ---
 
 import { RunInSandbox } from '@/components/run-in-sandbox';
@@ -42,38 +42,33 @@ last id unchanged.
 
 ## How the id comes back
 
-How the handler receives the id depends on the client:
+Every client sends the last id where the server puts it in `ctx.lastEventId`:
 
 | Client | Sends the last id as | The handler reads it in |
 | --- | --- | --- |
-| `subscribe` from `loopzero-sdk/subscription`, after a failure | A `lastEventId` field added to the input, when the input is an object and not an array | `input.lastEventId` |
+| `subscribe` over SSE, on a reconnect | A `Last-Event-ID` header | `ctx.lastEventId` |
+| `subscribe` over WebSocket, on a reconnect | A `lastEventId` field of the subscribe message, beside the input | `ctx.lastEventId` |
 | An `EventSource`, after a reconnect, when the last id it stored is non-empty. It stores each frame's id, and a frame with an empty `id:` line clears it, so the next reconnect sends no header | A `Last-Event-ID` header | `ctx.lastEventId` |
 | Your own WebSocket client | A `lastEventId` field of the `subscribe` message | `ctx.lastEventId` |
 
-The `subscribe` client fills `ctx.lastEventId` only when you pass a `Last-Event-ID` entry in its
-`headers` option. It then sends that same value on every reconnect, while `input.lastEventId`
-advances. A handler that serves every client reads the input first:
-`input.lastEventId ?? ctx.lastEventId`.
+The `subscribe` client sends the input unchanged on every attempt, whatever its type, so the input
+schema needs no field for the token. Until the first tracked frame arrives it sends no token, and
+`ctx.lastEventId` is `undefined`.
 
-The token reaches the handler only if the schema's parsed result keeps the field. The handler gets
-what the validator returns:
-
-| Input schema | On reconnect from `subscribe` |
-| --- | --- |
-| `z.object({ topic: z.string(), lastEventId: z.string().optional() })` | `input.lastEventId` holds the id |
-| `z.looseObject({ topic: z.string() })` | Unknown keys are kept, so `input.lastEventId` holds the id. TypeScript does not know the field |
-| `z.object({ topic: z.string() })` | The field is dropped. The handler sees no token and starts from its own default |
-| `z.strictObject({ topic: z.string() })` | The input is refused. Over SSE the client throws `sse_http_error` (HTTP 400) at once; over WebSocket it fails with `subscription_input_invalid` after its reconnects |
-| Input that is not an object: a string such as `"orders"`, a number, `null` or an array such as `[1]` | Nothing is added. The handler gets the same input on every run |
-| An object of a class, such as `new Date(0)` | The client builds `{ ...input, lastEventId }`, which keeps only the object's own enumerable fields and drops its prototype. `JSON.stringify` then serializes that copy. A `Date` has no own fields, so it goes out as `"1970-01-01T00:00:00.000Z"` on the first request and as `{"lastEventId":"7"}` on the reconnect, which a `z.date()` schema refuses. A `toJSON` method on the class is dropped with the prototype, but a `toJSON` declared as a field (`toJSON = () => ...`) is copied and runs, so its result is what goes out. `lastEventId` survives only if that result includes it: `toJSON = function () { return { topic: this.topic, lastEventId: this.lastEventId } }` sends `{"topic":"a","lastEventId":"7"}`, while an arrow function reads `this` from the original object, which has no `lastEventId`, so the cursor is lost. Pass plain objects |
+Do not put a `Last-Event-ID` entry in the `headers` option. The client sends it on the first
+request, but once it has an id of its own it adds that as a second header, and the server reads
+both joined: a header of `"0"` and a received id of `"1"` arrive as `ctx.lastEventId === "0, 1"`.
+To start a new `subscribe` call from a known point, put the id in the input, as
+[Continue in a new session](#continue-in-a-new-session) does.
 
 ## A stream that fails and resumes
 
 The handler serves five events. On its first run it fails before the third. The client reconnects
-after 100 ms with `lastEventId: "2"` in the input, and the second run starts at event 3. Then a plain
-HTTP request with a `Last-Event-ID` header shows the id arriving in `ctx.lastEventId`:
+after 100 ms and sends `2`, the last id it received, so the second run starts at event 3. Then a plain
+HTTP request with a `Last-Event-ID` header shows that the server reads a header from any client the
+same way:
 
-<RunInSandbox example="subscriptions-resume" title="Resume after a reconnect" description="tracked ids, input.lastEventId and the Last-Event-ID header" />
+<RunInSandbox example="subscriptions-resume" title="Resume after a reconnect" description="tracked ids, ctx.lastEventId and the Last-Event-ID header" />
 
 <include cwd lang="ts" meta='title="subscriptions-resume.ts"'>examples/subscriptions-resume.ts</include>
 
@@ -86,21 +81,27 @@ This is the output of a real run, with trailing whitespace at the end trimmed:
 ## What it shows
 
 - The first run delivers events 1 and 2, then throws. The client reconnects and the second run gets
-  `input.lastEventId=2`, so no event is delivered twice and none is lost.
-- `ctx.lastEventId` stays `-` for the `subscribe` client, which sent no `Last-Event-ID` header, and
-  holds `4` for the request that sent `Last-Event-ID: 4`.
+  `ctx.lastEventId=2`, so no event is delivered twice and none is lost.
+- The input is the same `{ topic: "orders" }` on both runs. The token never enters it.
+- The request that sent `Last-Event-ID: 4` gets `ctx.lastEventId=4` and only event 5.
 - On the wire each tracked frame is an `event: message` with an `id:` line, and the stream ends with
   `event: end`.
 
 ## When a client reconnects
 
 The `subscribe` client reconnects after a failure: the handler throws, the connection is reset, the
-server answers 408, 425, 429 or any status of 500 or higher. It does not reconnect when the stream ends normally or when a
-WebSocket closes with a `close` event alone, which is what Node 22's `WebSocket` reports when the
-server destroys the socket. A WebSocket that fires `error` before `close` is reconnected
-([What ends the loop](/loopzero/subscriptions/subscribe-from-a-client#what-ends-the-loop)). When the
-loop ends while you still want events, resuming is up to your code: call `subscribe` again with the
-last id you saw in the input.
+server answers 408, 425, 429 or any status of 500 or higher, or a WebSocket closes with a code other
+than `1000`, `1005` or 4000 to 4999 ([What ends the loop](/loopzero/subscriptions/subscribe-from-a-client#what-ends-the-loop)).
+It does not reconnect when the stream ends normally, when an SSE response ends without an end frame,
+or when a WebSocket closes with one of those codes.
+
+## Continue in a new session
+
+When the loop has ended and you still want events, or after a page reload, resuming is up to your
+code: call `subscribe` again with the last id you saw in the input, and have the handler read
+`ctx.lastEventId ?? input.lastEventId ?? 0`. The order matters. The `subscribe` client keeps the
+input it was given and sends a newer token in `ctx.lastEventId` on every reconnect inside the
+session, so reading the input first would replay frames the client already got.
 
 ```ts
 import { createServer } from "node:http";
@@ -113,7 +114,7 @@ const items = Subscription.create({
   input: z.object({ lastEventId: z.string().optional() }),
   output: z.object({ n: z.number() }),
   async *handler(input, ctx) {
-    for (let n = Number(input.lastEventId ?? ctx.lastEventId ?? 0) + 1; n <= 4; n++) {
+    for (let n = Number(ctx.lastEventId ?? input.lastEventId ?? 0) + 1; n <= 4; n++) {
       yield ctx.tracked(String(n), { n });
     }
   },
@@ -154,14 +155,10 @@ the payload as well when you need it on the client.
 ## Rules for ids
 
 - Non-empty string. `tracked("", …)` throws `TypeError: tracked(): id must be a non-empty string`.
-- No carriage return (`\r`), line feed (`\n`) or NUL character over SSE. The server throws
-  `TypeError: encodeSseChunk: id must not contain CR, LF or NULL` before it writes the frame, so the
-  frame is never delivered: the stream ends with an error frame and the client reconnects. The
-  handler then runs again from the start, so what happens next depends on what it yields on that
-  run. The loop throws `SubscriptionError` with code `sse_server_error` only when the retries run
-  out, and the retry count goes back to zero after every delivered frame. A handler that sends a
-  good frame before the bad one on every run can keep reconnecting without end. No resume cursor
-  comes back from such an id.
+- No carriage return (`\r`), line feed (`\n`) or NUL character over SSE. The server's encoder throws
+  `TypeError: encodeSseChunk: id must not contain CR, LF or NULL` before it writes the frame, and the
+  response ends there with no error frame and no end frame. The `subscribe` client's loop ends
+  without an error and without reconnecting, so the frame is lost without notice.
 - Ordered in a way your handler can query: "everything after this id". A sequence number or a
   database row id works. A random id works only if you can look up its position.
 - The SDK replays nothing. On a resumed run the client gets whatever the handler yields. A frame

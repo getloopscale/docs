@@ -20,6 +20,7 @@ mountSubscriptions(options: {
   readonly loaded: ReadonlyArray<string>;
   handleSseRequest(req, res): Promise<void>;
   handleWsUpgrade(req, socket, head): Promise<void>;
+  close(): void;
 }>
 ```
 
@@ -34,6 +35,7 @@ mountSubscriptions(options: {
 | `loaded` | `ReadonlyArray<string>`: the names served, those of `subscriptions` first, then those of the manifest. Read it; TypeScript refuses `push` or assignment |
 | `handleSseRequest(req, res)` | A `request` listener for `GET /api/subscriptions/<name>` |
 | `handleWsUpgrade(req, socket, head)` | An `upgrade` listener that accepts the WebSocket and dispatches its subscribe messages |
+| `close()` | Stops every active subscription for a shutdown and refuses new ones. See [Shut down](#shut-down) |
 
 Each call creates its own registry. Two subscriptions with the same name, from `subscriptions` and
 the manifest or twice in a manifest, make the call throw `SubscriptionError` with code
@@ -85,13 +87,17 @@ What `handleSseRequest` answers:
 
 | Request | Status | Body |
 | --- | --- | --- |
+| Any request after `mounted.close()` | 503 | `subscriptions are shutting down` |
+| `req.url` is not a string | 400 | `missing url` |
 | A path other than `/api/subscriptions/<name>` | 404 | `not a subscription path` |
 | `input` is not valid JSON | 400 | `invalid input JSON` |
 | No subscription with that name | 400 | `Unknown subscription: <name>` |
 | Input fails the schema | 400 | `Invalid input for subscription: <name>` |
 | Valid | 200 | An event stream, with `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `connection: keep-alive` and `x-accel-buffering: no` |
 
-The `subscribe` client treats these 400s as final and throws at once with code `sse_http_error`. It
+The code also has a 500 answer, `dispatch returned non-SSE result for SSE request`, that the shipped
+dispatcher never reaches. The `subscribe` client treats the 400s and the 404 as final and throws at
+once with code `sse_http_error`. It retries the 503 like any status of 500 or higher. It
 does not check the method: a `POST` to the same path is served like a `GET`.
 
 ## WebSocket
@@ -112,7 +118,7 @@ rejection and destroy the socket, as the server on
 - The `subscribe` client connects to `<baseUrl>/api/ws`, but `handleWsUpgrade` does not look at the
   path: it accepts a valid WebSocket handshake on any path. Check `req.url` in your `upgrade` listener if other
   WebSocket endpoints share the server.
-- An upgrade whose `Upgrade` header is not `websocket` is destroyed. The `ws` package answers a
+- An upgrade whose `Upgrade` header is not `websocket` is destroyed, and so is every upgrade after `mounted.close()`. The `ws` package answers a
   handshake it finds invalid, such as one without a valid `Sec-WebSocket-Key`, with an HTTP error.
 - One socket can carry several subscriptions, each started by a `subscribe` message. The `subscribe`
   client does not share sockets between calls: each connection attempt, including each reconnect,
@@ -141,8 +147,9 @@ export default Subscription.create({
 });
 ```
 
-`scanSubscriptions({ appDir })` walks `<appDir>/app/subscriptions/`, writes a manifest and returns it.
-The name comes from the path:
+`scanSubscriptions({ appDir })` walks `<appDir>/app/subscriptions/`, imports each file, writes a
+manifest and returns it. A descriptor's `name` option, when set, is its name. Otherwise the name
+comes from the path:
 
 | File | Name |
 | --- | --- |
@@ -151,8 +158,13 @@ The name comes from the path:
 | `app/subscriptions/rooms/chat/index.ts` | `rooms.chat` |
 | `app/subscriptions/ticker.test.ts`, `*.spec.*` | skipped |
 
-It reads files ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs` or `.jsx`. It does
-not open them, so the `name` option of `Subscription.create` has no effect on the name. A missing
+It reads files ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs` or `.jsx`. Because it
+imports each one, code at the top level of a file runs during the scan, and the process must be able
+to import the files (run it with `tsx` for `.ts`). A file whose default export is not a descriptor
+throws `SubscriptionError` with code `subscription_descriptor_invalid` and the message
+`Subscription file <path> does not export "default" as a SubscriptionDescriptor`. A `name` that is
+not a non-empty string throws the same code with `Subscription file <path> declares a name that is
+not a non-empty string`. An error thrown while importing a file passes through unchanged. A missing
 `app/subscriptions/` gives an empty manifest.
 
 | `scanSubscriptions` option | Type | Default | What it does |
@@ -170,7 +182,7 @@ It returns `{ manifest, outFile, count }`. The manifest lists each entry's name,
 
 | `SubscriptionManifestEntry` field | Type | What it is |
 | --- | --- | --- |
-| `name` | `string` | The name clients subscribe to |
+| `name` | `string` | The name clients subscribe to, unless the descriptor declares its own `name`, which `mountSubscriptions` uses instead |
 | `path` | `string` | The file, relative to `appDir` |
 | `exportName` | `string` | The export that holds the descriptor. `scanSubscriptions` always writes `"default"` |
 
@@ -190,9 +202,9 @@ You can also write a manifest yourself, as an object or a JSON file. `mountSubsc
 
 `mountSubscriptions({ manifest, appDir })` imports each file when you call it. The process must be
 able to import those files: run the server with `tsx` for `.ts` files, or scan a folder of compiled
-`.js`. A file whose export named by `exportName` has no `input`, `output` and `handler` makes the call throw
-`subscription_descriptor_invalid`, and a manifest without `appDir` throws
-`subscription_app_dir_missing`.
+`.js`. A file whose export named by `exportName` has no `input`, `output` and `handler`, or declares an
+empty `name`, makes the call throw `subscription_descriptor_invalid`, and a manifest without `appDir`
+throws `subscription_app_dir_missing`.
 
 This program builds such a folder in a temporary directory, scans it and serves it:
 
@@ -330,78 +342,96 @@ anything in front of it writes URLs.
 
 ## Shut down
 
-`server.close()` stops new connections and leaves open streams running. Nothing in the SDK aborts
-handlers on its own when the process exits. Close the connections yourself:
+`server.close()` stops new connections and waits for the open ones, and a subscription stream stays
+open as long as its handler runs. Call `mounted.close()` first. It aborts every handler's
+`ctx.signal` and refuses new subscriptions:
 
-| Connections | How to close them | What happens |
+| Connections | What `mounted.close()` does | What the `subscribe` client sees |
 | --- | --- | --- |
-| SSE | `server.closeAllConnections()` | Every SSE handler's `ctx.signal` aborts. Clients see a network error and start reconnecting |
-| WebSocket | `destroy()` on each socket your `upgrade` listener received | The server aborts the `ctx.signal` of each subscription it still tracks on the socket. With Node's global `WebSocket`, the `subscribe` client sees the socket close and its loop ends |
+| SSE | Ends every response, without an end frame | Its loop ends without an error. It does not reconnect |
+| WebSocket | Closes every socket with code `1001` and reason `server shutting down` | An unexpected close. With `maxReconnectAttempts: 0` it throws `SubscriptionDisconnectError` with `closeCode: 1001`. With retries left it reconnects, the server refuses, and the error it finally throws describes that last refused attempt, not the `1001` close (see below) |
+| New requests | SSE gets HTTP 503 `subscriptions are shutting down`, upgrades are destroyed | Retries, then throws |
 
-Two cases escape this. A run whose name was reused on the same socket is no longer tracked, so its
-signal does not abort ([WebSocket protocol](/loopzero/subscriptions/advanced#websocket)
-explains when). And a `WebSocket` implementation that fires `error` before `close` makes the
-`subscribe` client treat the close as a failure and reconnect, up to `maxReconnectAttempts` times.
-
-`server.closeAllConnections()` alone leaves WebSocket subscriptions running: Node's
-`closeAllConnections()` does not close upgraded sockets. Keep the sockets in a `Set` as they arrive:
+A WebSocket client therefore tries again, which suits a deploy where another process takes over the
+address. An SSE client stops, so call `subscribe` again if it should come back.
 
 ```ts
-// Needs: the ws package, 8.23 or later (npm install ws)
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Duplex } from "node:stream";
 import { z } from "zod";
 import { Subscription, subscribe } from "loopzero-sdk/subscription";
 import { mountSubscriptions } from "loopzero-sdk/subscription/server";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const handlerSignals: AbortSignal[] = [];
+const stopped: string[] = [];
+let bothStopped!: () => void;
+const handlersDone = new Promise<void>((resolve) => (bothStopped = resolve));
 const ticks = Subscription.create({
-  input: z.object({}),
+  input: z.object({ who: z.string() }),
   output: z.number(),
-  async *handler(_input, ctx) {
-    handlerSignals.push(ctx.signal);
-    for (let n = 0; !ctx.signal.aborted; n++) {
-      yield n;
-      await sleep(50);
+  async *handler(input, ctx) {
+    try {
+      for (let n = 0; ; n++) {
+        yield n;
+        await sleep(50);
+      }
+    } finally {
+      stopped.push(`${input.who} (signal aborted: ${ctx.signal.aborted})`);
+      if (stopped.length === 2) bothStopped();
     }
   },
 });
 
 const mounted = await mountSubscriptions({ subscriptions: { ticks } });
 const server = createServer((req, res) => void mounted.handleSseRequest(req, res));
-const upgraded = new Set<Duplex>();
 server.on("upgrade", (req, socket, head) => {
-  upgraded.add(socket);
-  socket.on("close", () => upgraded.delete(socket));
   mounted.handleWsUpgrade(req, socket, head).catch(() => socket.destroy());
 });
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-const client = (async () => {
-  for await (const _ of subscribe("ticks", {}, { baseUrl, transport: "ws" })) {}
-  console.log("client: loop ended");
-})();
+async function read(transport: "sse" | "ws"): Promise<string> {
+  try {
+    for await (const _ of subscribe("ticks", { who: transport }, { baseUrl, transport, maxReconnectAttempts: 0 })) {}
+    return `${transport} client: loop ended`;
+  } catch (error) {
+    const { code, closeCode } = error as { code?: string; closeCode?: number };
+    return `${transport} client: ${code}, close code ${closeCode}`;
+  }
+}
+
+const clients = Promise.all([read("sse"), read("ws")]);
 await sleep(200);
 
-// Shut down: refuse new connections, then close SSE streams and upgraded sockets.
-server.close();
-server.closeAllConnections();
-for (const socket of upgraded) socket.destroy();
-await client;
-await sleep(100); // the server sees the socket close a moment after the client does
-console.log("handler signals aborted:", handlerSignals.map((signal) => signal.aborted));
+// Shut down: stop every subscription, then close the server.
+mounted.close();
+for (const line of await clients) console.log(line);
+const late = await fetch(`${baseUrl}/api/subscriptions/ticks`);
+console.log("a request after close():", late.status, await late.text());
+await new Promise((resolve) => server.close(resolve));
+// A handler stops at its next yield, so wait for both finally blocks.
+await handlersDone;
+console.log("server closed; handlers stopped:", stopped.sort());
 ```
 
 ```text
-client: loop ended
-handler signals aborted: [ true ]
+sse client: loop ended
+ws client: subscription_disconnected, close code 1001
+a request after close(): 503 subscriptions are shutting down
+server closed; handlers stopped: [ 'sse (signal aborted: true)', 'ws (signal aborted: true)' ]
 ```
 
-Without the `for` loop over `upgraded`, the program never prints: the client's loop does not end,
-so it waits at `await client` while the handler keeps yielding to the open socket.
+`maxReconnectAttempts: 0` makes the WebSocket client throw at once here, with the `1001` of the
+shutdown close. With retries left it reconnects, the server destroys the upgrade, and the client
+throws the error of its last attempt: with `transport: "ws"` a `SubscriptionDisconnectError` whose
+`cause` is a `WsConnectError` and whose `closeCode` is `undefined`, and with `"auto"` it switches to
+SSE and throws `SubscriptionError` `sse_http_error` for the HTTP 503. Do not rely on `closeCode` or
+on the error class to detect a shutdown after retries.
+
+`mounted.close()` aborts every `ctx.signal` at once, but a handler only stops at its next `yield`
+(or when an `await` that listens to the signal rejects). Here that can be up to 50 ms after
+`server.close()` calls back, which is why the example waits for both `finally` blocks. Without `mounted.close()`, `server.close()` never calls back: the handlers keep yielding to
+the open connections.
 
 ## Limits
 

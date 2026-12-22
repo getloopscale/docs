@@ -25,7 +25,7 @@ server's `output` schema.
 | `maxReconnectAttempts` | `number` | `10` | Reconnects allowed after a failure. `0` turns reconnecting off |
 | `retryDelayMs` | `(attempt: number) => number` | `min(30000, 1000 * 2 ** attempt)` | The wait before each reconnect. `attempt` starts at 0, so the default waits 1, 2, 4, 8 and 16 seconds, then 30 |
 | `signal` | `AbortSignal` | none | Stops the subscription |
-| `headers` | `Record<string, string>` | none | Request headers for SSE, such as `Authorization`. WebSocket cannot send them |
+| `headers` | `Record<string, string>` | none | Request headers for SSE, such as `Authorization`. WebSocket cannot send them. Leave out `Last-Event-ID`: the client adds its own on a reconnect, and the server then reads both values joined ([How the id comes back](/loopzero/subscriptions/resume-after-a-reconnect#how-the-id-comes-back)) |
 | `fetch` | `typeof fetch` | `globalThis.fetch` | The `fetch` used for SSE |
 | `WebSocket` | `typeof WebSocket` | `globalThis.WebSocket` | The `WebSocket` constructor used for WebSocket |
 
@@ -43,9 +43,12 @@ loop starts, not by the `subscribe` call.
 | `"ws"` | A WebSocket to `<baseUrl>/api/ws` (`http` becomes `ws`, `https` becomes `wss`), then a `subscribe` message with the name and input. Throws `ws_headers_unsupported` when `headers` has at least one key (`headers: {}` is accepted), and `ws_global_missing` when there is no `WebSocket` |
 | `"auto"` | SSE when `headers` has an entry. Otherwise WebSocket when a constructor is available: `opts.WebSocket` if you pass one, else the global `WebSocket`, which Node 22 has (checked here). Otherwise SSE |
 
-`"auto"` chooses before it connects. If the WebSocket connection then fails, it does not try SSE: it
-reconnects over WebSocket and, after the last attempt, throws. Choose `"sse"` for a server that
-serves SSE only, or when a proxy between client and server blocks WebSocket.
+If `"auto"` picked WebSocket and the socket fails before it opens (an `error` or `close` event
+before `open`), the client switches to SSE at once, without counting a reconnect, and stays on SSE
+for the rest of the call. A socket that opens and then drops is reconnected over WebSocket. With
+`"ws"` a socket that fails to open is a failure like any other: it is retried and, after the last
+attempt, ends in `SubscriptionDisconnectError` whose `cause` is an error with the message
+`WS connect failed: <ws url>`.
 
 ## What ends the loop
 
@@ -57,18 +60,16 @@ serves SSE only, or when a proxy between client and server blocks WebSocket.
 | No subscription has that name | Throws at once: `sse_http_error`, HTTP 400 | Reconnects. Then throws `subscription_not_found` |
 | Any other error status (400 to 499 except 408, 425 and 429) | Throws at once: `sse_http_error` | |
 | A 2xx status with no body, such as 204 | Reconnects. Then throws `sse_http_error` (`SSE subscribe failed: HTTP 204 with no body`) | |
-| HTTP 408, 425, 429 or any status of 500 or higher (600 too), connection refused, connection reset | Reconnects. Then throws the `SubscriptionError`, or `SubscriptionDisconnectError` (`subscription_disconnected`) for a network error | A connection that fails before it opens, such as one refused: reconnects, then throws `SubscriptionDisconnectError`. A reset of an open socket follows the next two rows: with Node 22's `WebSocket` it gives `close` (code 1006) alone, so the loop ends without an error |
-| The server closes the connection cleanly without an end frame | The loop ends | The loop ends. This includes `ctx.disconnect()` and a server that destroys the socket |
-| The `WebSocket` fires `error` before `close` | | Reconnects. Then throws `SubscriptionDisconnectError` |
-| `signal` aborts while connected | The loop ends | The loop ends |
+| HTTP 408, 425, 429 or any status of 500 or higher, connection refused, connection reset | Reconnects. Then throws the `SubscriptionError`, or `SubscriptionDisconnectError` (`subscription_disconnected`) for a network error | |
+| The socket fails before it opens | | With `"auto"`: switches to SSE. With `"ws"`: reconnects, then throws `SubscriptionDisconnectError` |
+| The server ends the connection without an end frame | The loop ends. This includes `ctx.disconnect()`, `mounted.close()` and a frame the server cannot encode | Depends on the close code, in the next two rows |
+| The socket closes with code `1000`, `1005` (no code) or 4000 to 4999 | | The loop ends |
+| The socket closes with any other code, such as `1001` from `mounted.close()`, `1006` when the connection drops, or a code you pass to `ctx.disconnect()` | | Reconnects. If the last attempt also ends this way, throws `SubscriptionDisconnectError` with the message `WebSocket closed with code <code> before the stream ended`, `closeCode` set, and `closeReason` only when the reason is not empty. If the last attempt fails another way, such as a refused upgrade after `mounted.close()`, it throws that error instead, without `closeCode` |
+| The `WebSocket` fires `error` after it opened | | Reconnects. Then throws `SubscriptionDisconnectError` (`reconnect exhausted`) whose `cause` is `Error("WebSocket error")` |
+| `signal` aborts while connected or connecting | The loop ends | The loop ends |
 | `signal` aborts while waiting to reconnect | Throws `Error("aborted")` | Throws `Error("aborted")` |
-| `signal` aborts while the WebSocket is still connecting | | Missed: the subscription goes on, and aborting again does nothing. Leave the loop with `break` |
 
-Over WebSocket the client tells the two kinds of drop apart by the events it gets. A `close` event
-alone ends the loop. An `error` event followed by `close` throws inside the client, which reconnects.
-With Node 22's `WebSocket`, a server that destroys an open socket gives a `close` alone. A
-`WebSocket` you pass in `options.WebSocket` may report drops with `error`, and then the client
-reconnects. Handle both: catch the error, and subscribe again when the loop ends while you still want events.
+When the loop ends while you still want events, call `subscribe` again.
 
 "Then" means once `maxReconnectAttempts` reconnects have failed. The count starts again after every
 frame received, so with `maxReconnectAttempts` above 0 a stream that keeps delivering frames between
@@ -130,13 +131,15 @@ server gone: SubscriptionDisconnectError subscription_disconnected: subscription
 ```
 
 `SubscriptionDisconnectError` keeps the network error in `cause`, here `TypeError: fetch failed`. Its
-`closeCode` and `closeReason` fields are never set by the client.
+`closeCode` field is set when the last attempt's WebSocket closed with an unexpected code, as in
+the table above. `closeReason` is set only when that close also had a non-empty reason: a handler
+that calls `ctx.disconnect(1011)` gives `closeCode: 1011` and `closeReason: undefined`.
 
 ## Stop a subscription
 
 Abort the `signal`, or leave the loop with `break` or `return`. Either closes the connection, and the
-handler's `ctx.signal` aborts on the server. One exception, over WebSocket, is at the end of this
-section.
+handler's `ctx.signal` aborts on the server. An abort while a WebSocket is still opening closes it
+before the subscribe message goes out, so the handler never starts.
 
 An abort that lands while the client waits to reconnect throws `Error("aborted")` instead of ending
 the loop, so a loop you cancel needs a `try` that checks the signal:
@@ -168,18 +171,6 @@ try {
 
 ```text
 cancelled: aborted
-```
-
-Over WebSocket, an abort before the socket opens is not seen. The client adds its abort listener
-only once the socket is open, and an `AbortSignal` fires once, so aborting again after the first
-frame does nothing either. The client keeps reading and the handler keeps running. Check the signal
-inside the loop and leave with `break`, which closes the socket:
-
-```text
-for await (const frame of subscribe(name, input, { baseUrl, transport: "ws", signal })) {
-  if (signal.aborted) break;
-  // use frame
-}
 ```
 
 ## Replace `fetch` or `WebSocket`
@@ -232,7 +223,7 @@ The SSE endpoint speaks standard Server-Sent Events, so a browser's `EventSource
 frame is a `message` event whose `data` is JSON. Two differences from `subscribe` matter:
 
 - `EventSource` reconnects on its own and sends the last `id` as a `Last-Event-ID` header, which the
-  handler reads as `ctx.lastEventId`.
+  handler reads as `ctx.lastEventId`, as it does for `subscribe`.
 - It also reconnects after a normal end. Listen for the `end` event and call `close()`, or the
   handler runs again.
 

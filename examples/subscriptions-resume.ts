@@ -9,13 +9,13 @@ const events = [1, 2, 3, 4, 5].map((seq) => ({ seq, text: `event ${seq}` }));
 let failOnce = true;
 
 const feed = Subscription.create({
-  // Declare lastEventId: the subscribe client sends the token there and z.object drops undeclared keys.
-  input: z.object({ topic: z.string(), lastEventId: z.string().optional() }),
+  // The input needs no field for the token: it arrives in ctx.lastEventId.
+  input: z.object({ topic: z.string() }),
   output: z.object({ seq: z.number(), text: z.string() }),
   async *handler(input, ctx) {
-    console.log(`handler starts: input.lastEventId=${input.lastEventId ?? "-"} ctx.lastEventId=${ctx.lastEventId ?? "-"}`);
-    // input.lastEventId comes from the subscribe client and advances; ctx.lastEventId from a Last-Event-ID header.
-    const after = Number(input.lastEventId ?? ctx.lastEventId ?? 0);
+    console.log(`handler starts: input=${JSON.stringify(input)} ctx.lastEventId=${ctx.lastEventId ?? "-"}`);
+    // The subscribe client sends the last id on a reconnect; another client sends a Last-Event-ID header.
+    const after = Number(ctx.lastEventId ?? 0);
     for (const event of events.filter((e) => e.seq > after)) {
       if (failOnce && event.seq === 3) {
         failOnce = false;
