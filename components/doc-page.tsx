@@ -8,7 +8,6 @@ import { createRelativeLink } from 'fumadocs-ui/mdx';
 import type { InferPageType } from 'fumadocs-core/source';
 
 import { brandMarkFor } from '@/components/brand-mark';
-import { CloudCard } from '@/components/cloud-card';
 import { getMDXComponents } from '@/components/mdx';
 import { PageActions } from '@/components/page-actions';
 import { getLLMText } from '@/lib/get-llm-text';
@@ -22,7 +21,7 @@ const siteUrl = 'https://docs.getloopscale.com';
 
 /**
  * Shared renderer for every docs section's `[[...slug]]/page.tsx`: breadcrumb, title, the page
- * actions, the body, and the table of contents with the LoopScaleCloud card under it.
+ * actions, the body, and the table of contents.
  */
 export async function DocPage({
   page,
@@ -33,14 +32,12 @@ export async function DocPage({
 }) {
   const MDX = page.data.body;
   const markdown = await getLLMText(page);
-  const inCloudSection = page.url.startsWith('/paas');
 
   return (
     <DocsPage
       toc={page.data.toc}
       full={page.data.full}
       breadcrumb={{ enabled: true, includeSeparator: true }}
-      tableOfContent={{ footer: inCloudSection ? undefined : <CloudCard /> }}
     >
       <div className="ls-page-head">
         <DocsTitle>

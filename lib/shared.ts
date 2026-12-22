@@ -27,32 +27,4 @@ export const products: Product[] = [
     tier: 'funnel',
     contentDir: 'content/loopzero',
   },
-  {
-    slug: 'paas',
-    name: 'LoopScaleCloud',
-    tagline: 'The managed runtime for agents and apps. Accounts open in waves from January 5, 2027.',
-    tier: 'apex',
-    contentDir: 'content/paas',
-  },
-  {
-    slug: 'loopscale-prompts',
-    name: 'LoopPrompt',
-    tagline: 'Versioned prompts, resolved at runtime — promote without a redeploy.',
-    tier: 'community',
-    contentDir: 'content/loopscale-prompts',
-  },
-  {
-    slug: 'loopmem',
-    name: 'LoopMem',
-    tagline: 'Persistent memory for agents — remember, recall, forget, reflect.',
-    tier: 'community',
-    contentDir: 'content/loopmem',
-  },
-  {
-    slug: 'loopscale-guardrails',
-    name: 'LoopGuardrails',
-    tagline: 'Composable inline guardrails — mask credentials, redact PII, block.',
-    tier: 'community',
-    contentDir: 'content/loopscale-guardrails',
-  },
 ];

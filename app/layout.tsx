@@ -12,7 +12,7 @@ export const metadata: Metadata = {
     template: '%s · LoopScale Docs',
   },
   description:
-    'Documentation for the LoopScale ecosystem: LoopZero, the full-stack TypeScript framework for AI agents, its SDK and UI libraries, and LoopScaleCloud, the managed runtime.',
+    'Documentation for LoopZero, the full-stack TypeScript framework for AI agents, its SDK and UI libraries.',
 };
 
 export default function Layout({ children }: LayoutProps<'/'>) {

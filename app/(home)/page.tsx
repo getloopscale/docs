@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { ArrowRight, BookOpen, Cloud, Layers, Terminal } from 'lucide-react';
+import { ArrowRight, BookOpen, Layers, Terminal } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { products } from '@/lib/shared';
 
@@ -11,7 +11,6 @@ const tierLabel: Record<string, string> = {
 
 const productIcon: Record<string, LucideIcon> = {
   loopzero: Layers,
-  paas: Cloud,
 };
 
 /** The docs home: what LoopScale is, how to start, and one card per product. Flat, left aligned. */
@@ -31,8 +30,7 @@ export default function HomePage() {
         <p className="text-fd-muted-foreground mt-6 max-w-2xl text-lg leading-relaxed text-balance">
           The full-stack TypeScript framework for AI agents. RAG, memory, and observability{' '}
           <span className="text-fd-foreground font-medium">built in</span>. Your code, your repo, no
-          lock-in. The managed runtime, LoopScaleCloud, is not open yet: accounts open in waves from January 5,
-          2027.
+          lock-in.
         </p>
 
         <div className="mt-8 flex flex-col gap-3 sm:flex-row">
