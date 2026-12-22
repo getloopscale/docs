@@ -35,7 +35,7 @@ mountSubscriptions(options: {
 | `loaded` | `ReadonlyArray<string>`: the names served, those of `subscriptions` first, then those of the manifest. Read it; TypeScript refuses `push` or assignment |
 | `handleSseRequest(req, res)` | A `request` listener for `GET /api/subscriptions/<name>` |
 | `handleWsUpgrade(req, socket, head)` | An `upgrade` listener that accepts the WebSocket and dispatches its subscribe messages |
-| `close()` | Stops every active subscription for a shutdown and refuses new ones. See [Shut down](#shut-down) |
+| `close()` | Ends every open SSE response and WebSocket connection, aborts the tracked subscriptions and refuses new requests and upgrades. An upgrade already in progress still connects. See [Shut down](#shut-down) |
 
 Each call creates its own registry. Two subscriptions with the same name, from `subscriptions` and
 the manifest or twice in a manifest, make the call throw `SubscriptionError` with code
@@ -93,7 +93,9 @@ What `handleSseRequest` answers:
 | `input` is not valid JSON | 400 | `invalid input JSON` |
 | No subscription with that name | 400 | `Unknown subscription: <name>` |
 | Input fails the schema | 400 | `Invalid input for subscription: <name>` |
-| Valid | 200 | An event stream, with `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `connection: keep-alive` and `x-accel-buffering: no` |
+| The input schema throws while parsing, such as a `.transform()` that throws | 400 | The thrown error's message |
+| Calling the handler throws, such as a plain function handler that throws before it returns an iterator. Over WebSocket the same failure is an error frame with the message | 400 | The thrown error's message |
+| Dispatch succeeds | 200 | An event stream, with `content-type: text/event-stream`, `cache-control: no-cache, no-transform`, `connection: keep-alive` and `x-accel-buffering: no` |
 
 The code also has a 500 answer, `dispatch returned non-SSE result for SSE request`, that the shipped
 dispatcher never reaches. The `subscribe` client treats the 400s and the 404 as final and throws at
@@ -118,14 +120,14 @@ rejection and destroy the socket, as the server on
 - The `subscribe` client connects to `<baseUrl>/api/ws`, but `handleWsUpgrade` does not look at the
   path: it accepts a valid WebSocket handshake on any path. Check `req.url` in your `upgrade` listener if other
   WebSocket endpoints share the server.
-- An upgrade whose `Upgrade` header is not `websocket` is destroyed, and so is every upgrade after `mounted.close()`. The `ws` package answers a
+- An upgrade whose `Upgrade` header is not `websocket` is destroyed, and so is every upgrade that starts after `mounted.close()`. The `ws` package answers a
   handshake it finds invalid, such as one without a valid `Sec-WebSocket-Key`, with an HTTP error.
 - One socket can carry several subscriptions, each started by a `subscribe` message. The `subscribe`
   client does not share sockets between calls: each connection attempt, including each reconnect,
   opens a new socket that carries one subscription.
 - When the socket closes, the server aborts the `ctx.signal` of each subscription it tracks on that
   socket. It tracks them by name, so a second `subscribe` message with a name already running on the
-  socket replaces the first entry without aborting it. That first handler keeps running after the
+  socket replaces the first entry without aborting it, once the second one dispatches successfully. That first handler keeps running after the
   socket closes, until it returns. The `subscribe` client sends one message per socket and never
   does this; a client you write yourself must not reuse a name on one socket.
 
@@ -343,14 +345,31 @@ anything in front of it writes URLs.
 ## Shut down
 
 `server.close()` stops new connections and waits for the open ones, and a subscription stream stays
-open as long as its handler runs. Call `mounted.close()` first. It aborts every handler's
-`ctx.signal` and refuses new subscriptions:
+open as long as its handler runs. Call `mounted.close()` first. It aborts the `ctx.signal` of every
+SSE request and of every WebSocket subscription the server tracks, and refuses new subscriptions.
+A socket tracks one subscription per name: when a second `subscribe` with a name that is still
+running on the same socket dispatches successfully, the first one is no longer tracked, and neither
+`close()` nor `unsubscribe` aborts its signal. A second `subscribe` that fails, for example with
+`subscription_input_invalid`, leaves the first one tracked. Use a distinct name per running
+subscription on a socket.
+
+`close()` checks for shutdown when an upgrade starts, not when it finishes. An upgrade that is already
+in progress when you call `close()` still connects, and its subscriptions start and stream after
+shutdown. Removing your `upgrade` listener does not stop it. The promise `handleWsUpgrade` returns
+settles once its socket is tracked, but it never settles when the handshake is refused: a request
+with a missing or invalid `Sec-WebSocket-Key` gets HTTP 400 from `ws` and its socket closes while the
+promise stays pending. To shut down cleanly, race each `handleWsUpgrade` promise against the socket's
+`close` event (`Promise.race([upgrade, new Promise((r) => socket.once("close", r))])`) and keep that
+race in a set. At shutdown, stop passing new upgrades on (destroy their sockets instead), wait with
+`Promise.allSettled` for the races in the set, and only then call `mounted.close()`, which closes
+every upgraded socket with code `1001`. Waiting on the bare `handleWsUpgrade` promises instead hangs
+forever after one refused handshake.
 
 | Connections | What `mounted.close()` does | What the `subscribe` client sees |
 | --- | --- | --- |
 | SSE | Ends every response, without an end frame | Its loop ends without an error. It does not reconnect |
 | WebSocket | Closes every socket with code `1001` and reason `server shutting down` | An unexpected close. With `maxReconnectAttempts: 0` it throws `SubscriptionDisconnectError` with `closeCode: 1001`. With retries left it reconnects, the server refuses, and the error it finally throws describes that last refused attempt, not the `1001` close (see below) |
-| New requests | SSE gets HTTP 503 `subscriptions are shutting down`, upgrades are destroyed | Retries, then throws |
+| New requests | An SSE request gets HTTP 503 `subscriptions are shutting down`. A WebSocket upgrade gets no HTTP answer: its socket is destroyed | Retries, then throws |
 
 A WebSocket client therefore tries again, which suits a deploy where another process takes over the
 address. An SSE client stops, so call `subscribe` again if it should come back.
@@ -428,7 +447,7 @@ throws the error of its last attempt: with `transport: "ws"` a `SubscriptionDisc
 SSE and throws `SubscriptionError` `sse_http_error` for the HTTP 503. Do not rely on `closeCode` or
 on the error class to detect a shutdown after retries.
 
-`mounted.close()` aborts every `ctx.signal` at once, but a handler only stops at its next `yield`
+`mounted.close()` aborts every tracked `ctx.signal` at once, but a handler only stops at its next `yield`
 (or when an `await` that listens to the signal rejects). Here that can be up to 50 ms after
 `server.close()` calls back, which is why the example waits for both `finally` blocks. Without `mounted.close()`, `server.close()` never calls back: the handlers keep yielding to
 the open connections.
