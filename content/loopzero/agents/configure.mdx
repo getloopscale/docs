@@ -57,7 +57,7 @@ is given; without `local` it creates the agent, and its first send goes to a pro
 | `onBeforeSend` | `({ conversationId, previousMessageCount }) => void \| Promise<void>` | none | On a local agent, runs before each send that starts a new turn, after input guardrails and before the message is stored or any model call. Throw to refuse the send; `send()` rejects with your error. Not called for a send an input guardrail aborted, for a send that joins a run already in progress, or on a cloud agent. `previousMessageCount` counts the stored messages before this one |
 | `sessionIdleResetMinutes` | `number` | never | Clear the in-memory conversation when more than this many minutes passed between the previous send's idle check and this send's. Each send takes its timestamp after its input guardrails finish and just before `onBeforeSend`, so time a slow input guardrail spends counts toward this send's interval: with a 30-minute limit, a guardrail that runs from minute 29 to minute 31 resets the conversation on this send. The transcript on disk is kept |
 | `onToolStart`, `onToolEnd`, `onToolError` | functions | none | Observe each tool execution, with a `callId` shared by its start and end. A call refused before it runs, such as one outside a fork's `allowedTools`, gets no callback. A throwing callback is logged and ignored. See [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle) |
-| `runLeases` | `AgentRunLeases` | none | Make each turn durable. The turn holds a lease while it runs, and each step is written to the session as it finishes. After a crash, `recoverAgentRuns()` continues the turn from its last step ([Recover a turn after a crash](#recover-a-turn-after-a-crash)). Use `createFileAgentRunLeases(dir)` when a turn must survive a process restart; `createInMemoryAgentRunLeases()` lives in one process's memory, so a turn of a process that died cannot be found with it. Without `runLeases` a turn is written once, when it ends, and a recovering send fails with `agent_run_not_interrupted`. A new turn started while the process drains fails with `agent_runs_draining` |
+| `runLeases` | `AgentRunLeases` | none | Make each turn durable. The turn holds a lease while it runs, and each step is written to the session as it finishes. After a crash, `recoverAgentRuns()` continues the turn from its last step ([Recover a turn after a crash](#recover-a-turn-after-a-crash)). Use `createFileAgentRunLeases(dir)` when a turn must survive a process restart; `createInMemoryAgentRunLeases()` lives in one process's memory, so a turn of a process that died cannot be found with it. Without `runLeases` a turn is written once, when it ends, and a recovering send fails with `agent_run_not_interrupted`. While `drainAgentRuns()` is draining the process, a new turn on an agent with `runLeases` fails with `agent_runs_draining`; an agent without `runLeases` still starts turns |
 | `runLeaseMs` | `number` | `30000` | How long a turn's lease lasts without renewal, in milliseconds. Used only with `runLeases` |
 | `modelFallback` | `{ models: string[]; when?: "no-output" }` | none | Retry a failed run on the next model in the list, only while it has produced no output ([Resilience](/loopzero/resilience)) |
 
@@ -117,7 +117,21 @@ renewal. A turn interrupted a moment ago is not found until then, so a recovery 
 at restart can miss it; the timer catches it. When several processes recover at once, exactly one
 takes each turn. Each entry returned has `agentId`, `runId` and a `status` of `finished`,
 `error`, `cancelled`, `deferred` (the turn was waiting on deferred tool calls and is left for
-their decisions) or `failed`, with `error` set when the turn could not start or ended in error.
+their decisions) or `failed`. When opening the agent, sending the recovery turn or waiting for
+it throws, recovery looks at the error first. A `LoopZeroAgentError` with code `session_busy` or
+`agent_run_not_interrupted` gives no entry for that turn. Recovery reads both as "another process
+took the turn", but `agent_run_not_interrupted` is also thrown when the agent `open` returns has
+no `runLeases`. Today that setup mistake returns no entry and no error, and the lease stays
+expired, so check that `open` passes `runLeases` when `recoverAgentRuns()` keeps returning `[]`
+while `leases.expired()` is not empty. A local agent always has a session store (a file store
+under its session directory when you set none), so the store check never fails for it; what
+matters is that it is the store the crashed process wrote to. Code `agent_run_deferred` gives a `deferred` entry with no `error`. Any other error gives a
+`failed` entry with `error` (its `code` is set when the error was a `LoopZeroAgentError`). With
+`throwOnError: true`, a turn that ends in an error result with a cause rejects `wait()`, and a
+typed cause keeps its code, so that turn can be reported as `failed`, `deferred` or not at all.
+The turn may have run tools before it threw: do not read `failed` as "no work was done".
+An `error` entry has `error` only when the run result had one: a turn a budget tracker refused
+without a detail message ends in `error` with no `error` field.
 A tool that was running when the process died runs again only when it declares
 `idempotent: true`; any other call gets the error result `interrupted by a restart`, and the
 model decides what to do. This path was checked in the code and not run here across a real
