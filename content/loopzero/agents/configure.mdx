@@ -55,8 +55,10 @@ is given; without `local` it creates the agent, and its first send goes to a pro
 | --- | --- | --- | --- |
 | `onBeforeCreate` | `({ conversationId, userId? }) => void \| Promise<void>` | none | Runs before the agent is registered. Throw to refuse the creation; `Agent.create()` rejects with your error. `conversationId` is `agentId`, or `"auto"` when none was given |
 | `onBeforeSend` | `({ conversationId, previousMessageCount }) => void \| Promise<void>` | none | On a local agent, runs before each send that starts a new turn, after input guardrails and before the message is stored or any model call. Throw to refuse the send; `send()` rejects with your error. Not called for a send an input guardrail aborted, for a send that joins a run already in progress, or on a cloud agent. `previousMessageCount` counts the stored messages before this one |
-| `sessionIdleResetMinutes` | `number` | never | Clear the in-memory conversation when this many minutes passed since the previous send began. The transcript on disk is kept |
+| `sessionIdleResetMinutes` | `number` | never | Clear the in-memory conversation when more than this many minutes passed between the previous send's idle check and this send's. Each send takes its timestamp after its input guardrails finish and just before `onBeforeSend`, so time a slow input guardrail spends counts toward this send's interval: with a 30-minute limit, a guardrail that runs from minute 29 to minute 31 resets the conversation on this send. The transcript on disk is kept |
 | `onToolStart`, `onToolEnd`, `onToolError` | functions | none | Observe each tool execution, with a `callId` shared by its start and end. A call refused before it runs, such as one outside a fork's `allowedTools`, gets no callback. A throwing callback is logged and ignored. See [Observe the tool lifecycle](/loopzero/hooks/observe-the-tool-lifecycle) |
+| `runLeases` | `AgentRunLeases` | none | Make each turn durable. The turn holds a lease while it runs, and each step is written to the session as it finishes. After a crash, `recoverAgentRuns()` continues the turn from its last step ([Recover a turn after a crash](#recover-a-turn-after-a-crash)). Use `createFileAgentRunLeases(dir)` when a turn must survive a process restart; `createInMemoryAgentRunLeases()` lives in one process's memory, so a turn of a process that died cannot be found with it. Without `runLeases` a turn is written once, when it ends, and a recovering send fails with `agent_run_not_interrupted`. A new turn started while the process drains fails with `agent_runs_draining` |
+| `runLeaseMs` | `number` | `30000` | How long a turn's lease lasts without renewal, in milliseconds. Used only with `runLeases` |
 | `modelFallback` | `{ models: string[]; when?: "no-output" }` | none | Retry a failed run on the next model in the list, only while it has produced no output ([Resilience](/loopzero/resilience)) |
 
 Use `onBeforeCreate` and `onBeforeSend` for quotas: a cap on agents per user, or on messages per
@@ -86,6 +88,40 @@ await agent.dispose();
 
 It prints `first send: finished`, then
 `second send refused: This conversation is full. Start a new one.`
+
+### Recover a turn after a crash
+
+A turn can be recovered after its process dies only when three things outlive the process:
+
+- The lease store. Use `createFileAgentRunLeases(dir)` with a directory every process on the
+  machine names. `createInMemoryAgentRunLeases()` is lost with the process, so it is only for one
+  process and for tests.
+- The transcript. Keep the default session files on a disk that survives the restart, or pass the
+  same `local.sessionStore` everywhere.
+- The agent setup. Recovery reopens the agent with the tools and stores you give it.
+
+Call `recoverAgentRuns({ leases, open })` at startup and then on a timer:
+
+```text
+recoverAgentRuns(options: {
+  leases: AgentRunLeases;  // the same store passed as runLeases
+  open: (lease: { agentId: string; runId: string; until: number }) => SDKAgent | Promise<SDKAgent>;
+}): Promise<RecoveredAgentRun[]>
+```
+
+`open` must return the agent as the crashed process had it, usually
+`Agent.resume(lease.agentId, options)` with the same tools, the same `runLeases` and the same
+session store. Recovery picks up only leases that ended without being released: those whose
+`until` time has passed, which happens `runLeaseMs` (30 seconds by default) after the last
+renewal. A turn interrupted a moment ago is not found until then, so a recovery call made right
+at restart can miss it; the timer catches it. When several processes recover at once, exactly one
+takes each turn. Each entry returned has `agentId`, `runId` and a `status` of `finished`,
+`error`, `cancelled`, `deferred` (the turn was waiting on deferred tool calls and is left for
+their decisions) or `failed`, with `error` set when the turn could not start or ended in error.
+A tool that was running when the process died runs again only when it declares
+`idempotent: true`; any other call gets the error result `interrupted by a restart`, and the
+model decides what to do. This path was checked in the code and not run here across a real
+process crash.
 
 ## Capabilities
 
@@ -219,7 +255,10 @@ The values are checked:
   `Agent.create()` does not check `doomLoop` in `sendDefaults`, so the error comes at the first send.
 - The thresholds are checked later. A `softThreshold` or `hardThreshold` that is not a positive
   integer does not reject: `send()` resolves, and the run ends with `status: "error"`, code
-  `agent_loop_failed`, and a cause with code `invalid_doom_loop_threshold`.
+  `agent_loop_failed`, and a cause with code `invalid_doom_loop_threshold`. The check runs when the
+  real local runtime sets up the loop, before the first model call, so no request reaches the
+  provider. With a fixture key (one that starts with `loopzero_test_`), the guard is not built, so
+  the bad threshold is ignored and the run finishes.
 
 A cloud agent ignores `sendDefaults`: its sends use only the options passed to them, and the six
 keys are not posted to the service.
@@ -250,6 +289,7 @@ await agent.dispose();
 | `cwd` | `string \| string[]` | `process.cwd()` | The workspace. Project configuration is read from `<cwd>/.loopzero/`. The registry and run summaries are kept per workspace under `~/.loopzero/projects/<encoded cwd>/` (see below). With an array, the first entry is used for persistence |
 | `settingSources` | `("project" \| "user" \| "team" \| "mdm" \| "plugins" \| "all")[]` | none | Which configuration folders are read. `"project"` or `"all"` reads project skills and configuration. File plugins are discovered at creation only with `"plugins"` or `"all"`, independently of `"project"`. Today, when `plugins` is set, `agent.reload()` or a cache invalidation discovers them without that check ([Skills](/loopzero/skills/load-skills)) |
 | `compatSources` | `CompatSource[]` | `compat.adapters` in `<cwd>/.loopzero/config.json`, else none | Read another tool's configuration folder, such as `.claude/` |
+| `subagentSources` | `("project" \| "user")[]` | every level `settingSources` grants | Narrow the levels `agents/*.md` subagent files are read from. It never adds a level `settingSources` does not grant. `[]` keeps the agent to the subagents passed in `agents`. Delegated children inherit it. Another value throws `ConfigurationError` `subagent_unknown_source` at `Agent.create()`: `local.subagentSources: "<value>" is not a level of agents/*.md (accepted: project, user)` |
 | `hooks` | `HookApprovalGate` | none | Approve or refuse each hook command before it runs |
 | `sandboxOptions` | `{ enabled: boolean }` | off | With `enabled: true`, the `shell` tool refuses a command that contains `sudo` followed by whitespace, or that matches `rm`, `mv` or `cp`, whitespace, any text without `\|` or `;`, whitespace again, then `/etc`, `/var` or `/root` followed by a word boundary, such as `/`, `-` or the end of the text: `cp a /var/x` and `cp a /etc-old/x` are refused, `cp a /various/x` and `cp a /rootfs` are not (exit code 126, `Sandbox refused command: <command>`). The check is a pattern match on the text, so whitespace alone changes the outcome: `rm -f /var/x` and `rm  /var/x` (two spaces) are refused, while `rm /var/x` (one space) and `mv /etc/a b` run. A command the pattern does not match runs as usual with `sh -c` in the workspace, not in an isolated environment ([Sandbox](/loopzero/sandbox)) |
 | `sessionDir` | `string` | `~/.loopzero` | Where conversation transcripts go: `<sessionDir>/projects/<encoded cwd>/` |
