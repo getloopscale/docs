@@ -11,8 +11,8 @@ reply. With output processors, the SDK holds the round's frames back and sends t
 one delta, or no delta when the processors return an empty string or one calls `abort()`. The text details under [Update types](#update-types) list the
 cases where frames and deltas differ, and how a hook can change the final text after the deltas. Do not count deltas to count tokens.
 There are two ways to receive deltas: iterate `run.events()`, or pass an `onDelta` callback to
-`send()`. Both carry `InteractionUpdate` values. On a single-model run they are the same ones
-unless `onDelta` throws (see [Slow and failing callbacks](#slow-and-failing-callbacks)). With
+`send()`. Both carry `InteractionUpdate` values. On a single-model run they are the same ones,
+even when `onDelta` throws (see [Slow and failing callbacks](#slow-and-failing-callbacks)). With
 `modelFallback`, `onDelta` also receives the updates of a model attempt that failed before any
 output, such as its `thinking-delta` and `thinking-completed`, while `events()` drops them with that attempt.
 
@@ -59,8 +59,7 @@ Each value is one of two shapes:
 - `false` when no `text-delta` was delivered in that span.
 
 The flag does not compare text. The message can differ from the deltas: a `transform_llm_output`
-hook that turns streamed `abc` into `xyz` gives an `xyz` message with `true`, and a delta lost to a
-throwing `onDelta` still leaves `true` when another delta got through. To show exactly the final
+hook that turns streamed `abc` into `xyz` gives an `xyz` message with `true`. To show exactly the final
 text, replace what you drew with the message's text instead of skipping it.
 - absent on every other message.
 
@@ -91,7 +90,7 @@ scripted model server, which fills `events()` as a provider does.
 ## Update types
 
 `InteractionUpdate` is a union of fifteen types. A local agent sends five of them. The others are
-declared in the type, and no code in `loopzero-sdk` 0.18.1 sends them; do not wait for them.
+declared in the type, and no code in `loopzero-sdk` 0.24.0 sends them; do not wait for them.
 
 | `type` | Fields | Sent by a local run |
 | --- | --- | --- |
@@ -329,7 +328,7 @@ came out of scripted runs for this page:
 | What happens to the approved call | `stream()` of the new run | `onStep` of the new run |
 | --- | --- | --- |
 | A hook or rule blocks it | `system`, `user`, `tool_call` `running`, `tool_call` `error`, then the model's reply | `toolResult` with `isError: false` and the refusal text, such as `Plugin blocked this tool call: <message>` |
-| A hook defers it again | `system`, `user`, `tool_call` `running`, then the model's reply. The run does not stop a second time | `toolResult` with `isError: true` and `<toolName> was deferred again; a resumed call cannot be deferred` |
+| A hook defers it again | `system`, `user`, `tool_call` `running`, then the model's reply. The run does not stop a second time | `toolResult` with `isError: true` and `<toolName> was deferred again by a gate after its approval` |
 
 A wrong set of decisions never starts a run: `send()` itself rejects with `ConfigurationError`.
 Catch that rejection, because there is no `Run` to stream. Only the calls of the agent's latest
@@ -344,11 +343,13 @@ resuming them later rejects.
 | `tool_decision_duplicate` | `Two decisions for toolUseId "<id>".` |
 | `tool_decision_invalid` | `Decision for "<id>" must be "allow" or "deny".` |
 | `tool_decision_missing` | `Missing decision for deferred tool call(s): <ids>.` |
+| `tool_resume_data_invalid` | `resumeData for "<toolName>" (toolUseId "<id>") does not match its resumeSchema: <reasons>` An allowed decision for a suspended tool carries `resumeData` that fails the tool's `resumeSchema` |
 
-[Ask a person](/loopzero/permissions/ask-a-person#errors) lists the rest of the resume errors.
+[Ask a person](/loopzero/permissions/ask-a-person#errors) lists three more: `deferred_schema_unsupported`,
+`tool_decision_unsupported` and `cloud_tool_decisions_rejected`.
 
 So a renderer that shows approval requests keeps them by `toolUseId` across runs. Close one when an
-`onStep` `toolResult` with that `callId` arrives (among the live stream and callbacks it is the only signal for a denied call; afterwards `run.conversation()` holds the same `toolResult`), show
+`onStep` `toolResult` with that `callId` arrives (a denied call has no `tool_call` message or tool delta; besides this step, only the `tool_resumed` [run event](/loopzero/streaming/advanced#runtime-events-beside-the-stream) with `behavior: "deny"` and the same `toolUseId` reports it, and afterwards `run.conversation()` holds the same `toolResult`), show
 its `result` text rather than "approved", and
 never assume a `toolResult` follows its `toolCall` in the same run. A rejected resume never means
 the approval was granted or denied. When the agent runs on without decisions, or a newer run
@@ -362,20 +363,21 @@ the conversation the model sees.
 
 - **`onStep` is awaited.** An async `onStep` that takes 1 s delays the run by 1 s. Use it when the
   run must not go on until you have saved the step.
-- **`onDelta` is not awaited.** The run moves on at once, and `wait()` can resolve before an async
-  `onDelta` has settled. Keep it fast and synchronous, or queue the work.
-- **A callback that throws does not stop the run.** The SDK catches the error and reports it through
+- **`onDelta` is awaited too.** A slow async `onDelta` holds back the update it was called for, so
+  it slows the run. Tools run concurrently, so the callbacks for two tool calls can overlap, and the
+  delay is not callback time multiplied by the number of deltas. Keep it fast, or queue the work.
+- **Cancellation does not wait for `onDelta`.** When the run is cancelled, `wait()` can resolve with
+  `cancelled` while a callback is still pending. A live `run.events()` reader can then end before that
+  delta reaches the timeline, while a reader that starts later still gets it. If you must finish
+  forwarding or saving deltas, track those promises yourself and await them after `wait()`.
+- **A callback that throws or rejects does not stop the run.** The SDK catches the error and reports it through
   the diagnostics sink, which is silent until you call `setDiagnosticsSink`. A throw during a text or
   reasoning delta reports `[loopzero-sdk] SendOptions.onDelta failed: <message>` (or
   `SendOptions.onStep failed` for `onStep`). A throw during a tool lifecycle delta reports
   `[loopzero-sdk] onDelta tool-lifecycle emit error (swallowed): <message>`.
-- **Today a synchronous throw in `onDelta` also removes that delta from `run.events()`.** The
-  `assistant` message that follows still reports `textAlreadyStreamed: true` if any other text delta
-  of that reply got through. With chunks `A` and `B` and a throw on `A` only, `events()` carries
-  `B` and the message `AB` with `textAlreadyStreamed: true`, so a renderer that skips it shows `B`
-  alone. Do not throw from `onDelta`.
-- **Today an async `onDelta` that rejects crashes the Node process** with an unhandled rejection. Wrap
-  its body in `try`/`catch`.
+- **The update still reaches `run.events()`.** The SDK adds it to the timeline after your callback
+  returns, throws or rejects, so a throwing `onDelta` loses nothing from `events()` and
+  `textAlreadyStreamed` stays accurate.
 
 ## `events()` or `onDelta`
 
