@@ -10,17 +10,22 @@ in `agents` or in a file has none of them; build the tool with `SubAgent.create`
 
 ## In order
 
-For each call of the tool, the SDK does this:
+For each new call of the tool, the SDK does this:
 
 1. Checks the [nesting depth](#limit-nesting). Past the limit, the call fails here.
 2. Adds 1 to the tool's delegation count, then calls `onDelegationStart`. A refusal ends the call
    here, and still counts.
 3. Calls `messageFilter` and prepends what it returns to the task.
 4. Creates the child, runs it on the task and waits for its result.
-5. With `includeToolResults` and a child run that did not end with status `error`, appends the child's tool results to its
-   answer. Then it disposes the child, whether the run succeeded or not.
+5. With `includeToolResults` and a child run that finished, appends the child's tool results to
+   its answer. Then it disposes the child, whether the run succeeded or not.
 6. Calls `onDelegationComplete` and appends its `feedback`.
 7. Returns the text to the supervisor's model as the tool result.
+
+A child whose run ends `deferred` stops this list at step 4 and pauses the supervisor's run. When
+that call is resumed, the SDK runs step 1, adds 1 to the count without calling `onDelegationStart`,
+skips step 3, reopens the same child and goes on from step 4. `onDelegationComplete` then sees the
+new count. The count belongs to the tool object and grows on every call and every resume, so a resume does not have a fixed `iteration` number ([When the child waits for approval](/loopzero/subagents/subagent-tool#when-the-child-waits-for-approval)).
 
 ## Try it
 
@@ -118,7 +123,7 @@ replies, so they differ between runs; it may also make the two calls in the othe
 | --- | --- | --- |
 | `input` | `string` | The task the supervisor's model wrote |
 | `name` | `string` | The subagent's name |
-| `iteration` | `number` | How many times this tool object has been called, this call included, starting at 1. Refused calls count. The count lives on the tool object, so it goes on across runs |
+| `iteration` | `number` | How many times this tool object has been called, this call included, starting at 1. Refused calls and resumed calls count. The count lives on the tool object, so it goes on across runs |
 
 The hook may be `async`. Its type, from `loopzero-sdk/a2a`:
 
@@ -282,7 +287,7 @@ that threw, a call to an unknown tool, a call past `perToolTimeoutMs`, a `shell`
 | `name` | `string` | The subagent's name |
 | `result` | `string \| undefined` | The child's answer, with the tool results block if `includeToolResults` is on. Set on success |
 | `error` | `unknown` | What the child threw. Set on failure |
-| `iteration` | `number` | The same number `onDelegationStart` saw for this delegation |
+| `iteration` | `number` | The same number `onDelegationStart` saw for this delegation. After a resume, the number of the resumed call |
 
 The hook may be `async`:
 
@@ -340,14 +345,14 @@ the child needs: everything forwarded is sent to the child's model, and paid for
 
 ## Return the child's tool results
 
-With `includeToolResults: true` and a child run that does not end with status `error`, each tool call the child finished, failed and blocked ones included,
-is appended to its answer, one line per call, as `<tool name>: <result>`, inside a `<subagent-tool-results>` block. A result that is
+With `includeToolResults: true` and a child run that finished, each tool call the child finished,
+failed ones and ones a whitelist or plugin blocked included, is appended to its answer, one line per call, as `<tool name>: <result>`, inside a `<subagent-tool-results>` block. A result that is
 not a string is written as JSON; a custom tool's result appears in the shape the run's events use,
-`{"stdout":"...","stderr":"","exitCode":0}`. Nothing is appended when the child called no tool.
+`{"stdout":"...","stderr":"","exitCode":0}`. Nothing is appended when the child called no tool. A
+call the doom loop window blocked never ran and has no line.
 
-The block is added for every status except `error`, a deferred run included: a child that finished
-a lookup and then deferred another call returns `(no response)` followed by the block with the
-lookup. When the child's run ends with status `error`, for example after its step cap with no text, the SDK throws before it collects the tool
+A child that pauses for an approval returns nothing yet: the supervisor's run pauses with it. After
+the resume, the block lists only the calls the child ran after the resume. When the child's run ends with status `error`, for example after its step cap with no text, the SDK throws before it collects the tool
 results: the supervisor's model gets only the `[stderr]` error, `onDelegationComplete` gets `error`
 and no `result`, and the calls the child completed are lost to the supervisor. To keep them in
 that case, log them from the child's tools.
@@ -359,7 +364,8 @@ block adds to the supervisor's context on every delegation.
 
 A subagent's own `tools` can hold another subagent tool, so delegation can nest. The SDK counts the
 chain during the run: the first subagent is depth 1, a subagent it calls is depth 2. Each subagent
-tool compares that depth with its own `maxDelegationDepth`, default 3, when it is called. Past it,
+tool, when it is called, compares that depth with the lowest `maxDelegationDepth` in the chain: its
+own (default 3) and that of every subagent above it. Past it,
 the call fails with `MaxDelegationDepthError` (`max_delegation_depth`), and the model of the agent
 that tried gets the error `Max delegation depth <max> exceeded (current: <depth>)` as a tool error.
 Nothing is thrown out of `send()`.
@@ -411,9 +417,11 @@ The writer is depth 1, so its call to the checker is depth 2, past the checker's
 writer's model got the error as a tool error, and the writer's run went on.
 `includeToolResults` lists failed tool calls too, which is how the line reached the supervisor.
 
-Each tool checks only its own limit. A subagent with `maxDelegationDepth: 1` does not stop a
-subagent it calls from going deeper, if that one's limit is higher. To cap a whole tree, set the
-limit on every subagent in it. Subagents declared in `agents` or in files always use 3.
+A limit applies to the whole subtree below it. A subagent with `maxDelegationDepth: 1` stops a
+subagent it calls even when that one's own limit is higher: in a test with the checker at 9 and the
+writer at 1, the checker's call still failed with `Max delegation depth 1 exceeded (current: 2)`. To
+cap a whole tree, set the limit on the subagent at its top. Subagents declared in `agents` or in
+files have their own limit of 3, and a lower limit above them still applies.
 
 `SubAgent.create(spec, parentDepth)` adds `parentDepth` to the count. If `parentDepth + 1` is
 already past the limit, `SubAgent.create` throws `MaxDelegationDepthError` at once.

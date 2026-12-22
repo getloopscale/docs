@@ -233,7 +233,7 @@ The same applies to a subagent declared in `agents`, with or without a `tools` w
 
 The child inherits from the supervisor at the moment of the delegation, from the run that called
 the tool. One tool object can therefore serve several supervisors, each child getting the key and
-model of the supervisor that called it.
+the run model of the supervisor that called it.
 
 A tool object keeps its own count of delegations (`ctx.iteration` in the hooks). Reuse it across
 runs or agents and the count goes on; create a new tool to start again from 1.
@@ -349,17 +349,69 @@ retry a failing specialist therefore stops after its third failed attempt; check
 and `result.error` rather than expecting a written reply. The limit of three is not configurable
 through the public options.
 
-A child that ends with no text returns `(no response)`, with no error. That includes a child whose
-inherited `pre_tool_call` plugin hook returned `{ defer: true }`: the child's run ends deferred, the
-SDK reads only `status === "error"` as a failure, so the supervisor's model gets `(no response)`,
-`onDelegationComplete` sees it as `result` and no `error`, and the child is disposed. With
-`includeToolResults`, the calls the child completed before it deferred follow that text in the
-tool results block, so check whether the result starts with `(no response)` rather than equals it.
-The pending call is not passed up to the supervisor's run, which finishes normally. Approval flows
-that rely on deferring do not work inside a delegation; block the call with `{ block: true, message }`
-instead, or run the specialist yourself with
-[`agentOptionsFromDefinition`](/loopzero/subagents/advanced#building-blocks) and handle its
-deferred run.
+A child that finishes with no text returns `(no response)`, with no error.
+
+## When the child waits for approval
+
+The child inherits the supervisor's code plugins, so a `pre_tool_call` hook that returns
+`{ defer: true }` can pause a call inside the child. The child's run then ends with status
+`deferred`, and the subagent tool pauses the supervisor's call in turn:
+
+1. The supervisor's run ends with status `deferred`. Its stream shows the delegation's `running`
+   event and no `completed` or `error` event.
+2. `result.deferredToolCalls` holds the subagent call. Its `suspended.payload` names the child
+   session and lists the child's pending calls, with inputs redacted the way a transcript is.
+3. `onDelegationComplete` does not run yet, and the child's text and tool results are not sent
+   anywhere. The child's session is kept so it can be reopened.
+
+```text
+interface SubAgentSuspension {                              // deferredToolCalls[i].suspended.payload
+  readonly kind: "subagent_deferred_tool_calls";
+  readonly subagent: string;                                // the subagent's name, also the tool name
+  readonly childSessionId: string;                          // the child session the resume reopens
+  readonly maxSteps?: number;                               // the step cap onDelegationStart set, applied again
+  readonly deferredToolCalls: readonly DeferredToolCall[];  // the child's calls waiting for a decision
+}
+
+interface SubAgentResumeData {                              // resumeData of the allow decision
+  readonly toolDecisions: readonly ToolCallDecision[];      // one decision per call in deferredToolCalls
+}
+```
+
+To go on, send an `allow` decision for the subagent call whose `resumeData` decides each of the
+child's calls:
+
+```text
+agent.send("", {
+  toolDecisions: [{
+    toolUseId: call.toolUseId,                 // the supervisor's subagent call
+    behavior: "allow",
+    resumeData: {
+      toolDecisions: call.suspended.payload.deferredToolCalls.map((c) => ({
+        toolUseId: c.toolUseId,
+        behavior: "allow",                     // or "deny" with a message
+      })),
+    },
+  }],
+})
+```
+
+The SDK checks the nested decisions before the run starts and throws `ConfigurationError`.
+A `resumeData` without a valid `toolDecisions` array gives `tool_resume_data_invalid`. Decisions
+of the right shape that do not match the child's pending calls give `tool_decision_unknown`
+(`No deferred tool call has toolUseId "<id>".`), `tool_decision_duplicate`
+(`Two decisions for toolUseId "<id>".`) or `tool_decision_missing`
+(`Missing decision for deferred tool call(s): <ids>.`). On resume it reopens the child session, without
+calling `onDelegationStart` or `messageFilter` again. The depth check runs again, and the tool's
+delegation count goes up by 1, so `onDelegationComplete` sees the resumed delegation with the next
+`iteration` number. When the child finishes, `onDelegationComplete` runs and the
+supervisor's model gets the child's answer as usual. With `includeToolResults`, the block lists only
+the calls the child ran after the resume: in a test run where the child had finished `lookup` before
+pausing on `pending`, the block listed `pending` alone.
+
+When the subagent tool is called where it cannot pause its caller, for example through your own
+code with no `ctx.suspend`, a deferred child makes the tool throw
+`subagent "<name>" is waiting for a decision on <tool names>, and this call cannot pause the parent run to ask for it`.
 
 ## Next
 
