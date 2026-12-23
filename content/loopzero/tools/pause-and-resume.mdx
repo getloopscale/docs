@@ -16,7 +16,7 @@ There are two ways to pause a call:
 | --- | --- | --- |
 | Who decides | A `pre_tool_call` plugin hook, before the handler runs | The handler, with `ctx.suspend(payload)` |
 | When it pauses | Before the tool starts | While the tool runs, at the point where it needs something |
-| On `allow` | The call runs for the first time | The tool runs again with the same input and `ctx.resumeData` |
+| On `allow` | The call runs for the first time | The tool runs again with the stored input and `ctx.resumeData` |
 | What the person sends back | Yes or no | Yes or no, plus any data the tool asked for in `resumeData` |
 | Checked on resume | The gates run again; `call.approvedOnResume` is `true` | `resumeData` against the tool's `resumeSchema` |
 | Use it for | Approvals of tools you did not write, policies across many tools | A tool that knows what it needs to finish |
@@ -26,7 +26,8 @@ calls, and `agent.send("", { toolDecisions })` answers them. Both work in the lo
 
 ## A tool that pauses its own call
 
-This tool moves money only after a person confirms with a PIN. On its first run it has no
+This tool stands in for a money transfer: it only returns a sentence, and the 4-digit PIN is a
+format check by `resumeSchema`, not an authentication. On its first run it has no
 `resumeData`, so it calls `ctx.suspend` with the question to show. The run ends `deferred`. The
 program then tries a PIN that `resumeSchema` refuses, and then a valid one, which runs the tool
 again and lets the model answer.
@@ -44,6 +45,12 @@ A run against a real model printed:
 - The resume with `pin: "12"` was refused before anything was written, so the call still waited
   and the next resume could answer it.
 - The model never saw the payload or the PIN. It got the result of the second run.
+- On resume the handler gets the input stored in the transcript. By default the SDK redacts what looks like a
+  secret before storing it, so an input value such as `sk-abcdefghijklmnop` comes back as
+  `sk-abc...mnop`. Ordinary values come back unchanged. `LOOPZERO_REDACT_SECRETS` is read once
+  when the SDK loads. Unset, or set to `1`, `true`, `yes` or `on` in any letter case (so `TRUE`
+  and `On` count), it keeps redaction on. Any other value, for example `0` or `off`, turns
+  redaction off, and the input is then stored as the model sent it.
 
 `endsRun`, `idempotent` and `resumeSchema` are fields of `CustomTool` that `Tool.create` does not
 take, so the example writes the tool as a plain `CustomTool` with a JSON Schema `inputSchema` and
@@ -52,7 +59,7 @@ casts `input` itself. You can also spread the result of `Tool.create` into an ob
 ## What the tool gets
 
 The handler's second argument carries four fields for this. All of them are optional in the
-types. A handler your tests call directly gets no `ctx` at all. Inside
+types. A handler your tests call directly gets only the `ctx` the test passes, if any. Inside
 [code mode](/loopzero/tools/code-mode) the QuickJS sandbox passes `ctx` with only `signal`, and a
 sandbox you write may pass nothing. Neither has `suspend`, so `ctx.suspend(...)` throws
 `TypeError` there unless you write `ctx?.suspend?.(...)`.
@@ -70,14 +77,17 @@ a restart. It must survive `JSON.stringify`, and it must not hold secrets. A res
 
 A suspended call fires `onToolStart`, and neither `onToolEnd` nor `onToolError`. The `callId` those
 hooks receive is a new ID the SDK makes for each run of a handler, not the model's ID, and the
-resumed run gets another one. To join hook records to a deferred call, match `toolName` and
-`input`, or record `ctx.toolCallId` inside the handler. When the call is resumed, `run.events()` yields a `tool_resumed` event with `toolName`, `toolUseId`, `behavior` and
-`suspended: true` before the model's next turn.
+resumed run gets another one. To join hook records to a deferred call, compare the hook's `toolName` and `args` with the
+deferred call's `toolName` and `input`, which is ambiguous when the model repeats an identical
+call; recording `ctx.toolCallId` inside the handler is exact. When the call is resumed, the
+`onRunEvent` callback of the send receives a `tool_resumed` event with `toolName`, `toolUseId`,
+`behavior` and `suspended: true` before the model's next turn; `run.events()` does not yield it.
 
 ### `resumeSchema`
 
 `resumeSchema` takes any schema in the Standard Schema shape: Zod 4, Valibot or ArkType. It checks
-the `resumeData` of an `allow` decision before the send writes anything. A value it refuses makes
+the `resumeData` of an `allow` decision before the send writes to the transcript. A configured
+lease store has already been written by then: the send takes its lease first. A value it refuses makes
 `send()` reject with `ConfigurationError`, code `tool_resume_data_invalid`, and a message that names
 the tool, the call and every issue the schema found, joined with `; `:
 
@@ -89,11 +99,17 @@ The SDK finds the schema, and `idempotent`, on the tools you passed to `Agent.cr
 `Agent.resume`, never on the tools of one `send({ tools })`. The handler that runs on resume comes
 from the resuming send's `tools`, or the agent's tools when that send has none. So a suspending
 tool passed only per send needs to be passed again on the resuming send, or the call gets the error
-result `Unknown tool <name>`; passed again, it runs with no check, and an `allow` with `pin: "12"`
+result `[stderr]` followed by a newline and `Unknown tool <name>` (MCP-prefixed names get an extra
+note); passed again, it runs with no check, and an `allow` with `pin: "12"`
 reaches the handler. Put such a tool in the agent's `tools`.
 
 The tool receives `resumeData` as you passed it, so a schema that transforms its input does not
-change what the tool sees. Without `resumeSchema`, any `resumeData` reaches the tool unchecked.
+change what the tool sees. Without `resumeSchema`, the `resumeData` of a custom tool reaches it
+unchecked, unless its suspend payload has `kind: "subagent_deferred_tool_calls"`. That `kind` is
+reserved: the SDK uses it for calls paused by a [subagent](/loopzero/subagents) and then checks
+`resumeData` against its own subagent resume schema, which expects `{ toolDecisions: [...] }`. A
+tool of yours that suspends with that `kind` gets `tool_resume_data_invalid` for any other
+`resumeData`, so pick another value for your payload's `kind`.
 
 ## A gate that defers the call
 
@@ -215,8 +231,9 @@ send one decision per waiting call.
 
 ### Resume errors
 
-The decisions are checked before anything is written, so a bad resume leaves the session as it
-was and the calls keep waiting. `send()` rejects with a `ConfigurationError`:
+The decisions are checked before the transcript changes, so a bad resume leaves the session as it
+was and the calls keep waiting. With `runLeases`, the send has already taken the turn's lease, and
+releases it when it rejects. `send()` rejects with a `ConfigurationError`:
 
 | Code | Message |
 | --- | --- |
@@ -264,8 +281,6 @@ decision, read them as shown above and answer them with `toolDecisions`.
 | --- | --- |
 | `agent_run_deferred` | The turn ended on calls that wait for a decision. Message: `agent "<id>" ended its turn on deferred tool calls; they wait for their decisions.` Answer them with `toolDecisions` instead |
 | `agent_run_not_interrupted` | There is nothing to recover: `agent "<id>" has no runLeases, so it has no interrupted turn to recover.`, or `agent "<id>" has no interrupted turn to recover: its lease is free, held or already taken over.`, or `Recovering a turn needs the session store it was written to.` |
-
-This page did not run a crash; the behaviour is from the published types and code.
 
 ## Next
 
