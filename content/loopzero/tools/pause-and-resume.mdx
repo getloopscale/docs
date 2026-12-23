@@ -1,0 +1,275 @@
+---
+title: Pause for a person
+description: End a run on a tool call until a person or another program answers it, with a pre_tool_call gate that defers the call or a tool that suspends itself with ctx.suspend, then resume with toolDecisions.
+---
+
+# Pause for a person
+
+Some calls should not run until someone says yes: a refund, a payment, a message to a customer. Some
+tools need data the model cannot give: a PIN, a choice from a person, the result of a job that
+finishes tomorrow. For both, the run can stop on the call with status `deferred`, keep the call in
+the session, and go on later when you send a decision.
+
+There are two ways to pause a call:
+
+| | A gate defers the call | The tool suspends itself |
+| --- | --- | --- |
+| Who decides | A `pre_tool_call` plugin hook, before the handler runs | The handler, with `ctx.suspend(payload)` |
+| When it pauses | Before the tool starts | While the tool runs, at the point where it needs something |
+| On `allow` | The call runs for the first time | The tool runs again with the same input and `ctx.resumeData` |
+| What the person sends back | Yes or no | Yes or no, plus any data the tool asked for in `resumeData` |
+| Checked on resume | The gates run again; `call.approvedOnResume` is `true` | `resumeData` against the tool's `resumeSchema` |
+| Use it for | Approvals of tools you did not write, policies across many tools | A tool that knows what it needs to finish |
+
+Both end the run the same way and resume the same way: `result.deferredToolCalls` lists the waiting
+calls, and `agent.send("", { toolDecisions })` answers them. Both work in the local runtime only.
+
+## A tool that pauses its own call
+
+This tool moves money only after a person confirms with a PIN. On its first run it has no
+`resumeData`, so it calls `ctx.suspend` with the question to show. The run ends `deferred`. The
+program then tries a PIN that `resumeSchema` refuses, and then a valid one, which runs the tool
+again and lets the model answer.
+
+<include cwd lang="ts" meta='title="tools-pause.ts"'>examples/tools-pause.ts</include>
+
+A run against a real model printed:
+
+<include cwd lang="text">components/example-outputs/tools-pause.txt</include>
+
+- `ctx.suspend(payload)` never returns: it stops the handler. Other calls of the same step still
+  run, and their results are kept for the resume.
+- The handler ran twice: once to pause, once on resume. Write it so the work before `suspend` is
+  safe to repeat, or check `ctx.resumeData` first, as here.
+- The resume with `pin: "12"` was refused before anything was written, so the call still waited
+  and the next resume could answer it.
+- The model never saw the payload or the PIN. It got the result of the second run.
+
+`endsRun`, `idempotent` and `resumeSchema` are fields of `CustomTool` that `Tool.create` does not
+take, so the example writes the tool as a plain `CustomTool` with a JSON Schema `inputSchema` and
+casts `input` itself. You can also spread the result of `Tool.create` into an object that adds them.
+
+## What the tool gets
+
+The handler's second argument carries four fields for this. All of them are optional in the
+types. A handler your tests call directly gets no `ctx` at all. Inside
+[code mode](/loopzero/tools/code-mode) the QuickJS sandbox passes `ctx` with only `signal`, and a
+sandbox you write may pass nothing. Neither has `suspend`, so `ctx.suspend(...)` throws
+`TypeError` there unless you write `ctx?.suspend?.(...)`.
+
+| `ctx` field | Type | What it holds |
+| --- | --- | --- |
+| `suspend` | `(payload?: unknown) => never` | Pauses this call. Custom tools in the local runtime only |
+| `toolCallId` | `string` | The model's ID for this call, the same as the deferred call's `toolUseId`. The same on the first run and on every resume |
+| `resumeData` | `unknown` | The `resumeData` of the `allow` decision that resumed this call, `undefined` on the first run. `resumeSchema` checks it only when the call had suspended itself: a call a gate deferred gets it unchecked |
+| `suspendedPayload` | `unknown` | On a resumed call, the payload the tool passed to `suspend` |
+
+The payload is stored in the session transcript as you pass it, with no redaction, and it survives
+a restart. It must survive `JSON.stringify`, and it must not hold secrets. A resumed call may call
+`suspend` again: the run then pauses once more, with the new payload.
+
+A suspended call fires `onToolStart`, and neither `onToolEnd` nor `onToolError`. The `callId` those
+hooks receive is a new ID the SDK makes for each run of a handler, not the model's ID, and the
+resumed run gets another one. To join hook records to a deferred call, match `toolName` and
+`input`, or record `ctx.toolCallId` inside the handler. When the call is resumed, `run.events()` yields a `tool_resumed` event with `toolName`, `toolUseId`, `behavior` and
+`suspended: true` before the model's next turn.
+
+### `resumeSchema`
+
+`resumeSchema` takes any schema in the Standard Schema shape: Zod 4, Valibot or ArkType. It checks
+the `resumeData` of an `allow` decision before the send writes anything. A value it refuses makes
+`send()` reject with `ConfigurationError`, code `tool_resume_data_invalid`, and a message that names
+the tool, the call and every issue the schema found, joined with `; `:
+
+```text
+resumeData for "transfer_money" (toolUseId "call_93ce...") does not match its resumeSchema: Invalid string: must match pattern /^\d{4}$/
+```
+
+The SDK finds the schema, and `idempotent`, on the tools you passed to `Agent.create` or
+`Agent.resume`, never on the tools of one `send({ tools })`. The handler that runs on resume comes
+from the resuming send's `tools`, or the agent's tools when that send has none. So a suspending
+tool passed only per send needs to be passed again on the resuming send, or the call gets the error
+result `Unknown tool <name>`; passed again, it runs with no check, and an `allow` with `pin: "12"`
+reaches the handler. Put such a tool in the agent's `tools`.
+
+The tool receives `resumeData` as you passed it, so a schema that transforms its input does not
+change what the tool sees. Without `resumeSchema`, any `resumeData` reaches the tool unchecked.
+
+## A gate that defers the call
+
+A `pre_tool_call` hook can defer a call instead of running it: return `{ defer: true, reason }`.
+The other calls of that step still run. This works for any tool, including MCP tools and tools you
+did not write.
+
+```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent, Plugin, Tool } from "loopzero-sdk";
+import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
+
+const refund = Tool.create({
+  name: "refund",
+  description: "Refund an order.",
+  inputSchema: z.object({ orderId: z.number() }),
+  handler: ({ orderId }) => `Refunded order ${orderId}.`,
+});
+
+const approveRefunds = Plugin.create({
+  kind: "general",
+  name: "approve-refunds",
+  version: "1.0.0",
+  register(ctx) {
+    ctx.on("pre_tool_call", (call) =>
+      call.name === "refund" && !call.approvedOnResume
+        ? { defer: true, reason: "Refunds need a person." }
+        : undefined,
+    );
+  },
+});
+
+const agent = await Agent.create({
+  model: { id: "openai/gpt-4o-mini" },
+  local: {
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
+  },
+  tools: [refund],
+  plugins: [approveRefunds],
+});
+
+const first = await (await agent.send("Refund order 7.")).wait();
+console.log("first run:", first.status);
+for (const call of first.deferredToolCalls ?? []) {
+  console.log("waiting:", call.toolName, JSON.stringify(call.input), call.reason);
+}
+if (first.status === "deferred") {
+  const decisions = (first.deferredToolCalls ?? []).map((call) => ({
+    toolUseId: call.toolUseId,
+    behavior: "allow" as const, // or "deny", with an optional message for the model
+  }));
+  const resumed = await (await agent.send("", { toolDecisions: decisions })).wait();
+  console.log("resumed run:", resumed.status);
+}
+await agent.dispose();
+```
+
+A run against a real model printed:
+
+```text
+first run: deferred
+waiting: refund {"orderId":7} Refunds need a person.
+resumed run: finished
+```
+
+- On resume, `allow` runs the stored call after the gates run again (cancellation, `activeTools`,
+  deny rules and hooks), so a hook must let an approved call through: `call.approvedOnResume` is
+  `true` for it. An approval never overrides a `block` or a deny rule. The doom-loop window check
+  is not run again on a resumed call.
+- An `allow` approves only the call it names. A later call in the same run that reuses the same
+  call ID goes through the gates again.
+- An allowed call that a hook defers again does not pause the run a second time: it gets the error
+  result `<toolName> was deferred again by a gate after its approval`.
+- A hook that defers inside [code mode](/loopzero/tools/code-mode) or a tool wrapped with
+  [`guardTools`](/loopzero/tools/advanced#guard-tools-you-call-outside-the-loop) cannot pause a
+  run: code mode runs the call, and `guardTools` rejects it.
+
+[Gate tool calls](/loopzero/permissions/gate-tool-calls) covers permission rules and their `ask`
+gate, the other way to put a person in front of a tool call.
+
+## Resume a run
+
+Store `result.deferredToolCalls` as it is: the records are plain JSON. Show them to a person, then
+send one decision per waiting call.
+
+| `DeferredToolCall` field | Type | What it holds |
+| --- | --- | --- |
+| `schemaVersion` | `1` | The record format |
+| `toolUseId` | `string` | The call's ID; your decision names it |
+| `toolName` | `string` | The tool the model called |
+| `input` | `Record<string, unknown>` | The arguments, after the SDK's [repairs](/loopzero/tools/define-a-tool#arguments-the-sdk-repairs) |
+| `deferredAt` | `number` | When the call paused, in epoch milliseconds |
+| `reason` | `string`, optional | The `reason` a gate returned. Kept across a restart |
+| `suspended` | `{ payload: unknown }`, optional | Set when the tool paused itself: the payload it passed to `ctx.suspend` |
+
+| `ToolCallDecision` field | Type | What it does |
+| --- | --- | --- |
+| `toolUseId` | `string` | The call this decision answers |
+| `behavior` | `"allow" \| "deny"` | Run the call, or answer it with an error result |
+| `message` | `string`, optional | On `deny`, the error text the model reads. Without it, the model reads `denied: <toolName>` |
+| `resumeData` | `unknown`, optional | What the tool gets as `ctx.resumeData` on `allow`, for a suspended call and a gate-deferred call alike. Checked by `resumeSchema` only for a suspended call. Ignored on `deny` |
+
+- The message passed to `send()` on a resume is not added to the transcript as a new user message,
+  though its text still goes through input processors, hooks, memory and skill handling and the
+  system prompt build. Pass `""`.
+- The calls are read from the stored transcript, so a resume works after a process restart:
+  reopen the agent with `Agent.resume(agentId, options)`, with the same `local` folders, and send
+  the decisions to it. `Agent.create` with the same `agentId` throws `agent_id_already_exists`
+  instead. Pass the tools again in `options`: handlers are never stored.
+- A `deny` answers the call with an error result, and the model continues from there.
+
+### Resume errors
+
+The decisions are checked before anything is written, so a bad resume leaves the session as it
+was and the calls keep waiting. `send()` rejects with a `ConfigurationError`:
+
+| Code | Message |
+| --- | --- |
+| `no_deferred_tool_calls` | `There is no deferred tool call to resume.` |
+| `tool_decision_unknown` | `No deferred tool call has toolUseId "x".` |
+| `tool_decision_duplicate` | `Two decisions for toolUseId "x".` |
+| `tool_decision_invalid` | `Decision for "x" must be "allow" or "deny".` |
+| `tool_decision_missing` | `Missing decision for deferred tool call(s): call_1, call_2.` |
+| `tool_resume_data_invalid` | `resumeData for "<tool>" (toolUseId "<id>") does not match its resumeSchema: <issue>; <issue>` |
+| `deferred_schema_unsupported` | `Deferred tool call <id> was stored with schema version <version>; this SDK resumes version 1 only.` The session was written by an SDK with another record format |
+| `tool_decision_unsupported` | `toolDecisions needs a session store to read the deferred calls.` |
+| `cloud_tool_decisions_rejected` | `toolDecisions resumes local deferred tool calls only` |
+
+## Calls cut by a restart
+
+A pause is a decision. A crash is not: a call that was running when the process died has no
+result. With `runLeases` on `Agent.create`, a local agent writes each step as it finishes and holds
+a lease on the turn. When the process dies, the lease ends without being released.
+
+There are two ways to continue such a turn in another process:
+
+- `recoverAgentRuns` finds every ended lease, opens each agent and continues its turn. A turn whose
+  stored transcript ends on deferred calls comes back with status `deferred`, and one another
+  process took over is skipped.
+- `agent.send("", { recoverInterruptedTurn: true })` continues one agent's turn through your own
+  stream. The send takes the ended lease over and goes on from the last written step. The message
+  is not added to the transcript, but its text still goes through input processors, hooks, memory
+  and skill handling and the system prompt build, as on a resume. Pass `""`.
+
+Either way, the SDK answers each call that has no result. It runs the call again only when the
+tool declares `idempotent: true`, meaning that running it twice with the same input does no more
+than running it once. Any other call gets the error result `interrupted by a restart`, and the
+model decides what to do. `idempotent` is read on the tools you passed to `Agent.create` or
+`Agent.resume`, not on the tools of one send. It defaults to `false` and has no effect without
+`runLeases`.
+
+A recovering send rejects with `ConfigurationError` in these cases. A turn that paused normally
+released its lease, so recovering it fails with `agent_run_not_interrupted`, not
+`agent_run_deferred`: the second code appears only when the lease was taken over and the stored
+turn then turned out to end on deferred calls, for example when the process died after the pause
+was written. Neither code alone tells a pause from a crash; to know whether calls wait for a
+decision, read them as shown above and answer them with `toolDecisions`.
+
+| Code | When |
+| --- | --- |
+| `agent_run_deferred` | The turn ended on calls that wait for a decision. Message: `agent "<id>" ended its turn on deferred tool calls; they wait for their decisions.` Answer them with `toolDecisions` instead |
+| `agent_run_not_interrupted` | There is nothing to recover: `agent "<id>" has no runLeases, so it has no interrupted turn to recover.`, or `agent "<id>" has no interrupted turn to recover: its lease is free, held or already taken over.`, or `Recovering a turn needs the session store it was written to.` |
+
+This page did not run a crash; the behaviour is from the published types and code.
+
+## Next
+
+- [Results and errors](/loopzero/tools/results-and-errors): what the model reads for a denied or
+  re-deferred call.
+- [Control tool calls](/loopzero/tools/control-tool-calls): limits and guards on every call.
+- [Gate tool calls](/loopzero/permissions/gate-tool-calls): permission rules and their `ask` gate.

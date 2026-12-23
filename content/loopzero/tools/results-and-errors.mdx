@@ -25,7 +25,7 @@ tool or explain the problem to the user. Two kinds of tool failure end the run i
 
 Other things also end a run during the tool loop, without a failure: a successful
 [`endsRun` tool](/loopzero/tools/define-a-tool#end-the-run-from-a-tool), a gate that
-[defers a call](/loopzero/tools/control-tool-calls#ask-a-person-first) (status `deferred`), the hard threshold of the
+[defers a call](/loopzero/tools/pause-and-resume) (status `deferred`), the hard threshold of the
 [repeated-call check](/loopzero/tools/control-tool-calls#stop-repeated-calls), and
 [cancellation](#cancellation) (status `cancelled`).
 
@@ -53,13 +53,16 @@ the model wrote it or an `endsRun` tool returned it. When the final result is em
 | The [repeated-call window](/loopzero/tools/control-tool-calls#stop-repeated-calls) blocked it | ``Blocked: `<name>` was already called <n> times with identical arguments in the last <window> calls. Try something different.`` | No | none |
 | The call took longer than `perToolTimeoutMs` | `[stderr]` `tool execution timed out` | Yes | `onToolError` |
 | The run was cancelled during the call | Nothing: the run ends with status `cancelled` before the next model call | | `onToolError`, message `tool execution aborted` |
+| The run was cancelled while the call waited for a slot or for its `pre_tool_call` hooks | The same aborted result: the handler never starts | | none |
 | The name is not in `activeTools` | `Tool blocked by fork whitelist: Tool "delete_order" not available in this fork context` | No | none |
 | The built-in floor refused it | `refused by the protected-path floor: ...` or `refused by the critical-path floor: ...` | No | none |
 | A `pre_tool_call` plugin blocked it | `Plugin blocked this tool call: <message>` | No | none |
 | A file hook (`preToolUse`) blocked it | `Hook denied this tool call: <reason>` | No | none |
 | `shell` with `local.sandboxOptions.enabled: true` refused the command ([pattern check](/loopzero/tools/control-tool-calls#the-sdks-builtin-tools)) | `[stderr]` `Sandbox refused command: <command>` (exit code 126) | Yes | `onToolError` |
 | `shell` exited with a non-zero code | The output, then `[stderr]` and the error output when there is any | Yes | `onToolError` |
-| You denied a [deferred call](/loopzero/tools/control-tool-calls#ask-a-person-first) on resume | Your `message`, or `denied: <name>` without one | Yes | none |
+| You denied a [deferred call](/loopzero/tools/pause-and-resume) on resume | Your `message`, or `denied: <name>` without one | Yes | none |
+| The handler called `ctx.suspend(payload)` | No result: the run ends with status `deferred` until a decision resumes the call | | `onToolStart` only |
+| With `runLeases`, the process died while the call ran, and the tool is not `idempotent` | `interrupted by a restart` | Yes | none |
 | A `pre_tool_call` hook defers again a call you allowed on resume | `<name> was deferred again by a gate after its approval` | Yes | none |
 | The handler of a call you allowed on resume suspends again | No result: the run pauses again with status `deferred` | | `onToolStart` |
 | A `pre_tool_call` plugin threw | Nothing: the run ends with status `error`, code `agent_loop_failed` | | none |
@@ -108,8 +111,11 @@ way to turn it off. It looks only at the tool name and two kinds of argument:
   directory", because any `~/...` token is read as the home folder itself. Keep your own deny
   rules or a sandbox for real protection.
 
-The floor's refusal is not marked as error. `permissionFloorReason(toolName, args, { cwd })` from
-`loopzero-sdk` returns the same text, or `undefined`, if you want to test a call in advance.
+The floor's refusal is not marked as error. `permissionFloorReason(toolName, args, { cwd, home })` from
+`loopzero-sdk` returns the same text, or `undefined`, if you want to test a call in advance. Both
+fields are optional and default to the process's working folder and home folder; pass them to test
+the floor for another machine. With `home: "/home/ada"`, `rm -rf /home/ada` is refused as a
+destructive operation on the home directory; with `home: "/home/bob"` the same command passes.
 
 The `activeTools` message speaks of a fork because `activeTools` reuses the tool filter of
 `agent.fork()`. You will see it on a plain agent too.
@@ -122,11 +128,16 @@ model received from each tool. The model's reply is in its own words, so the pro
 that there is one.
 
 ```ts title="refund-failures.ts"
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Tool, ToolError } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 // Three tools that each fail in a different way.
 const refund = Tool.create({
@@ -157,8 +168,8 @@ const errors = new Set<string>();
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   systemPrompt: "Make each call the user asks for exactly once. Never retry a failed call.",
   tools: [refund, lookup, report],
@@ -237,11 +248,16 @@ Any other error your handler throws reaches the model prefixed with `[stderr]` (
 the failure, such as a screenshot of the broken page.
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Tool, ToolError } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 // A map stands in for a site with one page.
 const pages = new Map([["https://docs.example.com/start", "Install with: npm install acme"]]);
@@ -264,8 +280,8 @@ const fetchPage = Tool.create({
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [fetchPage],
   onToolError: (e) => console.log("onToolError code:", (e.error as ToolError).code),
@@ -320,7 +336,11 @@ with `setDiagnosticsSink` from `loopzero-sdk`, and nowhere when none is set.
 | `onToolEnd` | After a successful call | the same, plus `result` and `durationMs` |
 | `onToolError` | After a failed call: parse error, throw, unknown tool, timeout, cancel | the same as `onToolStart`, plus `error` (always an `Error`), `durationMs`, `attempt` (always `1`) |
 
-`callId` is the same in the start event and the end or error event of one call. `result` in
+`callId` is the same in the start event and the end or error event of one call. It is an ID the
+SDK makes each time a handler is dispatched, not the model's call ID: it differs from
+`ctx.toolCallId`, from the `toolUseId` of a deferred call and from the IDs in the transcript, and a
+resumed call gets a new one. To join hook records to those, record `ctx.toolCallId` in the
+handler. `result` in
 `onToolEnd` is the handler's own output: before trimming, and the full output when the tool has
 `toModelOutput`. To block or rewrite calls, use a `pre_tool_call` or `transform_tool_result`
 plugin hook instead; see [Hooks](/loopzero/hooks).
@@ -331,12 +351,17 @@ plugin hook instead; see [Hooks](/loopzero/hooks).
 answers the model with `tool execution timed out`, and the run moves on.
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 const report = Tool.create({
   name: "build_report",
@@ -352,8 +377,8 @@ const report = Tool.create({
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [report],
   onToolError: (e) => console.log("onToolError:", e.error.message),
@@ -382,12 +407,17 @@ told the call timed out. If a tool must stop at a deadline, give it its own time
 `ctx.signal` are optional in the types, so narrow them first:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 const report = Tool.create({
   name: "build_report",
@@ -404,8 +434,8 @@ const report = Tool.create({
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [report],
   onToolError: (e) => console.log("onToolError:", e.error.message),
@@ -434,12 +464,17 @@ whatever your handler waits on that accepts one, such as `fetch`, `setTimeout` f
 signal; it cannot stop work that does not listen to it. A handler that ignores the signal runs to its end, and its result is discarded.
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 const download = Tool.create({
   name: "download",
@@ -455,8 +490,8 @@ let cancel = () => {};
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [download],
   onToolStart: () => void setTimeout(() => cancel(), 500), // cancel half a second into the call
@@ -479,7 +514,7 @@ read the status.
 ## The tool context
 
 The handler's second argument, `ctx`, is optional, and so is every field in it. The agent loop
-fills `signal` and `threadId` on every call to a `Tool.create` or `CustomTool` handler. The tools
+fills `signal`, `threadId`, `toolCallId` and `suspend` on every call to a `Tool.create` or `CustomTool` handler. The tools
 of a `memoryProvider` run as custom tools and get the same `ctx`, `signal` included. MCP tools and
 the shell tool get no `ctx` at all. A handler can also be called directly (by your
 tests, by [code mode](/loopzero/tools/code-mode), by a wrapper), where they may be missing. Check
@@ -491,15 +526,23 @@ them before use.
 | `context` | `unknown` | The `context` you passed to `send()`, for every `Tool.create` or `CustomTool` handler and the tools of a `memoryProvider`. MCP tools and the shell tool do not receive it. `undefined` when none was passed |
 | `threadId` | `string \| undefined` | The run's session identity: the ID given to `Agent.getOrCreate(id, options)`, or the agent's ID |
 | `messages` | `readonly { role, content }[] \| undefined` | The text of the current conversation, without tool calls and results. Typed only on a hand-written `CustomTool`; a tool with `toModelOutput` does not receive it |
+| `toolCallId` | `string \| undefined` | The ID of this call, the `tool_use` ID the model sent. It stays the same when a suspended call is resumed |
+| `suspend` | `((payload?) => never) \| undefined` | Pauses this call and ends the run `deferred`. See [Pause for a person](/loopzero/tools/pause-and-resume) |
+| `resumeData`, `suspendedPayload` | `unknown` | On a call run by an `allow` decision: the decision's `resumeData`, for a suspended call and a gate-deferred call alike, and, for a suspended call only, the payload it paused with. `resumeSchema` checks `resumeData` only for a suspended call, so its presence does not prove the call suspended or that a schema accepted it. `undefined` on a first run |
 
 `context` lets one tool factory serve many users or projects. Pass the per-request values once:
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 const listFiles = Tool.create({
   name: "list_files",
@@ -514,18 +557,18 @@ const listFiles = Tool.create({
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [listFiles],
   onToolEnd: (e) => console.log(e.toolName, "->", e.result),
 });
-const run = await agent.send("What is in this project?", { context: { projectRoot: "/srv/projects/42" } });
+const run = await agent.send("What is in this project?", { context: { projectRoot: "projects/42" } });
 await run.wait();
 await agent.dispose();
 ```
 
-It prints `list_files -> files under /srv/projects/42`.
+It prints `list_files -> files under projects/42`.
 
 `context` is not checked or typed by the SDK; cast it in the handler. Use `threadId` to keep state
 per conversation when one tool object is shared by many sessions.

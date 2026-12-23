@@ -33,11 +33,16 @@ and what the model gets back. All of them work in the local runtime.
 handler does not run.
 
 ```ts
+// Needs: an OpenAI API key in LOOPZERO_API_KEY
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent, Tool } from "loopzero-sdk";
 import { z } from "zod";
+
+// Keep the agent registry, run summaries and memory out of ~/.loopzero.
+process.env.LOOPZERO_HOME = mkdtempSync(join(tmpdir(), "loopzero-home-"));
+delete process.env.LOOPZERO_STATE_DIR;
 
 const listTickets = Tool.create({
   name: "list_tickets",
@@ -55,8 +60,8 @@ const closeTicket = Tool.create({
 const agent = await Agent.create({
   model: { id: "openai/gpt-4o-mini" },
   local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
+    cwd: mkdtempSync(join(tmpdir(), "loopzero-")),
+    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")),
   },
   tools: [listTickets, closeTicket],
 });
@@ -240,8 +245,10 @@ keeps the newest `n` tool rounds whole and replaces older results in the request
 
 The stub keeps the call's ID and error flag, so the request stays valid. The transcript the run
 keeps, saves and resumes from is not changed. `olderThanRounds` must be an integer of at least 1,
-or `send()` throws `ConfigurationError` with code `invalid_prune_tool_results`:
-`SendOptions.pruneToolResults.olderThanRounds must be an integer of at least 1, got 0`.
+or the SDK throws `ConfigurationError` with code `invalid_prune_tool_results`:
+`SendOptions.pruneToolResults.olderThanRounds must be an integer of at least 1, got 0`. Where it
+throws depends on where you put the option: on `send()`, the send rejects; in `sendDefaults`,
+`Agent.create` throws, and so does `Agent.resume` when the options you pass give a bad value.
 
 Pruning changes the start of each new request, so a provider that caches request prefixes reuses
 less of the cache.
@@ -281,112 +288,15 @@ added at run time, such as `decision_evaluate` or `tool_search`, are not in its 
 
 ## Ask a person first
 
-A `pre_tool_call` hook can defer a call instead of running it: return `{ defer: true, reason }`.
-The other calls of that step still run. The run ends with status `deferred`, and
-`result.deferredToolCalls` lists what waits. Store these records as they are: they are plain JSON.
-
-| `DeferredToolCall` field | Type | What it holds |
-| --- | --- | --- |
-| `schemaVersion` | `1` | The record format |
-| `toolUseId` | `string` | The call's ID; your decision names it |
-| `toolName` | `string` | The tool the model called |
-| `input` | `Record<string, unknown>` | The arguments, after the SDK's repairs |
-| `deferredAt` | `number` | When it was deferred, in epoch milliseconds |
-| `reason` | `string`, optional | The `reason` the hook returned |
-
-Show that to a person, then resume with one `ToolCallDecision` per waiting call:
-`{ toolUseId, behavior: "allow" | "deny", message? }`.
-
-```ts
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Agent, Plugin, Tool } from "loopzero-sdk";
-import { z } from "zod";
-
-const refund = Tool.create({
-  name: "refund",
-  description: "Refund an order.",
-  inputSchema: z.object({ orderId: z.number() }),
-  handler: ({ orderId }) => `Refunded order ${orderId}.`,
-});
-
-const approveRefunds = Plugin.create({
-  kind: "general",
-  name: "approve-refunds",
-  version: "1.0.0",
-  register(ctx) {
-    ctx.on("pre_tool_call", (call) =>
-      call.name === "refund" && !call.approvedOnResume
-        ? { defer: true, reason: "Refunds need a person." }
-        : undefined,
-    );
-  },
-});
-
-const agent = await Agent.create({
-  model: { id: "openai/gpt-4o-mini" },
-  local: {
-    cwd: mkdtempSync(join(tmpdir(), "loopzero-")), // the agent registry goes under ~/.loopzero/projects/<cwd, encoded>; $LOOPZERO_HOME replaces ~/.loopzero, $LOOPZERO_STATE_DIR the whole path
-    sessionDir: mkdtempSync(join(tmpdir(), "loopzero-sessions-")), // transcripts; the default is $LOOPZERO_HOME or ~/.loopzero
-  },
-  tools: [refund],
-  plugins: [approveRefunds],
-});
-
-const first = await (await agent.send("Refund order 7.")).wait();
-console.log("first run:", first.status);
-for (const call of first.deferredToolCalls ?? []) {
-  console.log("waiting:", call.toolName, JSON.stringify(call.input), call.reason);
-}
-if (first.status === "deferred") {
-  const decisions = (first.deferredToolCalls ?? []).map((call) => ({
-    toolUseId: call.toolUseId,
-    behavior: "allow" as const, // or "deny", with an optional message for the model
-  }));
-  const resumed = await (await agent.send("", { toolDecisions: decisions })).wait();
-  console.log("resumed run:", resumed.status);
-}
-await agent.dispose();
-```
-
-```text
-first run: deferred
-waiting: refund {"orderId":7} Refunds need a person.
-resumed run: finished
-```
-
-- On resume, `allow` runs the stored call after the gates run again (cancellation, `activeTools`,
-  deny rules and hooks), so a hook must let an
-  approved call through: `call.approvedOnResume` is `true` for it. An approval never overrides a
-  `block` or a deny rule. The doom-loop window check is not run again on a resumed call.
-- `deny` answers the call with an error result, your `message` or `denied: <toolName>` when you
-  give none, and the model continues.
-- An allowed call that a hook defers again does not pause the run a second time: it gets the error
-  result `<toolName> was deferred again by a gate after its approval`. A handler that suspends
-  again on resume does pause the run again, with status `deferred`.
-- The message passed to `send()` on a resume is not added to the transcript as a new user
-  message, though its text still goes through input processors, hooks, memory and skill handling
-  and the system prompt build. The calls are read from the stored
-  transcript, so a resume works after a process restart. Local runtime only.
-
-The decisions are checked before anything is written, so a bad resume leaves the session as it
-was. `send()` rejects with a `ConfigurationError`:
-
-| Code | Message |
-| --- | --- |
-| `no_deferred_tool_calls` | `There is no deferred tool call to resume.` |
-| `tool_decision_unknown` | `No deferred tool call has toolUseId "x".` |
-| `tool_decision_duplicate` | `Two decisions for toolUseId "x".` |
-| `tool_decision_invalid` | `Decision for "x" must be "allow" or "deny".` |
-| `tool_decision_missing` | `Missing decision for deferred tool call(s): call_1, call_2.` |
-| `cloud_tool_decisions_rejected` | `toolDecisions resumes local deferred tool calls only` |
-
-[Gate tool calls](/loopzero/permissions/gate-tool-calls) covers permission rules and their `ask`
-gate, the other way to put a person in front of a tool call.
+A call can wait for a person. A `pre_tool_call` hook that returns `{ defer: true, reason }`, or a
+tool that calls `ctx.suspend(payload)`, ends the run with status `deferred`.
+`result.deferredToolCalls` lists the waiting calls, and `agent.send("", { toolDecisions })`
+resumes them with an `allow` or a `deny` for each. [Pause for a person](/loopzero/tools/pause-and-resume)
+covers both ways, the record and decision fields, `resumeData` and the resume errors.
 
 ## Next
 
+- [Pause for a person](/loopzero/tools/pause-and-resume): defer or suspend a call until someone answers.
 - [Tool search](/loopzero/tools/tool-search): declare only the tools the model looks for.
 - [Results and errors](/loopzero/tools/results-and-errors): the result of each refused call.
 - [Permissions](/loopzero/permissions): rules, modes and approvals.
