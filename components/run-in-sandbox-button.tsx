@@ -1,6 +1,7 @@
 "use client";
 
 import sdk from "@stackblitz/sdk";
+import { Button } from "loopzero-ui/button";
 
 export interface RunInSandboxButtonProps {
   title: string;
@@ -49,13 +50,9 @@ export function RunInSandboxButton({
   }
 
   return (
-    <button
-      type="button"
-      onClick={open}
-      className="inline-flex w-fit shrink-0 items-center gap-2 self-start rounded-lg bg-fd-primary px-4 py-2 text-sm font-semibold text-fd-primary-foreground shadow-sm transition-transform hover:-translate-y-px hover:opacity-95 active:translate-y-0"
-    >
+    <Button onClick={open} className="w-fit self-start">
       {bolt}
       Run in StackBlitz
-    </button>
+    </Button>
   );
 }

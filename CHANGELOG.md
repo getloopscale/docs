@@ -15,9 +15,12 @@ All notable changes to this project will be documented in this file. Format foll
 - New layout in the LoopScale brand: the docs fill the whole window, with the product tabs in a second header row and LoopScaleCloud set apart on the right.
 - The products are named LoopPrompt and LoopGuardrails, as in the brand kit, in place of "LoopScale Prompts" and "LoopScale Guardrails". Their URLs did not change.
 - The home page uses the same header as the docs and drops the glow and fade-in effects.
+- The props tables, the Run button and the theme picker are drawn with `loopzero-ui` 0.16, the library the docs describe.
 
 ### Fixed
 
+- On a phone the text had about 50 pixels of width, beside an empty column as wide as the sidebar. It now takes the whole screen.
+- A component page painted the whole site dark, even with the light theme chosen. The preview follows the theme of the site.
 - The favicon, the touch icon and the share image showed the old logo and the old site name. They now use the LoopScale mark.
 
 ## [0.3.2] - 2026-12-15

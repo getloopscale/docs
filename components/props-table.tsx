@@ -12,17 +12,11 @@
 // it up case-insensitively, so authors don't need to remember whether
 // the original export is "AgentTimeline" vs "agent-timeline".
 //
-// Server component: pure data → HTML, no client JS shipped.
+// Server component: the lookup stays on the server, and `PropsTableRows` receives only the props of
+// this component. The metadata of the whole library never reaches the browser.
 
 import componentProps from '@/lib/component-props.json';
-
-type PropEntry = {
-  name: string;
-  type: string;
-  required: boolean;
-  default: string | null;
-  description: string;
-};
+import { type PropEntry, PropsTableRows } from './props-table-rows';
 
 type ComponentMeta = {
   props: PropEntry[];
@@ -78,54 +72,5 @@ export function PropsTable({ name }: PropsTableProps) {
     );
   }
 
-  return (
-    <div className="border-fd-border my-6 overflow-hidden rounded-xl border">
-      <table className="m-0 w-full border-collapse text-sm">
-        <thead className="bg-fd-muted/40">
-          <tr>
-            <th className="border-fd-border border-b px-4 py-2 text-left font-mono text-xs uppercase tracking-wider text-fd-muted-foreground">
-              Prop
-            </th>
-            <th className="border-fd-border border-b px-4 py-2 text-left font-mono text-xs uppercase tracking-wider text-fd-muted-foreground">
-              Type
-            </th>
-            <th className="border-fd-border border-b px-4 py-2 text-left font-mono text-xs uppercase tracking-wider text-fd-muted-foreground">
-              Default
-            </th>
-            <th className="border-fd-border border-b px-4 py-2 text-left font-mono text-xs uppercase tracking-wider text-fd-muted-foreground">
-              Description
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {entry.props.map((p) => (
-            <tr key={p.name} className="border-fd-border border-b last:border-0 align-top">
-              <td className="whitespace-nowrap px-4 py-3 font-mono text-xs">
-                <span className="text-fd-foreground">{p.name}</span>
-                {p.required ? (
-                  <span className="text-fd-primary ml-1">*</span>
-                ) : (
-                  <span className="text-fd-muted-foreground">?</span>
-                )}
-              </td>
-              <td className="px-4 py-3 font-mono text-xs text-fd-muted-foreground">
-                {p.type}
-              </td>
-              <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-fd-muted-foreground">
-                {p.default ?? '—'}
-              </td>
-              <td className="px-4 py-3 text-sm text-fd-muted-foreground">
-                {p.description || '—'}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <div className="border-fd-border bg-fd-muted/20 border-t px-4 py-2 text-[10px] font-mono uppercase tracking-wider text-fd-muted-foreground">
-        <span className="text-fd-primary">*</span> required &middot;{' '}
-        <span>?</span> optional &middot; types as declared in{' '}
-        <code>loopzero-ui</code>
-      </div>
-    </div>
-  );
+  return <PropsTableRows entries={entry.props} />;
 }
