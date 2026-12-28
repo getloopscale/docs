@@ -1,5 +1,6 @@
 'use client';
 
+import { useTheme } from 'fumadocs-ui/provider/base';
 import dynamic from 'next/dynamic';
 import type { ReactNode } from 'react';
 
@@ -19,13 +20,13 @@ const LoopZeroUIProvider = dynamic(
 );
 
 export function LoopZeroUIProviderIsland({ children }: { children: ReactNode }) {
-  // Docs site identity is dark-first across all sections. Without these props,
-  // loopzero-ui 0.14.0 ThemeProvider (respectSystemMode default = true,
-  // ADR-0009) would flip the /loopscaleui scope to light when the visitor's OS
-  // is in light mode, breaking the consistency with the dark Fumadocs chrome
-  // on the rest of the site. Opt out of OS detection here.
+  // The provider writes its mode on <html>, so it has to be the mode the visitor chose for the
+  // site. A fixed mode would paint the whole page with it. The key remounts the preview when the
+  // choice changes, because the provider reads `defaultMode` once.
+  const { resolvedTheme } = useTheme();
+  const mode = resolvedTheme === 'light' ? 'light' : 'dark';
   return (
-    <LoopZeroUIProvider theme={{ respectSystemMode: false, defaultMode: 'dark' }}>
+    <LoopZeroUIProvider key={mode} theme={{ respectSystemMode: false, defaultMode: mode }}>
       {children}
     </LoopZeroUIProvider>
   );

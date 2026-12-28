@@ -13,6 +13,7 @@
  */
 import { ThemeProvider, builtinThemes, defineTheme, hex } from "loopzero-ui";
 import { Badge, Button, Card, Input } from "@getloopscale/ui";
+import { NativeSelect } from "loopzero-ui/native-select";
 import dynamic from 'next/dynamic';
 import { useMemo, useState } from 'react';
 
@@ -76,10 +77,9 @@ export const myTheme = defineTheme({
           <span className="text-sm font-semibold text-fd-foreground">
             Or pick a built-in theme
           </span>
-          <select
+          <NativeSelect
             value={presetName}
             onChange={(e) => setPresetName(e.target.value)}
-            className="h-9 rounded-md border border-fd-border bg-fd-background px-3 text-sm"
           >
             <option value="custom">Custom (use color pickers below)</option>
             {builtinThemes.map((t) => (
@@ -87,7 +87,7 @@ export const myTheme = defineTheme({
                 {t.label}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </label>
         <h3 className="font-semibold text-fd-foreground">Pick your colors</h3>
         <Picker label="Primary" value={primary} onChange={setPrimary} />

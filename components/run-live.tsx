@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "loopzero-ui/button";
 import { useRef, useState } from "react";
 
 /**
@@ -64,11 +65,10 @@ export function RunLive({ example, bakedLines }: { example: string; bakedLines: 
 
   return (
     <div className="flex flex-col gap-2">
-      <button
-        type="button"
+      <Button
         onClick={run}
         disabled={status === "running"}
-        className="inline-flex w-fit shrink-0 items-center gap-2 self-start rounded-lg bg-fd-primary px-4 py-2 text-sm font-semibold text-fd-primary-foreground shadow-sm transition-transform hover:-translate-y-px hover:opacity-95 active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-70"
+        className="w-fit self-start"
       >
         {status === "running" ? (
           <span className="size-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
@@ -78,11 +78,11 @@ export function RunLive({ example, bakedLines }: { example: string; bakedLines: 
           </svg>
         )}
         {label}
-      </button>
+      </Button>
 
       {status !== "idle" && (
-        <div className="overflow-hidden rounded-lg border border-fd-border bg-[#0b0b0f] text-[13px] leading-relaxed">
-          <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5 text-xs text-white/50">
+        <div className="overflow-hidden rounded-lg border border-fd-border bg-fd-card text-[13px] leading-relaxed">
+          <div className="flex items-center justify-between border-b border-fd-border px-3 py-1.5 text-xs text-fd-muted-foreground">
             <span>output · {example}</span>
             <span>
               {status === "running"
@@ -94,7 +94,7 @@ export function RunLive({ example, bakedLines }: { example: string; bakedLines: 
                     : "recorded run"}
             </span>
           </div>
-          <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-white/90">
+          <pre className="m-0 max-h-80 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-fd-foreground">
             {lines.join("\n")}
             {status === "running" && <span className="ml-0.5 inline-block animate-pulse">▋</span>}
             {status === "error" && lines.length === 0 && "The run failed — try again shortly."}
