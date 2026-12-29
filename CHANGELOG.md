@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file. Format foll
 - The header links to the LoopScale website and to the console. Until the console opens, its link goes to the website.
 - The "Copy page" button has a menu that opens the page in Claude or ChatGPT.
 - Install commands show npm, pnpm, yarn and bun tabs, and the site remembers the one you pick.
+- Component previews can be whole examples that keep their own state, and the Code tab shows the same file that runs.
 
 ### Changed
 
@@ -16,7 +17,7 @@ All notable changes to this project will be documented in this file. Format foll
 - New layout in the LoopScale brand: the docs fill the whole window, with the product tabs in a second header row and LoopScaleCloud set apart on the right.
 - The products are named LoopPrompt and LoopGuardrails, as in the brand kit, in place of "LoopScale Prompts" and "LoopScale Guardrails". Their URLs did not change.
 - The home page uses the same header as the docs and drops the glow and fade-in effects.
-- The props tables, the Run button and the theme picker are drawn with `loopzero-ui` 0.17, the library the docs describe.
+- The props tables, the Run button and the theme picker are drawn with `loopzero-ui` 0.18, the library the docs describe.
 
 ### Fixed
 

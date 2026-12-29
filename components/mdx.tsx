@@ -8,6 +8,7 @@ import { brandMarkFor } from './brand-mark';
 import { ComponentPreview } from './component-preview';
 import { PropsTable } from './props-table';
 import * as loopscaleuiComponents from './loopscaleui-mdx';
+import * as examples from './previews/examples';
 
 /**
  * The wildcard re-export in `loopscaleui-mdx.tsx` pulls in everything
@@ -71,6 +72,7 @@ export function getMDXComponents(components?: MDXComponents) {
     // `React.createContext`). Filtered to function-shaped, PascalCase
     // exports — see isLikelyComponent above for the rationale.
     ...(componentExports as MDXComponents),
+    ...(examples as MDXComponents),
     ...components,
   } satisfies MDXComponents;
 }
