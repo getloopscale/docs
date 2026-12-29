@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file. Format foll
 
 ### Changed
 
+- The fields of the theme picker have a softer border. The focus ring and the red border of an invalid field are the same as before.
 - New layout in the LoopScale brand: the docs fill the whole window, with the product tabs in a second header row and LoopScaleCloud set apart on the right.
 - The products are named LoopPrompt and LoopGuardrails, as in the brand kit, in place of "LoopScale Prompts" and "LoopScale Guardrails". Their URLs did not change.
 - The home page uses the same header as the docs and drops the glow and fade-in effects.
